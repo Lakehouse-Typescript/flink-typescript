@@ -1,0 +1,1512 @@
+import { mergeStreamElements } from "./async-iterable.js";
+import type { StreamElement } from "./types.js";
+import type { StreamTaskSchedule } from "./worker-scheduler.js";
+import type { WorkerCheckpointRuntime } from "./worker-checkpoint.js";
+
+export const MAX_WORKER_EXCHANGE_BATCH_SIZE = 1_024;
+
+export interface WorkerExchangeProducer {
+	readonly workerIndex: number;
+	readonly subtaskIndex: number;
+}
+
+type ExchangePayload =
+	| { readonly kind: "element"; readonly element: StreamElement<unknown> }
+	| {
+			readonly kind: "batch";
+			readonly elements: readonly StreamElement<unknown>[];
+	  }
+	| { readonly kind: "end" };
+
+export type WorkerExchangeMessage =
+	| {
+			readonly type: "exchange-publish";
+			readonly deliveryId: number;
+			readonly sourceWorker: number;
+			readonly sourceSubtask: number;
+			readonly targetWorker: number;
+			readonly exchangeId: string;
+			readonly targetSubtask: number;
+			readonly payload: ExchangePayload;
+	  }
+	| {
+			readonly type: "exchange-deliver";
+			readonly deliveryId: number;
+			readonly sourceWorker: number;
+			readonly sourceSubtask: number;
+			readonly targetWorker: number;
+			readonly exchangeId: string;
+			readonly targetSubtask: number;
+			readonly payload: ExchangePayload;
+	  }
+	| {
+			readonly type: "exchange-consumed";
+			readonly deliveryId: number;
+			readonly sourceWorker: number;
+	  }
+	| { readonly type: "exchange-ack"; readonly deliveryId: number }
+	| {
+			readonly type: "exchange-failed";
+			readonly deliveryId: number;
+			readonly message: string;
+	  }
+	| {
+			readonly type: "exchange-input-failed";
+			readonly exchangeId: string;
+			readonly sourceWorker: number;
+			readonly sourceSubtask: number;
+			readonly targetWorker: number;
+			readonly targetSubtask: number;
+			readonly message: string;
+	  }
+	| {
+			readonly type: "source-split-request";
+			readonly requestId: number;
+			readonly sourceId: number;
+			readonly sourceWorker: number;
+			readonly sourceSubtask: number;
+			readonly action: WorkerSourceEnumeratorAction;
+	  }
+	| {
+			readonly type: "source-split-request-result";
+			readonly requestId: number;
+			readonly sourceWorker: number;
+			readonly targetWorker: number;
+			readonly message?: string;
+	  }
+	| {
+			readonly type: "source-split-delivery";
+			readonly deliveryId: number;
+			readonly sourceId: number;
+			readonly sourceWorker: number;
+			readonly targetWorker: number;
+			readonly targetSubtask: number;
+			readonly action: WorkerSourceReaderAction;
+	  }
+	| {
+			readonly type: "source-split-delivery-result";
+			readonly deliveryId: number;
+			readonly sourceWorker: number;
+			readonly targetWorker: number;
+			readonly message?: string;
+	  }
+	| {
+			readonly type: "source-reader-finished";
+			readonly sourceId: number;
+			readonly sourceWorker: number;
+			readonly sourceSubtask: number;
+	  };
+
+export interface WorkerExchangeTransport {
+	send(message: WorkerExchangeMessage): Promise<void>;
+}
+
+export type WorkerSourceSplitAction =
+	| { readonly kind: "assign"; readonly split: unknown }
+	| { readonly kind: "no-more" };
+
+export type WorkerSourceReaderAction =
+	| WorkerSourceSplitAction
+	| { readonly kind: "event"; readonly event: unknown }
+	| {
+			readonly kind: "pause-resume";
+			readonly splitsToPause: readonly string[];
+			readonly splitsToResume: readonly string[];
+	  };
+
+export type WorkerSourceEnumeratorAction =
+	| { readonly kind: "split-request"; readonly requesterWorkerId?: string }
+	| { readonly kind: "reader-registered"; readonly workerId: string }
+	| { readonly kind: "event"; readonly event: unknown }
+	| {
+			readonly kind: "reader-control";
+			readonly splitsToPause: readonly string[];
+			readonly splitsToResume: readonly string[];
+	  };
+
+export function isWorkerExchangeMessage(
+	value: unknown,
+): value is WorkerExchangeMessage {
+	if (!value || typeof value !== "object" || !("type" in value)) return false;
+	switch (value.type) {
+		case "exchange-publish":
+		case "exchange-deliver":
+		case "exchange-consumed":
+		case "exchange-ack":
+		case "exchange-failed":
+		case "exchange-input-failed":
+		case "source-split-request":
+		case "source-split-request-result":
+		case "source-split-delivery":
+		case "source-split-delivery-result":
+		case "source-reader-finished":
+			return true;
+		default:
+			return false;
+	}
+}
+
+export interface WorkerRuntimeContext {
+	readonly workerIndex: number;
+	readonly workerCount: number;
+	readonly workerId: string;
+	/** Assigned after the worker has built its graph and before execution starts. */
+	readonly schedule?: StreamTaskSchedule | undefined;
+	readonly exchange: WorkerExchangeClient;
+	readonly checkpoints: WorkerCheckpointRuntime;
+}
+
+interface PendingDelivery {
+	readonly deliveryId: number;
+	readonly exchangeId: string;
+	readonly sourceWorker: number;
+	readonly sourceSubtask: number;
+	readonly targetWorker: number;
+	readonly targetSubtask: number;
+}
+
+/** Routes exchange messages between worker processes and acknowledges consumption. */
+export class WorkerExchangeCoordinator {
+	private readonly pending = new Map<string, PendingDelivery>();
+	private closed = false;
+
+	constructor(
+		private readonly workerCount: number,
+		private readonly sendToWorker: (
+			workerIndex: number,
+			message: WorkerExchangeMessage,
+		) => Promise<void>,
+	) {
+		validateWorkerCount(workerCount);
+	}
+
+	async handleMessage(
+		workerIndex: number,
+		message: WorkerExchangeMessage,
+	): Promise<void> {
+		if (this.closed) {
+			if (message.type === "exchange-publish") {
+				await this.rejectPublish(
+					message,
+					new Error("Worker exchange coordinator is closed"),
+				);
+			}
+			return;
+		}
+		validateWorkerIndex(workerIndex, this.workerCount, "Worker index");
+		if (message.type === "exchange-publish") {
+			await this.routePublish(workerIndex, message);
+			return;
+		}
+		if (message.type === "exchange-consumed") {
+			await this.acknowledgeConsumption(workerIndex, message);
+			return;
+		}
+		if (message.type === "source-split-request") {
+			if (
+				message.sourceWorker !== workerIndex ||
+				!isSourceId(message.sourceId) ||
+				!isSourceSubtask(message.sourceSubtask) ||
+				!isDeliveryId(message.requestId) ||
+				!isSourceEnumeratorAction(message.action)
+			)
+				return;
+			await this.sendToWorker(0, message);
+			return;
+		}
+		if (message.type === "source-split-request-result") {
+			if (
+				workerIndex !== 0 ||
+				message.sourceWorker !== 0 ||
+				!isWorkerIndex(message.targetWorker, this.workerCount) ||
+				!isDeliveryId(message.requestId)
+			)
+				return;
+			await this.sendToWorker(message.targetWorker, message);
+			return;
+		}
+		if (message.type === "source-split-delivery") {
+			if (
+				workerIndex !== message.sourceWorker ||
+				workerIndex !== 0 ||
+				!isSourceId(message.sourceId) ||
+				!isWorkerIndex(message.targetWorker, this.workerCount) ||
+				!isSourceSubtask(message.targetSubtask) ||
+				!isDeliveryId(message.deliveryId) ||
+				!isSourceReaderAction(message.action)
+			)
+				return;
+			await this.sendToWorker(message.targetWorker, message);
+			return;
+		}
+		if (message.type === "source-split-delivery-result") {
+			if (
+				workerIndex !== message.targetWorker ||
+				message.sourceWorker !== 0 ||
+				!isDeliveryId(message.deliveryId)
+			)
+				return;
+			await this.sendToWorker(0, message);
+			return;
+		}
+		if (message.type === "source-reader-finished") {
+			if (
+				message.sourceWorker !== workerIndex ||
+				!isSourceId(message.sourceId) ||
+				!isSourceSubtask(message.sourceSubtask)
+			)
+				return;
+			await this.sendToWorker(0, message);
+		}
+	}
+
+	failWorker(workerIndex: number, error: unknown): void {
+		validateWorkerIndex(workerIndex, this.workerCount, "Worker index");
+		const failureMessage = describeExchangeError(error);
+		for (const [key, pending] of this.pending) {
+			if (pending.targetWorker === workerIndex) {
+				this.pending.delete(key);
+				this.notify(pending.sourceWorker, {
+					type: "exchange-failed",
+					deliveryId: pending.deliveryId,
+					message: failureMessage,
+				});
+			} else if (pending.sourceWorker === workerIndex) {
+				this.pending.delete(key);
+				this.notify(pending.targetWorker, {
+					type: "exchange-input-failed",
+					exchangeId: pending.exchangeId,
+					sourceWorker: pending.sourceWorker,
+					sourceSubtask: pending.sourceSubtask,
+					targetWorker: pending.targetWorker,
+					targetSubtask: pending.targetSubtask,
+					message: failureMessage,
+				});
+			}
+		}
+	}
+
+	close(
+		error: unknown = new Error("Worker exchange coordinator closed"),
+	): void {
+		if (this.closed) return;
+		this.closed = true;
+		const failureMessage = describeExchangeError(error);
+		for (const [key, pending] of this.pending) {
+			this.pending.delete(key);
+			this.notify(pending.sourceWorker, {
+				type: "exchange-failed",
+				deliveryId: pending.deliveryId,
+				message: failureMessage,
+			});
+			this.notify(pending.targetWorker, {
+				type: "exchange-input-failed",
+				exchangeId: pending.exchangeId,
+				sourceWorker: pending.sourceWorker,
+				sourceSubtask: pending.sourceSubtask,
+				targetWorker: pending.targetWorker,
+				targetSubtask: pending.targetSubtask,
+				message: failureMessage,
+			});
+		}
+	}
+
+	private async routePublish(
+		workerIndex: number,
+		message: Extract<WorkerExchangeMessage, { type: "exchange-publish" }>,
+	): Promise<void> {
+		const validationError =
+			validateExchangeAddress(
+				workerIndex,
+				message.sourceWorker,
+				message.sourceSubtask,
+				message.targetWorker,
+				message.exchangeId,
+				message.targetSubtask,
+				this.workerCount,
+			) ?? validateDeliveryId(message.deliveryId);
+		if (validationError) {
+			await this.rejectPublish(message, validationError);
+			return;
+		}
+		const key = deliveryKey(message.sourceWorker, message.deliveryId);
+		if (this.pending.has(key)) {
+			await this.rejectPublish(
+				message,
+				new Error("Duplicate exchange delivery ID"),
+			);
+			return;
+		}
+		const pending: PendingDelivery = {
+			deliveryId: message.deliveryId,
+			exchangeId: message.exchangeId,
+			sourceWorker: message.sourceWorker,
+			sourceSubtask: message.sourceSubtask,
+			targetWorker: message.targetWorker,
+			targetSubtask: message.targetSubtask,
+		};
+		this.pending.set(key, pending);
+		try {
+			await this.sendToWorker(message.targetWorker, {
+				...message,
+				type: "exchange-deliver",
+			});
+		} catch (error) {
+			this.pending.delete(key);
+			await this.rejectPublish(message, error);
+		}
+	}
+
+	private async acknowledgeConsumption(
+		workerIndex: number,
+		message: Extract<WorkerExchangeMessage, { type: "exchange-consumed" }>,
+	): Promise<void> {
+		if (
+			!isWorkerIndex(message.sourceWorker, this.workerCount) ||
+			!isDeliveryId(message.deliveryId)
+		)
+			return;
+		const key = deliveryKey(message.sourceWorker, message.deliveryId);
+		const pending = this.pending.get(key);
+		if (!pending || pending.targetWorker !== workerIndex) return;
+		this.pending.delete(key);
+		try {
+			await this.sendToWorker(pending.sourceWorker, {
+				type: "exchange-ack",
+				deliveryId: pending.deliveryId,
+			});
+		} catch {
+			// The source worker will be failed by its process lifecycle handler.
+		}
+	}
+
+	private async rejectPublish(
+		message: Extract<WorkerExchangeMessage, { type: "exchange-publish" }>,
+		error: unknown,
+	): Promise<void> {
+		if (
+			!isWorkerIndex(message.sourceWorker, this.workerCount) ||
+			!isDeliveryId(message.deliveryId)
+		)
+			return;
+		try {
+			await this.sendToWorker(message.sourceWorker, {
+				type: "exchange-failed",
+				deliveryId: message.deliveryId,
+				message: describeExchangeError(error),
+			});
+		} catch {
+			// The source worker may already have exited.
+		}
+	}
+
+	private notify(workerIndex: number, message: WorkerExchangeMessage): void {
+		void Promise.resolve()
+			.then(() => this.sendToWorker(workerIndex, message))
+			.catch(() => {});
+	}
+}
+
+/** IPC-side exchange client used by one worker process. */
+export class WorkerExchangeClient {
+	private sequence = 0;
+	private sourceSequence = 0;
+	private readonly pending = new Map<
+		number,
+		{
+			readonly resolve: () => void;
+			readonly reject: (error: Error) => void;
+		}
+	>();
+	private readonly pendingSourceCalls = new Map<
+		number,
+		{
+			readonly resolve: () => void;
+			readonly reject: (error: Error) => void;
+			readonly signal?: AbortSignal;
+			readonly abort?: () => void;
+		}
+	>();
+	private readonly sourceRequestHandlers = new Map<
+		number,
+		(
+			subtaskIndex: number,
+			action: WorkerSourceEnumeratorAction,
+		) => Promise<void> | void
+	>();
+	private readonly sourceReaderHandlers = new Map<
+		string,
+		(action: WorkerSourceReaderAction) => Promise<void> | void
+	>();
+	private readonly sourceReaderFinishedHandlers = new Map<
+		number,
+		(subtaskIndex: number) => Promise<void> | void
+	>();
+	private readonly queuedSourceRequests = new Map<
+		number,
+		Extract<WorkerExchangeMessage, { type: "source-split-request" }>[]
+	>();
+	private readonly queuedSourceDeliveries = new Map<
+		string,
+		Extract<WorkerExchangeMessage, { type: "source-split-delivery" }>[]
+	>();
+	private readonly queuedSourceReaderFinished = new Map<
+		number,
+		Extract<WorkerExchangeMessage, { type: "source-reader-finished" }>[]
+	>();
+	private readonly channels = new Map<string, DeliveryQueue>();
+	private readonly subscribedChannels = new Set<string>();
+	private readonly endedOutputs = new Set<string>();
+	private readonly activeExchanges = new Set<Promise<void>>();
+	private readonly exchangeFailures: unknown[] = [];
+	private closed = false;
+
+	constructor(
+		readonly workerIndex: number,
+		readonly workerCount: number,
+		private readonly transport: WorkerExchangeTransport,
+	) {
+		validateWorkerCount(workerCount);
+		validateWorkerIndex(workerIndex, workerCount, "Worker index");
+	}
+
+	requestSourceSplit(
+		sourceId: number,
+		subtaskIndex: number,
+		signal?: AbortSignal,
+		requesterWorkerId?: string,
+	): Promise<void> {
+		return this.requestSourceEnumeratorAction(
+			sourceId,
+			subtaskIndex,
+			{
+				kind: "split-request",
+				...(requesterWorkerId && { requesterWorkerId }),
+			},
+			signal,
+		);
+	}
+
+	registerSourceReaderAtEnumerator(
+		sourceId: number,
+		subtaskIndex: number,
+		workerId: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (typeof workerId !== "string" || workerId.trim().length === 0) {
+			return Promise.reject(
+				new TypeError("Source reader worker ID must be non-empty"),
+			);
+		}
+		return this.requestSourceEnumeratorAction(
+			sourceId,
+			subtaskIndex,
+			{ kind: "reader-registered", workerId },
+			signal,
+		);
+	}
+
+	sendSourceEventToEnumerator(
+		sourceId: number,
+		subtaskIndex: number,
+		event: unknown,
+		signal?: AbortSignal,
+	): Promise<void> {
+		return this.requestSourceEnumeratorAction(
+			sourceId,
+			subtaskIndex,
+			{ kind: "event", event },
+			signal,
+		);
+	}
+
+	requestSourceReaderControl(
+		sourceId: number,
+		subtaskIndex: number,
+		control: {
+			readonly splitsToPause: readonly string[];
+			readonly splitsToResume: readonly string[];
+		},
+		signal?: AbortSignal,
+	): Promise<void> {
+		return this.requestSourceEnumeratorAction(
+			sourceId,
+			subtaskIndex,
+			{ kind: "reader-control", ...control },
+			signal,
+		);
+	}
+
+	private requestSourceEnumeratorAction(
+		sourceId: number,
+		subtaskIndex: number,
+		action: WorkerSourceEnumeratorAction,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (this.closed)
+			return Promise.reject(new Error("Worker exchange client is closed"));
+		validateSourceAddress(sourceId, subtaskIndex);
+		signal?.throwIfAborted();
+		if (this.workerCount < 2 || this.workerIndex === 0) {
+			return Promise.reject(
+				new Error(
+					"Only remote source readers use the source coordinator relay",
+				),
+			);
+		}
+		const transportedAction =
+			action.kind === "event"
+				? { kind: "event" as const, event: structuredClone(action.event) }
+				: action;
+		const requestId = this.nextSourceCallId();
+		return new Promise<void>((resolve, reject) => {
+			const pending: {
+				resolve: () => void;
+				reject: (error: Error) => void;
+				signal?: AbortSignal;
+				abort?: () => void;
+			} = { resolve, reject, ...(signal && { signal }) };
+			this.pendingSourceCalls.set(requestId, pending);
+			if (signal) {
+				pending.abort = () => {
+					this.rejectSourceCall(requestId, asExchangeError(signal.reason));
+				};
+				signal.addEventListener("abort", pending.abort, { once: true });
+				if (signal.aborted) pending.abort();
+			}
+			if (!this.pendingSourceCalls.has(requestId)) return;
+			void this.transport
+				.send({
+					type: "source-split-request",
+					requestId,
+					sourceId,
+					sourceWorker: this.workerIndex,
+					sourceSubtask: subtaskIndex,
+					action: transportedAction,
+				})
+				.catch((error) => {
+					this.rejectSourceCall(requestId, asExchangeError(error));
+				});
+		});
+	}
+
+	assignSourceSplit(
+		sourceId: number,
+		targetWorker: number,
+		targetSubtask: number,
+		action: WorkerSourceReaderAction,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (this.closed)
+			return Promise.reject(new Error("Worker exchange client is closed"));
+		validateSourceAddress(sourceId, targetSubtask);
+		validateWorkerIndex(targetWorker, this.workerCount, "Source target worker");
+		signal?.throwIfAborted();
+		if (this.workerIndex !== 0 || targetWorker === 0) {
+			return Promise.reject(
+				new Error(
+					"Source reader actions through the relay originate on worker 0",
+				),
+			);
+		}
+		const transportedAction =
+			action.kind === "event"
+				? { kind: "event" as const, event: structuredClone(action.event) }
+				: action;
+		const deliveryId = this.nextSourceCallId();
+		return new Promise<void>((resolve, reject) => {
+			const pending: {
+				resolve: () => void;
+				reject: (error: Error) => void;
+				signal?: AbortSignal;
+				abort?: () => void;
+			} = { resolve, reject, ...(signal && { signal }) };
+			this.pendingSourceCalls.set(deliveryId, pending);
+			if (signal) {
+				pending.abort = () => {
+					this.rejectSourceCall(deliveryId, asExchangeError(signal.reason));
+				};
+				signal.addEventListener("abort", pending.abort, { once: true });
+				if (signal.aborted) pending.abort();
+			}
+			if (!this.pendingSourceCalls.has(deliveryId)) return;
+			void this.transport
+				.send({
+					type: "source-split-delivery",
+					deliveryId,
+					sourceId,
+					sourceWorker: this.workerIndex,
+					targetWorker,
+					targetSubtask,
+					action: transportedAction,
+				})
+				.catch((error) => {
+					this.rejectSourceCall(deliveryId, asExchangeError(error));
+				});
+		});
+	}
+
+	sendSourceEventToReader(
+		sourceId: number,
+		targetWorker: number,
+		targetSubtask: number,
+		event: unknown,
+		signal?: AbortSignal,
+	): Promise<void> {
+		return this.assignSourceSplit(
+			sourceId,
+			targetWorker,
+			targetSubtask,
+			{ kind: "event", event },
+			signal,
+		);
+	}
+
+	registerSourceEnumerator(
+		sourceId: number,
+		handler: (
+			subtaskIndex: number,
+			action: WorkerSourceEnumeratorAction,
+		) => Promise<void> | void,
+	): () => void {
+		validateSourceAddress(sourceId, 0);
+		if (this.workerIndex !== 0) {
+			throw new Error("The source enumerator is registered on worker 0");
+		}
+		if (this.sourceRequestHandlers.has(sourceId)) {
+			throw new Error(`Source enumerator ${sourceId} is already registered`);
+		}
+		this.sourceRequestHandlers.set(sourceId, handler);
+		for (const request of this.queuedSourceRequests.get(sourceId) ?? []) {
+			this.dispatchSourceSplitRequest(request, handler);
+		}
+		this.queuedSourceRequests.delete(sourceId);
+		return () => {
+			if (this.sourceRequestHandlers.get(sourceId) === handler) {
+				this.sourceRequestHandlers.delete(sourceId);
+			}
+		};
+	}
+
+	registerSourceReaderFinished(
+		sourceId: number,
+		handler: (subtaskIndex: number) => Promise<void> | void,
+	): () => void {
+		validateSourceAddress(sourceId, 0);
+		if (this.workerIndex !== 0) {
+			throw new Error("Source reader completion is collected on worker 0");
+		}
+		if (this.sourceReaderFinishedHandlers.has(sourceId)) {
+			throw new Error(
+				`Source completion handler ${sourceId} is already registered`,
+			);
+		}
+		this.sourceReaderFinishedHandlers.set(sourceId, handler);
+		for (const finished of this.queuedSourceReaderFinished.get(sourceId) ??
+			[]) {
+			this.dispatchSourceReaderFinished(finished, handler);
+		}
+		this.queuedSourceReaderFinished.delete(sourceId);
+		return () => {
+			if (this.sourceReaderFinishedHandlers.get(sourceId) === handler) {
+				this.sourceReaderFinishedHandlers.delete(sourceId);
+			}
+		};
+	}
+
+	reportSourceReaderFinished(
+		sourceId: number,
+		subtaskIndex: number,
+	): Promise<void> {
+		validateSourceAddress(sourceId, subtaskIndex);
+		if (this.workerCount < 2) {
+			return Promise.reject(
+				new Error("Reader completion relay requires a worker group"),
+			);
+		}
+		return this.transport.send({
+			type: "source-reader-finished",
+			sourceId,
+			sourceWorker: this.workerIndex,
+			sourceSubtask: subtaskIndex,
+		});
+	}
+
+	registerSourceReader(
+		sourceId: number,
+		subtaskIndex: number,
+		handler: (action: WorkerSourceReaderAction) => Promise<void> | void,
+	): () => void {
+		validateSourceAddress(sourceId, subtaskIndex);
+		const key = sourceReaderKey(sourceId, subtaskIndex);
+		if (this.sourceReaderHandlers.has(key)) {
+			throw new Error(`Source reader ${key} is already registered`);
+		}
+		this.sourceReaderHandlers.set(key, handler);
+		for (const delivery of this.queuedSourceDeliveries.get(key) ?? []) {
+			this.dispatchSourceSplitDelivery(delivery, handler);
+		}
+		this.queuedSourceDeliveries.delete(key);
+		return () => {
+			if (this.sourceReaderHandlers.get(key) === handler) {
+				this.sourceReaderHandlers.delete(key);
+			}
+		};
+	}
+
+	send<T>(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		element: StreamElement<T>,
+	): Promise<void> {
+		const outputKey = outputChannelKey(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+		);
+		if (this.endedOutputs.has(outputKey)) {
+			return Promise.reject(
+				new Error("Cannot publish after ending an exchange input"),
+			);
+		}
+		return this.publish(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+			{
+				kind: "element",
+				element: element as StreamElement<unknown>,
+			},
+		);
+	}
+
+	sendBatch<T>(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		elements: readonly StreamElement<T>[],
+	): Promise<void> {
+		if (
+			!Array.isArray(elements) ||
+			elements.length === 0 ||
+			elements.length > MAX_WORKER_EXCHANGE_BATCH_SIZE
+		) {
+			return Promise.reject(
+				new RangeError(
+					`Worker exchange batches must contain 1 to ${MAX_WORKER_EXCHANGE_BATCH_SIZE} elements`,
+				),
+			);
+		}
+		const outputKey = outputChannelKey(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+		);
+		if (this.endedOutputs.has(outputKey)) {
+			return Promise.reject(
+				new Error("Cannot publish after ending an exchange input"),
+			);
+		}
+		return this.publish(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+			{
+				kind: "batch",
+				elements: elements as readonly StreamElement<unknown>[],
+			},
+		);
+	}
+
+	trackExchange(exchange: Promise<void>): void {
+		const tracked = exchange
+			.then(
+				() => {},
+				(error: unknown) => {
+					this.exchangeFailures.push(error);
+				},
+			)
+			.finally(() => this.activeExchanges.delete(tracked));
+		this.activeExchanges.add(tracked);
+	}
+
+	async waitForExchanges(): Promise<void> {
+		while (this.activeExchanges.size > 0) {
+			await Promise.all([...this.activeExchanges]);
+		}
+		const failure = this.exchangeFailures.shift();
+		if (failure !== undefined) {
+			throw asExchangeError(failure);
+		}
+	}
+
+	end(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+	): Promise<void> {
+		const outputKey = outputChannelKey(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+		);
+		if (this.endedOutputs.has(outputKey)) {
+			return Promise.reject(new Error("Exchange input has already ended"));
+		}
+		this.endedOutputs.add(outputKey);
+		return this.publish(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+			{
+				kind: "end",
+			},
+		);
+	}
+
+	input<T>(
+		exchangeId: string,
+		targetSubtask: number,
+		producers: readonly WorkerExchangeProducer[] = Array.from(
+			{ length: this.workerCount },
+			(_, workerIndex) => ({ workerIndex, subtaskIndex: 0 }),
+		),
+		signal?: AbortSignal,
+	): AsyncIterable<StreamElement<T>> {
+		validateExchangeInput(
+			exchangeId,
+			targetSubtask,
+			producers,
+			this.workerCount,
+		);
+		if (producers.length === 0) {
+			return (async function* () {})();
+		}
+		const queues: DeliveryQueue[] = [];
+		const channels = producers.map(({ workerIndex, subtaskIndex }) => {
+			const key = channelKey(
+				exchangeId,
+				workerIndex,
+				subtaskIndex,
+				targetSubtask,
+			);
+			if (this.subscribedChannels.has(key)) {
+				throw new Error(`Worker exchange input ${key} already has a consumer`);
+			}
+			this.subscribedChannels.add(key);
+			let queue = this.channels.get(key);
+			if (!queue) {
+				queue = new DeliveryQueue();
+				this.channels.set(key, queue);
+			}
+			queues.push(queue);
+			return this.readProducerChannel<T>(queue, workerIndex);
+		});
+		const merged = mergeStreamElements(channels);
+		if (!signal) return merged;
+		const abortInput = () => {
+			const failure = asExchangeError(signal.reason);
+			for (const queue of queues) {
+				for (const delivery of queue.drain()) {
+					void this.acknowledge(
+						delivery.deliveryId,
+						delivery.sourceWorker,
+					).catch(() => {});
+				}
+				queue.close(failure, true);
+			}
+		};
+		if (signal.aborted) abortInput();
+		else signal.addEventListener("abort", abortInput, { once: true });
+		return (async function* () {
+			try {
+				yield* merged;
+			} finally {
+				signal.removeEventListener("abort", abortInput);
+			}
+		})();
+	}
+
+	handleMessage(message: WorkerExchangeMessage): void {
+		if (message.type === "source-split-request") {
+			if (this.workerIndex !== 0) return;
+			const handler = this.sourceRequestHandlers.get(message.sourceId);
+			if (handler) this.dispatchSourceSplitRequest(message, handler);
+			else {
+				const requests = this.queuedSourceRequests.get(message.sourceId) ?? [];
+				requests.push(message);
+				this.queuedSourceRequests.set(message.sourceId, requests);
+			}
+			return;
+		}
+		if (message.type === "source-split-request-result") {
+			if (message.targetWorker !== this.workerIndex) return;
+			this.resolveSourceCall(message.requestId, message.message);
+			return;
+		}
+		if (message.type === "source-split-delivery") {
+			if (message.targetWorker !== this.workerIndex) return;
+			const key = sourceReaderKey(message.sourceId, message.targetSubtask);
+			const handler = this.sourceReaderHandlers.get(key);
+			if (handler) this.dispatchSourceSplitDelivery(message, handler);
+			else {
+				const deliveries = this.queuedSourceDeliveries.get(key) ?? [];
+				deliveries.push(message);
+				this.queuedSourceDeliveries.set(key, deliveries);
+			}
+			return;
+		}
+		if (message.type === "source-split-delivery-result") {
+			if (message.sourceWorker !== this.workerIndex) return;
+			this.resolveSourceCall(message.deliveryId, message.message);
+			return;
+		}
+		if (message.type === "source-reader-finished") {
+			if (this.workerIndex !== 0) return;
+			const handler = this.sourceReaderFinishedHandlers.get(message.sourceId);
+			if (handler) this.dispatchSourceReaderFinished(message, handler);
+			else {
+				const finished =
+					this.queuedSourceReaderFinished.get(message.sourceId) ?? [];
+				finished.push(message);
+				this.queuedSourceReaderFinished.set(message.sourceId, finished);
+			}
+			return;
+		}
+		if (message.type === "exchange-ack") {
+			this.pending.get(message.deliveryId)?.resolve();
+			this.pending.delete(message.deliveryId);
+			return;
+		}
+		if (message.type === "exchange-failed") {
+			this.pending.get(message.deliveryId)?.reject(new Error(message.message));
+			this.pending.delete(message.deliveryId);
+			return;
+		}
+		if (message.type === "exchange-input-failed") {
+			if (message.targetWorker !== this.workerIndex) return;
+			if (!isWorkerIndex(message.sourceWorker, this.workerCount)) return;
+			const key = channelKey(
+				message.exchangeId,
+				message.sourceWorker,
+				message.sourceSubtask,
+				message.targetSubtask,
+			);
+			let queue = this.channels.get(key);
+			if (!queue) {
+				queue = new DeliveryQueue();
+				this.channels.set(key, queue);
+			}
+			queue.close(new Error(message.message), true);
+			return;
+		}
+		if (message.type !== "exchange-deliver") return;
+		if (message.targetWorker !== this.workerIndex) return;
+		const key = channelKey(
+			message.exchangeId,
+			message.sourceWorker,
+			message.sourceSubtask,
+			message.targetSubtask,
+		);
+		let queue = this.channels.get(key);
+		if (!queue) {
+			queue = new DeliveryQueue();
+			this.channels.set(key, queue);
+		}
+		queue.push(message);
+	}
+
+	close(error: unknown = new Error("Worker exchange client closed")): void {
+		if (this.closed) return;
+		this.closed = true;
+		const failure = asExchangeError(error);
+		for (const pending of this.pending.values()) pending.reject(failure);
+		this.pending.clear();
+		for (const pending of this.pendingSourceCalls.values()) {
+			if (pending.signal && pending.abort) {
+				pending.signal.removeEventListener("abort", pending.abort);
+			}
+			pending.reject(failure);
+		}
+		this.pendingSourceCalls.clear();
+		this.sourceRequestHandlers.clear();
+		this.sourceReaderHandlers.clear();
+		this.sourceReaderFinishedHandlers.clear();
+		this.queuedSourceRequests.clear();
+		this.queuedSourceDeliveries.clear();
+		this.queuedSourceReaderFinished.clear();
+		for (const queue of this.channels.values()) queue.close(failure, true);
+		this.channels.clear();
+	}
+
+	private publish(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		payload: ExchangePayload,
+	): Promise<void> {
+		if (this.closed)
+			return Promise.reject(new Error("Worker exchange client is closed"));
+		const validationError = validateExchangeAddress(
+			this.workerIndex,
+			this.workerIndex,
+			sourceSubtask,
+			targetWorker,
+			exchangeId,
+			targetSubtask,
+			this.workerCount,
+		);
+		if (validationError) return Promise.reject(validationError);
+		const deliveryId = this.sequence + 1;
+		if (!isDeliveryId(deliveryId)) {
+			return Promise.reject(
+				new RangeError("Worker exchange delivery ID overflowed"),
+			);
+		}
+		this.sequence = deliveryId;
+		return new Promise<void>((resolve, reject) => {
+			this.pending.set(deliveryId, { resolve, reject });
+			const message: WorkerExchangeMessage = {
+				type: "exchange-publish",
+				deliveryId,
+				sourceWorker: this.workerIndex,
+				sourceSubtask,
+				targetWorker,
+				exchangeId,
+				targetSubtask,
+				payload,
+			};
+			if (targetWorker === this.workerIndex) {
+				try {
+					this.handleMessage({ ...message, type: "exchange-deliver" });
+				} catch (error) {
+					this.pending.delete(deliveryId);
+					reject(asExchangeError(error));
+				}
+				return;
+			}
+			void this.transport.send(message).catch((error) => {
+				this.pending.delete(deliveryId);
+				reject(asExchangeError(error));
+			});
+		});
+	}
+
+	private async *readProducerChannel<T>(
+		queue: DeliveryQueue,
+		sourceWorker: number,
+	): AsyncGenerator<StreamElement<T>, void, unknown> {
+		while (!this.closed) {
+			const delivery = await queue.next();
+			if (!delivery) return;
+			if (delivery.payload.kind === "end") {
+				await this.acknowledge(delivery.deliveryId, sourceWorker);
+				queue.close();
+				return;
+			}
+			if (delivery.payload.kind === "element") {
+				try {
+					yield delivery.payload.element as StreamElement<T>;
+				} finally {
+					await this.acknowledge(delivery.deliveryId, sourceWorker);
+				}
+			} else {
+				try {
+					for (const element of delivery.payload.elements) {
+						yield element as StreamElement<T>;
+					}
+				} finally {
+					await this.acknowledge(delivery.deliveryId, sourceWorker);
+				}
+			}
+		}
+	}
+
+	private async acknowledge(
+		deliveryId: number,
+		sourceWorker: number,
+	): Promise<void> {
+		if (this.closed) return;
+		if (sourceWorker === this.workerIndex) {
+			this.handleMessage({ type: "exchange-ack", deliveryId });
+			return;
+		}
+		await this.transport.send({
+			type: "exchange-consumed",
+			deliveryId,
+			sourceWorker,
+		});
+	}
+
+	private nextSourceCallId(): number {
+		const nextId = this.sourceSequence + 1;
+		if (!isDeliveryId(nextId)) {
+			throw new RangeError("Source split request ID overflowed");
+		}
+		this.sourceSequence = nextId;
+		return nextId;
+	}
+
+	private resolveSourceCall(id: number, message?: string): void {
+		const pending = this.takePendingSourceCall(id);
+		if (!pending) return;
+		if (message !== undefined) pending.reject(new Error(message));
+		else pending.resolve();
+	}
+
+	private rejectSourceCall(id: number, error: Error): void {
+		this.takePendingSourceCall(id)?.reject(error);
+	}
+
+	private takePendingSourceCall(id: number):
+		| {
+				readonly resolve: () => void;
+				readonly reject: (error: Error) => void;
+				readonly signal?: AbortSignal;
+				readonly abort?: () => void;
+		  }
+		| undefined {
+		const pending = this.pendingSourceCalls.get(id);
+		if (!pending) return undefined;
+		this.pendingSourceCalls.delete(id);
+		if (pending.signal && pending.abort) {
+			pending.signal.removeEventListener("abort", pending.abort);
+		}
+		return pending;
+	}
+
+	private dispatchSourceSplitRequest(
+		request: Extract<WorkerExchangeMessage, { type: "source-split-request" }>,
+		handler: (
+			subtaskIndex: number,
+			action: WorkerSourceEnumeratorAction,
+		) => Promise<void> | void,
+	): void {
+		void Promise.resolve()
+			.then(() => handler(request.sourceSubtask, request.action))
+			.then(
+				() =>
+					this.transport.send({
+						type: "source-split-request-result",
+						requestId: request.requestId,
+						sourceWorker: 0,
+						targetWorker: request.sourceWorker,
+					}),
+				(error: unknown) =>
+					this.transport.send({
+						type: "source-split-request-result",
+						requestId: request.requestId,
+						sourceWorker: 0,
+						targetWorker: request.sourceWorker,
+						message: describeExchangeError(error),
+					}),
+			)
+			.catch(() => {});
+	}
+
+	private dispatchSourceSplitDelivery(
+		delivery: Extract<WorkerExchangeMessage, { type: "source-split-delivery" }>,
+		handler: (action: WorkerSourceReaderAction) => Promise<void> | void,
+	): void {
+		void Promise.resolve()
+			.then(() => handler(delivery.action))
+			.then(
+				() =>
+					this.transport.send({
+						type: "source-split-delivery-result",
+						deliveryId: delivery.deliveryId,
+						sourceWorker: 0,
+						targetWorker: delivery.targetWorker,
+					}),
+				(error: unknown) =>
+					this.transport.send({
+						type: "source-split-delivery-result",
+						deliveryId: delivery.deliveryId,
+						sourceWorker: 0,
+						targetWorker: delivery.targetWorker,
+						message: describeExchangeError(error),
+					}),
+			)
+			.catch(() => {});
+	}
+
+	private dispatchSourceReaderFinished(
+		finished: Extract<
+			WorkerExchangeMessage,
+			{ type: "source-reader-finished" }
+		>,
+		handler: (subtaskIndex: number) => Promise<void> | void,
+	): void {
+		void Promise.resolve()
+			.then(() => handler(finished.sourceSubtask))
+			.catch(() => {});
+	}
+}
+
+type ExchangeDelivery = Extract<
+	WorkerExchangeMessage,
+	{ type: "exchange-deliver" }
+>;
+
+class DeliveryQueue {
+	private readonly values: ExchangeDelivery[] = [];
+	private readonly readers: Array<{
+		readonly resolve: (value: ExchangeDelivery | undefined) => void;
+		readonly reject: (error: unknown) => void;
+	}> = [];
+	private closed = false;
+	private failure: Error | undefined;
+
+	push(value: ExchangeDelivery): void {
+		if (this.closed) {
+			throw new Error(
+				"Worker exchange producer sent data after its end marker",
+			);
+		}
+		const reader = this.readers.shift();
+		if (reader) reader.resolve(value);
+		else this.values.push(value);
+	}
+
+	next(): Promise<ExchangeDelivery | undefined> {
+		const value = this.values.shift();
+		if (value) return Promise.resolve(value);
+		if (this.closed) {
+			return this.failure
+				? Promise.reject(this.failure)
+				: Promise.resolve(undefined);
+		}
+		return new Promise((resolve, reject) =>
+			this.readers.push({ resolve, reject }),
+		);
+	}
+
+	drain(): ExchangeDelivery[] {
+		return this.values.splice(0);
+	}
+
+	close(error?: Error, discard = false): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.failure = error;
+		if (discard) this.values.length = 0;
+		if (error) {
+			for (const reader of this.readers.splice(0)) reader.reject(error);
+		}
+	}
+}
+
+function validateExchangeInput(
+	exchangeId: string,
+	targetSubtask: number,
+	producers: readonly WorkerExchangeProducer[],
+	workerCount: number,
+): void {
+	validateExchangeId(exchangeId);
+	validateSubtaskIndex(targetSubtask);
+	const unique = new Set<string>();
+	for (const producer of producers) {
+		validateWorkerIndex(
+			producer.workerIndex,
+			workerCount,
+			"Producer worker index",
+		);
+		validateSubtaskIndex(producer.subtaskIndex);
+		const key = `${producer.workerIndex}:${producer.subtaskIndex}`;
+		if (unique.has(key)) {
+			throw new Error(`Producer task ${key} is duplicated`);
+		}
+		unique.add(key);
+	}
+}
+
+function validateExchangeAddress(
+	actualSourceWorker: number,
+	declaredSourceWorker: number,
+	sourceSubtask: number,
+	targetWorker: number,
+	exchangeId: string,
+	targetSubtask: number,
+	workerCount: number,
+): Error | undefined {
+	if (actualSourceWorker !== declaredSourceWorker) {
+		return new Error(
+			"Exchange message source worker does not match its sender",
+		);
+	}
+	if (!isWorkerIndex(targetWorker, workerCount)) {
+		return new RangeError("Exchange target worker is outside the worker group");
+	}
+	try {
+		validateExchangeId(exchangeId);
+		validateSubtaskIndex(sourceSubtask);
+		validateSubtaskIndex(targetSubtask);
+	} catch (error) {
+		return asExchangeError(error);
+	}
+	return undefined;
+}
+
+function validateExchangeId(exchangeId: string): void {
+	if (typeof exchangeId !== "string" || exchangeId.trim().length === 0) {
+		throw new TypeError("Worker exchange ID must be a non-empty string");
+	}
+}
+
+function validateSubtaskIndex(subtaskIndex: number): void {
+	if (!Number.isSafeInteger(subtaskIndex) || subtaskIndex < 0) {
+		throw new RangeError("Worker exchange subtask index must be non-negative");
+	}
+}
+
+function validateWorkerCount(workerCount: number): void {
+	if (!Number.isSafeInteger(workerCount) || workerCount < 1) {
+		throw new RangeError("Worker count must be a positive safe integer");
+	}
+}
+
+function validateWorkerIndex(
+	workerIndex: number,
+	workerCount: number,
+	label: string,
+): void {
+	if (!isWorkerIndex(workerIndex, workerCount)) {
+		throw new RangeError(`${label} is outside the worker group`);
+	}
+}
+
+function isWorkerIndex(workerIndex: number, workerCount: number): boolean {
+	return (
+		Number.isSafeInteger(workerIndex) &&
+		workerIndex >= 0 &&
+		workerIndex < workerCount
+	);
+}
+
+function isDeliveryId(deliveryId: number): boolean {
+	return Number.isSafeInteger(deliveryId) && deliveryId > 0;
+}
+
+function isSourceId(sourceId: number): boolean {
+	return Number.isSafeInteger(sourceId) && sourceId > 0;
+}
+
+function isSourceSubtask(subtaskIndex: number): boolean {
+	return Number.isSafeInteger(subtaskIndex) && subtaskIndex >= 0;
+}
+
+function isSourceReaderAction(
+	value: unknown,
+): value is WorkerSourceReaderAction {
+	if (!value || typeof value !== "object" || !("kind" in value)) return false;
+	return (
+		value.kind === "no-more" ||
+		(value.kind === "assign" && "split" in value) ||
+		(value.kind === "event" && "event" in value) ||
+		(value.kind === "pause-resume" &&
+			"splitsToPause" in value &&
+			"splitsToResume" in value &&
+			isSplitIdArray(value.splitsToPause) &&
+			isSplitIdArray(value.splitsToResume))
+	);
+}
+
+function isSourceEnumeratorAction(
+	value: unknown,
+): value is WorkerSourceEnumeratorAction {
+	if (!value || typeof value !== "object" || !("kind" in value)) return false;
+	return (
+		(value.kind === "split-request" &&
+			(!("requesterWorkerId" in value) ||
+				typeof value.requesterWorkerId === "string")) ||
+		(value.kind === "reader-registered" &&
+			"workerId" in value &&
+			typeof value.workerId === "string" &&
+			value.workerId.trim().length > 0) ||
+		(value.kind === "event" && "event" in value) ||
+		(value.kind === "reader-control" &&
+			"splitsToPause" in value &&
+			"splitsToResume" in value &&
+			isSplitIdArray(value.splitsToPause) &&
+			isSplitIdArray(value.splitsToResume))
+	);
+}
+
+function isSplitIdArray(value: unknown): value is readonly string[] {
+	return (
+		Array.isArray(value) &&
+		value.every((splitId) => typeof splitId === "string" && splitId.length > 0)
+	);
+}
+
+function validateSourceAddress(sourceId: number, subtaskIndex: number): void {
+	if (!isSourceId(sourceId)) {
+		throw new RangeError("Source ID must be a positive safe integer");
+	}
+	if (!isSourceSubtask(subtaskIndex)) {
+		throw new RangeError("Source subtask index must be non-negative");
+	}
+}
+
+function sourceReaderKey(sourceId: number, subtaskIndex: number): string {
+	return `${sourceId}:${subtaskIndex}`;
+}
+
+function validateDeliveryId(deliveryId: number): Error | undefined {
+	return isDeliveryId(deliveryId)
+		? undefined
+		: new RangeError(
+				"Worker exchange delivery ID must be a positive safe integer",
+			);
+}
+
+function deliveryKey(sourceWorker: number, deliveryId: number): string {
+	return `${sourceWorker}:${deliveryId}`;
+}
+
+function outputChannelKey(
+	exchangeId: string,
+	sourceSubtask: number,
+	targetWorker: number,
+	targetSubtask: number,
+): string {
+	return JSON.stringify([
+		exchangeId,
+		sourceSubtask,
+		targetWorker,
+		targetSubtask,
+	]);
+}
+
+function channelKey(
+	exchangeId: string,
+	sourceWorker: number,
+	sourceSubtask: number,
+	targetSubtask: number,
+): string {
+	return JSON.stringify([
+		exchangeId,
+		sourceWorker,
+		sourceSubtask,
+		targetSubtask,
+	]);
+}
+
+function describeExchangeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function asExchangeError(error: unknown): Error {
+	return error instanceof Error ? error : new Error(String(error));
+}

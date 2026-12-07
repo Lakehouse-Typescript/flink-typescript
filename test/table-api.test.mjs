@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	collectSink,
+	StreamExecutionEnvironment,
+	TableEnvironment,
+	TableQueryError,
+} from "../dist/index.js";
+
+function values(result) {
+	return result.sinks[0].value.map(({ value }) => value);
+}
+
+test("Table transformations project, filter, and bridge back to DataStream", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	const purchases = tableEnvironment.fromDataStream(
+		environment.fromElements(
+			{ customerId: "a", amount: 12, active: true },
+			{ customerId: "b", amount: 7, active: true },
+			{ customerId: "c", amount: 20, active: false },
+		),
+	);
+
+	purchases
+		.where((purchase) => purchase.amount >= 10)
+		.filter((purchase) => purchase.active)
+		.selectColumns("customerId", "amount")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	assert.deepEqual(values(await environment.execute("table-transformations")), [
+		{ customerId: "a", amount: 12 },
+	]);
+});
+
+test("Table callback projections retain typed row transformations", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment
+		.fromDataStream(
+			environment.fromElements(
+				{ customerId: "a", amount: 12 },
+				{ customerId: "b", amount: 7 },
+			),
+		)
+		.select((purchase) => ({
+			customer: purchase.customerId,
+			doubled: purchase.amount * 2,
+		}))
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	assert.deepEqual(values(await environment.execute("table-projection")), [
+		{ customer: "a", doubled: 24 },
+		{ customer: "b", doubled: 14 },
+	]);
+});
+
+test("SQL queries select aliases and filter registered append-only streams", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	const purchases = environment.fromElements(
+		{ customer: "Ada", amount: 12, active: true, note: null },
+		{ customer: "Ben", amount: 7, active: true, note: "small" },
+		{ customer: "Cid", amount: 18, active: false, note: null },
+		{ customer: "Dee", amount: 22, active: false, note: "large" },
+	);
+	tableEnvironment.createTemporaryView("Orders", purchases);
+	tableEnvironment
+		.sqlQuery(`
+    /* projection and predicate */
+    SELECT "customer" AS "client", amount
+    FROM "Orders"
+    WHERE amount >= 10 AND (active = TRUE OR note IS NULL)
+    -- input order is retained
+  `)
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	assert.deepEqual(values(await environment.execute("sql-table-query")), [
+		{ client: "Ada", amount: 12 },
+		{ client: "Cid", amount: 18 },
+	]);
+});
+
+test("SQL predicates handle string escapes, NOT, OR, and null comparisons", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"events",
+		environment.fromElements(
+			{ label: "red's", enabled: true },
+			{ label: "blue", enabled: false },
+			{ label: null, enabled: true },
+		),
+	);
+	tableEnvironment
+		.sqlQuery("SELECT label FROM events WHERE label = 'red''s' OR NOT enabled")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	assert.deepEqual(values(await environment.execute("sql-null-query")), [
+		{ label: "red's" },
+		{ label: "blue" },
+	]);
+});
+
+test("Table environments validate views, columns, and execution ownership", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	const table = tableEnvironment.fromDataStream(
+		environment.fromElements({ id: 1 }),
+	);
+	tableEnvironment.createTemporaryView("events", table);
+
+	assert.throws(
+		() => tableEnvironment.createTemporaryView("EVENTS", table),
+		/already registered/u,
+	);
+	assert.throws(() => tableEnvironment.from("missing"), TableQueryError);
+	assert.throws(
+		() => tableEnvironment.createTemporaryView("  ", table),
+		/must not be empty/u,
+	);
+	assert.throws(() => table.selectColumns(), /must not be empty/u);
+	assert.throws(() => table.selectColumns("id", "id"), /duplicates/u);
+	assert.equal(tableEnvironment.dropTemporaryView("EVENTS"), true);
+	assert.equal(tableEnvironment.dropTemporaryView("events"), false);
+
+	const otherEnvironment = TableEnvironment.create(
+		new StreamExecutionEnvironment(),
+	);
+	assert.throws(
+		() => otherEnvironment.fromDataStream(environment.fromElements({ id: 1 })),
+		/same execution environment/u,
+	);
+});
+
+test("SQL parser reports unsupported and malformed queries", () => {
+	const tableEnvironment = TableEnvironment.create(
+		new StreamExecutionEnvironment(),
+	);
+	assert.throws(() => tableEnvironment.sqlQuery(""), /must not be empty/u);
+	assert.throws(
+		() => tableEnvironment.sqlQuery("DELETE FROM events"),
+		TableQueryError,
+	);
+	assert.throws(
+		() => tableEnvironment.sqlQuery("SELECT * FROM events WHERE id >"),
+		/Expected a value/u,
+	);
+	assert.throws(
+		() =>
+			tableEnvironment.sqlQuery("SELECT * FROM events; SELECT * FROM events"),
+		/Unexpected token/u,
+	);
+	assert.throws(
+		() => tableEnvironment.sqlQuery("SELECT * FROM events WHERE (id > 1"),
+		/Expected \)/u,
+	);
+	assert.throws(
+		() => tableEnvironment.sqlQuery("SELECT * FROM events WHERE id @ 1"),
+		/Unsupported SQL token/u,
+	);
+});
+
+test("SQL comparisons support scalar ordering and reject incompatible values", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"numbers",
+		environment.fromElements({ value: 1 }, { value: 2 }, { value: 3 }),
+	);
+	tableEnvironment
+		.sqlQuery(
+			"SELECT value FROM numbers WHERE value <> 1 AND value <= 3 AND value > 1",
+		)
+		.toDataStream()
+		.sinkTo(collectSink());
+	assert.deepEqual(values(await environment.execute("sql-comparisons")), [
+		{ value: 2 },
+		{ value: 3 },
+	]);
+
+	const incompatibleEnvironment = new StreamExecutionEnvironment();
+	const incompatibleTables = TableEnvironment.create(incompatibleEnvironment);
+	incompatibleTables.createTemporaryView(
+		"values",
+		incompatibleEnvironment.fromElements({ value: "two" }),
+	);
+	incompatibleTables
+		.sqlQuery("SELECT value FROM values WHERE value > 1")
+		.toDataStream()
+		.sinkTo(collectSink());
+	await assert.rejects(
+		incompatibleEnvironment.execute("sql-type-error"),
+		/same scalar type/u,
+	);
+});
+
+test("SQL select-star preserves original records and temporary views accept Tables", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	const projected = tableEnvironment
+		.fromDataStream(environment.fromElements({ id: 1, label: "a" }))
+		.select((row) => ({ ...row, label: row.label.toUpperCase() }));
+	tableEnvironment.createTemporaryView("projected", projected);
+	tableEnvironment
+		.sqlQuery("SELECT * FROM projected;")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	assert.deepEqual(values(await environment.execute("sql-select-star")), [
+		{ id: 1, label: "A" },
+	]);
+});
+
+test("Table column projection rejects non-record rows at runtime", async () => {
+	const environment = new StreamExecutionEnvironment();
+	TableEnvironment.create(environment)
+		.fromDataStream(environment.fromElements(1))
+		.selectColumns("id")
+		.toDataStream()
+		.sinkTo(collectSink());
+	await assert.rejects(
+		environment.execute("table-invalid-row"),
+		/object records/u,
+	);
+});

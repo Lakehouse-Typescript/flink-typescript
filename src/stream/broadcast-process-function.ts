@@ -1,0 +1,231 @@
+import { mergeStreamElements } from "./async-iterable.js";
+import {
+	checkpointStateKey,
+	withCheckpointState,
+} from "./checkpoint-storage.js";
+import {
+	OperatorStateBackend,
+	type BroadcastState,
+	type MapStateDescriptor,
+	type MapState,
+	type ReadOnlyBroadcastState,
+} from "./managed-state.js";
+import type { StreamCollector } from "./keyed-process-function.js";
+import {
+	createOperatorRuntimeContext,
+	type OperatorRuntimeContext,
+} from "./rich-functions.js";
+import type { SourceContext, StreamElement, StreamRecord } from "./types.js";
+import { isStreamCheckpointBarrier, isStreamControlElement } from "./types.js";
+
+export interface BroadcastProcessReadOnlyContext {
+	timestamp(): number | undefined;
+	currentProcessingTime(): number;
+	getBroadcastState<K, V>(
+		descriptor: MapStateDescriptor<K, V>,
+	): ReadOnlyBroadcastState<K, V>;
+}
+
+export interface BroadcastProcessContext
+	extends BroadcastProcessReadOnlyContext {
+	getBroadcastState<K, V>(
+		descriptor: MapStateDescriptor<K, V>,
+	): BroadcastState<K, V>;
+}
+
+export interface BroadcastProcessFunction<IN1, IN2, OUT> {
+	open?(context: OperatorRuntimeContext): void | PromiseLike<void>;
+	processElement(
+		value: IN1,
+		context: BroadcastProcessReadOnlyContext,
+		output: StreamCollector<OUT>,
+	): void | PromiseLike<void>;
+	processBroadcastElement(
+		value: IN2,
+		context: BroadcastProcessContext,
+		output: StreamCollector<OUT>,
+	): void | PromiseLike<void>;
+	close?(): void | PromiseLike<void>;
+}
+
+type InputSide = "regular" | "broadcast";
+
+interface TaggedInput<IN1, IN2> {
+	readonly side: InputSide;
+	readonly value: IN1 | IN2;
+}
+
+export function broadcastProcessTransform<IN1, IN2, OUT>(
+	createFunction: () => BroadcastProcessFunction<IN1, IN2, OUT>,
+	getOperatorId: () => number,
+	operatorName: string,
+	broadcastStateNames: ReadonlySet<string>,
+	usesSharedInstance = false,
+): (
+	inputs: readonly AsyncIterable<StreamElement<unknown>>[],
+	context: SourceContext,
+) => AsyncIterable<StreamElement<OUT>> {
+	return async function* (inputs, context) {
+		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+			throw new Error(
+				"Parallel broadcast process functions must be created by a factory",
+			);
+		}
+		const regularInput = inputs[0];
+		const broadcastInput = inputs[1];
+		if (!regularInput || !broadcastInput) {
+			throw new Error(`Operator ${operatorName} requires two input streams`);
+		}
+
+		const operatorId = getOperatorId();
+		const stateKey = checkpointStateKey(
+			"operator",
+			operatorId,
+			context.subtaskIndex,
+		);
+		const stateBackend = new OperatorStateBackend(
+			context.restoredState.get(stateKey),
+			context.createStateValueStorage?.(
+				operatorId,
+				context.subtaskIndex,
+				"operator-state",
+			),
+		);
+		const operator = createFunction();
+		let opened = false;
+		const inputsWithSide = mergeStreamElements<TaggedInput<IN1, IN2>>([
+			tagInput<IN1, IN2>(regularInput, "regular"),
+			tagInput<IN1, IN2>(broadcastInput, "broadcast"),
+		]);
+
+		try {
+			await operator.open?.(
+				createOperatorRuntimeContext(
+					context,
+					operatorId,
+					operatorName,
+					stateBackend,
+				),
+			);
+			opened = true;
+
+			for await (const element of inputsWithSide) {
+				context.signal.throwIfAborted();
+				if (isStreamCheckpointBarrier(element)) {
+					yield withCheckpointState(element, stateKey, stateBackend.snapshot());
+					continue;
+				}
+				if (isStreamControlElement(element)) {
+					yield element as StreamElement<OUT>;
+					continue;
+				}
+
+				const record = element as StreamRecord<TaggedInput<IN1, IN2>>;
+				const output: OUT[] = [];
+				const collector: StreamCollector<OUT> = {
+					collect(value) {
+						output.push(value);
+					},
+				};
+				if (record.value.side === "regular") {
+					await operator.processElement(
+						record.value.value as IN1,
+						createReadOnlyContext(
+							record.timestamp,
+							stateBackend,
+							broadcastStateNames,
+						),
+						collector,
+					);
+				} else {
+					await operator.processBroadcastElement(
+						record.value.value as IN2,
+						createMutableContext(
+							record.timestamp,
+							stateBackend,
+							broadcastStateNames,
+						),
+						collector,
+					);
+				}
+				for (const value of output) {
+					yield { value, timestamp: record.timestamp };
+				}
+			}
+		} finally {
+			if (opened) {
+				await operator.close?.();
+			}
+		}
+	};
+}
+
+async function* tagInput<IN1, IN2>(
+	input: AsyncIterable<StreamElement<unknown>>,
+	side: InputSide,
+): AsyncGenerator<StreamElement<TaggedInput<IN1, IN2>>, void, unknown> {
+	for await (const element of input) {
+		if (isStreamControlElement(element)) {
+			yield element;
+		} else {
+			yield {
+				...element,
+				value: { side, value: element.value as IN1 | IN2 },
+			};
+		}
+	}
+}
+
+function createReadOnlyContext(
+	timestamp: number | undefined,
+	stateBackend: OperatorStateBackend,
+	allowedStateNames: ReadonlySet<string>,
+): BroadcastProcessReadOnlyContext {
+	return {
+		timestamp: () => timestamp,
+		currentProcessingTime: () => Date.now(),
+		getBroadcastState: <K, V>(descriptor: MapStateDescriptor<K, V>) =>
+			readOnlyMapState(
+				getBroadcastState(descriptor, stateBackend, allowedStateNames),
+			),
+	};
+}
+
+function createMutableContext(
+	timestamp: number | undefined,
+	stateBackend: OperatorStateBackend,
+	allowedStateNames: ReadonlySet<string>,
+): BroadcastProcessContext {
+	return {
+		timestamp: () => timestamp,
+		currentProcessingTime: () => Date.now(),
+		getBroadcastState: <K, V>(descriptor: MapStateDescriptor<K, V>) =>
+			getBroadcastState(descriptor, stateBackend, allowedStateNames),
+	};
+}
+
+function getBroadcastState<K, V>(
+	descriptor: MapStateDescriptor<K, V>,
+	stateBackend: OperatorStateBackend,
+	allowedStateNames: ReadonlySet<string>,
+): BroadcastState<K, V> {
+	if (!allowedStateNames.has(descriptor.name)) {
+		throw new Error(
+			`Broadcast state ${descriptor.name} was not registered on the input stream`,
+		);
+	}
+	return stateBackend.getBroadcastState(descriptor);
+}
+
+function readOnlyMapState<K, V>(
+	state: MapState<K, V>,
+): ReadOnlyBroadcastState<K, V> {
+	return {
+		get: (key) => state.get(key),
+		contains: (key) => state.contains(key),
+		entries: () => state.entries(),
+		keys: () => state.keys(),
+		values: () => state.values(),
+		isEmpty: () => state.isEmpty(),
+	};
+}

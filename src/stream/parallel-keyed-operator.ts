@@ -1,0 +1,91 @@
+import { mergeStreamElements } from "./async-iterable.js";
+import {
+	keyedShuffle,
+	workerKeyedShuffle,
+	workerSubtaskIndices,
+	withProducerSubtask,
+} from "./local-exchange.js";
+import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
+import {
+	createOperatorIoMetrics,
+	observeOperatorInput,
+	observeOperatorOutput,
+	subtaskMetricGroup,
+} from "./metrics.js";
+import type { OperatorIoMetrics } from "./metrics.js";
+
+export function parallelKeyedOperator<T, U, K>(
+	input: AsyncIterable<StreamElement<T>>,
+	context: SourceContext,
+	operatorId: number,
+	parallelism: number,
+	selector: (value: T) => MaybePromise<K>,
+	runSubtask: (
+		input: AsyncIterable<StreamElement<T>>,
+		subtaskIndex: number | undefined,
+		metrics: OperatorIoMetrics,
+	) => AsyncIterable<StreamElement<U>>,
+	trackLateRecordsDropped = false,
+	recordInputInline = false,
+): AsyncIterable<StreamElement<U>> {
+	const run = (
+		taskInput: AsyncIterable<StreamElement<T>>,
+		subtaskIndex: number | undefined,
+	): AsyncIterable<StreamElement<U>> => {
+		const metrics = createOperatorIoMetrics(
+			subtaskMetricGroup(context.metricGroup, subtaskIndex),
+			1,
+			{ trackLateRecordsDropped },
+		);
+		const observedInput = recordInputInline
+			? taskInput
+			: observeOperatorInput(taskInput, metrics);
+		return observeOperatorOutput(
+			runSubtask(observedInput, subtaskIndex, metrics),
+			metrics,
+		);
+	};
+	const workerRuntime = context.workerRuntime;
+	const distributedRuntime =
+		workerRuntime && workerRuntime.workerCount > 1 ? workerRuntime : undefined;
+	if (parallelism === 1 && !distributedRuntime) {
+		return withProducerSubtask(run(input, undefined), operatorId, 1, 0);
+	}
+	const inputs = distributedRuntime
+		? workerKeyedShuffle(
+				input,
+				parallelism,
+				selector,
+				context.signal,
+				distributedRuntime,
+				`keyed-operator-${operatorId}`,
+				operatorId,
+				context.maxParallelism ?? parallelism,
+			)
+		: keyedShuffle(
+				input,
+				parallelism,
+				selector,
+				context.signal,
+				context.maxParallelism ?? parallelism,
+			);
+	return mergeStreamElements(
+		workerSubtaskIndices(
+			workerRuntime,
+			"operator",
+			operatorId,
+			parallelism,
+		).map((subtaskIndex) => {
+			const subtaskInput = inputs[subtaskIndex];
+			if (!subtaskInput) {
+				throw new Error(`Keyed input is missing for subtask ${subtaskIndex}`);
+			}
+			return withProducerSubtask(
+				run(subtaskInput, parallelism === 1 ? undefined : subtaskIndex),
+				operatorId,
+				parallelism,
+				subtaskIndex,
+			);
+		}),
+	);
+}

@@ -1,0 +1,165 @@
+# Build a stream
+
+A source reads records, transformations change or select them, and
+a sink writes the results. These calls build an execution graph.
+Call `env.execute(jobName)` to run it.
+
+On this page
+
+- [Read, transform, and collect records](#read-transform-and-collect-records)
+- [Read from a source](#read-from-a-source)
+- [Transform records](#transform-records)
+- [Write to a sink](#write-to-a-sink)
+- [Enrich records with async I/O](#enrich-records-with-async-io)
+- [Build a split source](#build-a-split-source)
+
+## Read, transform, and collect records
+
+After building the package as shown in the [quickstart](../README.md#quickstart),
+save this as `collect.mjs` in the checkout and run `node collect.mjs`.
+It reads three values, doubles each one, and collects the results.
+
+```js
+import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+
+env.fromElements(1, 2, 3)
+  .map((value) => value * 2)
+  .sinkTo(collectSink(), 'Doubled values');
+
+const result = await env.execute('double-values');
+console.log(result.sinks[0].value.map((record) => record.value));
+```
+
+```text
+[ 2, 4, 6 ]
+```
+
+## Read from a source
+
+| Input | API |
+| --- | --- |
+| Values supplied one by one | `fromElements(...values)` |
+| An iterable such as an array | `fromCollection(values)` |
+| An inclusive signed 64-bit `bigint` range | `fromSequence(first, last)` |
+| An async iterable or a function that opens one | `fromAsyncIterable(input)` |
+| A custom factory, checkpointable source, or split source | `fromSource(source, name?)` |
+| Rows from an Iceberg table or REST catalog | [Iceberg sources](iceberg.md#choose-a-source) |
+
+Pass a factory to open fresh input on each execution attempt. Its
+`SourceContext` includes the job name, cancellation signal, and subtask
+information when available. A slow sink can make upstream stages wait.
+Use a source that saves its read position to [resume from a checkpoint](checkpoints.md).
+
+## Transform records
+
+- Use `map()` to transform a record, `flatMap()` to emit zero or more
+  records from it, or `filter()` to keep matching records.
+- Use `union()` to merge streams of the same type. Branches that share
+  a source read it once per execution attempt.
+- Use `keyBy()` to group records before a keyed reduction, window, or
+  process function. Roll up values with [keyed aggregations](state.md#rolling-aggregations).
+- For synchronous callbacks, `mapSync()`, `assignTimestampsSync()`,
+  `keyBySync()`, and window `reduceSync()` give the runtime a synchronous
+  execution path. The regular variants accept promise-returning callbacks.
+
+## Write to a sink
+
+| Destination | API |
+| --- | --- |
+| A callback for each value and its optional timestamp | `forEach(callback)` |
+| An in-memory array of `{ value, timestamp }` records from small, bounded input | `sinkTo(collectSink())` |
+| An external destination | `sinkTo(sink)` with a `StreamSink` or an [Iceberg sink](iceberg.md#choose-a-sink) |
+
+Call `env.executionPlan()` to inspect the graph before running it.
+After execution, `result.sinks` contains each executed sink's name and
+return value. A `forEach()` sink reports how many records it handled.
+
+## Enrich records with async I/O
+
+Use `asyncWait()` to overlap lookups or requests. `capacity` sets how
+many requests a subtask can work on at once. `timeoutMs` limits the
+total time for a record, including retries. Results come out in input
+order by default. Set `outputMode: 'unordered'` to emit results as they
+finish within each watermark or side-output boundary.
+
+This example looks up customer names in memory. The factory gives
+each subtask its own async function instance.
+
+```ts
+import {
+  fixedDelayAsyncRetryStrategy,
+  StreamExecutionEnvironment,
+} from 'flink-typescript';
+
+type EnrichedEvent = { customerId: string; customerName: string };
+const env = new StreamExecutionEnvironment();
+const customers = new Map([['a', 'Ada'], ['b', 'Ben']]);
+const events = env.fromElements({ customerId: 'a' }, { customerId: 'b' });
+
+events.asyncWait<EnrichedEvent>(() => ({
+  asyncInvoke(event, result) {
+    const customerName = customers.get(event.customerId);
+    result.complete(customerName ? [{ ...event, customerName }] : []);
+  },
+  timeout(event, result) {
+    result.complete([{ ...event, customerName: 'Unknown' }]);
+  },
+}), {
+  capacity: 8,
+  timeoutMs: 1_000,
+  retryStrategy: fixedDelayAsyncRetryStrategy<EnrichedEvent>({
+    maxAttempts: 2,
+    backoffTimeMs: 50,
+    resultPredicate: (rows) => rows.length === 0,
+  }),
+}).forEach((event) => console.log(event.customerName));
+
+await env.execute('customer-lookup');
+```
+
+The example prints `Ada` and `Ben` on separate lines.
+
+- Complete each `ResultFuture` once with `complete(values)` or
+  `completeExceptionally(error)`. Use `complete([])` to emit zero records.
+- Set a `timeout()` hook to emit a fallback result when a request times
+  out. The default timeout behavior fails the operator.
+- Retry on matching results, exceptions, or both. `maxAttempts` counts
+  retries after the first request. Use
+  `exponentialBackoffAsyncRetryStrategy()` for a growing retry delay.
+- Choose replay-safe calls for requests with side effects. Checkpoints
+  capture in-flight input and managed async function state, and recovery
+  reissues pending requests before reading new input.
+
+## Build a split source
+
+Use `SplitStreamSource` to distribute files, ranges, or partitions among
+readers. Each unit of work is a split. The enumerator assigns splits
+and the runtime creates one reader per source subtask. Set the number
+of readers with `env.fromSource(source).setParallelism(readerCount)`.
+
+| Component | Responsibilities |
+| --- | --- |
+| `createEnumerator(context, restoredState)` | Discover work, assign it with `context.assignSplit()`, and snapshot pending work. For bounded input, call `context.signalNoMoreSplits(subtaskIndex)` after a reader's last assignment. |
+| `createReader(context)` | Receive splits through `addSplits()`, emit events from `read()`, and save or restore split positions with `snapshotState()` and `restoreState()`. |
+| Reader context | Request work with `requestSplit()` and send custom events with `sendSourceEventToCoordinator()`. |
+| Enumerator context | Inspect `registeredReaders()` and send custom events with `sendEventToSourceReader()`. Split requests can include a worker ID for locality. |
+
+A reader can emit records with timestamps, watermarks, and active or idle
+status events. Include a `splitId` to track watermarks and idleness per
+split. An active status event can register a split before its first record.
+Implement `pauseOrResumeSplits()` for per-split
+[watermark alignment](windows.md#align-source-watermarks).
+
+The runtime passes the checkpoint ID to snapshot callbacks when taking a
+checkpoint. Sources, readers, and enumerators can use
+`notifyCheckpointComplete()`, `notifyCheckpointAborted()`, and `close()`
+for lifecycle work. With checkpointing enabled, a reader closes after its
+final source barrier is processed.
+
+On rescale, saved split states are assigned round-robin unless the source
+implements `rescaleSubtaskStates()`. In a worker group, worker 0 hosts the
+enumerator and reader subtask 0. Split assignments and custom events are
+acknowledged after the receiver handles them. Use structured-cloneable
+values for event payloads. [Worker groups](workers.md#run-a-local-worker-group)

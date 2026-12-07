@@ -1,0 +1,262 @@
+import { pathToFileURL } from "node:url";
+import { serialize } from "node:v8";
+import type {
+	RunningStreamJob,
+	StreamExecutionEnvironment,
+} from "./execution-environment.js";
+import { WorkerExchangeClient } from "./worker-exchange.js";
+import type {
+	WorkerExchangeMessage,
+	WorkerRuntimeContext,
+} from "./worker-exchange.js";
+import type { StreamTaskSchedule } from "./worker-scheduler.js";
+import {
+	WorkerCheckpointClient,
+	isWorkerCheckpointMessage,
+} from "./worker-checkpoint.js";
+
+type JobModuleExports = {
+	readonly createStreamExecutionEnvironment?: (
+		workerRuntime: WorkerRuntimeContext,
+	) => unknown;
+	readonly default?: unknown;
+};
+
+type WorkerControlMessage =
+	| { readonly type: "cancel"; readonly reason: string }
+	| {
+			readonly type: "savepoint";
+			readonly requestId: string;
+			readonly path: string;
+	  };
+
+type WorkerScheduleMessage = {
+	readonly type: "schedule";
+	readonly schedule: StreamTaskSchedule;
+};
+
+type WorkerError = {
+	readonly name: string;
+	readonly message: string;
+	readonly stack?: string;
+};
+
+let runningJob: RunningStreamJob | undefined;
+let parentDisconnected = false;
+const queuedControls: WorkerControlMessage[] = [];
+const workerIndex = readWorkerIndex(process.argv[4], 0, "Worker index");
+const workerCount = readWorkerIndex(process.argv[5], 1, "Worker count");
+const workerId = process.argv[6] ?? `worker-${workerIndex}`;
+const scheduledWorkerGroup = process.argv[6] !== undefined;
+const exchange = new WorkerExchangeClient(workerIndex, workerCount, {
+	send: sendMessage,
+});
+const checkpoints = new WorkerCheckpointClient(workerIndex, workerCount, {
+	send: sendMessage,
+});
+let taskSchedule: StreamTaskSchedule | undefined;
+let resolveSchedule!: (schedule: StreamTaskSchedule) => void;
+let rejectSchedule!: (error: Error) => void;
+let scheduleSettled = false;
+const scheduleReceived = new Promise<StreamTaskSchedule>((resolve, reject) => {
+	resolveSchedule = resolve;
+	rejectSchedule = reject;
+});
+const workerRuntime: WorkerRuntimeContext = {
+	workerIndex,
+	workerCount,
+	workerId,
+	get schedule() {
+		return taskSchedule;
+	},
+	exchange,
+	checkpoints,
+};
+
+process.on("message", (message: unknown) => {
+	if (isWorkerCheckpointMessage(message)) {
+		void checkpoints.handleMessage(message).catch((error) => {
+			runningJob?.cancel(error);
+			void sendMessage({ type: "failed", error: describeError(error) });
+		});
+		return;
+	}
+	if (isWorkerExchangeMessage(message)) {
+		exchange.handleMessage(message);
+		return;
+	}
+	if (isWorkerScheduleMessage(message)) {
+		if (scheduleSettled || taskSchedule) {
+			void sendMessage({
+				type: "failed",
+				error: describeError(
+					new Error("Worker received its task schedule twice"),
+				),
+			});
+			return;
+		}
+		taskSchedule = message.schedule;
+		scheduleSettled = true;
+		resolveSchedule(message.schedule);
+		return;
+	}
+	if (!isWorkerControlMessage(message)) return;
+	if (!runningJob) {
+		queuedControls.push(message);
+		return;
+	}
+	handleControl(message);
+});
+
+process.on("disconnect", () => {
+	parentDisconnected = true;
+	const error = new Error("Worker parent disconnected");
+	if (!scheduleSettled && scheduledWorkerGroup) {
+		scheduleSettled = true;
+		rejectSchedule(error);
+	}
+	exchange.close(error);
+	checkpoints.close(error);
+	runningJob?.cancel(error);
+});
+
+process.send?.({ type: "ready" });
+void runWorkerJob();
+
+async function runWorkerJob(): Promise<void> {
+	const [moduleFile, jobName] = process.argv.slice(2);
+	try {
+		if (!moduleFile || !jobName) {
+			throw new Error("Worker requires a job module path and job name");
+		}
+		const jobModule = (await import(
+			pathToFileURL(moduleFile).href
+		)) as JobModuleExports;
+		const factory =
+			jobModule.createStreamExecutionEnvironment ?? jobModule.default;
+		const environment =
+			typeof factory === "function"
+				? await (factory as (workerRuntime: WorkerRuntimeContext) => unknown)(
+						workerRuntime,
+					)
+				: factory;
+		if (
+			!environment ||
+			typeof (environment as { readonly submit?: unknown }).submit !==
+				"function"
+		) {
+			throw new TypeError(
+				"Job module must export a StreamExecutionEnvironment factory or instance",
+			);
+		}
+		if (scheduledWorkerGroup) {
+			await sendMessage({
+				type: "plan",
+				plan: (environment as StreamExecutionEnvironment).executionPlan(),
+				checkpointIntervalMs: (environment as StreamExecutionEnvironment)
+					.checkpointIntervalMs,
+			});
+			await scheduleReceived;
+		}
+		runningJob = (environment as StreamExecutionEnvironment).submit(jobName, {
+			workerRuntime,
+		});
+		if (parentDisconnected) {
+			runningJob.cancel(new Error("Worker parent disconnected"));
+		}
+		for (const control of queuedControls.splice(0)) handleControl(control);
+		const result = await runningJob.completion;
+		await sendMessage({ type: "completed", payload: serialize(result) });
+	} catch (error) {
+		process.exitCode = 1;
+		try {
+			await sendMessage({ type: "failed", error: describeError(error) });
+		} catch {
+			// The parent may have closed its IPC channel after cancelling the job.
+		}
+	} finally {
+		exchange.close(new Error("Worker job completed"));
+		checkpoints.close(new Error("Worker job completed"));
+		if (process.connected) process.disconnect();
+	}
+}
+
+function handleControl(message: WorkerControlMessage): void {
+	const job = runningJob!;
+	if (message.type === "cancel") {
+		job.cancel(new Error(message.reason));
+		return;
+	}
+	void job.triggerSavepoint(message.path).then(
+		(path) =>
+			sendMessage({
+				type: "savepoint-completed",
+				requestId: message.requestId,
+				path,
+			}),
+		(error) =>
+			sendMessage({
+				type: "savepoint-failed",
+				requestId: message.requestId,
+				error: describeError(error),
+			}),
+	);
+}
+
+function sendMessage(message: unknown): Promise<void> {
+	if (!process.connected || !process.send) return Promise.resolve();
+	return new Promise<void>((resolve, reject) => {
+		process.send!(message, (error) => (error ? reject(error) : resolve()));
+	});
+}
+
+function describeError(error: unknown): WorkerError {
+	if (error instanceof Error) {
+		return {
+			name: error.name,
+			message: error.message,
+			...(error.stack && { stack: error.stack }),
+		};
+	}
+	return { name: "Error", message: String(error) };
+}
+
+function isWorkerExchangeMessage(
+	value: unknown,
+): value is WorkerExchangeMessage {
+	if (!value || typeof value !== "object" || !("type" in value)) return false;
+	return (
+		typeof value.type === "string" &&
+		(value.type.startsWith("exchange-") || value.type.startsWith("source-"))
+	);
+}
+
+function isWorkerScheduleMessage(
+	value: unknown,
+): value is WorkerScheduleMessage {
+	return (
+		!!value &&
+		typeof value === "object" &&
+		"type" in value &&
+		value.type === "schedule" &&
+		"schedule" in value
+	);
+}
+
+function isWorkerControlMessage(value: unknown): value is WorkerControlMessage {
+	if (!value || typeof value !== "object" || !("type" in value)) return false;
+	return value.type === "cancel" || value.type === "savepoint";
+}
+
+function readWorkerIndex(
+	value: string | undefined,
+	fallback: number,
+	label: string,
+): number {
+	if (value === undefined) return fallback;
+	const index = Number(value);
+	if (!Number.isSafeInteger(index) || index < 0) {
+		throw new RangeError(`${label} must be a non-negative safe integer`);
+	}
+	return index;
+}

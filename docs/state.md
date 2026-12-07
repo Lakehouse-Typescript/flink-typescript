@@ -1,0 +1,204 @@
+# State and process functions
+
+Use state to remember information between records. Keyed state keeps
+a separate value or collection for each key. Operator state is shared
+by the records handled by one subtask.
+
+On this page
+
+- [Rolling aggregations](#rolling-aggregations)
+- [Keep keyed state and use timers](#keep-keyed-state-and-use-timers)
+- [Send records to a side output](#send-records-to-a-side-output)
+- [Use rich functions and operator state](#use-rich-functions-and-operator-state)
+- [Spill managed state to local files](#spill-managed-state-to-local-files)
+
+## Rolling aggregations
+
+After `keyBy()`, a rolling aggregation emits a new result for the
+current key on each input record.
+
+| Need | API |
+| --- | --- |
+| A total or extreme value | `sum()`, `min()`, or `max()` |
+| The full record with the smallest or largest selected value | `minBy()` or `maxBy()` |
+| A custom running update | `reduce(reducer)` |
+
+For example, given a `purchases` stream with `customerId` and
+`amount`, compute a running total and track the largest purchase.
+For `sum()`, the first callback selects the amount and the second
+writes the total back to the result record. Numeric streams can call
+`sum()`, `min()`, and `max()` without either callback.
+
+```ts
+const totals = purchases.keyBy((purchase) => purchase.customerId)
+  .sum(
+    (purchase) => purchase.amount,
+    (purchase, amount) => ({ ...purchase, amount }),
+  );
+
+const largest = purchases.keyBy((purchase) => purchase.customerId)
+  .maxBy((purchase) => purchase.amount);
+```
+
+`minBy()` and `maxBy()` compare numbers, strings, bigints, or dates.
+On a tie they keep the earliest match by default. Pass `false` as
+the second argument to keep the latest match.
+
+Keyed streams also support map, flat map, filter, rich transforms,
+async I/O, timestamp assignment, union, side outputs, and sinks. Use
+`keyBy()` again if the next stage should group by a different key.
+
+## Keep keyed state and use timers
+
+Give the state a name and type with a descriptor. In `open()`, use
+the descriptor to get a state handle. Read or update that handle
+inside the callbacks for the current key.
+
+This example adds each payment to its account total. Each payment also
+registers a timer one minute after its event timestamp. An event-time
+timer fires when the watermark reaches the timer's timestamp.
+
+```ts
+import {
+  StreamExecutionEnvironment,
+  ValueStateDescriptor,
+  WatermarkStrategy,
+  type ValueState,
+} from 'flink-typescript';
+
+type AccountTotal = { accountId: string; total: number };
+const env = new StreamExecutionEnvironment();
+const totalDescriptor = new ValueStateDescriptor<number>('account-total', 0);
+
+env.fromElements(
+  { accountId: 'a', amount: 12, occurredAt: 1_000 },
+  { accountId: 'a', amount: 34, occurredAt: 2_500 },
+)
+  .assignTimestampsAndWatermarks(
+    (payment) => payment.occurredAt,
+    WatermarkStrategy.forBoundedOutOfOrderness(2_000),
+  )
+  .keyBy((payment) => payment.accountId)
+  .process<AccountTotal>(() => {
+    let total: ValueState<number>;
+    return {
+      open(context) {
+        total = context.getState(totalDescriptor);
+      },
+      processElement(payment, context) {
+        total.update((total.value() ?? 0) + payment.amount);
+        if (context.timestamp !== undefined) {
+          context.timerService().registerEventTimeTimer(context.timestamp + 60_000);
+        }
+      },
+      onTimer(_timestamp, context, output) {
+        output.collect({ accountId: context.key, total: total.value() ?? 0 });
+      },
+    };
+  })
+  .forEach((value, timestamp) => console.log(timestamp, value.accountId, value.total));
+
+await env.execute('account-totals');
+```
+
+The bounded input sends its final watermark after both payments.
+Both timers then fire and read the current total of 46.
+
+```text
+61000 a 46
+62500 a 46
+```
+
+- Use `ListStateDescriptor` or `MapStateDescriptor` to keep a
+  collection per key.
+- For deadlines based on the job's clock, call
+  `context.timerService().registerProcessingTimeTimer(timestamp)`.
+- Enable [checkpointing](checkpoints.md) to save state and pending
+  timers for recovery.
+- A record output inherits the input timestamp. A timer output
+  inherits the timer timestamp. Pass a timestamp to `collect()`
+  to set it explicitly.
+
+## Send records to a side output
+
+Use a side output to send selected records to their own sink.
+Create a typed `OutputTag`. In a process function, send records
+to the tag with `context.output()`, then attach a sink to
+`getSideOutput(tag)`. This example routes negative values to a
+rejected-record stream.
+
+```ts
+import { OutputTag, StreamExecutionEnvironment } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const rejectedTag = new OutputTag<number>('rejected');
+
+const accepted = env.fromElements(7, -2).process<number>(() => ({
+  processElement(value, context, output) {
+    if (value < 0) {
+      context.output(rejectedTag, value);
+      return;
+    }
+    output.collect(value);
+  },
+}));
+
+accepted.forEach((value) => console.log('accepted', value));
+accepted.getSideOutput(rejectedTag).forEach((value) => console.log('rejected', value));
+
+await env.execute('validate-values');
+```
+
+An unkeyed `ProcessFunction` can read timestamps and use operator
+state and lifecycle hooks. Use a keyed process function to register
+timers.
+
+## Use rich functions and operator state
+
+Choose `mapRich()`, `flatMapRich()`, or `filterRich()` when a
+transformation needs to open a resource, keep state, or register a
+metric. Pass a factory so each subtask gets a fresh instance on every
+attempt. Set it up in `open(context)` and release resources in
+`close()`.
+
+The runtime context provides job and operator identifiers, checkpoint
+configuration, the cancellation signal, and the
+[operator's metric group](metrics.md#register-a-custom-metric). Register
+value, list, or map descriptors in `open()` and use the returned state
+handles in record callbacks.
+
+On savepoint rescale, `getListState()` redistributes list entries
+evenly across subtasks. `getUnionListState()` gives each subtask the
+combined list. For custom value or regular map state, implement
+`rescaleState(oldParallelism, newParallelism, states, context)` and
+return snapshots keyed by the new subtask indexes. Use `undefined`
+as the key for parallelism one.
+
+## Spill managed state to local files
+
+Use `FileSpillStateBackend` to keep managed state values in a local directory
+during execution. Value, list, and map state continue to use the same
+synchronous handles, and checkpoint snapshots include their current values.
+
+```ts
+import {
+  FileCheckpointStorage,
+  FileSpillStateBackend,
+  StreamExecutionEnvironment,
+} from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+env.setStateBackend(new FileSpillStateBackend({ directory: './state-spill' }));
+env.enableCheckpointing(1_000, {
+  storage: new FileCheckpointStorage('./checkpoints'),
+});
+
+// Build keyed and operator-state transforms as usual.
+```
+
+The backend stores managed keyed, operator, and process-window state outside
+the JavaScript heap between state calls. State values are loaded for each
+handle operation and written atomically after updates. The execution runtime
+scopes files by job, operator, worker, and subtask, then removes the execution
+directory after the job ends. Checkpoint storage controls recovery across
+process restarts.

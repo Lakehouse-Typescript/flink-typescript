@@ -1,0 +1,658 @@
+import type { Buffer } from "node:buffer";
+import type {
+	CheckpointableStreamSource,
+	MaybePromise,
+	SinkWriterContext,
+	SourceContext,
+	StreamCheckpointBarrier,
+	StreamSinkFactory,
+} from "./types.js";
+
+export type KafkaByteValue = string | Buffer | null;
+export type KafkaHeaderValue =
+	| string
+	| Buffer
+	| null
+	| readonly (string | Buffer | null)[]
+	| undefined;
+
+export interface KafkaMessage {
+	readonly key?: KafkaByteValue | undefined;
+	readonly value: KafkaByteValue;
+	readonly partition?: number | undefined;
+	readonly timestamp?: string | undefined;
+	readonly headers?: Readonly<Record<string, KafkaHeaderValue>> | undefined;
+}
+
+export interface KafkaOffset {
+	readonly topic: string;
+	readonly partition: number;
+	/** The offset of the next record to consume. */
+	readonly offset: string;
+}
+
+export interface KafkaSourceRecord {
+	readonly topic: string;
+	readonly partition: number;
+	readonly message: KafkaMessage & { readonly offset: string };
+}
+
+interface KafkaBatch {
+	readonly topic: string;
+	readonly partition: number;
+	readonly messages: readonly (KafkaMessage & { readonly offset: string })[];
+}
+
+interface KafkaEachBatchPayload {
+	readonly batch: KafkaBatch;
+	resolveOffset(offset: string): void;
+	heartbeat(): Promise<void>;
+	isRunning(): boolean;
+	isStale(): boolean;
+}
+
+interface KafkaConsumerRunOptions {
+	readonly autoCommit: false;
+	readonly eachBatchAutoResolve: false;
+	readonly partitionsConsumedConcurrently?: number;
+	readonly eachBatch: (payload: KafkaEachBatchPayload) => Promise<void>;
+}
+
+/** Structural subset of the KafkaJS Consumer API used by `kafkaSource()`. */
+export interface KafkaConsumerClient {
+	connect(): MaybePromise<void>;
+	subscribe(options: {
+		readonly topic: string;
+		readonly fromBeginning?: boolean;
+	}): MaybePromise<void>;
+	run(options: KafkaConsumerRunOptions): MaybePromise<void>;
+	commitOffsets(offsets: readonly KafkaOffset[]): MaybePromise<void>;
+	seek(offset: KafkaOffset): MaybePromise<void>;
+	stop(): MaybePromise<void>;
+	disconnect(): MaybePromise<void>;
+}
+
+export type KafkaConsumerFactory = (
+	context: SourceContext,
+) => MaybePromise<KafkaConsumerClient>;
+
+export interface KafkaSourceOptions<T> {
+	readonly createConsumer: KafkaConsumerFactory;
+	readonly topics: readonly string[];
+	readonly fromBeginning?: boolean;
+	readonly maxBufferedRecords?: number;
+	readonly partitionsConsumedConcurrently?: number;
+	readonly deserialize: (record: KafkaSourceRecord) => MaybePromise<T>;
+	readonly name?: string;
+}
+
+interface KafkaSourceState {
+	readonly kind: "flink-typescript.kafka-source.v1";
+	readonly offsets: readonly KafkaOffset[];
+}
+
+interface QueuedKafkaRecord<T> {
+	readonly value: T;
+	readonly timestamp?: number;
+	readonly offset: KafkaOffset;
+}
+
+interface KafkaSourceRuntime<T> {
+	readonly context: SourceContext;
+	readonly consumer: KafkaConsumerClient;
+	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T>>;
+	readonly restoreOffsets: ReadonlyMap<string, KafkaOffset>;
+	readonly restoreSeekedPartitions: Set<string>;
+	readonly emittedOffsets: Map<string, KafkaOffset>;
+	readonly queuedOffsets: Map<string, KafkaOffset>;
+	readonly checkpointStates: Map<bigint, KafkaSourceState>;
+	lastCommittedCheckpointId: bigint;
+	runPromise?: Promise<void>;
+	stopped: boolean;
+}
+
+/**
+ * Create a checkpoint-aware Kafka source for a KafkaJS consumer factory.
+ * The source commits offsets when the matching stream checkpoint completes.
+ */
+export function kafkaSource<T>(
+	options: KafkaSourceOptions<T>,
+): CheckpointableStreamSource<T> {
+	validateTopics(options.topics);
+	const bufferCapacity = options.maxBufferedRecords ?? 256;
+	if (!Number.isSafeInteger(bufferCapacity) || bufferCapacity < 1) {
+		throw new RangeError("maxBufferedRecords must be a positive safe integer");
+	}
+	if (
+		options.partitionsConsumedConcurrently !== undefined &&
+		(!Number.isSafeInteger(options.partitionsConsumedConcurrently) ||
+			options.partitionsConsumedConcurrently < 1)
+	) {
+		throw new RangeError(
+			"partitionsConsumedConcurrently must be a positive safe integer",
+		);
+	}
+
+	const restoredStates = new Map<string, KafkaSourceState>();
+	const runtimes = new Map<string, KafkaSourceRuntime<T>>();
+
+	const source: CheckpointableStreamSource<T> = {
+		checkpointMode: "request",
+		supportsRestore: true,
+		async restoreState(state, context) {
+			const restored = readKafkaSourceState(state);
+			if (restored) restoredStates.set(context.executionId, restored);
+			else restoredStates.delete(context.executionId);
+		},
+		async openWithCheckpoints(context) {
+			if (runtimes.has(context.executionId)) {
+				throw new Error(
+					`Kafka source is already open for execution ${context.executionId}`,
+				);
+			}
+			const consumer = await options.createConsumer(context);
+			const restored = restoredStates.get(context.executionId);
+			const restoredOffsets = restored?.offsets ?? [];
+			const initialOffsets = new Map(
+				restoredOffsets.map((offset) => [offsetKey(offset), offset]),
+			);
+			const runtime: KafkaSourceRuntime<T> = {
+				context,
+				consumer,
+				queue: new AsyncBoundedQueue(bufferCapacity),
+				restoreOffsets: initialOffsets,
+				restoreSeekedPartitions: new Set(),
+				emittedOffsets: new Map(initialOffsets),
+				queuedOffsets: new Map(initialOffsets),
+				checkpointStates: new Map(),
+				lastCommittedCheckpointId: context.restoredCheckpointId ?? -1n,
+				stopped: false,
+			};
+			runtimes.set(context.executionId, runtime);
+			restoredStates.delete(context.executionId);
+
+			try {
+				await consumer.connect();
+				for (const topic of options.topics) {
+					await consumer.subscribe({
+						topic,
+						...(options.fromBeginning !== undefined && {
+							fromBeginning: options.fromBeginning,
+						}),
+					});
+				}
+				const running = consumer.run({
+					autoCommit: false,
+					eachBatchAutoResolve: false,
+					...(options.partitionsConsumedConcurrently !== undefined && {
+						partitionsConsumedConcurrently:
+							options.partitionsConsumedConcurrently,
+					}),
+					eachBatch: async (payload) => {
+						const { batch } = payload;
+						const batchKey = offsetKey({
+							topic: batch.topic,
+							partition: batch.partition,
+						});
+						const restoreOffset = runtime.restoreOffsets.get(batchKey);
+						if (
+							restoreOffset &&
+							!runtime.restoreSeekedPartitions.has(batchKey)
+						) {
+							await consumer.seek(restoreOffset);
+							runtime.restoreSeekedPartitions.add(batchKey);
+							return;
+						}
+						for (const message of batch.messages) {
+							if (!payload.isRunning() || payload.isStale()) break;
+							const currentOffset: KafkaOffset = {
+								topic: batch.topic,
+								partition: batch.partition,
+								offset: message.offset,
+							};
+							const key = offsetKey(currentOffset);
+							const previous = runtime.queuedOffsets.get(key);
+							if (
+								previous &&
+								compareOffsets(currentOffset.offset, previous.offset) < 0
+							) {
+								payload.resolveOffset(message.offset);
+								continue;
+							}
+
+							const nextOffset: KafkaOffset = {
+								topic: batch.topic,
+								partition: batch.partition,
+								offset: incrementOffset(message.offset),
+							};
+							const value = await options.deserialize({
+								topic: batch.topic,
+								partition: batch.partition,
+								message,
+							});
+							const timestamp = parseKafkaTimestamp(message.timestamp);
+							runtime.queuedOffsets.set(key, nextOffset);
+							await runtime.queue.push(
+								{
+									value,
+									offset: nextOffset,
+									...(timestamp !== undefined && { timestamp }),
+								},
+								payload.heartbeat,
+							);
+							payload.resolveOffset(message.offset);
+							await payload.heartbeat();
+						}
+					},
+				});
+				runtime.runPromise = Promise.resolve(running).catch(
+					(error: unknown) => {
+						if (!runtime.stopped) runtime.queue.fail(error);
+					},
+				);
+			} catch (error) {
+				runtime.queue.fail(error);
+				await stopKafkaConsumer(runtime).catch(() => {});
+				runtimes.delete(context.executionId);
+				throw error;
+			}
+
+			return (async function* () {
+				try {
+					for await (const item of runtime.queue) {
+						const key = offsetKey(item.offset);
+						runtime.emittedOffsets.set(key, item.offset);
+						yield {
+							kind: "record" as const,
+							value: item.value,
+							...(item.timestamp !== undefined && {
+								timestamp: item.timestamp,
+							}),
+						};
+					}
+				} finally {
+					runtime.queue.close();
+				}
+			})();
+		},
+		snapshotState(_context, checkpointId) {
+			const runtime = runtimeFor(runtimes, _context);
+			const state = makeKafkaSourceState(runtime.emittedOffsets.values());
+			if (checkpointId !== undefined) {
+				runtime.checkpointStates.set(checkpointId, state);
+			}
+			return state;
+		},
+		async notifyCheckpointComplete(checkpointId, context) {
+			const runtime = findRuntime(runtimes, context);
+			if (!runtime || checkpointId <= runtime.lastCommittedCheckpointId) return;
+			const state = runtime.checkpointStates.get(checkpointId);
+			if (!state) return;
+			if (state.offsets.length > 0) {
+				await runtime.consumer.commitOffsets([...state.offsets]);
+			}
+			runtime.lastCommittedCheckpointId = checkpointId;
+			for (const savedId of runtime.checkpointStates.keys()) {
+				if (savedId <= checkpointId) runtime.checkpointStates.delete(savedId);
+			}
+		},
+		notifyCheckpointAborted(checkpointId, context) {
+			findRuntime(runtimes, context)?.checkpointStates.delete(checkpointId);
+		},
+		async close(context) {
+			const runtime = runtimes.get(context.executionId);
+			if (!runtime) return;
+			runtimes.delete(context.executionId);
+			restoredStates.delete(context.executionId);
+			runtime.stopped = true;
+			runtime.queue.close();
+			await stopKafkaConsumer(runtime);
+		},
+	};
+
+	return source;
+}
+
+/** Structural subset of the KafkaJS Producer API used by `kafkaSink()`. */
+export interface KafkaProducerClient {
+	connect(): MaybePromise<void>;
+	send(request: {
+		readonly topic: string;
+		readonly messages: KafkaMessage[];
+	}): MaybePromise<unknown>;
+	disconnect(): MaybePromise<void>;
+}
+
+export type KafkaProducerFactory = (
+	context: SinkWriterContext,
+) => MaybePromise<KafkaProducerClient>;
+
+export interface KafkaSinkOptions<T> {
+	readonly createProducer: KafkaProducerFactory;
+	readonly topic:
+		| string
+		| ((value: T, timestamp: number | undefined) => string);
+	readonly serialize: (
+		value: T,
+		timestamp: number | undefined,
+	) => MaybePromise<KafkaMessage>;
+	readonly batchSize?: number;
+	readonly name?: string;
+}
+
+/** Create an at-least-once KafkaJS sink with one producer per writer. */
+export function kafkaSink<T>(
+	options: KafkaSinkOptions<T>,
+): StreamSinkFactory<T, number> {
+	if (typeof options.topic === "string" && options.topic.trim().length === 0) {
+		throw new Error("Kafka sink topic must be non-empty");
+	}
+	const batchSize = options.batchSize ?? 100;
+	if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+		throw new RangeError("batchSize must be a positive safe integer");
+	}
+
+	return {
+		name: options.name ?? "Kafka Sink",
+		createWriter(context) {
+			let producer: KafkaProducerClient | undefined;
+			const batches = new Map<string, KafkaMessage[]>();
+			let buffered = 0;
+			const flush = async () => {
+				if (!producer || buffered === 0) return;
+				const pending = [...batches.entries()];
+				batches.clear();
+				buffered = 0;
+				await Promise.all(
+					pending.map(([topic, messages]) =>
+						producer!.send({ topic, messages }),
+					),
+				);
+			};
+
+			return {
+				name: options.name ?? "Kafka Sink Writer",
+				async open() {
+					producer = await options.createProducer(context);
+					await producer.connect();
+				},
+				async prepareCheckpoint(_barrier: StreamCheckpointBarrier) {
+					await flush();
+				},
+				async write(records, sinkContext) {
+					let count = 0;
+					for await (const record of records) {
+						sinkContext.signal.throwIfAborted();
+						const topic =
+							typeof options.topic === "string"
+								? options.topic
+								: options.topic(record.value, record.timestamp);
+						if (topic.trim().length === 0) {
+							throw new Error("Kafka sink topic must be non-empty");
+						}
+						const message = await options.serialize(
+							record.value,
+							record.timestamp,
+						);
+						const topicBatch = batches.get(topic) ?? [];
+						topicBatch.push(message);
+						batches.set(topic, topicBatch);
+						buffered += 1;
+						count += 1;
+						if (buffered >= batchSize) await flush();
+					}
+					await flush();
+					return count;
+				},
+				async close() {
+					try {
+						await flush();
+					} finally {
+						await producer?.disconnect();
+						producer = undefined;
+					}
+				},
+			};
+		},
+	};
+}
+
+function validateTopics(topics: readonly string[]): void {
+	if (
+		topics.length === 0 ||
+		topics.some((topic) => topic.trim().length === 0)
+	) {
+		throw new Error("Kafka source requires at least one non-empty topic");
+	}
+}
+
+function offsetKey(offset: Pick<KafkaOffset, "topic" | "partition">): string {
+	return `${offset.topic}\u0000${offset.partition}`;
+}
+
+function incrementOffset(offset: string): string {
+	try {
+		return (BigInt(offset) + 1n).toString();
+	} catch {
+		throw new TypeError(`Kafka offset must be an integer string: ${offset}`);
+	}
+}
+
+function compareOffsets(left: string, right: string): number {
+	try {
+		const leftValue = BigInt(left);
+		const rightValue = BigInt(right);
+		return leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0;
+	} catch {
+		throw new TypeError("Kafka offsets must be integer strings");
+	}
+}
+
+function parseKafkaTimestamp(
+	timestamp: string | undefined,
+): number | undefined {
+	if (timestamp === undefined) return undefined;
+	const parsed = Number(timestamp);
+	return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function makeKafkaSourceState(
+	offsets: Iterable<KafkaOffset>,
+): KafkaSourceState {
+	return {
+		kind: "flink-typescript.kafka-source.v1",
+		offsets: [...offsets].map((offset) => ({ ...offset })),
+	};
+}
+
+function readKafkaSourceState(state: unknown): KafkaSourceState | undefined {
+	if (state === undefined) return undefined;
+	if (
+		typeof state !== "object" ||
+		state === null ||
+		!("kind" in state) ||
+		state.kind !== "flink-typescript.kafka-source.v1" ||
+		!("offsets" in state) ||
+		!Array.isArray(state.offsets)
+	) {
+		throw new TypeError(
+			"Kafka source checkpoint state has an unsupported format",
+		);
+	}
+	const offsets = state.offsets as unknown[];
+	for (const offset of offsets) {
+		if (
+			typeof offset !== "object" ||
+			offset === null ||
+			!("topic" in offset) ||
+			typeof offset.topic !== "string" ||
+			!("partition" in offset) ||
+			!Number.isSafeInteger(offset.partition) ||
+			!("offset" in offset) ||
+			typeof offset.offset !== "string"
+		) {
+			throw new TypeError("Kafka source checkpoint contains an invalid offset");
+		}
+		compareOffsets(offset.offset, offset.offset);
+	}
+	return {
+		kind: "flink-typescript.kafka-source.v1",
+		offsets: offsets as KafkaOffset[],
+	};
+}
+
+function runtimeFor<T>(
+	runtimes: ReadonlyMap<string, KafkaSourceRuntime<T>>,
+	context: SourceContext,
+): KafkaSourceRuntime<T> {
+	const runtime = runtimes.get(context.executionId);
+	if (!runtime) {
+		throw new Error(
+			`Kafka source is not open for execution ${context.executionId}`,
+		);
+	}
+	return runtime;
+}
+
+function findRuntime<T>(
+	runtimes: ReadonlyMap<string, KafkaSourceRuntime<T>>,
+	context: SourceContext | undefined,
+): KafkaSourceRuntime<T> | undefined {
+	if (context) return runtimes.get(context.executionId);
+	if (runtimes.size === 1) return runtimes.values().next().value;
+	if (runtimes.size > 1) {
+		throw new Error("Kafka checkpoint callback requires its source context");
+	}
+	return undefined;
+}
+
+async function stopKafkaConsumer<T>(
+	runtime: KafkaSourceRuntime<T>,
+): Promise<void> {
+	try {
+		await runtime.consumer.stop();
+	} finally {
+		await runtime.consumer.disconnect();
+		await runtime.runPromise?.catch(() => {});
+	}
+}
+
+interface QueueProducer<T> {
+	readonly value: T;
+	readonly resolve: () => void;
+	readonly reject: (error: unknown) => void;
+}
+
+class AsyncBoundedQueue<T> implements AsyncIterable<T> {
+	private readonly values: T[] = [];
+	private readonly readers: Array<{
+		resolve: (result: IteratorResult<T>) => void;
+		reject: (error: unknown) => void;
+	}> = [];
+	private readonly producers: QueueProducer<T>[] = [];
+	private closed = false;
+	private failure: unknown;
+
+	constructor(private readonly capacity: number) {}
+
+	async push(value: T, heartbeat?: () => Promise<void>): Promise<void> {
+		if (this.closed)
+			throw this.failure ?? new Error("Kafka source queue is closed");
+		const reader = this.readers.shift();
+		if (reader) {
+			reader.resolve({ value, done: false });
+			return;
+		}
+		if (this.values.length < this.capacity) {
+			this.values.push(value);
+			return;
+		}
+
+		let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+		let active = true;
+		const heartbeatAgain = async () => {
+			if (!active || !heartbeat) return;
+			try {
+				await heartbeat();
+			} catch (error) {
+				this.fail(error);
+				return;
+			}
+			if (active) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
+		};
+		const pending = new Promise<void>((resolve, reject) => {
+			this.producers.push({ value, resolve, reject });
+		});
+		if (heartbeat) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
+		try {
+			await pending;
+		} finally {
+			active = false;
+			if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
+		}
+	}
+
+	fail(error: unknown): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.failure = error;
+		this.rejectProducers(error);
+		this.finishReaders();
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.rejectProducers(new Error("Kafka source queue is closed"));
+		this.finishReaders();
+	}
+
+	[Symbol.asyncIterator](): AsyncIterator<T> {
+		return {
+			next: () => this.next(),
+		};
+	}
+
+	private next(): Promise<IteratorResult<T>> {
+		const value = this.values.shift();
+		if (value !== undefined) {
+			this.acceptWaitingProducer();
+			return Promise.resolve({ value, done: false });
+		}
+		const producer = this.producers.shift();
+		if (producer) {
+			producer.resolve();
+			return Promise.resolve({ value: producer.value, done: false });
+		}
+		if (this.closed) {
+			if (this.failure !== undefined) return Promise.reject(this.failure);
+			return Promise.resolve({ value: undefined, done: true });
+		}
+		return new Promise((resolve, reject) => {
+			this.readers.push({ resolve, reject });
+		});
+	}
+
+	private acceptWaitingProducer(): void {
+		const producer = this.producers.shift();
+		if (!producer) return;
+		const reader = this.readers.shift();
+		if (reader) reader.resolve({ value: producer.value, done: false });
+		else this.values.push(producer.value);
+		producer.resolve();
+	}
+
+	private rejectProducers(error: unknown): void {
+		for (const producer of this.producers.splice(0)) {
+			producer.reject(error);
+		}
+	}
+
+	private finishReaders(): void {
+		if (this.values.length > 0) return;
+		for (const reader of this.readers.splice(0)) {
+			if (this.failure !== undefined) reader.reject(this.failure);
+			else reader.resolve({ value: undefined, done: true });
+		}
+	}
+}

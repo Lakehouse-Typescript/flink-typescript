@@ -1,0 +1,1540 @@
+import type {
+	CheckpointableStreamSource,
+	ParallelCheckpointableStreamSource,
+	SourceContext,
+	StreamInput,
+	StreamSourceEvent,
+	StreamSource,
+} from "../stream/types.js";
+import { createHash } from "node:crypto";
+import { mergeAsyncIterables, withAbort } from "../stream/async-iterable.js";
+import { validateParallelism } from "../stream/local-exchange.js";
+
+export type IcebergTableSourceOptions<TScanOptions extends object = object> =
+	TScanOptions & {
+		/** Maximum number of cost-planned Iceberg task groups read per source reader. */
+		readonly taskGroupConcurrency?: number;
+	};
+
+export type IcebergContinuousStartingStrategy =
+	| "latest"
+	| "latest-exclusive"
+	| "earliest"
+	| {
+			readonly snapshotId: bigint | number | string;
+			readonly inclusive?: boolean;
+	  };
+
+export interface IcebergContinuousAppendOptions<
+	TScanOptions extends object = object,
+> {
+	readonly branch?: string;
+	readonly pollIntervalMs?: number;
+	readonly maxSnapshotsPerPoll?: number;
+	readonly startingStrategy?: IcebergContinuousStartingStrategy;
+	readonly scanOptions?: TScanOptions;
+}
+
+interface IcebergSourceSnapshot {
+	readonly "snapshot-id": bigint | number | string;
+	readonly "parent-snapshot-id"?: bigint | number | string | null;
+}
+
+interface IcebergSourceMetadata {
+	readonly "current-snapshot-id"?: bigint | number | string | null;
+	readonly refs?: Readonly<
+		Record<
+			string,
+			{
+				readonly "snapshot-id": bigint | number | string;
+				readonly type?: string;
+			}
+		>
+	>;
+	readonly snapshots?: readonly IcebergSourceSnapshot[];
+}
+
+interface IcebergAppendScanBounds {
+	readonly branch?: string;
+	readonly fromSnapshotExclusive?: bigint;
+	readonly fromSnapshotInclusive?: bigint;
+	readonly toSnapshot?: bigint;
+	readonly signal?: AbortSignal;
+}
+
+interface IcebergAppendReadView<T, TScanOptions extends object> {
+	readonly metadata: IcebergSourceMetadata;
+	scanAppends(
+		options: TScanOptions & IcebergAppendScanBounds,
+	): AsyncIterable<T>;
+}
+
+interface IcebergContinuousSourceState {
+	readonly version: 1;
+	readonly branch: string;
+	readonly snapshotId: bigint | null;
+	readonly inclusiveFrom: bigint | null;
+}
+
+/** Poll an Iceberg table for append snapshots and checkpoint at scan boundaries. */
+export function icebergTableContinuousAppendSource<
+	T extends object,
+	TScanOptions extends object,
+>(
+	table: {
+		readonly metadata: IcebergSourceMetadata;
+		refresh(signal?: AbortSignal): Promise<{
+			readonly metadata: IcebergSourceMetadata;
+			scanAppends(
+				options?: TScanOptions & IcebergAppendScanBounds,
+			): AsyncIterable<T>;
+		}>;
+	},
+	options: IcebergContinuousAppendOptions<TScanOptions> = {},
+): StreamSource<T> {
+	const settings = continuousAppendSettings(options);
+	return continuousAppendSource(async (signal) => {
+		const fresh = await table.refresh(signal);
+		return {
+			metadata: fresh.metadata,
+			scanAppends: (bounds) =>
+				fresh.scanAppends({
+					...options.scanOptions,
+					...bounds,
+				} as TScanOptions & IcebergAppendScanBounds),
+		};
+	}, settings);
+}
+
+/** Poll a REST catalog table for append snapshots and checkpoint at scan boundaries. */
+export function restIcebergContinuousAppendSource<
+	T extends object,
+	TIdentifier,
+	TScanOptions extends object,
+>(
+	catalog: {
+		loadTable(
+			identifier: TIdentifier,
+			options?: { readonly snapshots?: "all"; readonly signal?: AbortSignal },
+		): Promise<{ readonly metadata: IcebergSourceMetadata }>;
+		scanAppends(
+			identifier: TIdentifier,
+			options?: TScanOptions & IcebergAppendScanBounds,
+		): AsyncIterable<T>;
+	},
+	identifier: TIdentifier,
+	options: IcebergContinuousAppendOptions<TScanOptions> = {},
+): StreamSource<T> {
+	const settings = continuousAppendSettings(options);
+	return continuousAppendSource(async (signal) => {
+		const fresh = await catalog.loadTable(identifier, {
+			snapshots: "all",
+			signal,
+		});
+		return {
+			metadata: fresh.metadata,
+			scanAppends: (bounds) =>
+				catalog.scanAppends(identifier, {
+					...options.scanOptions,
+					...bounds,
+				} as TScanOptions & IcebergAppendScanBounds),
+		};
+	}, settings);
+}
+
+interface ContinuousAppendSettings {
+	readonly branch: string;
+	readonly pollIntervalMs: number;
+	readonly maxSnapshotsPerPoll: number;
+	readonly startingStrategy: IcebergContinuousStartingStrategy;
+}
+
+function continuousAppendSettings<TScanOptions extends object>(
+	options: IcebergContinuousAppendOptions<TScanOptions>,
+): ContinuousAppendSettings {
+	const branch = options.branch ?? "main";
+	if (!branch) {
+		throw new Error("Iceberg source branch must be non-empty");
+	}
+	const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+	if (
+		!Number.isSafeInteger(pollIntervalMs) ||
+		pollIntervalMs < 1 ||
+		pollIntervalMs > 2_147_483_647
+	) {
+		throw new RangeError(
+			"Iceberg source pollIntervalMs must be an integer from 1 to 2147483647",
+		);
+	}
+	const maxSnapshotsPerPoll = options.maxSnapshotsPerPoll ?? 10;
+	if (!Number.isSafeInteger(maxSnapshotsPerPoll) || maxSnapshotsPerPoll < 1) {
+		throw new RangeError(
+			"Iceberg source maxSnapshotsPerPoll must be a positive safe integer",
+		);
+	}
+	const startingStrategy = options.startingStrategy ?? "latest";
+	if (
+		typeof startingStrategy === "string"
+			? !["latest", "latest-exclusive", "earliest"].includes(startingStrategy)
+			: !startingStrategy ||
+				(typeof startingStrategy.snapshotId !== "bigint" &&
+					typeof startingStrategy.snapshotId !== "number" &&
+					typeof startingStrategy.snapshotId !== "string") ||
+				(startingStrategy.inclusive !== undefined &&
+					typeof startingStrategy.inclusive !== "boolean")
+	) {
+		throw new Error("Invalid Iceberg continuous source startingStrategy");
+	}
+	return {
+		branch,
+		pollIntervalMs,
+		maxSnapshotsPerPoll,
+		startingStrategy,
+	};
+}
+
+function continuousAppendSource<T, TScanOptions extends object>(
+	loadView: (
+		signal: AbortSignal,
+	) => Promise<IcebergAppendReadView<T, TScanOptions>>,
+	settings: ContinuousAppendSettings,
+): StreamSource<T> {
+	let state: IcebergContinuousSourceState | undefined;
+	return {
+		supportsRestore: true,
+		async restoreState(restored) {
+			if (restored === undefined) {
+				state = undefined;
+				return;
+			}
+			if (!isContinuousAppendState(restored)) {
+				throw new Error("Invalid restored continuous Iceberg source state");
+			}
+			if (restored.branch !== settings.branch) {
+				throw new Error(
+					`Restored Iceberg source branch ${restored.branch} does not match ` +
+						settings.branch,
+				);
+			}
+			state = restored;
+		},
+		snapshotState() {
+			if (!state) {
+				throw new Error("Continuous Iceberg source has no checkpoint position");
+			}
+			return state;
+		},
+		openWithCheckpoints(context) {
+			if (!context.checkpointingEnabled) {
+				state = undefined;
+			}
+			return (async function* (): AsyncGenerator<StreamSourceEvent<T>> {
+				const initialView = await loadView(context.signal);
+				context.signal.throwIfAborted();
+				if (!state) {
+					state = initialContinuousAppendState(initialView.metadata, settings);
+				}
+				snapshotsAfter(initialView.metadata, state, settings.branch);
+				yield { kind: "checkpoint" };
+
+				while (true) {
+					context.signal.throwIfAborted();
+					const view = await loadView(context.signal);
+					context.signal.throwIfAborted();
+					const pending = snapshotsAfter(
+						view.metadata,
+						state!,
+						settings.branch,
+					);
+					if (pending.length === 0) {
+						await waitForPoll(context.signal, settings.pollIntervalMs);
+						continue;
+					}
+
+					const batch = pending.slice(0, settings.maxSnapshotsPerPoll);
+					const last = batch.at(-1)!;
+					const bounds: IcebergAppendScanBounds = {
+						branch: settings.branch,
+						toSnapshot: last.id,
+						signal: context.signal,
+						...(state!.inclusiveFrom !== null
+							? { fromSnapshotInclusive: state!.inclusiveFrom }
+							: state!.snapshotId !== null
+								? { fromSnapshotExclusive: state!.snapshotId }
+								: {}),
+					};
+					for await (const row of view.scanAppends(
+						bounds as TScanOptions & IcebergAppendScanBounds,
+					)) {
+						context.signal.throwIfAborted();
+						yield { kind: "record", value: row };
+					}
+
+					context.signal.throwIfAborted();
+					state = {
+						version: 1,
+						branch: settings.branch,
+						snapshotId: last.id,
+						inclusiveFrom: null,
+					};
+					yield { kind: "checkpoint" };
+				}
+			})();
+		},
+	};
+}
+
+function initialContinuousAppendState(
+	metadata: IcebergSourceMetadata,
+	settings: ContinuousAppendSettings,
+): IcebergContinuousSourceState {
+	const strategy = settings.startingStrategy;
+	if (strategy === "latest" || strategy === "latest-exclusive") {
+		const head = icebergBranchHead(metadata, settings.branch);
+		const state: IcebergContinuousSourceState = {
+			version: 1,
+			branch: settings.branch,
+			snapshotId: strategy === "latest-exclusive" ? (head ?? null) : null,
+			inclusiveFrom: strategy === "latest" ? (head ?? null) : null,
+		};
+		return state;
+	}
+	if (strategy === "earliest") {
+		return {
+			version: 1,
+			branch: settings.branch,
+			snapshotId: null,
+			inclusiveFrom: null,
+		};
+	}
+
+	const snapshotId = parseIcebergSourceSnapshotId(
+		strategy.snapshotId,
+		"starting snapshot ID",
+	);
+	const state: IcebergContinuousSourceState = {
+		version: 1,
+		branch: settings.branch,
+		snapshotId: strategy.inclusive ? null : snapshotId,
+		inclusiveFrom: strategy.inclusive ? snapshotId : null,
+	};
+	snapshotsAfter(metadata, state, settings.branch);
+	return state;
+}
+
+interface IcebergSourceSnapshotWithId {
+	readonly id: bigint;
+	readonly parentId: bigint | undefined;
+}
+
+function snapshotsAfter(
+	metadata: IcebergSourceMetadata,
+	state: IcebergContinuousSourceState,
+	branch: string,
+): IcebergSourceSnapshotWithId[] {
+	const head = icebergBranchHead(metadata, branch);
+	if (head === undefined) {
+		if (state.snapshotId !== null || state.inclusiveFrom !== null) {
+			throw new Error(`Iceberg branch ${branch} has no snapshot`);
+		}
+		return [];
+	}
+	const snapshots = new Map<bigint, IcebergSourceSnapshotWithId>();
+	for (const snapshot of metadata.snapshots ?? []) {
+		const id = parseIcebergSourceSnapshotId(
+			snapshot["snapshot-id"],
+			"snapshot ID",
+		);
+		if (snapshots.has(id)) {
+			throw new Error(`Iceberg metadata contains duplicate snapshot ID ${id}`);
+		}
+		const parentValue = snapshot["parent-snapshot-id"];
+		snapshots.set(id, {
+			id,
+			parentId:
+				parentValue === undefined || parentValue === null
+					? undefined
+					: parseIcebergSourceSnapshotId(parentValue, "parent snapshot ID"),
+		});
+	}
+
+	const inclusiveFrom = state.inclusiveFrom;
+	const exclusiveFrom = state.snapshotId;
+	const lower = inclusiveFrom ?? exclusiveFrom;
+	const includeLower = inclusiveFrom !== null;
+	const path: IcebergSourceSnapshotWithId[] = [];
+	const visited = new Set<bigint>();
+	let current: bigint | undefined = head;
+	let lowerFound = lower === null;
+	while (current !== undefined) {
+		if (visited.has(current)) {
+			throw new Error(
+				`Iceberg snapshot ancestry contains a cycle at ${current}`,
+			);
+		}
+		visited.add(current);
+		const snapshot = snapshots.get(current);
+		if (!snapshot) {
+			throw new Error(
+				`Iceberg snapshot ancestry is missing snapshot ${current}; ` +
+					"keep snapshots used by active jobs",
+			);
+		}
+		if (current === lower) {
+			lowerFound = true;
+			if (includeLower) {
+				path.push(snapshot);
+			}
+			break;
+		}
+		path.push(snapshot);
+		current = snapshot.parentId;
+	}
+	if (!lowerFound) {
+		throw new Error(
+			`Iceberg source snapshot ${lower} is not an ancestor on branch ${branch}`,
+		);
+	}
+	return path.reverse();
+}
+
+function icebergBranchHead(
+	metadata: IcebergSourceMetadata,
+	branch: string,
+): bigint | undefined {
+	if (branch === "main") {
+		const value = metadata["current-snapshot-id"];
+		return value === undefined ||
+			value === null ||
+			value === -1 ||
+			value === -1n ||
+			value === "-1"
+			? undefined
+			: parseIcebergSourceSnapshotId(value, "current snapshot ID");
+	}
+	const ref = metadata.refs?.[branch];
+	if (!ref || ref.type !== "branch") {
+		throw new Error(`Iceberg branch ${branch} does not exist`);
+	}
+	return parseIcebergSourceSnapshotId(ref["snapshot-id"], "branch snapshot ID");
+}
+
+function parseIcebergSourceSnapshotId(
+	value: bigint | number | string,
+	label: string,
+): bigint {
+	if (typeof value === "number" && !Number.isSafeInteger(value)) {
+		throw new Error(`Iceberg ${label} is not a safe integer`);
+	}
+	let id: bigint;
+	try {
+		id = BigInt(value);
+	} catch (cause) {
+		throw new Error(`Invalid Iceberg ${label}`, { cause });
+	}
+	if (id < 0n) {
+		throw new Error(`Iceberg ${label} must be non-negative`);
+	}
+	return id;
+}
+
+function isContinuousAppendState(
+	value: unknown,
+): value is IcebergContinuousSourceState {
+	if (!value || typeof value !== "object") {
+		return false;
+	}
+	const state = value as Partial<IcebergContinuousSourceState>;
+	return (
+		state.version === 1 &&
+		typeof state.branch === "string" &&
+		(state.snapshotId === null ||
+			(typeof state.snapshotId === "bigint" && state.snapshotId >= 0n)) &&
+		(state.inclusiveFrom === null ||
+			(typeof state.inclusiveFrom === "bigint" && state.inclusiveFrom >= 0n)) &&
+		(state.snapshotId === null || state.inclusiveFrom === null)
+	);
+}
+
+function waitForPoll(signal: AbortSignal, intervalMs: number): Promise<void> {
+	signal.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const finish = () => {
+			signal.removeEventListener("abort", abort);
+			resolve();
+		};
+		const timer = setTimeout(finish, intervalMs);
+		const abort = () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", abort);
+			reject(signal.reason ?? new Error("Iceberg source polling aborted"));
+		};
+		signal.addEventListener("abort", abort, { once: true });
+		if (signal.aborted) {
+			abort();
+		}
+	});
+}
+
+export function icebergSource<T>(
+	createRows: (
+		context: SourceContext,
+	) => StreamInput<T> | Promise<StreamInput<T>>,
+): StreamSource<T> {
+	return boundedCheckpointSource(createRows);
+}
+
+export function icebergScanSource<T>(
+	createScan: (context: SourceContext) => AsyncIterable<T>,
+): StreamSource<T> {
+	return boundedCheckpointSource(createScan);
+}
+
+export function icebergTableSource<T extends object, TOptions extends object>(
+	table: {
+		scan(
+			options?: TOptions & { readonly signal?: AbortSignal },
+			tasks?: readonly never[],
+		): AsyncIterable<T>;
+		iterateTaskGroups?(
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<readonly unknown[]>;
+	},
+	options?: IcebergTableSourceOptions<TOptions>,
+): ParallelCheckpointableStreamSource<T> {
+	const taskGroupConcurrency = validateTaskGroupConcurrency(
+		options?.taskGroupConcurrency ?? 1,
+	);
+	const scanOptions = { ...options } as TOptions & {
+		taskGroupConcurrency?: number;
+	};
+	delete scanOptions.taskGroupConcurrency;
+
+	const bounded = boundedCheckpointSource((context) => {
+		const settings = {
+			...scanOptions,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal };
+		if (taskGroupConcurrency === 1) {
+			return table.scan(settings);
+		}
+		if (!table.iterateTaskGroups) {
+			throw new Error(
+				"Iceberg taskGroupConcurrency requires a table with iterateTaskGroups()",
+			);
+		}
+		return scanIcebergTaskGroups(
+			table as IcebergTaskGroupScanTable<T, TOptions>,
+			settings,
+			taskGroupConcurrency,
+			context.signal,
+		);
+	});
+	return {
+		...bounded,
+		async rescaleSubtaskStates(
+			oldParallelism,
+			newParallelism,
+			states,
+			context,
+		) {
+			validateParallelism(oldParallelism);
+			validateParallelism(newParallelism);
+			if (states.size !== oldParallelism) {
+				throw new Error(
+					"Iceberg source rescaling requires state from every saved reader",
+				);
+			}
+			const completedGroups = new Map<number, string>();
+			const legacyStates = new Map<
+				number | undefined,
+				LegacyIcebergSplitSourceState
+			>();
+			let snapshotId: bigint | null | undefined;
+			let rowsEmitted = 0n;
+			let allFinished = states.size > 0;
+			for (const [subtaskIndex, value] of states) {
+				validateIcebergSourceSubtaskIndex(subtaskIndex, oldParallelism);
+				if (value === true || value === false) {
+					if (oldParallelism !== 1) {
+						throw new Error("Invalid single-reader Iceberg source checkpoint");
+					}
+					allFinished &&= value;
+					continue;
+				}
+				const state = parseIcebergSplitSourceState(value);
+				if (state.version === 1) {
+					legacyStates.set(subtaskIndex, state);
+					if (snapshotId === undefined) {
+						snapshotId = state.snapshotId;
+					} else if (snapshotId !== state.snapshotId) {
+						throw new Error(
+							"Iceberg split checkpoints refer to different snapshots",
+						);
+					}
+					rowsEmitted += state.rowsEmitted;
+					allFinished &&= state.finished;
+					continue;
+				}
+				if (snapshotId === undefined) {
+					snapshotId = state.snapshotId;
+				} else if (snapshotId !== state.snapshotId) {
+					throw new Error(
+						"Iceberg split checkpoints refer to different snapshots",
+					);
+				}
+				rowsEmitted += state.rowsEmitted;
+				allFinished &&= state.finished;
+				for (const [index, hash] of state.completedGroups) {
+					const previous = completedGroups.get(index);
+					if (previous !== undefined) {
+						throw new Error(
+							`Iceberg task group ${index} appears in multiple reader states`,
+						);
+					}
+					if (index % oldParallelism !== (subtaskIndex ?? 0)) {
+						throw new Error(
+							`Iceberg task group ${index} is stored under the wrong saved reader`,
+						);
+					}
+					completedGroups.set(index, hash);
+				}
+			}
+
+			if (legacyStates.size > 0) {
+				if (legacyStates.size !== states.size) {
+					throw new Error(
+						"Iceberg split checkpoint mixes incompatible reader state versions",
+					);
+				}
+				if (!table.iterateTaskGroups) {
+					throw new Error(
+						"Rescaling this Iceberg savepoint requires table.iterateTaskGroups()",
+					);
+				}
+				const planningOptions =
+					snapshotId === null || snapshotId === undefined
+						? scanOptions
+						: pinIcebergScanSnapshot(scanOptions, snapshotId);
+				const taskGroups: (readonly unknown[])[] = [];
+				for await (const group of table.iterateTaskGroups({
+					...planningOptions,
+					signal: context.signal,
+				} as TOptions & { readonly signal?: AbortSignal })) {
+					context.signal.throwIfAborted();
+					taskGroups.push(group);
+				}
+				const plannedSnapshotId =
+					snapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
+				for (const [subtaskIndex, state] of legacyStates) {
+					const owner = subtaskIndex ?? 0;
+					const assignment = taskGroups
+						.map((group, index) => ({ group, index }))
+						.filter(({ index }) => index % oldParallelism === owner);
+					validateLegacyIcebergSplitSourcePosition(
+						state,
+						assignment.map(({ group }) => group),
+						plannedSnapshotId,
+					);
+					for (const { group, index } of assignment.slice(0, state.nextGroup)) {
+						completedGroups.set(index, icebergTaskGroupHash(group));
+					}
+				}
+				snapshotId = plannedSnapshotId;
+			}
+
+			const result = new Map<number | undefined, unknown>();
+			const targetGroups = Array.from(
+				{ length: newParallelism },
+				() => new Map<number, string>(),
+			);
+			for (const [index, hash] of completedGroups) {
+				targetGroups[index % newParallelism]!.set(index, hash);
+			}
+			for (let index = 0; index < newParallelism; index += 1) {
+				result.set(index, {
+					version: 2,
+					snapshotId: snapshotId ?? null,
+					completedGroups: targetGroups[index]!,
+					rowsEmitted: index === 0 ? rowsEmitted : 0n,
+					finished: allFinished,
+				} satisfies IcebergSplitSourceState);
+			}
+			return result;
+		},
+		async createSubtaskSources(parallelism, context, restoredSubtaskStates) {
+			validateParallelism(parallelism);
+			const workerRuntime = context.workerRuntime;
+			const workerCount = workerRuntime?.workerCount ?? 1;
+			const workerIndex = workerRuntime?.workerIndex ?? 0;
+			const globalParallelism = parallelism;
+			const restoredStates = restoredSubtaskStates.map((state) =>
+				state === undefined ? undefined : parseIcebergSplitSourceState(state),
+			);
+			const restoredSnapshotIds = new Set(
+				restoredStates
+					.filter(
+						(state): state is SavedIcebergSplitSourceState =>
+							state !== undefined,
+					)
+					.map((state) => state.snapshotId?.toString() ?? "none"),
+			);
+			if (restoredSnapshotIds.size > 1) {
+				throw new Error(
+					"Iceberg split checkpoints refer to different snapshots",
+				);
+			}
+			const restoredSnapshotId =
+				restoredStates.find((state) => state !== undefined)?.snapshotId ?? null;
+			const savedRows = restoredStates.reduce(
+				(total, state) => total + (state?.rowsEmitted ?? 0n),
+				0n,
+			);
+			const requestedLimit = icebergSourceRowLimit(scanOptions);
+			const activeWorkerIndexes = workerRuntime?.schedule
+				? [
+						...new Set(
+							workerRuntime.schedule.tasks
+								.filter(
+									(task) =>
+										task.kind === "operator" && task.id === context.operatorId,
+								)
+								.map((task) =>
+									workerRuntime.schedule!.workerLoads.findIndex(
+										({ workerId: scheduledWorkerId }) =>
+											scheduledWorkerId === task.workerId,
+									),
+								),
+						),
+					].sort((left, right) => left - right)
+				: [workerIndex];
+			const localLimitIndex = activeWorkerIndexes.indexOf(workerIndex);
+			if (localLimitIndex < 0) {
+				throw new Error(
+					"Iceberg source worker has no assigned reader subtasks",
+				);
+			}
+			const workerRowLimit =
+				requestedLimit === undefined
+					? undefined
+					: divideIcebergRowLimit(
+							requestedLimit,
+							activeWorkerIndexes.length,
+							localLimitIndex,
+						);
+			if (workerRowLimit !== undefined && savedRows > workerRowLimit) {
+				throw new Error("Iceberg split checkpoint exceeds the scan row limit");
+			}
+			const rowLimit: IcebergSharedRowLimit = {
+				remaining:
+					workerRowLimit === undefined ? undefined : workerRowLimit - savedRows,
+				stopController: new AbortController(),
+			};
+			if (rowLimit.remaining === 0n) {
+				rowLimit.stopController.abort(
+					new Error("Iceberg scan row limit reached"),
+				);
+			}
+
+			if (
+				restoredStates.length > 0 &&
+				restoredStates.every((state) => state?.finished === true)
+			) {
+				return restoredStates.map((state) =>
+					createIcebergTaskGroupSubtaskSource(
+						table as IcebergTaskGroupScanTable<T, TOptions>,
+						[],
+						scanOptions,
+						taskGroupConcurrency,
+						rowLimit,
+						upgradeIcebergSplitSourceState(state!),
+						[],
+					),
+				);
+			}
+			if (rowLimit.remaining === 0n) {
+				const snapshotId = restoredSnapshotId;
+				return Array.from({ length: parallelism }, (_, index) =>
+					createIcebergTaskGroupSubtaskSource(
+						table as IcebergTaskGroupScanTable<T, TOptions>,
+						[],
+						scanOptions,
+						taskGroupConcurrency,
+						rowLimit,
+						restoredStates[index]
+							? {
+									...upgradeIcebergSplitSourceState(restoredStates[index]!),
+									finished: true,
+								}
+							: initialIcebergSplitSourceState(snapshotId, new Map(), 0n, true),
+						[],
+					),
+				);
+			}
+			if (!table.iterateTaskGroups) {
+				throw new Error(
+					"Iceberg source parallelism requires a table with iterateTaskGroups()",
+				);
+			}
+
+			const planningOptions =
+				restoredSnapshotId === null
+					? scanOptions
+					: pinIcebergScanSnapshot(scanOptions, restoredSnapshotId);
+			const taskGroups: (readonly unknown[])[] = [];
+			for await (const group of table.iterateTaskGroups({
+				...planningOptions,
+				signal: context.signal,
+			} as TOptions & { readonly signal?: AbortSignal })) {
+				context.signal.throwIfAborted();
+				taskGroups.push(group);
+			}
+			const plannedSnapshotId =
+				restoredSnapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
+			const groupHashes = taskGroups.map(icebergTaskGroupHash);
+			const scanSettings =
+				plannedSnapshotId === null
+					? scanOptions
+					: pinIcebergScanSnapshot(scanOptions, plannedSnapshotId);
+			const completedGroups = new Map<number, string>();
+			for (const [subtaskIndex, saved] of restoredStates.entries()) {
+				if (!saved) {
+					continue;
+				}
+				if (saved.version === 2) {
+					validateIcebergSplitSourcePosition(
+						saved,
+						groupHashes,
+						plannedSnapshotId,
+					);
+					for (const [index, hash] of saved.completedGroups) {
+						const previous = completedGroups.get(index);
+						if (previous !== undefined) {
+							throw new Error(
+								`Iceberg task group ${index} appears in multiple reader states`,
+							);
+						}
+						const globalReader = index % globalParallelism;
+						if (globalReader !== subtaskIndex) {
+							throw new Error(
+								`Iceberg task group ${index} is stored under the wrong saved reader`,
+							);
+						}
+						completedGroups.set(index, hash);
+					}
+				} else {
+					const assignment = taskGroups
+						.map((group, index) => ({ group, index }))
+						.filter(({ index }) => index % globalParallelism === subtaskIndex);
+					validateLegacyIcebergSplitSourcePosition(
+						saved,
+						assignment.map(({ group }) => group),
+						plannedSnapshotId,
+					);
+					for (const { group, index } of assignment.slice(0, saved.nextGroup)) {
+						completedGroups.set(index, icebergTaskGroupHash(group));
+					}
+				}
+			}
+
+			const assignments = Array.from(
+				{ length: parallelism },
+				() => [] as IcebergPlannedTaskGroup[],
+			);
+			const completedBySubtask = Array.from(
+				{ length: parallelism },
+				() => new Map<number, string>(),
+			);
+			for (const [index, hash] of completedGroups) {
+				completedBySubtask[index % parallelism]!.set(index, hash);
+			}
+			for (const [index, group] of taskGroups.entries()) {
+				if (completedGroups.has(index)) {
+					continue;
+				}
+				const globalReader = index % globalParallelism;
+				assignments[globalReader]!.push({
+					index,
+					hash: groupHashes[index]!,
+					group,
+				});
+			}
+
+			return assignments.map((groups, subtaskIndex) => {
+				const saved = restoredStates[subtaskIndex];
+				const initial = initialIcebergSplitSourceState(
+					plannedSnapshotId,
+					completedBySubtask[subtaskIndex]!,
+					saved?.rowsEmitted ?? 0n,
+					groups.length === 0,
+				);
+				return createIcebergTaskGroupSubtaskSource(
+					table as IcebergTaskGroupScanTable<T, TOptions>,
+					groups,
+					scanSettings,
+					taskGroupConcurrency,
+					rowLimit,
+					initial,
+					groupHashes,
+				);
+			});
+		},
+	};
+}
+
+interface LegacyIcebergSplitSourceState {
+	readonly version: 1;
+	readonly snapshotId: bigint | null;
+	readonly nextGroup: number;
+	readonly prefixHash: string;
+	readonly rowsEmitted: bigint;
+	readonly finished: boolean;
+}
+
+interface IcebergSplitSourceState {
+	readonly version: 2;
+	readonly snapshotId: bigint | null;
+	readonly completedGroups: ReadonlyMap<number, string>;
+	readonly rowsEmitted: bigint;
+	readonly finished: boolean;
+}
+
+type SavedIcebergSplitSourceState =
+	| LegacyIcebergSplitSourceState
+	| IcebergSplitSourceState;
+
+interface IcebergPlannedTaskGroup {
+	readonly index: number;
+	readonly hash: string;
+	readonly group: readonly unknown[];
+}
+
+interface IcebergSharedRowLimit {
+	remaining: bigint | undefined;
+	readonly stopController: AbortController;
+}
+
+function initialIcebergSplitSourceState(
+	snapshotId: bigint | null,
+	completedGroups: ReadonlyMap<number, string>,
+	rowsEmitted = 0n,
+	finished = false,
+): IcebergSplitSourceState {
+	return {
+		version: 2,
+		snapshotId,
+		completedGroups: new Map(completedGroups),
+		rowsEmitted,
+		finished,
+	};
+}
+
+function parseIcebergSplitSourceState(
+	value: unknown,
+): SavedIcebergSplitSourceState {
+	if (!isIcebergSplitSourceState(value)) {
+		throw new Error("Invalid restored Iceberg split source state");
+	}
+	return value;
+}
+
+function isIcebergSplitSourceState(
+	value: unknown,
+): value is SavedIcebergSplitSourceState {
+	if (!value || typeof value !== "object") {
+		return false;
+	}
+	const state = value as
+		| Partial<IcebergSplitSourceState>
+		| Partial<LegacyIcebergSplitSourceState>;
+	const validCommon =
+		(state.snapshotId === null ||
+			(typeof state.snapshotId === "bigint" && state.snapshotId >= 0n)) &&
+		typeof state.rowsEmitted === "bigint" &&
+		state.rowsEmitted >= 0n &&
+		typeof state.finished === "boolean";
+	if (!validCommon) {
+		return false;
+	}
+	if (state.version === 1) {
+		return (
+			Number.isSafeInteger(state.nextGroup) &&
+			state.nextGroup! >= 0 &&
+			typeof state.prefixHash === "string" &&
+			/^[0-9a-f]{64}$/u.test(state.prefixHash)
+		);
+	}
+	if (state.version !== 2 || !(state.completedGroups instanceof Map)) {
+		return false;
+	}
+	return [...state.completedGroups].every(
+		([index, hash]) =>
+			Number.isSafeInteger(index) &&
+			index >= 0 &&
+			typeof hash === "string" &&
+			/^[0-9a-f]{64}$/u.test(hash),
+	);
+}
+
+function validateIcebergSplitSourcePosition(
+	state: IcebergSplitSourceState,
+	groupHashes: readonly string[],
+	snapshotId: bigint | null,
+): void {
+	if (state.snapshotId !== snapshotId) {
+		throw new Error(
+			"Iceberg split checkpoint does not match the planned snapshot",
+		);
+	}
+	for (const [index, hash] of state.completedGroups) {
+		if (index >= groupHashes.length || groupHashes[index] !== hash) {
+			throw new Error(
+				`Iceberg task groups changed before restored group ${index}`,
+			);
+		}
+	}
+}
+
+function validateLegacyIcebergSplitSourcePosition(
+	state: LegacyIcebergSplitSourceState,
+	groups: readonly (readonly unknown[])[],
+	snapshotId: bigint | null,
+): void {
+	if (state.snapshotId !== snapshotId || state.nextGroup > groups.length) {
+		throw new Error(
+			"Iceberg split checkpoint does not match the planned snapshot",
+		);
+	}
+	if (state.finished) {
+		return;
+	}
+	let expected = initialIcebergTaskGroupHash(snapshotId);
+	for (const group of groups.slice(0, state.nextGroup)) {
+		expected = advanceIcebergTaskGroupHash(expected, group);
+	}
+	if (state.prefixHash !== expected) {
+		throw new Error(
+			"Iceberg task groups changed before the restored source position",
+		);
+	}
+}
+
+function upgradeIcebergSplitSourceState(
+	state: SavedIcebergSplitSourceState,
+): IcebergSplitSourceState {
+	return state.version === 2
+		? state
+		: initialIcebergSplitSourceState(
+				state.snapshotId,
+				new Map(),
+				state.rowsEmitted,
+				state.finished,
+			);
+}
+
+function validateIcebergSourceSubtaskIndex(
+	subtaskIndex: number | undefined,
+	parallelism: number,
+): void {
+	if (
+		(parallelism === 1 && subtaskIndex !== undefined && subtaskIndex !== 0) ||
+		(parallelism > 1 &&
+			(subtaskIndex === undefined ||
+				!Number.isSafeInteger(subtaskIndex) ||
+				subtaskIndex < 0 ||
+				subtaskIndex >= parallelism))
+	) {
+		throw new Error(
+			"Iceberg source checkpoint has an invalid saved subtask index",
+		);
+	}
+}
+
+function initialIcebergTaskGroupHash(snapshotId: bigint | null): string {
+	return createHash("sha256")
+		.update(`iceberg-task-groups:v1:${snapshotId?.toString() ?? "empty"}`)
+		.digest("hex");
+}
+
+function advanceIcebergTaskGroupHash(
+	previous: string,
+	group: readonly unknown[],
+): string {
+	return createHash("sha256")
+		.update(previous)
+		.update(icebergTaskGroupHash(group))
+		.digest("hex");
+}
+
+function icebergTaskGroupHash(group: readonly unknown[]): string {
+	const tasks = group.map((task) => {
+		if (!task || typeof task !== "object") {
+			throw new Error("Iceberg task group contains an invalid task");
+		}
+		const value = task as {
+			readonly file?: { readonly path?: unknown; readonly filePath?: unknown };
+			readonly range?: { readonly start?: unknown; readonly length?: unknown };
+			readonly deletes?: readonly {
+				readonly file?: {
+					readonly path?: unknown;
+					readonly filePath?: unknown;
+				};
+			}[];
+			readonly specId?: unknown;
+		};
+		const path = value.file?.path ?? value.file?.filePath;
+		if (typeof path !== "string" || path.length === 0) {
+			throw new Error("Iceberg scan task does not contain a file path");
+		}
+		const deletes = (value.deletes ?? [])
+			.map((deleteFile) => {
+				const deletePath = deleteFile.file?.path ?? deleteFile.file?.filePath;
+				return typeof deletePath === "string" ? deletePath : "";
+			})
+			.sort();
+		return JSON.stringify([
+			path,
+			value.range?.start === undefined ? "" : String(value.range.start),
+			value.range?.length === undefined ? "" : String(value.range.length),
+			value.specId === undefined ? "" : String(value.specId),
+			deletes,
+		]);
+	});
+	return createHash("sha256").update(JSON.stringify(tasks)).digest("hex");
+}
+
+function icebergTaskGroupSnapshotId(
+	groups: readonly (readonly unknown[])[],
+): bigint | null {
+	let found: bigint | undefined;
+	for (const group of groups) {
+		for (const task of group) {
+			if (!task || typeof task !== "object") {
+				continue;
+			}
+			const value = task as {
+				readonly snapshotId?: unknown;
+				readonly scanContext?: { readonly snapshotId?: unknown };
+			};
+			const raw = value.scanContext?.snapshotId ?? value.snapshotId;
+			if (raw === undefined || raw === null) {
+				continue;
+			}
+			let snapshotId: bigint;
+			try {
+				if (typeof raw === "number" && !Number.isSafeInteger(raw)) {
+					throw new Error("unsafe numeric snapshot ID");
+				}
+				snapshotId = BigInt(raw as bigint | number | string);
+			} catch (cause) {
+				throw new Error("Invalid Iceberg task snapshot ID", { cause });
+			}
+			if (snapshotId < 0n) {
+				throw new Error("Iceberg task snapshot ID must be nonnegative");
+			}
+			if (found !== undefined && found !== snapshotId) {
+				throw new Error("Iceberg task groups span multiple snapshots");
+			}
+			found = snapshotId;
+		}
+	}
+	return found ?? null;
+}
+
+function pinIcebergScanSnapshot<TOptions extends object>(
+	options: TOptions,
+	snapshotId: bigint,
+): TOptions {
+	const pinned = { ...options } as TOptions & {
+		asOf?: unknown;
+		ref?: unknown;
+		snapshotId?: unknown;
+	};
+	delete pinned.asOf;
+	delete pinned.ref;
+	pinned.snapshotId = snapshotId;
+	return pinned as TOptions;
+}
+
+interface IcebergTaskGroupScanTable<T, TOptions extends object> {
+	scan(
+		options?: TOptions & { readonly signal?: AbortSignal },
+		tasks?: readonly never[],
+	): AsyncIterable<T>;
+	iterateTaskGroups(
+		options?: TOptions & { readonly signal?: AbortSignal },
+	): AsyncIterable<readonly unknown[]>;
+}
+
+function createIcebergTaskGroupSubtaskSource<
+	T extends object,
+	TOptions extends object,
+>(
+	table: IcebergTaskGroupScanTable<T, TOptions>,
+	groups: readonly IcebergPlannedTaskGroup[],
+	options: TOptions,
+	concurrency: number,
+	rowLimit: IcebergSharedRowLimit,
+	initialState: IcebergSplitSourceState,
+	allGroupHashes: readonly string[],
+): CheckpointableStreamSource<T> {
+	let state = initialState;
+	return {
+		supportsRestore: true,
+		restoreState(restored) {
+			if (restored === undefined) {
+				state = initialState;
+				return;
+			}
+			const next = parseIcebergSplitSourceState(restored);
+			if (next.version !== 2) {
+				throw new Error(
+					"Iceberg split source state requires an upgrade checkpoint",
+				);
+			}
+			if (next.snapshotId !== initialState.snapshotId) {
+				throw new Error(
+					"Iceberg split checkpoint does not match the planned snapshot",
+				);
+			}
+			if (!next.finished) {
+				validateIcebergSplitSourcePosition(
+					next,
+					allGroupHashes,
+					initialState.snapshotId,
+				);
+			}
+			state = next;
+		},
+		snapshotState() {
+			return state;
+		},
+		openWithCheckpoints(context) {
+			return (async function* (): AsyncGenerator<StreamSourceEvent<T>> {
+				if (state.finished) {
+					return;
+				}
+				if (rowLimit.remaining === 0n) {
+					state = { ...state, finished: true };
+					return;
+				}
+
+				const taskOptions = withoutIcebergSourceRowLimit(options);
+				const signal = AbortSignal.any([
+					context.signal,
+					rowLimit.stopController.signal,
+				]);
+				const scanOptions = {
+					...taskOptions,
+					signal,
+				} as TOptions & { readonly signal?: AbortSignal };
+				let nextGroup = 0;
+				const completedGroups = new Map(state.completedGroups);
+				let rowsEmitted = state.rowsEmitted;
+
+				while (nextGroup < groups.length) {
+					context.signal.throwIfAborted();
+					if (rowLimit.remaining === 0n) {
+						state = { ...state, rowsEmitted, finished: true };
+						return;
+					}
+					const waveEnd = Math.min(nextGroup + concurrency, groups.length);
+					const wave = groups.slice(nextGroup, waveEnd);
+					const reads = wave.map((tasks) =>
+						withAbort(
+							table.scan(scanOptions, tasks.group as readonly never[]),
+							signal,
+						),
+					);
+					let stoppedAtLimit = false;
+					try {
+						for await (const row of mergeAsyncIterables(reads)) {
+							context.signal.throwIfAborted();
+							if (rowLimit.remaining !== undefined) {
+								if (rowLimit.remaining === 0n) {
+									rowLimit.stopController.abort(
+										new Error("Iceberg scan row limit reached"),
+									);
+									stoppedAtLimit = true;
+									break;
+								}
+								rowLimit.remaining -= 1n;
+								if (rowLimit.remaining === 0n) {
+									rowLimit.stopController.abort(
+										new Error("Iceberg scan row limit reached"),
+									);
+								}
+							}
+							rowsEmitted += 1n;
+							yield { kind: "record", value: row };
+						}
+					} catch (error) {
+						if (context.signal.aborted) {
+							context.signal.throwIfAborted();
+						}
+						if (rowLimit.stopController.signal.aborted) {
+							stoppedAtLimit = true;
+						} else {
+							throw error;
+						}
+					}
+
+					if (stoppedAtLimit || rowLimit.remaining === 0n) {
+						state = { ...state, rowsEmitted, finished: true };
+						return;
+					}
+
+					for (const taskGroup of wave) {
+						completedGroups.set(taskGroup.index, taskGroup.hash);
+					}
+					nextGroup = waveEnd;
+					state = {
+						version: 2,
+						snapshotId: initialState.snapshotId,
+						completedGroups: new Map(completedGroups),
+						rowsEmitted,
+						finished: nextGroup === groups.length,
+					};
+					if (!state.finished) {
+						yield { kind: "checkpoint" };
+					}
+				}
+
+				state = {
+					version: 2,
+					snapshotId: initialState.snapshotId,
+					completedGroups: new Map(completedGroups),
+					rowsEmitted,
+					finished: true,
+				};
+			})();
+		},
+	};
+}
+
+function withoutIcebergSourceRowLimit<TOptions extends object>(
+	options: TOptions,
+): TOptions {
+	const result = { ...options } as TOptions & { limit?: unknown };
+	delete result.limit;
+	return result as TOptions;
+}
+
+function validateTaskGroupConcurrency(value: number): number {
+	if (!Number.isSafeInteger(value) || value < 1) {
+		throw new RangeError(
+			"Iceberg taskGroupConcurrency must be a positive safe integer",
+		);
+	}
+	return value;
+}
+
+function scanIcebergTaskGroups<T extends object, TOptions extends object>(
+	table: IcebergTaskGroupScanTable<T, TOptions>,
+	options: TOptions & { readonly signal?: AbortSignal },
+	concurrency: number,
+	signal: AbortSignal,
+): AsyncIterable<T> {
+	const limit = icebergSourceRowLimit(options);
+	if (limit === 0n) {
+		return (async function* (): AsyncGenerator<T, void, unknown> {})();
+	}
+
+	return (async function* (): AsyncGenerator<T, void, unknown> {
+		const groups = table.iterateTaskGroups(options)[Symbol.asyncIterator]();
+		let planningFinished = false;
+		let emittedRows = 0n;
+		try {
+			while (!planningFinished) {
+				signal.throwIfAborted();
+				const wave: (readonly unknown[])[] = [];
+				while (wave.length < concurrency) {
+					const next = await groups.next();
+					signal.throwIfAborted();
+					if (next.done) {
+						planningFinished = true;
+						break;
+					}
+					wave.push(next.value);
+				}
+				if (wave.length === 0) {
+					return;
+				}
+
+				const reads = wave.map((tasks) =>
+					table.scan(options, tasks as readonly never[]),
+				);
+				for await (const row of mergeAsyncIterables(reads)) {
+					signal.throwIfAborted();
+					if (limit !== undefined && emittedRows >= limit) {
+						return;
+					}
+					emittedRows += 1n;
+					yield row;
+				}
+			}
+		} finally {
+			if (!planningFinished) {
+				try {
+					await groups.return?.();
+				} catch {
+					// Preserve the original scan or cancellation failure.
+				}
+			}
+		}
+	})();
+}
+
+function icebergSourceRowLimit(options: object): bigint | undefined {
+	const limit = (options as { readonly limit?: unknown }).limit;
+	if (limit === undefined) {
+		return undefined;
+	}
+	if (typeof limit === "bigint") {
+		if (limit < 0n || limit > 9_223_372_036_854_775_807n) {
+			throw new RangeError("Iceberg scan limit must be a nonnegative int64");
+		}
+		return limit;
+	}
+	if (typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0) {
+		return BigInt(limit);
+	}
+	throw new RangeError(
+		"Iceberg scan limit must be a nonnegative safe integer or bigint",
+	);
+}
+
+function divideIcebergRowLimit(
+	limit: bigint,
+	workerCount: number,
+	workerIndex: number,
+): bigint {
+	const count = BigInt(workerCount);
+	const base = limit / count;
+	const remainder = limit % count;
+	return base + (BigInt(workerIndex) < remainder ? 1n : 0n);
+}
+
+export function restIcebergSource<T extends object, TIdentifier, TOptions>(
+	catalog: {
+		scan(
+			identifier: TIdentifier,
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<T>;
+	},
+	identifier: TIdentifier,
+	options?: TOptions,
+): StreamSource<T> {
+	return boundedCheckpointSource((context) =>
+		catalog.scan(identifier, {
+			...options,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal }),
+	);
+}
+
+export function icebergTableAppendSource<
+	T extends object,
+	TOptions extends object,
+>(
+	table: {
+		scanAppends(
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<T>;
+	},
+	options?: TOptions,
+): StreamSource<T> {
+	return boundedCheckpointSource((context) =>
+		table.scanAppends({
+			...options,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal }),
+	);
+}
+
+export function icebergTableChangelogSource<
+	T extends object,
+	TOptions extends object,
+>(
+	table: {
+		scanChanges(
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<T>;
+	},
+	options?: TOptions,
+): StreamSource<T> {
+	return boundedCheckpointSource((context) =>
+		table.scanChanges({
+			...options,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal }),
+	);
+}
+
+export function restIcebergAppendSource<
+	T extends object,
+	TIdentifier,
+	TOptions extends object,
+>(
+	catalog: {
+		scanAppends(
+			identifier: TIdentifier,
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<T>;
+	},
+	identifier: TIdentifier,
+	options?: TOptions,
+): StreamSource<T> {
+	return boundedCheckpointSource((context) =>
+		catalog.scanAppends(identifier, {
+			...options,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal }),
+	);
+}
+
+export function restIcebergChangelogSource<
+	T extends object,
+	TIdentifier,
+	TOptions extends object,
+>(
+	catalog: {
+		scanChanges(
+			identifier: TIdentifier,
+			options?: TOptions & { readonly signal?: AbortSignal },
+		): AsyncIterable<T>;
+	},
+	identifier: TIdentifier,
+	options?: TOptions,
+): StreamSource<T> {
+	return boundedCheckpointSource((context) =>
+		catalog.scanChanges(identifier, {
+			...options,
+			signal: context.signal,
+		} as TOptions & { readonly signal?: AbortSignal }),
+	);
+}
+
+function boundedCheckpointSource<T>(
+	open: (context: SourceContext) => StreamInput<T> | Promise<StreamInput<T>>,
+): CheckpointableStreamSource<T> {
+	let completed = false;
+	return {
+		checkpointMode: "end",
+		open(context) {
+			if (!context.checkpointingEnabled) {
+				completed = false;
+			}
+			return completed ? [] : open(context);
+		},
+		snapshotState() {
+			return true;
+		},
+		restoreState(state) {
+			if (state !== undefined && state !== true) {
+				throw new Error("Invalid restored bounded Iceberg source state");
+			}
+			completed = state === true;
+		},
+	};
+}

@@ -1,0 +1,285 @@
+export interface SqlColumnProjection {
+	readonly column: string;
+	readonly alias: string;
+}
+
+export interface ParsedSelectQuery {
+	readonly viewName: string;
+	readonly projections: readonly SqlColumnProjection[] | "*";
+	readonly predicate?: (row: Readonly<Record<string, unknown>>) => boolean;
+}
+
+export class TableQueryError extends Error {
+	constructor(
+		message: string,
+		readonly position?: number,
+	) {
+		super(
+			position === undefined ? message : `${message} at position ${position}`,
+		);
+		this.name = "TableQueryError";
+	}
+}
+
+interface SqlToken {
+	readonly value: string;
+	readonly kind:
+		| "identifier"
+		| "quoted-identifier"
+		| "string"
+		| "number"
+		| "operator"
+		| "symbol";
+	readonly position: number;
+}
+
+type SqlValue = unknown;
+type SqlBoolean = boolean | null;
+type SqlExpression = (row: Readonly<Record<string, unknown>>) => SqlValue;
+type SqlPredicateExpression = (
+	row: Readonly<Record<string, unknown>>,
+) => SqlBoolean;
+
+export function parseSelectQuery(statement: string): ParsedSelectQuery {
+	if (!statement.trim()) {
+		throw new TableQueryError("SQL query must not be empty");
+	}
+	const tokens = tokenize(statement);
+	let index = 0;
+	const current = (): SqlToken | undefined => tokens[index];
+	const fail = (message: string): never => {
+		throw new TableQueryError(message, current()?.position ?? statement.length);
+	};
+	const consumeKeyword = (keyword: string): boolean => {
+		const token = current();
+		if (token?.kind !== "identifier" || token.value.toUpperCase() !== keyword) {
+			return false;
+		}
+		index += 1;
+		return true;
+	};
+	const consumeSymbol = (symbol: string): boolean => {
+		if (current()?.value !== symbol) return false;
+		index += 1;
+		return true;
+	};
+	const expectKeyword = (keyword: string): void => {
+		if (!consumeKeyword(keyword)) fail(`Expected ${keyword}`);
+	};
+	const parseIdentifier = (): string => {
+		const token = current();
+		if (token?.kind !== "identifier" && token?.kind !== "quoted-identifier") {
+			return fail("Expected an identifier");
+		}
+		index += 1;
+		return token.value;
+	};
+
+	expectKeyword("SELECT");
+	let projections: readonly SqlColumnProjection[] | "*" | undefined;
+	if (consumeSymbol("*")) {
+		projections = "*";
+	} else {
+		const columns: SqlColumnProjection[] = [];
+		do {
+			const column = parseIdentifier();
+			const alias = consumeKeyword("AS") ? parseIdentifier() : column;
+			columns.push({ column, alias });
+		} while (consumeSymbol(","));
+		projections = columns;
+	}
+
+	expectKeyword("FROM");
+	const viewName = parseIdentifier();
+	let predicate: ParsedSelectQuery["predicate"];
+	if (consumeKeyword("WHERE")) {
+		const expression = parseOrExpression();
+		predicate = (row) => expression(row) === true;
+	}
+	consumeSymbol(";");
+	if (index !== tokens.length) fail("Unexpected token");
+
+	return {
+		viewName,
+		projections: projections!,
+		...(predicate && { predicate }),
+	};
+
+	function parseOrExpression(): SqlPredicateExpression {
+		let expression = parseAndExpression();
+		while (consumeKeyword("OR")) {
+			const left = expression;
+			const right = parseAndExpression();
+			expression = (row) => sqlOr(left(row), right(row));
+		}
+		return expression;
+	}
+
+	function parseAndExpression(): SqlPredicateExpression {
+		let expression = parseNotExpression();
+		while (consumeKeyword("AND")) {
+			const left = expression;
+			const right = parseNotExpression();
+			expression = (row) => sqlAnd(left(row), right(row));
+		}
+		return expression;
+	}
+
+	function parseNotExpression(): SqlPredicateExpression {
+		if (consumeKeyword("NOT")) {
+			const expression = parseNotExpression();
+			return (row) => {
+				const value = expression(row);
+				return value === null ? null : !value;
+			};
+		}
+		if (consumeSymbol("(")) {
+			const expression = parseOrExpression();
+			if (!consumeSymbol(")")) fail("Expected )");
+			return expression;
+		}
+
+		const left = parseValueExpression();
+		if (consumeKeyword("IS")) {
+			const negate = consumeKeyword("NOT");
+			if (!consumeKeyword("NULL")) fail("Expected NULL after IS");
+			return (row) => (left(row) == null) !== negate;
+		}
+		const operator = current();
+		if (operator?.kind === "operator") {
+			index += 1;
+			const right = parseValueExpression();
+			return (row) => compareValues(operator.value, left(row), right(row));
+		}
+		return (row) => toSqlBoolean(left(row));
+	}
+
+	function parseValueExpression(): SqlExpression {
+		const token = current();
+		if (!token) return fail("Expected a value");
+		index += 1;
+		if (token.kind === "string") {
+			return () => token.value;
+		}
+		if (token.kind === "number") {
+			return () => Number(token.value);
+		}
+		if (token.kind === "quoted-identifier") {
+			return (row) => row[token.value];
+		}
+		if (token.kind === "identifier") {
+			const keyword = token.value.toUpperCase();
+			if (keyword === "NULL") return () => null;
+			if (keyword === "TRUE") return () => true;
+			if (keyword === "FALSE") return () => false;
+			return (row) => row[token.value];
+		}
+		return fail("Expected a column or literal");
+	}
+}
+
+function tokenize(statement: string): SqlToken[] {
+	const pattern =
+		/\s+|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|<=|>=|<>|!=|[(),.*=<>;]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)|[A-Za-z_][A-Za-z0-9_$]*/gy;
+	const tokens: SqlToken[] = [];
+	let position = 0;
+	while (position < statement.length) {
+		pattern.lastIndex = position;
+		const matched = pattern.exec(statement);
+		if (!matched) {
+			throw new TableQueryError("Unsupported SQL token", position);
+		}
+		const value = matched[0];
+		const tokenPosition = position;
+		position = pattern.lastIndex;
+		if (
+			/^\s+$/u.test(value) ||
+			value.startsWith("--") ||
+			value.startsWith("/*")
+		) {
+			continue;
+		}
+		const first = value[0];
+		const kind: SqlToken["kind"] =
+			first === "'"
+				? "string"
+				: first === '"' || first === "`"
+					? "quoted-identifier"
+					: /^[+-]?(?:\d|\.\d)/u.test(value)
+						? "number"
+						: ["<=", ">=", "<>", "!=", "=", "<", ">"].includes(value)
+							? "operator"
+							: ["(", ")", ",", ".", "*", ";"].includes(value)
+								? "symbol"
+								: "identifier";
+		tokens.push({
+			value:
+				kind === "string"
+					? value.slice(1, -1).replaceAll("''", "'")
+					: kind === "quoted-identifier" && first === '"'
+						? value.slice(1, -1).replaceAll('""', '"')
+						: kind === "quoted-identifier"
+							? value.slice(1, -1).replaceAll("``", "`")
+							: value,
+			kind,
+			position: tokenPosition,
+		});
+	}
+	return tokens;
+}
+
+function toSqlBoolean(value: SqlValue): SqlBoolean {
+	if (value == null) return null;
+	if (typeof value !== "boolean") {
+		throw new TableQueryError("WHERE expressions must evaluate to booleans");
+	}
+	return value;
+}
+
+function sqlAnd(left: SqlBoolean, right: SqlBoolean): SqlBoolean {
+	if (left === false || right === false) return false;
+	if (left === null || right === null) return null;
+	return true;
+}
+
+function sqlOr(left: SqlBoolean, right: SqlBoolean): SqlBoolean {
+	if (left === true || right === true) return true;
+	if (left === null || right === null) return null;
+	return false;
+}
+
+function compareValues(
+	operator: string,
+	left: SqlValue,
+	right: SqlValue,
+): SqlBoolean {
+	if (left == null || right == null) return null;
+	if (operator === "=" || operator === "!=" || operator === "<>") {
+		const equal = Object.is(left, right);
+		return operator === "=" ? equal : !equal;
+	}
+	let comparison: number;
+	if (typeof left === "number" && typeof right === "number") {
+		comparison = left < right ? -1 : left > right ? 1 : 0;
+	} else if (typeof left === "string" && typeof right === "string") {
+		comparison = left < right ? -1 : left > right ? 1 : 0;
+	} else if (typeof left === "bigint" && typeof right === "bigint") {
+		comparison = left < right ? -1 : left > right ? 1 : 0;
+	} else {
+		throw new TableQueryError(
+			"Relational comparisons require values of the same scalar type",
+		);
+	}
+	switch (operator) {
+		case "<":
+			return comparison < 0;
+		case "<=":
+			return comparison <= 0;
+		case ">":
+			return comparison > 0;
+		case ">=":
+			return comparison >= 0;
+		default:
+			throw new TableQueryError(`Unsupported comparison operator ${operator}`);
+	}
+}

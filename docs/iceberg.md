@@ -1,0 +1,198 @@
+# Iceberg connector
+
+Read an Iceberg table once, follow new appends as snapshots arrive,
+or write to a table from a stream. Use `iceberg-typescript` to open
+the table or connect to a REST catalog. Use `flink-typescript/iceberg`
+to add it to a job as a source or sink.
+
+On this page
+
+- [Write and read a local table](#write-and-read-a-local-table)
+- [Choose a source](#choose-a-source)
+- [Follow new appends](#follow-new-appends)
+- [Choose a sink](#choose-a-sink)
+- [How checkpointed appends publish](#how-checkpointed-appends-publish)
+
+## Write and read a local table
+
+Start in the checkout after building the package in the
+[quickstart](../README.md#quickstart). Create an example project next
+to the checkout and install both packages there.
+
+```sh
+flink_checkout="$PWD"
+mkdir -p ../flink-iceberg-example
+cd ../flink-iceberg-example
+npm init -y
+npm install "$flink_checkout" iceberg-typescript
+```
+
+Save this as `iceberg-purchases.mjs` in the example project. One job
+writes two purchases to a temporary table. A second job reads them
+back after the write job's final checkpoint publishes them.
+
+```js
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { defineSchema, required } from 'iceberg-typescript';
+import { LocalTable } from 'iceberg-typescript/table';
+import { StreamExecutionEnvironment } from 'flink-typescript';
+import {
+  icebergCheckpointedAppendSink,
+  icebergTableSource,
+} from 'flink-typescript/iceberg';
+
+const directory = await mkdtemp(join(tmpdir(), 'flink-purchases-'));
+
+try {
+  const table = await LocalTable.create(directory, defineSchema([
+    required('customer_id', 'string'),
+    required('amount', 'int'),
+  ]));
+
+  const write = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+  write.fromElements(
+    { customer_id: 'a', amount: 12 },
+    { customer_id: 'b', amount: 34 },
+  ).sinkTo(icebergCheckpointedAppendSink(table, {
+    jobId: 'purchases',
+    sinkId: 'purchase-table',
+  }));
+  await write.execute('purchases');
+
+  const read = new StreamExecutionEnvironment();
+  read.fromSource(icebergTableSource(await table.refresh()))
+    .forEach((row) => console.log(row.customer_id, row.amount));
+  await read.execute('read-purchases');
+} finally {
+  await rm(directory, { recursive: true, force: true });
+}
+```
+
+Run `node iceberg-purchases.mjs`. It prints the customer and amount
+for both purchases.
+
+```text
+a 12
+b 34
+```
+
+`table.refresh()` opens the latest published table metadata for the
+read job. To keep the write job's recovery state across process
+restarts, use [file checkpoint storage](checkpoints.md#enable-checkpoints-and-retries).
+
+## Choose a source
+
+| To read | Table handle | REST catalog |
+| --- | --- | --- |
+| A bounded scan of table rows | `icebergTableSource(table, options?)` | `restIcebergSource(catalog, identifier, options?)` |
+| Rows appended within a snapshot range | `icebergTableAppendSource(table, options?)` | `restIcebergAppendSource(catalog, identifier, options?)` |
+| Row changes within a snapshot range | `icebergTableChangelogSource(table, options?)` | `restIcebergChangelogSource(catalog, identifier, options?)` |
+| Appended rows as snapshots arrive | `icebergTableContinuousAppendSource(table, options?)` | `restIcebergContinuousAppendSource(catalog, identifier, options?)` |
+
+For a fixed snapshot range, pass `fromSnapshotExclusive` to start
+after a snapshot and `toSnapshot` to include the last snapshot.
+Changelog records carry the row, change type, snapshot ID, and change
+ordinal. Source scans receive the job's cancellation signal.
+
+To divide a local table scan among readers, set `setParallelism()` on
+the source. Each reader handles one task group at a time by default.
+Given an open `table` and an execution environment `env`, this example
+uses four readers and allows each to scan two groups concurrently.
+
+```ts
+const rows = env.fromSource(
+  icebergTableSource(table, { taskGroupConcurrency: 2 }),
+).setParallelism(4);
+```
+
+The scan pins a snapshot and emits rows as groups make progress.
+`limit` caps the combined row count across readers. A checkpoint
+records the snapshot ID and completed groups so recovery can
+redistribute the remaining work.
+
+## Follow new appends
+
+A continuous append source polls a branch for new snapshots. Choose
+where the job begins the first time it runs.
+
+| `startingStrategy` | First position |
+| --- | --- |
+| `'latest'` (default) | Include the current branch head. |
+| `'latest-exclusive'` | Start after the current branch head. |
+| `'earliest'` | Start from the earliest snapshot in the branch history. |
+| `{ snapshotId, inclusive }` | Start after the given snapshot by default. Set `inclusive: true` to include it. |
+
+The defaults are branch `main`, a one-second poll interval, and up to
+10 snapshots per poll. Change them with `branch`, `pollIntervalMs`,
+and `maxSnapshotsPerPoll`. Use `scanOptions` to select columns or
+pass other scan options. On recovery the source resumes after the last
+completed snapshot range saved in the checkpoint.
+
+Given an open `LocalTable` named `table`, this job prints rows from
+future appends until you press Ctrl+C. The adapter passes the job's
+cancellation signal through to `LocalTable.refresh({ signal })`.
+
+```ts
+import { StreamExecutionEnvironment } from 'flink-typescript';
+import { icebergTableContinuousAppendSource } from 'flink-typescript/iceberg';
+
+const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+const stop = new AbortController();
+const sourceTable = {
+  metadata: table.metadata,
+  refresh: (signal?: AbortSignal) => table.refresh({ signal }),
+};
+
+env.fromSource(icebergTableContinuousAppendSource(sourceTable, {
+  branch: 'main',
+  startingStrategy: 'latest-exclusive',
+  pollIntervalMs: 1_000,
+})).forEach((row) => console.log(row));
+
+const cancel = () => stop.abort();
+process.once('SIGINT', cancel);
+try {
+  await env.execute('live-purchases', { signal: stop.signal });
+} catch (error) {
+  if (error !== stop.signal.reason) throw error;
+} finally {
+  process.off('SIGINT', cancel);
+}
+```
+
+## Choose a sink
+
+| To write | Table handle | REST catalog |
+| --- | --- | --- |
+| A bounded append with checkpointing disabled | `icebergAppendSink(table, writeOptions?)` | `restIcebergAppendSink(catalog, identifier, writeOptions?)` |
+| Appends coordinated with job checkpoints | `icebergCheckpointedAppendSink(table, options)` | `restIcebergCheckpointedAppendSink(catalog, identifier, options)` |
+
+Give each checkpointed sink a stable `jobId` and `sinkId`. Reuse
+both IDs and the branch on recovery. The default branch is `main`.
+
+- Set `writerParallelism` to stage a checkpoint batch with more than
+  one Iceberg writer. The table's partition spec controls row routing.
+- Set the table property `write.target-file-size-bytes` to target a
+  file size. Pass `maxRowsPerFile` in `writeOptions` to cap rows per file.
+- Pass `partitionWriter: { mode: 'bounded', maxOpenFiles: 16 }` in
+  `writeOptions` to cap open partition files. Use `mode: 'clustered'`
+  for input already ordered by partition.
+
+## How checkpointed appends publish
+
+1. At a checkpoint barrier, the sink stages an unpublished Iceberg
+   snapshot for each writer's batch. It uses a write-audit-publish (WAP)
+   ID tied to the row count and batch hash.
+2. The runtime saves the source positions, operator state, and staged
+   WAP IDs in the checkpoint.
+3. The sink publishes the staged appends to the selected branch in
+   one table or REST transaction. The published metadata records the
+   checkpoint ID and cumulative row count, so a retry can verify or
+   finish publication. Recovery also reads WAP IDs from earlier formats.
+
+Keep the staged snapshots and their branch ancestry through recovery
+so the sink can verify published work. When intentionally starting a
+new sink identity on a table with expired ancestry, set
+`allowFreshStartWithIncompleteHistory: true` to mark a fresh start.

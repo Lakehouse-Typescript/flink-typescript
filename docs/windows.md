@@ -1,0 +1,257 @@
+# Windows and watermarks
+
+Use windows to summarize groups of records. Event-time windows use the
+timestamp on each record. Processing-time windows use the job's clock.
+Count windows group a fixed number of records per key.
+
+On this page
+
+- [Total purchases by event time](#total-purchases-by-event-time)
+- [Choose a window](#choose-a-window)
+- [Handle late records](#handle-late-records)
+- [Choose how windows emit results](#choose-how-windows-emit-results)
+- [Use window contents and metadata](#use-window-contents-and-metadata)
+- [Align source watermarks](#align-source-watermarks)
+
+## Total purchases by event time
+
+This example totals purchases in one-minute intervals for each customer.
+A watermark marks how far the job believes event time has advanced.
+`forBoundedOutOfOrderness(2_000)` keeps it about two seconds behind
+the latest timestamp observed, giving out-of-order records time to arrive.
+Save the example as `purchase-windows.mjs` in the built checkout and
+run `node purchase-windows.mjs`.
+
+```js
+import { StreamExecutionEnvironment, WatermarkStrategy } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const purchases = env.fromElements(
+  { customerId: 'a', amount: 12, occurredAt: 1_000 },
+  { customerId: 'a', amount: 34, occurredAt: 2_500 },
+  { customerId: 'a', amount: 10, occurredAt: 61_000 },
+).assignTimestampsAndWatermarks(
+  (purchase) => purchase.occurredAt,
+  WatermarkStrategy.forBoundedOutOfOrderness(2_000),
+);
+
+purchases.keyBy((purchase) => purchase.customerId)
+  .windowTumbling(60_000)
+  .reduce((total, purchase) => ({
+    ...purchase,
+    amount: total.amount + purchase.amount,
+  }))
+  .forEach(({ amount }) => console.log(amount));
+
+await env.execute('purchase-windows');
+```
+
+It prints the accumulated amount for each customer window.
+
+```text
+46
+10
+```
+
+A window includes its start and excludes its end. For example, a purchase
+at `60_000` belongs to the second window. Each result carries a
+`key`, `window` bounds, and `value`. Its stream timestamp is `end - 1`.
+When a finite source ends, its final watermark closes the remaining
+event-time windows.
+
+## Choose a window
+
+Durations are in milliseconds.
+
+| Window | Event time | Processing time |
+| --- | --- | --- |
+| Tumbling, for separate intervals of equal length | `windowTumbling(size)` | `windowTumblingProcessingTime(size)` |
+| Sliding, for intervals that start every `slide` | `windowSliding(size, slide)` | `windowSlidingProcessingTime(size, slide)` |
+| Session, for bursts of activity separated by a gap | `windowSession(gap)` | `windowSessionProcessingTime(gap)` |
+
+Time windows work on keyed and global streams. Session gaps can be fixed
+or selected per event. Processing-time windows use the runtime clock. If
+a bounded job has open processing-time windows, it waits for them to fire.
+Checkpoint restore rebuilds pending window deadlines.
+
+For a count window, use `keyBy(...).countWindow(size, slide?)`. The slide
+defaults to the size. A smaller slide creates overlapping windows.
+Count-window reductions and aggregates are checkpointed by key and can
+move between subtasks on savepoint restore.
+
+## Handle late records
+
+An event-time window can emit when the watermark reaches its last
+timestamp. Set `allowedLateness(ms)` to keep the window open for
+updates after that first result. Each accepted late update can emit a
+new result for the same window.
+
+To keep records that arrive after cleanup, give `sideOutputLateData()`
+an `OutputTag` and read that stream with `getSideOutput(tag)`. This
+example emits a watermark after each purchase so you can see when the
+first window accepts a late update and when it sends one to the side
+output.
+
+```js
+import {
+  collectSink,
+  OutputTag,
+  StreamExecutionEnvironment,
+  WatermarkStrategy,
+} from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const latePurchases = new OutputTag('late-purchases');
+const watermarks = WatermarkStrategy.forGenerator(() => ({
+  onEvent(_purchase, timestamp, output) {
+    output.emitWatermark(timestamp);
+  },
+  onPeriodicEmit() {},
+}));
+
+const totals = env.fromElements(
+  { customerId: 'a', amount: 12, occurredAt: 1_000 },
+  { customerId: 'a', amount: 10, occurredAt: 60_000 },
+  { customerId: 'a', amount: 34, occurredAt: 2_000 },
+  { customerId: 'a', amount: 8, occurredAt: 66_000 },
+  { customerId: 'a', amount: 3, occurredAt: 3_000 },
+)
+  .assignTimestampsAndWatermarks((purchase) => purchase.occurredAt, watermarks)
+  .keyBy((purchase) => purchase.customerId)
+  .windowTumbling(60_000)
+  .allowedLateness(5_000)
+  .sideOutputLateData(latePurchases)
+  .reduce((total, purchase) => ({
+    ...purchase,
+    amount: total.amount + purchase.amount,
+  }));
+
+totals.forEach(({ amount }) => console.log(amount));
+totals.getSideOutput(latePurchases).sinkTo(collectSink(), 'Late purchases');
+
+const { sinks } = await env.execute('late-purchases');
+console.log('Too late:', sinks[1].value.map(({ value }) => value.amount));
+```
+
+The first window emits at a total of 12. The purchase at `2_000` raises
+it to 46 within the five seconds of allowed lateness. By the time
+the purchase at `3_000` arrives, the watermark has passed cleanup.
+
+```text
+0 12
+0 46
+60000 18
+Too late: [ 3 ]
+```
+
+## Choose how windows emit results
+
+| API | Use it when |
+| --- | --- |
+| `reduce(reducer)` | The running result has the same type as an input record. |
+| `aggregate(aggregateFunction)` | You want a custom accumulator and a separate result type. Implement `createAccumulator`, `add`, `merge`, and `getResult`. |
+| `process(processWindowFunction)` | You need the full window contents, window bounds, state, or side outputs. |
+| `reduce(reducer, processWindowFunction)` or `aggregate(aggregateFunction, processWindowFunction)` | You want to combine values incrementally and use window metadata when emitting a result. |
+
+A process window function can read the current watermark, keyed global
+state, and window state. The runtime releases per-window state at cleanup.
+Use `clear(context)` for custom cleanup and supply a function factory for
+independent instances across parallel subtasks.
+
+## Use window contents and metadata
+
+Use `process()` when an output needs details from every record or the window
+bounds. This example calculates a total and emits a count to a side output for
+each customer window.
+
+```js
+import {
+  collectSink,
+  OutputTag,
+  StreamExecutionEnvironment,
+  WatermarkStrategy,
+} from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const windowCounts = new OutputTag('window-counts');
+const purchases = env.fromElements(
+  { customerId: 'a', amount: 12, occurredAt: 1_000 },
+  { customerId: 'a', amount: 34, occurredAt: 2_500 },
+  { customerId: 'a', amount: 10, occurredAt: 61_000 },
+).assignTimestampsAndWatermarks(
+  (purchase) => purchase.occurredAt,
+  WatermarkStrategy.forBoundedOutOfOrderness(2_000),
+);
+
+const summaries = purchases.keyBy((purchase) => purchase.customerId)
+  .windowTumbling(60_000)
+  .process({
+    process(customerId, context, records, output) {
+      const values = [...records];
+      output.collect({
+        customerId,
+        windowStart: context.window().start,
+        total: values.reduce((sum, purchase) => sum + purchase.amount, 0),
+      });
+      context.output(windowCounts, { customerId, count: values.length });
+    },
+  });
+
+summaries.sinkTo(collectSink(), 'Window totals');
+summaries.getSideOutput(windowCounts).sinkTo(collectSink(), 'Window counts');
+
+const { sinks } = await env.execute('purchase-window-details');
+console.log(sinks[0].value.map(({ value }) => value));
+console.log(sinks[1].value.map(({ value }) => value));
+```
+
+The first sink contains totals by window, and the second contains the count
+for each window.
+
+```text
+[
+  { customerId: 'a', windowStart: 0, total: 46 },
+  { customerId: 'a', windowStart: 60000, total: 10 }
+]
+[
+  { customerId: 'a', count: 2 },
+  { customerId: 'a', count: 1 }
+]
+```
+
+`ProcessWindowFunction` receives the key, a `ProcessWindowContext`, the
+window's records, and a collector. `context.window()` returns `{ start, end }`;
+`context.output(tag, value)` sends a record to the stream returned by
+`getSideOutput(tag)`.
+
+## Align source watermarks
+
+- Change the default 200 ms watermark interval with
+  `env.setAutoWatermarkInterval(ms)`. The built-in bounded-out-of-order
+  and monotonically increasing strategies emit periodically.
+- Use `withIdleness(timeoutMs)` to let the combined watermark advance
+  while inputs are idle.
+- Use `WatermarkStrategy.forGenerator()` to choose when to emit
+  watermarks, or `WatermarkStrategy.noWatermarks()` for a
+  processing-time job.
+
+To keep readers' watermarks close together, pass a strategy with a
+timestamp assigner to `fromSource()`. Give related sources the same
+alignment group, drift limit, and update interval.
+
+```ts
+const strategy = WatermarkStrategy.forBoundedOutOfOrderness(2_000)
+  .withTimestampAssigner((event: { occurredAt: number }) => event.occurredAt)
+  .withWatermarkAlignment('purchases', 10_000, 1_000);
+
+const aligned = env.fromSource(
+  () => [{ occurredAt: 3_000 }, { occurredAt: 4_000 }],
+  strategy,
+  'Aligned purchases',
+);
+```
+
+A source that gets ahead pauses when its watermark exceeds the group's
+minimum by more than the allowed drift. Worker groups coordinate the
+minimum across workers. [Split readers](streams.md#build-a-split-source)
+can pause and resume individual splits as the group watermark moves.

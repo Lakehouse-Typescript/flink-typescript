@@ -1,0 +1,111 @@
+# flink-typescript
+
+Build and run streaming jobs in TypeScript with an API inspired by Apache
+Flink's DataStream model. Group events by key, summarize them over time
+windows, and send the results to a sink. Start in one process and use
+worker processes when you need to distribute the job.
+
+Use the [Iceberg connector](docs/iceberg.md) to scan tables, follow new
+appends, or publish rows at checkpoints.
+Use the [Kafka connector](docs/kafka.md) to read topics with checkpointed
+offsets or write records through KafkaJS.
+Use [complex event processing](docs/cep.md) to detect keyed event sequences.
+Use the [Table API and SQL bridge](docs/table-api.md) for typed row
+projections or `SELECT` and `WHERE` queries over registered streams.
+
+## Quickstart
+
+Use Node.js 22.15 or later. From the root of your checkout, install the
+dependencies and build the package.
+
+```sh
+npm ci
+npm run build
+```
+
+Save this as `purchases.mjs` in the checkout. The job reads four events and
+prints a new total for the customer each time a purchase arrives.
+
+```js
+import { StreamExecutionEnvironment } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+
+const events = env.fromElements(
+  { customerId: 'a', kind: 'purchase', amount: 12 },
+  { customerId: 'a', kind: 'view', amount: 0 },
+  { customerId: 'b', kind: 'purchase', amount: 20 },
+  { customerId: 'a', kind: 'purchase', amount: 34 },
+);
+
+events
+  .filter((event) => event.kind === 'purchase')
+  .keyBy((event) => event.customerId)
+  .reduce((total, event) => ({
+    ...event,
+    amount: total.amount + event.amount,
+  }))
+  .forEach(({ customerId, amount }) => console.log(customerId, amount));
+
+await env.execute('purchase-totals');
+```
+
+Run `node purchases.mjs`. Customer `a`'s second purchase raises their total
+from 12 to 46.
+
+```text
+a 12
+b 20
+a 46
+```
+
+`keyBy()` groups purchases by customer, and `reduce()` updates each
+customer's total. `forEach()` registers the output and `env.execute()`
+starts the job.
+
+Next, [total purchases in one-minute windows](docs/windows.md#total-purchases-by-event-time)
+or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table).
+
+## Guides
+
+| Task | Guide |
+| --- | --- |
+| Read input, transform records, and write results | [Build a stream](docs/streams.md) |
+| Group events by time or count and handle late data | [Windows and watermarks](docs/windows.md) |
+| Keep running totals, state, and timers | [State and process functions](docs/state.md) |
+| Join inputs or share rules across subtasks | [Combine streams](docs/joins.md) |
+| Resume a job or restore state after a graph change | [Checkpoints and savepoints](docs/checkpoints.md) |
+| Read or write an Iceberg table | [Iceberg connector](docs/iceberg.md) |
+| Read or write Kafka records | [Kafka connector](docs/kafka.md) |
+| Detect a sequence of events | [Complex event processing](docs/cep.md) |
+| Project and filter rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
+| Set parallelism and run worker processes | [Parallelism and workers](docs/workers.md) |
+| See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
+| Find public types and methods | [API reference](docs/api-reference.md) |
+
+## Choose an import
+
+| Import | APIs |
+| --- | --- |
+| `flink-typescript` | DataStream, Table API, SQL, Kafka, sources, sinks, windows, state, and checkpoints |
+| `flink-typescript/iceberg` | Iceberg table and REST catalog sources and sinks |
+| `flink-typescript/worker` | Worker processes, scheduling, and remote execution |
+
+The core runtime supports Node.js 22.15+, Bun 1.4.5+, and Deno 2.9.6+.
+The worker walkthrough uses Node.js.
+
+## Development
+
+- `npm test` builds the package and runs the Node.js test suite.
+- `npm run typecheck` checks the TypeScript source and public API contracts.
+- `npm run format` formats source, tests, examples, and scripts with Biome.
+- `npm run format:check` verifies formatting in CI.
+- `npm run lint` checks source, tests, and benchmarks with Biome.
+- CI checks Node.js 22.15 and 24, and runs a stream smoke job on Bun 1.4.5
+  and Deno 2.9.6.
+
+See the [roadmap](ROADMAP.md) for the implementation checklist.
+
+## License
+
+[Apache License 2.0](LICENSE)

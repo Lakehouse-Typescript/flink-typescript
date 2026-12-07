@@ -1,4 +1,5 @@
 import type {
+	MaybePromise,
 	StreamElement,
 	StreamInput,
 	StreamRecord,
@@ -48,6 +49,28 @@ export interface StreamFastNextIterator<T> {
 	[STREAM_FAST_NEXT_READERS]?: StreamFastNextReaderSet<T> | undefined;
 }
 
+export interface MaybeAsyncIterator<T> extends StreamFastNextIterator<T> {
+	next(value?: unknown): MaybePromise<IteratorResult<T, unknown>>;
+	return?(value?: unknown): MaybePromise<IteratorResult<unknown, unknown>>;
+	throw?(error?: unknown): MaybePromise<IteratorResult<unknown, unknown>>;
+}
+
+export interface MaybeAsyncIterable<T> {
+	[Symbol.asyncIterator](): MaybeAsyncIterator<T>;
+}
+
+export function asMaybeAsyncIterator<T>(
+	iterator: MaybeAsyncIterator<T>,
+): AsyncIterator<T> {
+	return iterator as AsyncIterator<T>;
+}
+
+export function asMaybeAsyncIterable<T>(
+	iterable: MaybeAsyncIterable<T>,
+): AsyncIterable<T> {
+	return iterable as AsyncIterable<T>;
+}
+
 export function readStreamIteratorNext<T>(
 	iterator: AsyncIterator<T>,
 ): IteratorResult<T> | PromiseLike<IteratorResult<T>> {
@@ -80,7 +103,7 @@ export function transformAsyncIterable<T, U>(
 	input: AsyncIterable<T>,
 	transform: (value: T) => U | undefined | PromiseLike<U | undefined>,
 ): AsyncIterable<U> {
-	return {
+	return asMaybeAsyncIterable({
 		[Symbol.asyncIterator]() {
 			const upstream = input[Symbol.asyncIterator]();
 			const upstreamFastNext = (upstream as StreamFastNextIterator<T>)[
@@ -191,7 +214,7 @@ export function transformAsyncIterable<T, U>(
 				}
 			};
 			return {
-				next: next as AsyncIterator<U>["next"],
+				next,
 				[STREAM_FAST_NEXT]: fastNext,
 				async return(value?: unknown): Promise<IteratorResult<U>> {
 					if (!completed) {
@@ -209,7 +232,7 @@ export function transformAsyncIterable<T, U>(
 				},
 			};
 		},
-	} as unknown as AsyncIterable<U>;
+	});
 }
 
 export async function* recordsFromElements<T>(
@@ -945,9 +968,9 @@ export function mergeStreamElements<T>(
 			return done();
 		},
 	};
-	return {
+	return asMaybeAsyncIterable({
 		[Symbol.asyncIterator]: () => iterator,
-	} as unknown as AsyncIterable<StreamElement<T>>;
+	});
 }
 
 async function closeIterator<T>(iterator: AsyncIterator<T>): Promise<void> {

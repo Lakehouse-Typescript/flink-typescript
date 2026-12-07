@@ -60,7 +60,7 @@ export class Table<Row extends object> {
 }
 
 export class TableEnvironment {
-	private readonly views = new Map<string, Table<object>>();
+	private readonly views = new Map<string, unknown>();
 
 	private constructor(
 		readonly executionEnvironment: StreamExecutionEnvironment,
@@ -84,10 +84,10 @@ export class TableEnvironment {
 	from<Row extends object = Record<string, unknown>>(name: string): Table<Row> {
 		const normalizedName = normalizeViewName(name);
 		const table = this.views.get(normalizedName);
-		if (!table) {
+		if (!(table instanceof Table)) {
 			throw new TableQueryError(`Unknown temporary view ${name}`);
 		}
-		return table as unknown as Table<Row>;
+		return table as Table<Row>;
 	}
 
 	createTemporaryView<Row extends object>(
@@ -105,7 +105,7 @@ export class TableEnvironment {
 				"Temporary views must belong to the same execution environment",
 			);
 		}
-		this.views.set(normalizedName, table as unknown as Table<object>);
+		this.views.set(normalizedName, table);
 	}
 
 	dropTemporaryView(name: string): boolean {

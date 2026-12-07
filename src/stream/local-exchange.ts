@@ -1,4 +1,5 @@
 import {
+	asMaybeAsyncIterator,
 	awaitWithAbort,
 	isAbortSafeForRead,
 	markAbortSafe,
@@ -990,7 +991,7 @@ function exchangeRecords<T>(
 							? Promise.resolve(result).then(process)
 							: process(result);
 					};
-					return {
+					return asMaybeAsyncIterator({
 						next,
 						[STREAM_FAST_NEXT]: () => queue.fastNext(),
 						get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
@@ -1008,7 +1009,7 @@ function exchangeRecords<T>(
 								StreamElement<T>
 							>;
 						},
-					} as unknown as AsyncIterator<StreamElement<T>>;
+					});
 				},
 			},
 			() => true,

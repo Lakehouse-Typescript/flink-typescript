@@ -1,4 +1,5 @@
 import {
+	asMaybeAsyncIterable,
 	markAbortSafe,
 	mergeStreamElements,
 	STREAM_FAST_NEXT_ABORT_NEUTRAL,
@@ -1083,7 +1084,7 @@ export class StreamGraphBuilder {
 					return { value, timestamp: undefined };
 				}
 			: (value: T): StreamElement<T> => ({ value, timestamp: undefined });
-		return {
+		return asMaybeAsyncIterable({
 			[Symbol.asyncIterator]() {
 				let iterator: Iterator<T> | AsyncIterator<T> | undefined;
 				let sourceFastNext: StreamFastNextIterator<T>[typeof STREAM_FAST_NEXT];
@@ -1314,7 +1315,7 @@ export class StreamGraphBuilder {
 					},
 				};
 			},
-		} as unknown as AsyncIterable<StreamElement<T>>;
+		});
 	}
 
 	private async *readSourceWithCheckpoints<T>(
@@ -1976,9 +1977,9 @@ export class StreamGraphBuilder {
 							return { value: undefined, done: true };
 						},
 					};
-					return {
+					return asMaybeAsyncIterable({
 						[Symbol.asyncIterator]: () => iterator,
-					} as unknown as AsyncIterable<StreamElement<T>>;
+					});
 				});
 				directSourceMerge = false;
 				if (

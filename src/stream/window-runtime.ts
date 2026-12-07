@@ -1,4 +1,5 @@
 import {
+	asMaybeAsyncIterable,
 	STREAM_FAST_NEXT,
 	STREAM_FAST_NEXT_DONE,
 	STREAM_FAST_NEXT_RECORDS_ONLY,
@@ -58,7 +59,7 @@ export function eventTimeWindowInput<T>(
 	onInput?: (element: StreamElement<T>) => void,
 	onFastRecordInput?: () => void,
 ): AsyncIterable<StreamElement<T>> {
-	return {
+	return asMaybeAsyncIterable({
 		[Symbol.asyncIterator]() {
 			const iterator = input[Symbol.asyncIterator]();
 			const upstreamFastNext = (
@@ -226,7 +227,7 @@ export function eventTimeWindowInput<T>(
 				},
 			};
 		},
-	} as unknown as AsyncIterable<StreamElement<T>>;
+	});
 }
 
 export function tumblingWindowOperator<T, K, ACC, OUT>(
@@ -250,7 +251,7 @@ export function tumblingWindowOperator<T, K, ACC, OUT>(
 	synchronousCallbacks = false,
 	selectorIsSynchronous = false,
 ): AsyncIterable<StreamElement<OUT>> {
-	return {
+	return asMaybeAsyncIterable({
 		[Symbol.asyncIterator]() {
 			let started = false;
 			let opened = false;
@@ -804,7 +805,7 @@ export function tumblingWindowOperator<T, K, ACC, OUT>(
 				},
 			} as AsyncIterator<StreamElement<OUT>>;
 		},
-	} as unknown as AsyncIterable<StreamElement<OUT>>;
+	});
 }
 
 export function globalWindowOperator<T, K, ACC, OUT>(
@@ -824,7 +825,7 @@ export function globalWindowOperator<T, K, ACC, OUT>(
 	synchronousCallbacks = false,
 	selectorIsSynchronous = false,
 ): AsyncIterable<StreamElement<OUT>> {
-	return {
+	return asMaybeAsyncIterable({
 		[Symbol.asyncIterator]() {
 			let started = false;
 			let opened = false;
@@ -1325,7 +1326,7 @@ export function globalWindowOperator<T, K, ACC, OUT>(
 				},
 			};
 		},
-	} as unknown as AsyncIterable<StreamElement<OUT>>;
+	});
 }
 
 export function timestampMilliseconds(value: number | Date): number {

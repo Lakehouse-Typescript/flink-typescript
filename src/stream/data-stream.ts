@@ -237,7 +237,7 @@ export class DataStream<T> {
 		): MaybePromise<void> => {
 			const mapped = mapper(element.value);
 			const assign = (value: U): void => {
-				(element as unknown as { value: U }).value = value;
+				(element as { value: unknown }).value = value;
 			};
 			return isPromiseLike(mapped) ? mapped.then(assign) : assign(mapped);
 		};
@@ -263,7 +263,7 @@ export class DataStream<T> {
 			return recordElement({ ...element, value: mapper(element.value) });
 		};
 		const processElementInPlace = (element: StreamRecord<T>): void => {
-			(element as unknown as { value: U }).value = mapper(element.value);
+			(element as { value: unknown }).value = mapper(element.value);
 		};
 		const nodeId = this.environment.addTransform<T, U>(
 			this.nodeId,
@@ -567,7 +567,7 @@ export class DataStream<T> {
 		): MaybePromise<void> => {
 			const assigned = assigner(element.value);
 			const assign = (value: number | Date): void => {
-				(element as unknown as { timestamp: number }).timestamp =
+				(element as { timestamp: number | undefined }).timestamp =
 					timestampMilliseconds(value);
 			};
 			return isPromiseLike(assigned) ? assigned.then(assign) : assign(assigned);
@@ -605,7 +605,7 @@ export class DataStream<T> {
 			});
 		};
 		const processElementInPlace = (element: StreamRecord<T>): void => {
-			(element as unknown as { timestamp: number }).timestamp =
+			(element as { timestamp: number | undefined }).timestamp =
 				timestampMilliseconds(assigner(element.value));
 		};
 		const nodeId = this.environment.addTransform<T, T>(

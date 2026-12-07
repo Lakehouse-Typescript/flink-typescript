@@ -54,10 +54,11 @@ It prints the accumulated amount for each customer window.
 ```
 
 A window includes its start and excludes its end. For example, a purchase
-at `60_000` belongs to the second window. Each result carries a
-`key`, `window` bounds, and `value`. Its stream timestamp is `end - 1`.
-When a finite source ends, its final watermark closes the remaining
-event-time windows.
+at `60_000` belongs to the second window. `reduce()` emits the running
+value, and `aggregate()` emits the value returned by `getResult()`. Both
+set the stream timestamp to `end - 1`. Use a process-window function to
+include the key or window bounds in an output. When a finite source ends,
+its final watermark closes the remaining event-time windows.
 
 ## Choose a window
 

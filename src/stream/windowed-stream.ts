@@ -30,6 +30,7 @@ import type { ProcessWindowFunction } from "./window-function.js";
 import type { MetricGroup } from "./metrics.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import {
+	advanceWindowWatermark,
 	appendWindowElement,
 	assertEventTimestamp,
 	bufferWindowElement,
@@ -720,129 +721,24 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 														continue;
 													}
 													currentWatermark = element.timestamp;
-													const ready: Array<{
-														readonly key: K | undefined;
-														readonly window: TimeWindow;
-														readonly value: ACC;
-													}> = [];
-													const cleanup: Array<{
-														readonly key: K | undefined;
-														readonly window: TimeWindow;
-													}> = [];
 													if (assigner.kind === "global") {
 														hasSeenWatermark = true;
 													}
-													if (!hasSeenWatermark) {
-														for (const [token, activeWindows] of state) {
-															for (const [
-																start,
-																activeWindow,
-															] of activeWindows.windows) {
-																const range = { start, end: activeWindow.end };
-																if (
-																	!activeWindow.fired &&
-																	windowMaxTimestamp(activeWindow.end) <=
-																		currentWatermark
-																) {
-																	ready.push({
-																		key: activeWindows.key,
-																		window: range,
-																		value: activeWindow.value,
-																	});
-																	activeWindow.fired = true;
-																}
-																if (
-																	windowCleanupTime(
-																		activeWindow.end,
-																		latenessMs,
-																	) <= currentWatermark
-																) {
-																	cleanup.push({
-																		key: activeWindows.key,
-																		window: range,
-																	});
-																	activeWindows.windows.delete(start);
-																} else {
-																	scheduleWindowDeadlines(
-																		deadlines,
-																		token,
-																		start,
-																		activeWindow,
-																		latenessMs,
-																	);
-																}
-															}
-															if (activeWindows.windows.size === 0) {
-																state.delete(token);
-															}
-														}
-														hasSeenWatermark = true;
-													} else {
-														while (true) {
-															const deadline = deadlines.peek();
-															if (
-																!deadline ||
-																deadline.timestamp > currentWatermark
-															) {
-																break;
-															}
-															deadlines.pop();
-															const activeWindows = state.get(deadline.token)!;
-															const activeWindow = activeWindows.windows.get(
-																deadline.start,
-															)!;
-															const range = {
-																start: deadline.start,
-																end: activeWindow.end,
-															};
-															if (deadline.kind === "fire") {
-																if (!activeWindow.fired) {
-																	ready.push({
-																		key: activeWindows.key,
-																		window: range,
-																		value: activeWindow.value,
-																	});
-																	activeWindow.fired = true;
-																}
-															} else {
-																cleanup.push({
-																	key: activeWindows.key,
-																	window: range,
-																});
-																activeWindows.windows.delete(deadline.start);
-																deadlines.removeWindow(
-																	deadline.token,
-																	deadline.start,
-																	activeWindow.end,
-																);
-																if (activeWindows.windows.size === 0) {
-																	state.delete(deadline.token);
-																}
-															}
-														}
-													}
-													ready.sort(
-														(left, right) =>
-															left.window.end - right.window.end ||
-															left.window.start - right.window.start,
+													const transition = advanceWindowWatermark(
+														state,
+														deadlines,
+														runtime,
+														element,
+														currentWatermark,
+														latenessMs,
+														hasSeenWatermark,
 													);
-													for (const item of ready) {
-														yield* await runtime.fire(
-															item.key,
-															item.window,
-															item.value,
-															currentWatermark,
-														);
-													}
-													for (const item of cleanup) {
-														yield* await runtime.clear(
-															item.key,
-															item.window,
-															currentWatermark,
-														);
-													}
+													const result = isPromiseLike(transition)
+														? await transition
+														: transition;
+													hasSeenWatermark = result.hasSeenWatermark;
+													for (const output of result.outputs) yield output;
 													timerScheduler?.update();
-													yield element;
 													continue;
 												}
 												if (isStreamWatermarkStatus(element)) {

@@ -2,6 +2,14 @@
   "name": "flink-typescript",
   "version": "0.1.0",
   "description": "A TypeScript stream processing engine with native Iceberg integration.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lakehouse-Typescript/flink-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/flink-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/flink-typescript/issues"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,

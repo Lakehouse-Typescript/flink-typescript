@@ -62,6 +62,7 @@ const scheduleReceived = new Promise<StreamTaskSchedule>((resolve, reject) => {
 	resolveSchedule = resolve;
 	rejectSchedule = reject;
 });
+void scheduleReceived.catch(() => {});
 const workerRuntime: WorkerRuntimeContext = {
 	workerIndex,
 	workerCount,

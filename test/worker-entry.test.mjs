@@ -48,12 +48,13 @@ test("worker entry handles schedules, queued controls, RPC messages, and failure
     };
     process.disconnect = () => { process.connected = false; parentPort.close(); };
     parentPort.on('message', (message) => process.emit('message', message));
-    import(${JSON.stringify(entryUrl)});
-    setImmediate(() => {
-      process.emit('message', { type: 'exchange-ack', deliveryId: 1 });
-      process.emit('message', { type: 'checkpoint-trigger', checkpointId: 1n });
-      process.emit('message', { type: 'savepoint', requestId: 'queued', path: '/tmp/queued' });
-      process.emit('message', { type: 'schedule', schedule: { tasks: [], workerLoads: [] } });
+    import(${JSON.stringify(entryUrl)}).then(() => {
+      setImmediate(() => {
+        process.emit('message', { type: 'exchange-ack', deliveryId: 1 });
+        process.emit('message', { type: 'checkpoint-trigger', checkpointId: 1n });
+        process.emit('message', { type: 'savepoint', requestId: 'queued', path: '/tmp/queued' });
+        process.emit('message', { type: 'schedule', schedule: { tasks: [], workerLoads: [] } });
+      });
     });
   `;
 	const worker = new Worker(bootstrap, {
@@ -324,8 +325,9 @@ test("worker entry rejects a parent disconnect before receiving its schedule", a
     process.connected = true;
     process.send = (message, callback) => { parentPort.postMessage(message); callback?.(); return true; };
     process.disconnect = () => { process.connected = false; parentPort.close(); };
-    import(${JSON.stringify(entryUrl)});
-    setImmediate(() => process.emit('disconnect'));
+    import(${JSON.stringify(entryUrl)}).then(() => {
+      setImmediate(() => process.emit('disconnect'));
+    });
   `;
 	const worker = new Worker(bootstrap, {
 		eval: true,

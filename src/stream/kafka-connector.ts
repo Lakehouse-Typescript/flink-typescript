@@ -111,8 +111,8 @@ export interface KafkaConsumerClient {
 	commitOffsets(offsets: readonly KafkaOffset[]): MaybePromise<void>;
 	/**
 	 * Move a partition to an offset. The source calls it on the first batch
-	 * of a partition restored from a checkpoint, and again after KafkaJS
-	 * restarts a crashed consumer.
+	 * of a partition restored from a checkpoint, and again after the consumer
+	 * rejoins its group or KafkaJS restarts a crashed consumer.
 	 */
 	seek(offset: KafkaOffset): MaybePromise<void>;
 	/** Stop consuming. The source calls it when it closes or a batch fails. */
@@ -120,18 +120,29 @@ export interface KafkaConsumerClient {
 	/** Disconnect from the brokers. The source calls it after `stop()` on close. */
 	disconnect(): MaybePromise<void>;
 	/**
-	 * Subscribe to the KafkaJS `consumer.crash` instrumentation event and return
-	 * a function that removes the listener. KafkaJS `run()` resolves once the
-	 * consumer joins its group, so a later crash reaches the source only
-	 * through this event. Without `on`, the source cannot see such crashes.
+	 * Subscribe to a KafkaJS consumer instrumentation event and return a
+	 * function that removes the listener. The source subscribes to two:
+	 *
+	 * - `consumer.crash`: KafkaJS `run()` resolves once the consumer joins its
+	 *   group, so a later crash reaches the source only through this event.
+	 * - `consumer.group_join`: after each rebalance, KafkaJS reads from the
+	 *   group's committed offsets, or from `fromBeginning` where there are
+	 *   none, which can skip records the source has not read yet. The source
+	 *   seeks each partition back to its next unread record.
+	 *
+	 * Without `on`, the source cannot see crashes or rebalances.
 	 */
 	on?(
-		eventName: "consumer.crash",
+		eventName: "consumer.crash" | "consumer.group_join",
 		listener: (event: {
 			readonly payload: {
-				readonly error: unknown;
-				/** Whether KafkaJS restarts the consumer after the crash. */
-				readonly restart: boolean;
+				/** For `consumer.crash`: the error that crashed the consumer. */
+				readonly error?: unknown;
+				/**
+				 * For `consumer.crash`: whether KafkaJS restarts the consumer after
+				 * the crash.
+				 */
+				readonly restart?: boolean;
 			};
 		}) => void,
 	): () => void;
@@ -219,8 +230,8 @@ interface KafkaSourceRuntime<T> {
 	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T>>;
 	/**
 	 * Positions to seek to on the first batch of each partition: restored
-	 * checkpoint offsets, or the queued offsets after KafkaJS restarted a
-	 * crashed consumer from the group's committed offsets.
+	 * checkpoint offsets, or the queued offsets after the consumer rejoined
+	 * its group or KafkaJS restarted a crashed consumer.
 	 */
 	readonly seekOffsets: Map<string, KafkaOffset>;
 	readonly seekedPartitions: Set<string>;
@@ -240,7 +251,8 @@ interface KafkaSourceRuntime<T> {
 	failedCommitsInARow: number;
 	/** Whether a warning was logged for the current run of failed commits. */
 	commitFailureLogged: boolean;
-	removeCrashListener: (() => void) | undefined;
+	/** Remove the consumer event listeners. */
+	removeListeners: (() => void)[];
 	runPromise?: Promise<void>;
 	stopped: boolean;
 }
@@ -411,7 +423,7 @@ function createKafkaSourceRuntime<T>(
 		commitLoop: undefined,
 		failedCommitsInARow: 0,
 		commitFailureLogged: false,
-		removeCrashListener: undefined,
+		removeListeners: [],
 		stopped: false,
 	};
 }
@@ -419,9 +431,8 @@ function createKafkaSourceRuntime<T>(
 /**
  * React to a KafkaJS consumer crash. When KafkaJS gives up on the consumer,
  * nothing else reports the crash, so the source fails with its error. When
- * KafkaJS restarts the consumer, the restarted consumer rejoins from the
- * group's committed offsets, which can trail the records already queued, or
- * be missing; each partition seeks back to its next unqueued record.
+ * KafkaJS restarts the consumer, the restarted consumer rejoins its group;
+ * see {@link seekQueuedPartitions}.
  */
 function handleKafkaConsumerCrash<T>(
 	runtime: KafkaSourceRuntime<T>,
@@ -434,6 +445,18 @@ function handleKafkaConsumerCrash<T>(
 		runtime.queue.fail(error);
 		return;
 	}
+	seekQueuedPartitions(runtime);
+}
+
+/**
+ * Prepare for a consumer that joined its group again. KafkaJS then reads
+ * each partition from the group's committed offset, which trails the records
+ * already queued, or, before the first commit, from the earliest or latest
+ * offset, which can skip records. The first batch of each partition seeks to
+ * its next unqueued record instead.
+ */
+function seekQueuedPartitions<T>(runtime: KafkaSourceRuntime<T>): void {
+	if (runtime.stopped) return;
 	for (const [key, offset] of runtime.queuedOffsets) {
 		runtime.seekOffsets.set(key, offset);
 	}
@@ -456,9 +479,18 @@ async function startKafkaConsumer<T>(
 			}),
 		});
 	}
-	runtime.removeCrashListener = consumer.on?.("consumer.crash", ({ payload }) =>
-		handleKafkaConsumerCrash(runtime, payload.error, payload.restart),
-	);
+	if (consumer.on) {
+		runtime.removeListeners.push(
+			consumer.on("consumer.crash", ({ payload }) =>
+				handleKafkaConsumerCrash(
+					runtime,
+					payload.error,
+					payload.restart === true,
+				),
+			),
+			consumer.on("consumer.group_join", () => seekQueuedPartitions(runtime)),
+		);
+	}
 	const running = consumer.run({
 		autoCommit: false,
 		eachBatchAutoResolve: false,
@@ -506,6 +538,16 @@ async function queueKafkaBatch<T>(
 		await runtime.consumer.seek(seekOffset);
 		runtime.seekedPartitions.add(batchKey);
 		return;
+	}
+	const first = batch.messages[0];
+	if (first && !runtime.queuedOffsets.has(batchKey)) {
+		// Where the partition started, so a rejoin before its first queued
+		// record can seek back here.
+		runtime.queuedOffsets.set(batchKey, {
+			topic: batch.topic,
+			partition: batch.partition,
+			offset: first.offset,
+		});
 	}
 	for (const message of batch.messages) {
 		if (!payload.isRunning() || payload.isStale()) break;
@@ -937,8 +979,7 @@ function reportOffsetCommitSuccess<T>(
 async function stopKafkaConsumer<T>(
 	runtime: KafkaSourceRuntime<T>,
 ): Promise<void> {
-	runtime.removeCrashListener?.();
-	runtime.removeCrashListener = undefined;
+	for (const remove of runtime.removeListeners.splice(0)) remove();
 	try {
 		await runtime.consumer.stop();
 	} finally {

@@ -1,4 +1,8 @@
-import { mergeCheckpointStates } from "./checkpoint-storage.js";
+import {
+	callCheckpointStorage,
+	mergeCheckpointStates,
+	saveCheckpointSnapshot,
+} from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type {
 	StreamCheckpointSnapshot,
@@ -52,6 +56,13 @@ export class CheckpointCoordinator {
 	/** Restored values, referenced until this run completes its first checkpoint. */
 	private restoredStates: ReadonlyMap<string, unknown> | undefined;
 	private lastCompletedCheckpointId: bigint;
+	/** The first checkpoint ID this run may complete. */
+	private readonly firstCheckpointId: bigint;
+	/**
+	 * Checkpoint saves in progress. Storage cannot take back a save once it
+	 * started, so the next attempt waits for these before it loads storage.
+	 */
+	private readonly saves = new Set<Promise<void>>();
 	private failed = false;
 	private failure: unknown;
 	private failureNotifications: Promise<void> | undefined;
@@ -69,6 +80,11 @@ export class CheckpointCoordinator {
 		private readonly onCheckpointAborted?: (
 			checkpointId: bigint,
 		) => void | Promise<void>,
+		/**
+		 * The highest checkpoint ID an earlier attempt of the job used. This
+		 * run's checkpoints follow it, so no ID is used twice.
+		 */
+		lastUsedCheckpointId = 0n,
 	) {
 		if (
 			workerGroupWorkerCount !== undefined &&
@@ -88,6 +104,10 @@ export class CheckpointCoordinator {
 		this.latestStateKeys = new Set(restored?.states.keys());
 		this.restoredStates = restored?.states;
 		this.lastCompletedCheckpointId = restored?.checkpointId ?? 0n;
+		this.firstCheckpointId =
+			(lastUsedCheckpointId > this.lastCompletedCheckpointId
+				? lastUsedCheckpointId
+				: this.lastCompletedCheckpointId) + 1n;
 	}
 
 	async acknowledge(
@@ -145,6 +165,11 @@ export class CheckpointCoordinator {
 		}
 	}
 
+	/**
+	 * Fails the coordinator: it starts no further checkpoint save or sink
+	 * commit, and rejects the checkpoints still pending. A save already in
+	 * progress keeps running; `savesSettled()` waits for it.
+	 */
 	async fail(error: unknown, activeCheckpointId?: bigint): Promise<void> {
 		if (this.failed) {
 			await this.failureNotifications;
@@ -182,6 +207,18 @@ export class CheckpointCoordinator {
 			),
 		).then(() => {});
 		await this.failureNotifications;
+	}
+
+	/**
+	 * Resolves once every checkpoint save this coordinator started has
+	 * settled. Fail the coordinator first, so that it starts no more: the
+	 * next attempt must not load storage while a save of this one can still
+	 * replace what it loads.
+	 */
+	async savesSettled(): Promise<void> {
+		while (this.saves.size > 0) {
+			await Promise.allSettled(this.saves);
+		}
 	}
 
 	async recover(
@@ -222,6 +259,7 @@ export class CheckpointCoordinator {
 				checkpointId: snapshot.checkpointId,
 				states: snapshot.states,
 			};
+			this.throwIfFailed();
 			const state = await sink.commitCheckpoint(barrier, committable, context);
 			if (state !== undefined) {
 				mergeSinkCommitState(committedStates, sink, state);
@@ -233,7 +271,7 @@ export class CheckpointCoordinator {
 			states.set(stateKey, cloneCheckpointState(committed.state));
 		}
 
-		await this.storage.save({
+		await this.save({
 			...snapshot,
 			states,
 			pendingSinkCommits,
@@ -273,6 +311,9 @@ export class CheckpointCoordinator {
 
 	private nextCheckpointToComplete(): bigint {
 		let checkpointId = this.lastCompletedCheckpointId + 1n;
+		if (checkpointId < this.firstCheckpointId) {
+			checkpointId = this.firstCheckpointId;
+		}
 		while (this.discardedCheckpointIds.has(checkpointId)) checkpointId += 1n;
 		return checkpointId;
 	}
@@ -325,8 +366,9 @@ export class CheckpointCoordinator {
 			};
 			// A prepared snapshot only matters when sinks have commits to replay.
 			if (pendingSinkCommits.size > 0) {
+				this.throwIfFailed();
 				pending.preparedSnapshotWriteStarted = true;
-				await this.storage.save(prepared);
+				await this.save(prepared);
 				this.throwIfFailed();
 				await this.commitSinks(acknowledgements, states);
 			}
@@ -338,7 +380,7 @@ export class CheckpointCoordinator {
 			};
 			this.throwIfFailed();
 			pending.finalSnapshotWriteStarted = true;
-			await this.storage.save(completed);
+			await this.save(completed);
 			checkpointCommitted = true;
 			this.recordCompletedCheckpoint(
 				pending.checkpointId,
@@ -410,7 +452,14 @@ export class CheckpointCoordinator {
 			if (!states.has(key)) states.set(key, take(state));
 		}
 		if (missing.length === 0) return states;
-		const previous = await this.storage.load(this.jobName);
+		const previous = await callCheckpointStorage(
+			() => this.storage.load(this.jobName),
+			{
+				jobName: this.jobName,
+				operation: "load",
+				checkpointId: this.lastCompletedCheckpointId,
+			},
+		);
 		for (const key of missing) {
 			if (
 				previous?.checkpointId !== this.lastCompletedCheckpointId ||
@@ -443,6 +492,7 @@ export class CheckpointCoordinator {
 			if (!ack.sink.commitCheckpoint) {
 				continue;
 			}
+			this.throwIfFailed();
 			const sinkState = await ack.sink.commitCheckpoint(
 				ack.barrier,
 				ack.committable,
@@ -494,6 +544,21 @@ export class CheckpointCoordinator {
 
 	private throwIfFailed(): void {
 		if (this.failed) throw this.failure;
+	}
+
+	/**
+	 * Saves a snapshot unless the coordinator failed, and tracks the save
+	 * until it settles.
+	 */
+	private save(snapshot: StreamCheckpointSnapshot): Promise<void> {
+		this.throwIfFailed();
+		const saving = saveCheckpointSnapshot(this.storage, snapshot);
+		this.saves.add(saving);
+		const settle = () => {
+			this.saves.delete(saving);
+		};
+		saving.then(settle, settle);
+		return saving;
 	}
 }
 

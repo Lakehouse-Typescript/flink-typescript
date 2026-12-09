@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import {
 	type CheckpointDescriptor,
+	checkpointPhase,
 	type EncodedCheckpoint,
 	encodeCheckpoint,
 	InvalidCheckpointFileError,
@@ -179,6 +180,112 @@ export interface CheckpointOptions {
 	 * and the restart strategy restores the latest completed checkpoint.
 	 */
 	readonly tolerableCheckpointFailures?: number;
+}
+
+/** The checkpoint storage call that failed. */
+export type CheckpointStorageOperation = "load" | "save";
+
+/**
+ * The phase of a saved checkpoint: `"prepared"` before its sink commits,
+ * `"complete"` after them.
+ */
+export type CheckpointStoragePhase = "prepared" | "complete";
+
+/** What {@link CheckpointStorageError} reports about a failed storage call. */
+export interface CheckpointStorageErrorOptions {
+	/** The job whose checkpoint was loaded or saved. */
+	readonly jobName: string;
+	/** Whether the runtime was loading or saving a checkpoint. */
+	readonly operation: CheckpointStorageOperation;
+	/**
+	 * The checkpoint being saved or loaded, or `undefined` when the runtime
+	 * was loading the job's newest checkpoint.
+	 */
+	readonly checkpointId?: bigint | undefined;
+	/** For a save, the phase of the checkpoint being saved. */
+	readonly phase?: CheckpointStoragePhase | undefined;
+	/** The error the storage rejected with. */
+	readonly cause: unknown;
+}
+
+/**
+ * A checkpoint storage `load()` or `save()` failed while a job ran, restored
+ * a savepoint, or created one. The error names the job, the operation, and
+ * the checkpoint; the storage's own error is the `cause`, and the message
+ * repeats it.
+ */
+export class CheckpointStorageError extends Error {
+	/** The job whose checkpoint was loaded or saved. */
+	readonly jobName: string;
+	/** Whether the runtime was loading or saving a checkpoint. */
+	readonly operation: CheckpointStorageOperation;
+	/**
+	 * The checkpoint being saved or loaded, or `undefined` when the runtime
+	 * was loading the job's newest checkpoint.
+	 */
+	readonly checkpointId: bigint | undefined;
+	/** For a save, the phase of the checkpoint being saved. */
+	readonly phase: CheckpointStoragePhase | undefined;
+
+	constructor(options: CheckpointStorageErrorOptions) {
+		const { jobName, operation, checkpointId, phase, cause } = options;
+		const reason = cause instanceof Error ? cause.message : String(cause);
+		const checkpoint =
+			checkpointId === undefined
+				? "the newest checkpoint"
+				: phase === "prepared"
+					? `checkpoint ${checkpointId} before its sink commits`
+					: `checkpoint ${checkpointId}`;
+		super(
+			`Checkpoint storage could not ${operation} ${checkpoint} of job ` +
+				`${jobName}: ${reason}`,
+			{ cause },
+		);
+		this.name = "CheckpointStorageError";
+		this.jobName = jobName;
+		this.operation = operation;
+		this.checkpointId = checkpointId;
+		this.phase = phase;
+	}
+}
+
+/**
+ * @internal Runs a checkpoint storage call and reports its failure as a
+ * {@link CheckpointStorageError}. An `InvalidCheckpointFileError` already
+ * names the job and stays as it is, and so does an error that is already a
+ * `CheckpointStorageError`.
+ */
+export async function callCheckpointStorage<T>(
+	call: () => Promise<T>,
+	context: Omit<CheckpointStorageErrorOptions, "cause">,
+): Promise<T> {
+	try {
+		return await call();
+	} catch (error) {
+		if (
+			error instanceof InvalidCheckpointFileError ||
+			error instanceof CheckpointStorageError
+		) {
+			throw error;
+		}
+		throw new CheckpointStorageError({ ...context, cause: error });
+	}
+}
+
+/**
+ * @internal Saves `snapshot` and reports a failure as a
+ * {@link CheckpointStorageError} for the snapshot's checkpoint and phase.
+ */
+export function saveCheckpointSnapshot(
+	storage: StreamCheckpointStorage,
+	snapshot: StreamCheckpointSnapshot,
+): Promise<void> {
+	return callCheckpointStorage(() => storage.save(snapshot), {
+		jobName: snapshot.jobName,
+		operation: "save",
+		checkpointId: snapshot.checkpointId,
+		phase: checkpointPhase(snapshot),
+	});
 }
 
 const checkpointSaveQueues = new Map<string, Promise<void>>();

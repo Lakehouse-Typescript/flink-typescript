@@ -116,6 +116,13 @@ without losing that output, so the checkpoint stays pending and later
 checkpoints wait for it; if it never completes, the following expirations
 fail the job.
 
+Once an attempt fails, it starts no new checkpoint save and no sink
+commit. A save it already started can still land, so the restart waits
+for that save to settle before it loads the latest checkpoint; a slow
+storage delays the restart, and cancelling the job stops the wait. The
+restarted attempt continues the checkpoint IDs of the failed one, so a
+checkpoint ID is never reused within one `execute()` call.
+
 ## Keep checkpoints in files
 
 `FileCheckpointStorage` writes each state value once as a content-addressed
@@ -139,10 +146,55 @@ host that exited is removed, and so are temporary files that an interrupted
 save left behind for more than 10 minutes. A lock from another host is never
 removed automatically; see
 [Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
-Loading a damaged checkpoint fails with `InvalidCheckpointFileError`, which
-names the job and keeps the underlying error, when there is one, as its `cause`. On Windows, the store skips flushing directory
-entries, which the platform does not support.
-[Protect the checkpoint directory](security.md#protect-checkpoint-and-state-files)
+On Windows, the store skips flushing directory entries, which the platform
+does not support. Checkpoint files are trusted when they are loaded; see
+[Protect the checkpoint directory](security.md#protect-checkpoint-and-state-files).
+
+### Storage errors
+
+When checkpoint storage fails to load or save, the job, or
+`createSavepoint()`, fails with a `CheckpointStorageError`. It says which
+checkpoint of which job the storage could not load or save:
+
+- `jobName`: the job name.
+- `operation`: `'load'` or `'save'`.
+- `checkpointId`: the checkpoint being saved, or the checkpoint whose state
+  was loaded again. It is `undefined` when a job or savepoint loads the
+  newest checkpoint.
+- `phase`: for a save, `'prepared'` when the save before the sink commits
+  failed, and `'complete'` for the final save.
+- `cause`: the error the storage threw.
+
+A failed save fails the attempt, and the restart strategy restores the
+latest completed checkpoint. Loading a damaged checkpoint file fails with
+`InvalidCheckpointFileError` instead, which names the job and keeps the
+underlying error, when there is one, as its `cause`.
+
+```js
+import {
+  CheckpointStorageError,
+  FileCheckpointStorage,
+  StreamExecutionEnvironment,
+} from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment().enableCheckpointing({
+  intervalMs: 1_000,
+  storage: new FileCheckpointStorage('./checkpoints'),
+});
+env.fromElements(12, 34).forEach((value) => console.log(value));
+
+try {
+  await env.execute('purchases');
+} catch (error) {
+  if (error instanceof CheckpointStorageError) {
+    console.error(
+      `Could not ${error.operation} checkpoint ${error.checkpointId} of ${error.jobName}`,
+      error.cause,
+    );
+  }
+  throw error;
+}
+```
 
 ## Restore from a savepoint
 

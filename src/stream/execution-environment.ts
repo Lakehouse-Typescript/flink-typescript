@@ -18,8 +18,10 @@ import {
 } from "./savepoint-runtime.js";
 import { validateCheckpointTriggerOptions } from "./checkpoint-triggers.js";
 import {
+	callCheckpointStorage,
 	FileSavepointStorage,
 	MemoryCheckpointStorage,
+	saveCheckpointSnapshot,
 } from "./checkpoint-storage.js";
 import { StreamGraphBuilder } from "./graph.js";
 import type {
@@ -547,7 +549,10 @@ export class StreamExecutionEnvironment {
 		}
 		const checkpointStorage =
 			this.checkpointOptions?.storage ?? this.defaultCheckpointStorage;
-		const snapshot = await checkpointStorage.load(jobName);
+		const snapshot = await callCheckpointStorage(
+			() => checkpointStorage.load(jobName),
+			{ jobName, operation: "load" },
+		);
 		if (!snapshot) {
 			throw new Error(`Job ${jobName} has no completed checkpoint to save`);
 		}
@@ -681,27 +686,32 @@ export class StreamExecutionEnvironment {
 				);
 			}
 			let restartAttempts = 0;
+			// Checkpoint IDs keep increasing across restarts.
+			let lastUsedCheckpointId = 0n;
 			while (true) {
+				const attempt = this.createAttempt(
+					graph,
+					graphSignature,
+					jobName,
+					executionId,
+					storageExecutionId,
+					started,
+					checkpointOptions,
+					options.signal,
+					savepointRequests,
+					metricReporterRegistrations,
+					options.workerRuntime,
+					lastUsedCheckpointId,
+				);
 				try {
 					// Waiting for upstream cleanup also keeps a restart from
-					// overlapping the previous attempt's sources.
-					const result = await runWithDetachedCleanups(() =>
-						this.executeAttempt(
-							graph,
-							graphSignature,
-							jobName,
-							executionId,
-							storageExecutionId,
-							started,
-							checkpointOptions,
-							options.signal,
-							savepointRequests,
-							metricReporterRegistrations,
-							options.workerRuntime,
-						),
-					);
+					// overlapping the previous attempt's sources. The attempt
+					// itself waits for its checkpoint saves, so the next one
+					// loads storage only once they settled.
+					const result = await runWithDetachedCleanups(() => attempt.run());
 					return recordResultEnvironment(result, this);
 				} catch (error) {
+					lastUsedCheckpointId = attempt.lastUsedCheckpointId;
 					if (options.signal?.aborted) {
 						throw error;
 					}
@@ -781,7 +791,7 @@ export class StreamExecutionEnvironment {
 		const graphSignature = executionGraphSignature(graph);
 		const checkpointStorage =
 			checkpointOptions.storage ?? this.defaultCheckpointStorage;
-		await checkpointStorage.save({
+		await saveCheckpointSnapshot(checkpointStorage, {
 			jobName,
 			graphSignature,
 			checkpointId: saved.checkpointId,
@@ -792,7 +802,7 @@ export class StreamExecutionEnvironment {
 		return graphSignature;
 	}
 
-	private async executeAttempt(
+	private createAttempt(
 		graph: ExecutionGraph,
 		graphSignature: string,
 		jobName: string,
@@ -800,11 +810,12 @@ export class StreamExecutionEnvironment {
 		storageExecutionId: string,
 		started: number,
 		checkpointOptions: CheckpointOptions | undefined,
-		executionSignal?: AbortSignal,
-		savepointRequests?: RunningSavepointRequests,
-		metricReporterRegistrations: readonly MetricReporterRegistration[] = [],
-		workerRuntime?: WorkerRuntimeContext,
-	): Promise<StreamExecutionResult> {
+		executionSignal: AbortSignal | undefined,
+		savepointRequests: RunningSavepointRequests | undefined,
+		metricReporterRegistrations: readonly MetricReporterRegistration[],
+		workerRuntime: WorkerRuntimeContext | undefined,
+		lastUsedCheckpointId: bigint,
+	): ExecutionAttempt {
 		return new ExecutionAttempt({
 			graph,
 			graphSignature,
@@ -821,7 +832,8 @@ export class StreamExecutionEnvironment {
 			savepointRequests,
 			metricReporterRegistrations,
 			workerRuntime,
-		}).run();
+			lastUsedCheckpointId,
+		});
 	}
 }
 

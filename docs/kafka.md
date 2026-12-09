@@ -68,6 +68,11 @@ the rules above, with `fromBeginning` forced to `true`: they resume from the
 group's committed offset when one exists, and otherwise read from the earliest
 retained offset.
 
+These rules decide only where a partition starts. Once the source has read
+from a partition, it keeps its own position there: after a rebalance or a
+consumer restart, it seeks the partition back to its next unread record
+([details](#rebalances-and-consumer-crashes)).
+
 ### Offset commits
 
 When a checkpoint completes, the source commits the offsets captured by that
@@ -88,25 +93,36 @@ broker fails the commit of every checkpoint. When a commit succeeds again, it
 logs how many commits failed in between with `console.info`. Pass
 `onCommitError`, or alert on `commitsFailed`, to see every failure.
 
-### Consumer crashes
+### Rebalances and consumer crashes
+
+Each time the consumer joins its group again, for example after a rebalance,
+KafkaJS forgets the positions it has read to and starts each partition from
+the group's committed offset. The source commits offsets only when a
+checkpoint completes, so that offset trails the records already read. Before
+the first commit there is none, and KafkaJS applies `fromBeginning`: with
+`false` it would skip to the latest offset, past records the source has not
+read yet. The source listens for the `consumer.group_join` event, and seeks
+each partition it has fetched from to the offset after the last record it
+read. A partition whose first batch arrived but whose records were not read
+yet seeks back to the start of that batch.
 
 KafkaJS `consumer.run()` resolves once the consumer has joined its group.
 KafkaJS reports a later failure, such as a fetch that fails with
 `TOPIC_AUTHORIZATION_FAILED`, only through the `consumer.crash` event. The
-source listens for that event from before `run()` until the source closes:
+source listens for both events from before `run()` until the source closes:
 
 - If KafkaJS will not restart the consumer (`restart: false`), the source
   fails with the crash error after the records already read, and the job
   fails or restarts according to its restart strategy.
 - If KafkaJS restarts the consumer, the source keeps running. The restarted
-  consumer rejoins from the group's committed offsets, which can trail the
-  records already read or not exist yet, so the source seeks each partition
-  it has read to the offset after its last read record.
+  consumer rejoins its group, and the source seeks each partition as after a
+  rebalance.
 
-A consumer client other than KafkaJS reports crashes by implementing the
-optional `on('consumer.crash', listener)` method of `KafkaConsumerClient`,
-which returns a function that removes the listener. Without `on`, the source
-cannot observe crashes that `run()` does not report.
+A consumer client other than KafkaJS reports crashes and rejoins by
+implementing the optional `on(eventName, listener)` method of
+`KafkaConsumerClient` for `'consumer.crash'` and `'consumer.group_join'`. It
+returns a function that removes the listener. Without `on`, the source cannot
+observe crashes that `run()` does not report, or seek after a rebalance.
 
 ## Write to a topic
 

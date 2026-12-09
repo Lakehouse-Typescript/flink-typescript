@@ -44,10 +44,11 @@ import type { MetricReporterRegistration } from "./metric-reporter-runtime.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
 import type { StreamElement, SinkContext, SourceContext } from "./types.js";
 import { isPromiseLike, isStreamSideOutput } from "./types.js";
-import type {
-	CheckpointOptions,
-	StreamCheckpointSnapshot,
-	StreamCheckpointStorage,
+import {
+	callCheckpointStorage,
+	type CheckpointOptions,
+	type StreamCheckpointSnapshot,
+	type StreamCheckpointStorage,
 } from "./checkpoint-storage.js";
 import type {
 	SinkExecutionResult,
@@ -142,6 +143,11 @@ interface ExecutionAttemptSettings {
 	readonly savepointRequests: RunningSavepointRequests | undefined;
 	readonly metricReporterRegistrations: readonly MetricReporterRegistration[];
 	readonly workerRuntime: WorkerRuntimeContext | undefined;
+	/**
+	 * The highest checkpoint ID that earlier attempts of the job used, or 0n.
+	 * This attempt's checkpoints follow it.
+	 */
+	readonly lastUsedCheckpointId: bigint;
 }
 
 /** The checkpoint, metric, and sink runtime an attempt sets up before it runs. */
@@ -188,8 +194,10 @@ export class ExecutionAttempt {
 	>();
 	/** The sink whose setup the attempt awaits before the sinks run. */
 	private openingSink: StreamSinkRegistration | undefined;
+	private usedCheckpointId: bigint;
 
 	constructor(private readonly settings: ExecutionAttemptSettings) {
+		this.usedCheckpointId = settings.lastUsedCheckpointId;
 		const { workerRuntime } = settings;
 		this.workerGroup =
 			workerRuntime !== undefined && workerRuntime.workerCount > 1
@@ -197,6 +205,14 @@ export class ExecutionAttempt {
 				: undefined;
 		this.leadsCheckpoints =
 			this.workerGroup === undefined || this.workerGroup.workerIndex === 0;
+	}
+
+	/**
+	 * The highest checkpoint ID this attempt or an earlier one used. The next
+	 * attempt's checkpoints follow it.
+	 */
+	get lastUsedCheckpointId(): bigint {
+		return this.usedCheckpointId;
 	}
 
 	private readonly abortExecution = () => {
@@ -437,8 +453,11 @@ export class ExecutionAttempt {
 					this.settings.executionSignal,
 				);
 			} else {
-				checkpointSnapshot =
-					await this.settings.checkpointStorage.load(jobName);
+				const storage = this.settings.checkpointStorage;
+				checkpointSnapshot = await callCheckpointStorage(
+					() => storage.load(jobName),
+					{ jobName, operation: "load" },
+				);
 			}
 		}
 		if (checkpointSnapshot) {
@@ -495,20 +514,30 @@ export class ExecutionAttempt {
 		const workerGroup = this.workerGroup;
 		const controller = this.controller;
 		let checkpointTriggers: CheckpointTriggerCoordinator | undefined;
+		// A restarted attempt does not use the IDs of checkpoints that an
+		// earlier attempt started but did not store: sources and sinks may
+		// already have used them for state or output of that attempt.
+		const restoredCheckpointId = checkpointSnapshot?.checkpointId ?? 0n;
+		if (this.usedCheckpointId < restoredCheckpointId) {
+			this.usedCheckpointId = restoredCheckpointId;
+		}
+		const lastUsedCheckpointId = this.usedCheckpointId;
 		checkpointTriggers = checkpointOptions
 			? new CheckpointTriggerCoordinator(
-					checkpointSnapshot?.checkpointId ?? 0n,
+					lastUsedCheckpointId,
 					checkpointOptions.intervalMs,
-					workerGroup?.workerIndex === 0
-						? (checkpointId) => {
-								void workerGroup.checkpoints
-									.broadcastTrigger(checkpointId)
-									.catch((error) => {
-										checkpointTriggers?.fail(error);
-										if (!controller.signal.aborted) controller.abort(error);
-									});
-							}
-						: undefined,
+					(checkpointId) => {
+						if (checkpointId > this.usedCheckpointId) {
+							this.usedCheckpointId = checkpointId;
+						}
+						if (workerGroup?.workerIndex !== 0) return;
+						void workerGroup.checkpoints
+							.broadcastTrigger(checkpointId)
+							.catch((error) => {
+								checkpointTriggers?.fail(error);
+								if (!controller.signal.aborted) controller.abort(error);
+							});
+					},
 					{
 						...(checkpointOptions.checkpointTimeoutMs !== undefined && {
 							checkpointTimeoutMs: checkpointOptions.checkpointTimeoutMs,
@@ -664,6 +693,7 @@ export class ExecutionAttempt {
 		checkpointSnapshot: StreamCheckpointSnapshot | undefined,
 		checkpointTriggers: CheckpointTriggerCoordinator | undefined,
 	): CheckpointCoordinator | undefined {
+		const lastUsedCheckpointId = this.usedCheckpointId;
 		const { jobName, graphSignature, checkpointOptions, savepointRequests } =
 			this.settings;
 		if (!checkpointOptions || !this.leadsCheckpoints) return undefined;
@@ -706,6 +736,7 @@ export class ExecutionAttempt {
 					`Checkpoint ${checkpointId} abort notifications failed`,
 				);
 			},
+			lastUsedCheckpointId,
 		);
 	}
 
@@ -1078,12 +1109,45 @@ export class ExecutionAttempt {
 	}
 
 	/**
+	 * Waits for the checkpoint saves this attempt started. Storage cannot
+	 * take a save back, so a save that finished after the next attempt loaded
+	 * storage could replace a newer checkpoint with an older one. Cancelling
+	 * the job stops the wait.
+	 */
+	private async untilCheckpointSavesSettle(
+		coordinator: CheckpointCoordinator | undefined,
+	): Promise<void> {
+		if (!coordinator) return;
+		const signal = this.settings.executionSignal;
+		if (!signal) {
+			await coordinator.savesSettled();
+			return;
+		}
+		if (signal.aborted) return;
+		let onAbort!: () => void;
+		const aborted = new Promise<void>((resolve) => {
+			onAbort = resolve;
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			await Promise.race([coordinator.savesSettled(), aborted]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	/**
 	 * Stops triggers and alignment, aborts the remaining work, and closes the
 	 * sinks and metric reporters. A close failure is reported only when the
-	 * attempt did not fail already.
+	 * attempt did not fail already. Then it waits for the attempt's
+	 * checkpoint saves.
 	 */
 	private async teardown(runtime: AttemptRuntime): Promise<void> {
 		runtime.checkpointTriggers?.close();
+		// A failed attempt starts no further checkpoint save or sink commit.
+		if (this.hasPrimaryFailure) {
+			void runtime.coordinator?.fail(this.primaryFailure);
+		}
 		runtime.watermarkAlignment?.close();
 		this.settings.executionSignal?.removeEventListener(
 			"abort",
@@ -1100,6 +1164,7 @@ export class ExecutionAttempt {
 			}),
 		);
 		await runtime.metricReporterRuntime.close();
+		await this.untilCheckpointSavesSettle(runtime.coordinator);
 		if (!this.hasPrimaryFailure) {
 			const closeFailure = closing.find(
 				(result): result is PromiseRejectedResult =>

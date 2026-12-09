@@ -95,3 +95,41 @@ test("watermark strategies reject invalid alignment, idleness, and timestamp ass
 		/requires a watermark strategy/u,
 	);
 });
+
+test("withWatermarks applies the strategy's timestamp assigner", async () => {
+	const { collectSink, StreamExecutionEnvironment } = await import(
+		"../dist/index.js"
+	);
+	const environment = new StreamExecutionEnvironment();
+	const events = [
+		{ key: "a", at: 1 },
+		{ key: "a", at: 4 },
+		{ key: "a", at: 12 },
+	];
+	const sink = environment
+		.fromElements(...events)
+		.withWatermarks(
+			WatermarkStrategy.forMonotonousTimestamps().withTimestampAssigner(
+				(event) => event.at,
+			),
+		)
+		.keyBy((event) => event.key)
+		.windowTumbling(10)
+		.reduce((left, right) => ({ key: left.key, at: left.at + right.at }))
+		.sinkTo(collectSink());
+	const result = await environment.execute("strategy-assigner");
+	assert.deepEqual(
+		sink.valueFrom(result).map((record) => [record.value.at, record.timestamp]),
+		[
+			[5, 9],
+			[12, 19],
+		],
+	);
+	assert.deepEqual(
+		environment
+			.executionPlan()
+			.nodes.map((node) => node.name)
+			.filter((name) => name.startsWith("Watermark")),
+		["Watermark Generator Timestamp Assigner", "Watermark Generator"],
+	);
+});

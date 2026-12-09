@@ -40,6 +40,12 @@
 - A pending savepoint in a worker group fails when worker 0 completes,
   instead of waiting for the rest of the group.
 - A remote worker connection must register within 5 seconds.
+- `withWatermarks(strategy)` applies the strategy's timestamp assigner in a
+  new `"<name> Timestamp Assigner"` operator, as `fromSource()` does. Before,
+  it ignored the assigner, so a job failed on records without timestamps or
+  kept the timestamps records already had. Savepoints of jobs that relied on
+  generated operator IDs and used such a strategy need `uid()` on their
+  operators to restore.
 - The published types no longer include the environment's graph-building
   methods (`stream()`, `addTransform()`, `addTwoInputTransform()`,
   `addUnion()`, `registerSink()`, `setNodeUid()`, `setNodeParallelism()`,

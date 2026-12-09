@@ -829,16 +829,35 @@ export class DataStream<T> {
 	}
 
 	/**
-	 * Returns this stream with watermarks that `strategy` generates from the
-	 * timestamps records already carry; the strategy's own timestamp assigner
-	 * is not used here. The job fails on a record without a timestamp unless
-	 * the strategy is `noWatermarks()`. Watermarks are tracked per source
-	 * split, and the generator's state is saved with checkpoints. The default
-	 * operator name is `"Watermark Generator"`.
+	 * Returns this stream with watermarks that `strategy` generates. When the
+	 * strategy has a timestamp assigner (`withTimestampAssigner()`), records
+	 * first get timestamps from it, in an operator named
+	 * `"<name> Timestamp Assigner"`, as `fromSource()` does. Otherwise the
+	 * watermarks follow the timestamps records already carry, and the job
+	 * fails on a record without a timestamp unless the strategy is
+	 * `noWatermarks()`. Watermarks are tracked per source split, and the
+	 * generator's state is saved with checkpoints. The default operator name
+	 * is `"Watermark Generator"`.
 	 */
 	withWatermarks(
 		strategy: WatermarkStrategy<T>,
 		name = "Watermark Generator",
+	): DataStream<T> {
+		const assigner = strategy.timestampAssigner;
+		if (!assigner) return this.generateWatermarks(strategy, name);
+		return this.assignTimestamps(
+			(event, previousTimestamp) => assigner(event, previousTimestamp),
+			`${name} Timestamp Assigner`,
+		).generateWatermarks(strategy, name);
+	}
+
+	/**
+	 * @internal Generates watermarks from the timestamps records carry,
+	 * without the strategy's timestamp assigner.
+	 */
+	generateWatermarks(
+		strategy: WatermarkStrategy<T>,
+		name: string,
 	): DataStream<T> {
 		let nodeId = 0;
 		nodeId = this.environment.addTransform<T, T>(
@@ -859,7 +878,8 @@ export class DataStream<T> {
 	/**
 	 * Assigns timestamps with `assigner`, then generates watermarks with
 	 * `strategy`, as operators named `"<name> Timestamp Assigner"` and
-	 * `"<name> Generator"`; the strategy's own timestamp assigner is not used.
+	 * `"<name> Generator"`; `assigner` replaces any timestamp assigner the
+	 * strategy has.
 	 * `setParallelism()` on the result sets both. Give them the parallelism
 	 * of their input, so that each generator reads one input partition in
 	 * order. The default name is `"Timestamps and Watermarks"`.
@@ -872,7 +892,7 @@ export class DataStream<T> {
 		return this.assignTimestamps(
 			assigner,
 			`${name} Timestamp Assigner`,
-		).withWatermarks(strategy, `${name} Generator`);
+		).generateWatermarks(strategy, `${name} Generator`);
 	}
 
 	/**
@@ -1538,7 +1558,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		name = "Keyed Timestamps and Watermarks",
 	): DataStream<T> {
 		return this.assignTimestamps(assigner, `${name} Timestamp Assigner`)
-			.withWatermarks(strategy, `${name} Generator`)
+			.generateWatermarks(strategy, `${name} Generator`)
 			.setParallelism(this.parallelism);
 	}
 

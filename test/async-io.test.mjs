@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { StreamExecutionEnvironment } from "../dist/index.js";
 import {
 	asyncWaitTransform,
 	exponentialBackoffAsyncRetryStrategy,
@@ -248,6 +249,46 @@ test("async wait preserves ordered results and snapshots requests at barriers", 
 	assert.equal(snapshot.functionState.entries.size, 1);
 	assert.deepEqual(output.at(-1), { kind: "watermark", timestamp: 9 });
 	assert.equal(closed, true);
+});
+
+test("async wait emits results in input order by default when requests finish in reverse", async () => {
+	async function run(options) {
+		const env = new StreamExecutionEnvironment();
+		const pending = [];
+		const finished = [];
+		const output = [];
+		env
+			.fromElements(1, 2, 3, 4)
+			.asyncWait(
+				() => ({
+					asyncInvoke(value, result) {
+						pending.push(() => {
+							finished.push(value);
+							result.complete([value * 10]);
+						});
+						// Once all four requests are in flight, finish them last first.
+						if (pending.length === 4) {
+							setImmediate(() => {
+								for (const finish of pending.reverse()) finish();
+							});
+						}
+					},
+				}),
+				{ capacity: 4, timeoutMs: 60_000, ...options },
+			)
+			.forEach((value) => {
+				output.push(value);
+			});
+		await env.execute("async-wait-output-order");
+		return { finished, output };
+	}
+
+	const ordered = await run({});
+	assert.deepEqual(ordered.finished, [4, 3, 2, 1]);
+	assert.deepEqual(ordered.output, [10, 20, 30, 40]);
+	const unordered = await run({ outputMode: "unordered" });
+	assert.deepEqual(unordered.finished, [4, 3, 2, 1]);
+	assert.deepEqual(unordered.output, [40, 30, 20, 10]);
 });
 
 test("async wait supports unordered output, restore, and terminal checkpoint fences", async () => {

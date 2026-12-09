@@ -8,6 +8,7 @@ import {
 	FileSpillStateBackend,
 	StreamExecutionEnvironment,
 	ValueStateDescriptor,
+	WatermarkStrategy,
 } from "../dist/index.js";
 import { DataStream } from "../dist/stream/data-stream.js";
 
@@ -135,6 +136,79 @@ test("session reductions merge a late-arriving bridge that touches both sessions
 	assert.deepEqual(records(output), [
 		{ value: { key: "a", total: 7 }, timestamp: 14 },
 	]);
+});
+
+test("a late update fires a session at once when the watermark is at the session's last timestamp", async () => {
+	async function sessions(events) {
+		const env = new StreamExecutionEnvironment();
+		// A watermark at each event's timestamp, as in the lateness guide.
+		const watermarks = WatermarkStrategy.forGenerator(() => ({
+			onEvent(_event, timestamp, output) {
+				output.emitWatermark(timestamp);
+			},
+			onPeriodicEmit() {},
+		}));
+		const fired = [];
+		env
+			.fromElements(...events)
+			.assignTimestampsAndWatermarks((event) => event.at, watermarks)
+			.keyBy((event) => event.key)
+			.windowSession(10)
+			.allowedLateness(100)
+			.process({
+				process(key, context, values, output) {
+					const { start, end } = context.window();
+					output.collect({
+						key,
+						window: [start, end],
+						ids: [...values].map((value) => value.id),
+						watermark: context.currentWatermark(),
+					});
+				},
+			})
+			.forEach((value) => {
+				fired.push(value);
+			});
+		await env.execute("late-session-boundary");
+		return fired;
+	}
+
+	// "b" moves the watermark to 9, the last timestamp of session [0, 10), so
+	// it fires. A late record at 0 updates it without changing its bounds.
+	assert.deepEqual(
+		await sessions([
+			{ key: "a", id: "a0", at: 0 },
+			{ key: "b", id: "b9", at: 9 },
+			{ key: "a", id: "late0", at: 0 },
+		]),
+		[
+			{ key: "a", window: [0, 10], ids: ["a0"], watermark: 9 },
+			{ key: "a", window: [0, 10], ids: ["a0", "late0"], watermark: 9 },
+			{ key: "b", window: [9, 19], ids: ["b9"], watermark: Infinity },
+		],
+	);
+
+	// At watermark 21 both sessions of "a" have fired. A late record at 5
+	// bridges them into [0, 22), whose last timestamp is the watermark.
+	assert.deepEqual(
+		await sessions([
+			{ key: "a", id: "a0", at: 0 },
+			{ key: "a", id: "a12", at: 12 },
+			{ key: "b", id: "b21", at: 21 },
+			{ key: "a", id: "late5", at: 5 },
+		]),
+		[
+			{ key: "a", window: [0, 10], ids: ["a0"], watermark: 12 },
+			{ key: "a", window: [12, 22], ids: ["a12"], watermark: 21 },
+			{
+				key: "a",
+				window: [0, 22],
+				ids: ["a0", "late5", "a12"],
+				watermark: 21,
+			},
+			{ key: "b", window: [21, 31], ids: ["b21"], watermark: Infinity },
+		],
+	);
 });
 
 for (const [name, build] of [

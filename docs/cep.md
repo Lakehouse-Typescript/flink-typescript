@@ -67,6 +67,8 @@ watermark are dropped. Patterns without `within()` match records as they
 arrive and do not wait for watermarks.
 
 Pattern partial matches use keyed managed state and event-time timers, so they
-are included in job checkpoints and savepoints. Each match is a read-only
+are included in job checkpoints and savepoints. A bounded partial match leaves
+state once the watermark reaches its deadline, because no record that could
+complete it can arrive after that. Each match is a read-only
 record keyed by stage name; its values are arrays so the shape remains ready
 for patterns that collect multiple events per stage.

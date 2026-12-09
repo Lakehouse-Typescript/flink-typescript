@@ -616,6 +616,28 @@ test("file checkpoint storage validates chunk checksums before loading state", a
 	});
 });
 
+test("file checkpoint storage rejects a state chunk replaced by other valid state", async () => {
+	await withTempDirectory(async (directory) => {
+		const jobName = "replaced-state-chunk";
+		const checkpointPath = join(directory, `${jobName}.checkpoint`);
+		await new FileCheckpointStorage(directory).save(
+			checkpoint(jobName, 1, new Map([["source:0", { offset: 1 }]])),
+		);
+		const envelope = deserialize(await readFile(checkpointPath));
+		const digest = envelope.snapshot.stateChunks.get("source:0");
+		// The chunk still deserializes, but to state its digest does not name.
+		await writeFile(
+			join(`${checkpointPath}.chunks`, `${digest}.bin`),
+			serialize({ offset: 99 }),
+		);
+
+		await assert.rejects(
+			new FileCheckpointStorage(directory).load(jobName),
+			invalidWithCopies(2),
+		);
+	});
+});
+
 test("file checkpoint storage rejects missing and unreadable state chunks", async () => {
 	await withTempDirectory(async (directory) => {
 		const storage = new FileCheckpointStorage(directory);

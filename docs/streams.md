@@ -223,8 +223,9 @@ total time for a record, including retries. Results come out in input
 order by default. Set `outputMode: 'unordered'` to emit results as they
 finish within each watermark or side-output boundary.
 
-This example looks up customer names in memory. The factory gives
-each subtask its own async function instance.
+This example looks up customer names in memory, and the first lookup
+takes longer than the second. The factory gives each subtask its own
+async function instance.
 
 ```ts
 import {
@@ -240,7 +241,10 @@ const events = env.fromElements({ customerId: 'a' }, { customerId: 'b' });
 events.asyncWait<EnrichedEvent>(() => ({
   asyncInvoke(event, result) {
     const customerName = customers.get(event.customerId);
-    result.complete(customerName ? [{ ...event, customerName }] : []);
+    const delayMs = event.customerId === 'a' ? 20 : 0;
+    setTimeout(() => {
+      result.complete(customerName ? [{ ...event, customerName }] : []);
+    }, delayMs);
   },
   timeout(event, result) {
     result.complete([{ ...event, customerName: 'Unknown' }]);
@@ -258,7 +262,12 @@ events.asyncWait<EnrichedEvent>(() => ({
 await env.execute('customer-lookup');
 ```
 
-The example prints `Ada` and `Ben` on separate lines.
+Ben's lookup finishes first, but the results come out in input order:
+
+```text
+Ada
+Ben
+```
 
 - Complete each `ResultFuture` once with `complete(values)` or
   `completeExceptionally(error)`. Use `complete([])` to emit zero records.

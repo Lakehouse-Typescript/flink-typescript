@@ -330,6 +330,86 @@ test("CEP partial matches survive savepoint restore", async () => {
 	assert.deepEqual(restoredMatches, [{ start: "start", end: "end" }]);
 });
 
+/** Collects the `id` of every event held anywhere in saved state. */
+function savedEventIds(value, ids = new Set()) {
+	if (value instanceof Map) {
+		for (const entry of value.values()) savedEventIds(entry, ids);
+	} else if (Array.isArray(value) || value instanceof Set) {
+		for (const entry of value) savedEventIds(entry, ids);
+	} else if (value !== null && typeof value === "object") {
+		if (typeof value.id === "string") ids.add(value.id);
+		for (const entry of Object.values(value)) savedEventIds(entry, ids);
+	}
+	return ids;
+}
+
+test("CEP drops a partial match from state once the watermark reaches its deadline", async () => {
+	const savepoints = new Map();
+	let markWatermarkSent;
+	const watermarkSent = new Promise((resolve) => {
+		markWatermarkSent = resolve;
+	});
+	const record = (value) => ({ kind: "record", value, timestamp: value.at });
+	const source = {
+		checkpointMode: "request",
+		restoreState() {},
+		snapshotState() {
+			return {};
+		},
+		openWithCheckpoints(context) {
+			return (async function* () {
+				// Within 10 ms, "a" must end before 110 and "c" before 115. At
+				// watermark 110 no record before 110 can arrive, so "a" can
+				// never complete.
+				yield record({ account: "a", id: "a-start", kind: "start", at: 100 });
+				yield record({ account: "c", id: "c-start", kind: "start", at: 105 });
+				yield { kind: "watermark", timestamp: 110 };
+				markWatermarkSent();
+				await new Promise((resolve) => {
+					context.signal.addEventListener("abort", resolve, { once: true });
+				});
+				context.signal.throwIfAborted();
+			})();
+		},
+	};
+	const env = new StreamExecutionEnvironment().enableCheckpointing(20);
+	env.setSavepointStorage({
+		async save(path, snapshot) {
+			savepoints.set(path, snapshot);
+		},
+		async load(path) {
+			return savepoints.get(path);
+		},
+	});
+	const matches = [];
+	env
+		.fromSource(source, "CEP Expiry Source")
+		.keyBy((event) => event.account)
+		.match(
+			Pattern.begin("start")
+				.where((event) => event.kind === "start")
+				.followedBy("end")
+				.where((event) => event.kind === "end")
+				.within(10),
+		)
+		.select((match) => match)
+		.forEach((match) => {
+			matches.push(match);
+		});
+	const running = env.submit("cep-expiry");
+	await watermarkSent;
+	// The savepoint barrier follows the watermark, so the expiry timers for
+	// everything up to 110 have fired before the pattern state is saved.
+	await running.triggerSavepoint("memory://cep-expiry");
+	running.cancel(new Error("CEP expiry captured"));
+	await assert.rejects(running.completion, /CEP expiry captured/);
+
+	const saved = savedEventIds(savepoints.get("memory://cep-expiry")?.operators);
+	assert.equal(saved.has("c-start"), true, "a live partial match stays");
+	assert.equal(saved.has("a-start"), false, "an expired partial match leaves");
+	assert.deepEqual(matches, []);
+});
+
 test("CEP pattern builders validate names, conditions, and intervals", () => {
 	assert.throws(() => Pattern.begin(""), /stage names/);
 	assert.throws(() => Pattern.begin("start").next("start"), /already in use/);

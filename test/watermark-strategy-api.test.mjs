@@ -133,3 +133,74 @@ test("withWatermarks applies the strategy's timestamp assigner", async () => {
 		["Watermark Generator Timestamp Assigner", "Watermark Generator"],
 	);
 });
+
+test("withIdleness marks a silent input idle after its timeout, not later", async () => {
+	const { StreamExecutionEnvironment } = await import("../dist/index.js");
+	// Long enough that scheduling delays of tens or hundreds of milliseconds
+	// cannot blur going idle after one timeout with going idle after three.
+	const idleTimeoutMs = 1_000;
+	let release;
+	const released = new Promise((resolve) => {
+		release = resolve;
+	});
+	async function* active() {
+		yield { key: "k", at: 1_000 };
+		await released;
+	}
+	// biome-ignore lint/correctness/useYield: the input stays open without records.
+	async function* silent() {
+		await released;
+	}
+	let timerFired;
+	const fired = new Promise((resolve) => {
+		timerFired = resolve;
+	});
+	const environment = new StreamExecutionEnvironment();
+	const strategy = WatermarkStrategy.forMonotonousTimestamps();
+	const quiet = environment
+		.fromAsyncIterable(silent)
+		.assignTimestampsAndWatermarks(
+			(event) => event.at,
+			strategy.withIdleness(idleTimeoutMs),
+		);
+	environment
+		.fromAsyncIterable(active)
+		.assignTimestampsAndWatermarks((event) => event.at, strategy)
+		.union(quiet)
+		.keyBy((event) => event.key)
+		.process({
+			processElement(_event, context) {
+				context.timerService().registerEventTimeTimer(500);
+			},
+			onTimer() {
+				timerFired(Date.now());
+			},
+		})
+		.forEach(() => {});
+
+	// The silent input holds the combined watermark back until it is idle.
+	const startedAt = Date.now();
+	const job = environment.submit("idle-input");
+	let deadline;
+	try {
+		const firedAt = await Promise.race([
+			fired,
+			new Promise((resolve) => {
+				deadline = setTimeout(resolve, 2 * idleTimeoutMs);
+			}),
+		]);
+		assert.ok(
+			firedAt !== undefined,
+			"the silent input should go idle within twice its timeout",
+		);
+		assert.ok(
+			firedAt - startedAt >= idleTimeoutMs,
+			`the silent input went idle after ${firedAt - startedAt} ms`,
+		);
+	} finally {
+		clearTimeout(deadline);
+		job.cancel(new Error("idle input checked"));
+		release();
+		await assert.rejects(job.completion, /idle input checked/u);
+	}
+});

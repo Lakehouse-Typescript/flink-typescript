@@ -1023,3 +1023,44 @@ test("snapshot validation rejects mismatched tokens and invalid descriptors", ()
 		false,
 	);
 });
+
+test("map state entriesWhere passes copies to the predicate on every backend", async () => {
+	await withTempDirectory(async (directory) => {
+		const spill = new FileSpillStateBackend({ directory });
+		const backends = [
+			new KeyedStateBackend(),
+			new KeyedStateBackend(
+				undefined,
+				undefined,
+				spill.createStateStorage({
+					jobName: "entries-where",
+					executionId: "entries-where-1",
+					operatorId: 1,
+					storeName: "keyed",
+				}),
+			),
+		];
+		const results = backends.map((backend) => {
+			backend.setCurrentKey("user");
+			const sessions = backend.getMapState(new MapStateDescriptor("sessions"));
+			sessions.put("a", { end: 10 });
+			sessions.put("b", { end: 20 });
+			const matched = [
+				...sessions.entriesWhere((_key, value) => {
+					// A predicate that changes its argument must not change state.
+					value.end += 100;
+					return value.end > 115;
+				}),
+			];
+			return { matched, stored: [...sessions.entries()] };
+		});
+		for (const { matched, stored } of results) {
+			assert.deepEqual(matched, [["b", { end: 120 }]]);
+			assert.deepEqual(stored, [
+				["a", { end: 10 }],
+				["b", { end: 20 }],
+			]);
+		}
+		spill.cleanupExecution("entries-where-1");
+	});
+});

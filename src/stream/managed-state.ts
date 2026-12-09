@@ -649,9 +649,12 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		return {
 			*[Symbol.iterator]() {
 				for (const entry of stored?.values() ?? []) {
+					// The predicate gets copies, as with spilled state, so it
+					// cannot change stored values on any backend.
 					const key = cloneCheckpointState(entry.key);
-					if (!predicate(key, entry.value)) continue;
-					yield [key, cloneCheckpointState(entry.value)] as const;
+					const value = cloneCheckpointState(entry.value);
+					if (!predicate(key, value)) continue;
+					yield [key, value] as const;
 				}
 			},
 		};

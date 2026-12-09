@@ -1,5 +1,98 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- Worker channels use protocol version 2. A worker registers with a JSON
+  frame before the relay decodes any structured data, so workers and relays
+  must be upgraded together.
+- Rich functions on a keyed stream (`mapRich()`, `flatMapRich()`, and
+  `filterRich()` after `keyBy()`) now get keyed state. Checkpoints and
+  savepoints that stored their state as operator state cannot be restored.
+- Checkpoints that do not complete within `checkpointTimeoutMs` (default
+  10 minutes) expire. By default a job fails on the first expired
+  checkpoint; set `tolerableCheckpointFailures` to allow more.
+- A SQL query reads a column missing from a row as `NULL` instead of
+  `undefined`.
+- An Iceberg source that starts fresh on several workers needs the
+  `snapshotId` scan option, so every worker plans the same task groups.
+- Restarting a job that read a one-shot iterable from `fromCollection()` or
+  `fromAsyncIterable()` now fails with an explanation instead of silently
+  reading nothing. Pass an array or a factory to make the source repeatable.
+- Worker groups no longer restart individual workers. A failed group
+  reports its original error. When the job set a restart strategy, the
+  error says restart strategies are not supported in worker groups yet.
+
+### Added
+
+- `sinkTo()` returns a sink typed by its value, and `sink.valueFrom(result)`
+  reads that value after the job. `SinkFactoryValue<T>` describes the value
+  of a sink with one writer per subtask.
+- Checkpoint timeouts and tolerated failures, with the
+  `checkpoints.numberOfFailedCheckpoints` gauge.
+- Worker heartbeats (`heartbeatIntervalMs`, `heartbeatTimeoutMs`),
+  registration and request timeouts, and cancellation that escalates from
+  `SIGTERM` to `SIGKILL` (`cancelTimeoutMs`, `killTimeoutMs`) so worker
+  processes never outlive their parent.
+- Remote relays bound TLS handshakes, and remote workers refuse a plaintext
+  connection to a relay outside loopback unless `allowInsecure` is set.
+- Kafka sources commit offsets in the background and report failures to
+  `onCommitError` with `KafkaOffsetCommitFailure`.
+- Split sources can return splits with `addSplitsBack()`, and readers can
+  emit typed `SourceSplitFinishedEvent`s.
+- `createTemporaryView()` takes `columns`, so queries that name unknown
+  columns fail when they are planned.
+- `AnyMapStateDescriptor` and `AnyListStateDescriptor`, which `broadcast()`
+  and `applyToKeyedState()` now accept, so typed descriptors such as
+  `MapStateDescriptor<string, Rule>` compile.
+
+### Fixed
+
+- Keyed `connect().keyBy().process()` jobs with checkpointing no longer fail
+  with a duplicate barrier when a source finishes during a checkpoint.
+- Each source emits one barrier per checkpoint, and aborted checkpoints
+  release everything waiting for them.
+- The checkpoint coordinator writes a prepared snapshot only when sinks
+  have commits to replay, and no longer keeps a full clone of the last
+  checkpoint's state.
+- File checkpoint storage compares state digests instead of re-reading
+  every generation: saves are 4 to 18 times faster and loads 13 times
+  faster for a 300,000-entry state. Stale lock removal no longer deletes
+  a lock another process just took, and temporary files left by
+  interrupted saves are removed.
+- Spill state is scoped to each parallel subtask and fenced when a scope is
+  reopened. `MapState.entriesWhere()` predicates get copies.
+- Touching session windows merge. Processing-time windows forward upstream
+  watermarks, keep timers unless a deadline moves earlier, and no longer
+  crash on a rejected prefetch.
+- Source timestamps survive into timestamp assigners, which also receive
+  the previous timestamp.
+- Interval joins rebuild their timestamp indexes when reopened.
+- Workers drop late exchange deliveries instead of crashing, route watermark
+  alignment requests to the right group, and deliver a cancel before close.
+- Split enumerator and reader checkpoints are ordered while assignments are
+  in flight. Finished splits release their watermarks.
+- Source teardown no longer waits forever on a paused generator.
+- Iceberg sinks stage the same row shape at every batch size, and Iceberg
+  sources agree on a row budget across workers.
+- An idle Kafka source reader can be cancelled.
+
+### Improved
+
+- Built-in collection and sequence sources read synchronously: a
+  checkpointed 200,000-record collection runs in about 140 ms instead of
+  about 2 s.
+- Count windows append without `Array#shift`, window state is cloned once
+  per barrier, and split watermarks aggregate incrementally.
+- `addTransform()` and `addTwoInputTransform()` take an options object, and
+  no function in the source is longer than 150 lines.
+- Biome's recommended lint rules are on.
+- `npm run check:docs` typechecks every documentation example and runs each
+  one that shows its output, failing when the output differs.
+- CI also runs the tests on macOS and Windows, and Dependabot keeps npm and
+  GitHub Actions dependencies current.
+
 ## 0.1.0
 
 ### Added

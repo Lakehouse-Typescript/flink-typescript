@@ -253,24 +253,77 @@ test("SQL compares bigint columns with integer literals", async () => {
 	);
 });
 
-test("SQL projection rejects unknown columns when the query executes", async () => {
+test("SQL treats properties missing from a row as NULL", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"notes",
+		environment.fromElements({ id: 1, note: "x" }, { id: 2 }),
+	);
+	for (const query of [
+		"SELECT id FROM notes WHERE note IS NULL",
+		"SELECT id FROM notes WHERE note IS NOT NULL",
+		"SELECT id FROM notes WHERE note = 'x'",
+		"SELECT id FROM notes WHERE NOT note = 'x'",
+		"SELECT id, note, missing FROM notes",
+	]) {
+		tableEnvironment.sqlQuery(query).toDataStream().sinkTo(collectSink());
+	}
+
+	const result = await environment.execute("sql-missing-columns");
+	assert.deepEqual(
+		result.sinks.map((sink) => sink.value.map(({ value }) => value)),
+		[
+			[{ id: 2 }],
+			[{ id: 1 }],
+			[{ id: 1 }],
+			[],
+			[
+				{ id: 1, note: "x", missing: null },
+				{ id: 2, note: null, missing: null },
+			],
+		],
+	);
+});
+
+test("SQL rejects columns outside a declared view schema when the query is planned", async () => {
 	const environment = new StreamExecutionEnvironment();
 	const tableEnvironment = TableEnvironment.create(environment);
 	tableEnvironment.createTemporaryView(
 		"events",
-		environment.fromElements({ id: 1 }),
+		environment.fromElements({ id: 1 }, { id: 2, label: "b" }),
+		{ columns: ["id", "label"] },
 	);
-	tableEnvironment
-		.sqlQuery("SELECT missing FROM events")
-		.toDataStream()
-		.sinkTo(collectSink());
 
-	await assert.rejects(
-		environment.execute("sql-unknown-projection"),
+	assert.throws(
+		() => tableEnvironment.sqlQuery("SELECT missing FROM events"),
 		(error) =>
 			error instanceof TableQueryError &&
-			/Unknown column missing/u.test(error.message),
+			error.message === "Unknown column missing at position 7",
 	);
+	assert.throws(
+		() => tableEnvironment.sqlQuery("SELECT id FROM events WHERE `typo` = 1"),
+		(error) =>
+			error instanceof TableQueryError &&
+			error.message === "Unknown column typo at position 28",
+	);
+	tableEnvironment
+		.sqlQuery("SELECT id, label FROM events WHERE label IS NULL")
+		.toDataStream()
+		.sinkTo(collectSink());
+	assert.deepEqual(values(await environment.execute("sql-view-schema")), [
+		{ id: 1, label: null },
+	]);
+
+	const stream = environment.fromElements({ id: 1 });
+	for (const options of [null, { columns: "id" }, { columns: ["id", ""] }]) {
+		assert.throws(
+			() => tableEnvironment.createTemporaryView("invalid", stream, options),
+			TypeError,
+		);
+	}
+	tableEnvironment.createTemporaryView("unscoped", stream, {});
+	assert.ok(tableEnvironment.sqlQuery("SELECT anything FROM unscoped"));
 });
 
 test("SQL select-star preserves original records and temporary views accept Tables", async () => {

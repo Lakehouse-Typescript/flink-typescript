@@ -92,141 +92,167 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 			"interval-join-right-buffer",
 		);
 		const isFactory = typeof joinFunctionOrFactory === "function";
-
-		const createOperator = (): KeyedCoProcessFunction<K, IN1, IN2, OUT> => {
-			const timestampIndexes = new Map<string, IntervalJoinTimestampIndexes>();
-			const joinFunction = isFactory
-				? (joinFunctionOrFactory as () => ProcessJoinFunction<IN1, IN2, OUT>)()
-				: (joinFunctionOrFactory as ProcessJoinFunction<IN1, IN2, OUT>);
-			if (!joinFunction || typeof joinFunction.processElement !== "function") {
-				throw new TypeError("Interval join requires a processElement function");
-			}
-
-			let leftBuffer: MapState<number, IN1[]> | undefined;
-			let rightBuffer: MapState<number, IN2[]> | undefined;
-			const requireBuffers = () => {
-				if (!leftBuffer || !rightBuffer) {
-					throw new Error("Interval join state is not open");
-				}
-				return { leftBuffer, rightBuffer };
-			};
-
-			const emitPair = async (
-				left: IN1,
-				right: IN2,
-				leftTimestamp: number,
-				rightTimestamp: number,
-				context: KeyedCoProcessContext<K>,
-				output: StreamCollector<OUT>,
-			) => {
-				const outputTimestamp = Math.max(leftTimestamp, rightTimestamp);
-				const joinContext: IntervalJoinContext = {
-					leftTimestamp: () => leftTimestamp,
-					rightTimestamp: () => rightTimestamp,
-					timestamp: () => outputTimestamp,
-					output: (tag, value) => context.output(tag, value, outputTimestamp),
-				};
-				const pairOutput: StreamCollector<OUT> = {
-					collect(value, timestamp = outputTimestamp) {
-						output.collect(value, timestamp);
-					},
-				};
-				await joinFunction.processElement(left, right, joinContext, pairOutput);
-			};
-
-			return {
-				open: async (state: KeyedStateContext<K>) => {
-					leftBuffer = state.getMapState(leftBufferDescriptor);
-					rightBuffer = state.getMapState(rightBufferDescriptor);
-					await joinFunction.open?.();
-				},
-				processElement1: async (left, context, output) => {
-					const timestamp = requireTimestamp(context.timestamp());
-					if (isLate(timestamp, context.currentWatermark())) return;
-					const { leftBuffer, rightBuffer } = requireBuffers();
-					const indexes = intervalJoinTimestampIndexes(
-						timestampIndexes,
-						context.getCurrentKey(),
-						leftBuffer,
-						rightBuffer,
-					);
-					appendBuffer(leftBuffer, timestamp, left);
-					indexes.left.add(timestamp);
-					const lower = addTimestamp(timestamp, lowerBound);
-					const upper = addTimestamp(timestamp, upperBound);
-					for (const rightTimestamp of indexes.right.inRange(lower, upper)) {
-						const rightValues = rightBuffer.get(rightTimestamp) ?? [];
-						for (const right of rightValues) {
-							await emitPair(
-								left,
-								right,
-								timestamp,
-								rightTimestamp,
-								context,
-								output,
-							);
-						}
-					}
-					context
-						.timerService()
-						.registerEventTimeTimer(cleanupDeadline(timestamp, upperBound));
-				},
-				processElement2: async (right, context, output) => {
-					const timestamp = requireTimestamp(context.timestamp());
-					if (isLate(timestamp, context.currentWatermark())) return;
-					const { leftBuffer, rightBuffer } = requireBuffers();
-					const indexes = intervalJoinTimestampIndexes(
-						timestampIndexes,
-						context.getCurrentKey(),
-						leftBuffer,
-						rightBuffer,
-					);
-					appendBuffer(rightBuffer, timestamp, right);
-					indexes.right.add(timestamp);
-					const lower = addTimestamp(timestamp, -upperBound);
-					const upper = addTimestamp(timestamp, -lowerBound);
-					for (const leftTimestamp of indexes.left.inRange(lower, upper)) {
-						const leftValues = leftBuffer.get(leftTimestamp) ?? [];
-						for (const left of leftValues) {
-							await emitPair(
-								left,
-								right,
-								leftTimestamp,
-								timestamp,
-								context,
-								output,
-							);
-						}
-					}
-					context
-						.timerService()
-						.registerEventTimeTimer(cleanupDeadline(timestamp, -lowerBound));
-				},
-				onTimer: async (
-					timestamp: number,
-					context: KeyedCoProcessOnTimerContext<K>,
-				) => {
-					const { leftBuffer, rightBuffer } = requireBuffers();
-					const leftTimestamp =
-						upperBound > 0 ? addTimestamp(timestamp, -upperBound) : timestamp;
-					const rightTimestamp =
-						lowerBound < 0 ? addTimestamp(timestamp, lowerBound) : timestamp;
-					leftBuffer.remove(leftTimestamp);
-					rightBuffer.remove(rightTimestamp);
-					const indexes = timestampIndexes.get(
-						keyedValueToken(context.getCurrentKey()),
-					);
-					indexes?.left.remove(leftTimestamp);
-					indexes?.right.remove(rightTimestamp);
-				},
-				close: () => joinFunction.close?.(),
-			};
+		const settings: IntervalJoinSettings<IN1, IN2> = {
+			lowerBound,
+			upperBound,
+			leftBufferDescriptor,
+			rightBufferDescriptor,
 		};
+		const createOperator = (): KeyedCoProcessFunction<K, IN1, IN2, OUT> =>
+			createIntervalJoinOperator(
+				isFactory
+					? (
+							joinFunctionOrFactory as () => ProcessJoinFunction<IN1, IN2, OUT>
+						)()
+					: (joinFunctionOrFactory as ProcessJoinFunction<IN1, IN2, OUT>),
+				settings,
+			);
 
 		return isFactory
 			? this.streams.process(createOperator, name)
 			: this.streams.process(createOperator(), name);
 	}
+}
+
+interface IntervalJoinSettings<IN1, IN2> {
+	readonly lowerBound: number;
+	readonly upperBound: number;
+	readonly leftBufferDescriptor: MapStateDescriptor<number, IN1[]>;
+	readonly rightBufferDescriptor: MapStateDescriptor<number, IN2[]>;
+}
+
+function createIntervalJoinOperator<K, IN1, IN2, OUT>(
+	joinFunction: ProcessJoinFunction<IN1, IN2, OUT>,
+	settings: IntervalJoinSettings<IN1, IN2>,
+): KeyedCoProcessFunction<K, IN1, IN2, OUT> {
+	if (!joinFunction || typeof joinFunction.processElement !== "function") {
+		throw new TypeError("Interval join requires a processElement function");
+	}
+	const { lowerBound, upperBound } = settings;
+	const timestampIndexes = new Map<string, IntervalJoinTimestampIndexes>();
+	let leftBuffer: MapState<number, IN1[]> | undefined;
+	let rightBuffer: MapState<number, IN2[]> | undefined;
+	const openRecord = (context: KeyedCoProcessContext<K>) => {
+		const timestamp = requireTimestamp(context.timestamp());
+		if (isLate(timestamp, context.currentWatermark())) return undefined;
+		if (!leftBuffer || !rightBuffer) {
+			throw new Error("Interval join state is not open");
+		}
+		const indexes = intervalJoinTimestampIndexes(
+			timestampIndexes,
+			context.getCurrentKey(),
+			leftBuffer,
+			rightBuffer,
+		);
+		return { timestamp, leftBuffer, rightBuffer, indexes };
+	};
+
+	return {
+		open: async (state: KeyedStateContext<K>) => {
+			// A shared operator instance is reopened for every restart attempt.
+			// Drop cached indexes so they are rebuilt from the restored buffers.
+			timestampIndexes.clear();
+			leftBuffer = state.getMapState(settings.leftBufferDescriptor);
+			rightBuffer = state.getMapState(settings.rightBufferDescriptor);
+			await joinFunction.open?.();
+		},
+		processElement1: async (left, context, output) => {
+			const record = openRecord(context);
+			if (!record) return;
+			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
+			appendBuffer(leftBuffer, timestamp, left);
+			indexes.left.add(timestamp);
+			const lower = addTimestamp(timestamp, lowerBound);
+			const upper = addTimestamp(timestamp, upperBound);
+			for (const rightTimestamp of indexes.right.inRange(lower, upper)) {
+				for (const right of rightBuffer.get(rightTimestamp) ?? []) {
+					await emitIntervalJoinPair(joinFunction, context, output, {
+						left,
+						right,
+						leftTimestamp: timestamp,
+						rightTimestamp,
+					});
+				}
+			}
+			context
+				.timerService()
+				.registerEventTimeTimer(cleanupDeadline(timestamp, upperBound));
+		},
+		processElement2: async (right, context, output) => {
+			const record = openRecord(context);
+			if (!record) return;
+			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
+			appendBuffer(rightBuffer, timestamp, right);
+			indexes.right.add(timestamp);
+			const lower = addTimestamp(timestamp, -upperBound);
+			const upper = addTimestamp(timestamp, -lowerBound);
+			for (const leftTimestamp of indexes.left.inRange(lower, upper)) {
+				for (const left of leftBuffer.get(leftTimestamp) ?? []) {
+					await emitIntervalJoinPair(joinFunction, context, output, {
+						left,
+						right,
+						leftTimestamp,
+						rightTimestamp: timestamp,
+					});
+				}
+			}
+			context
+				.timerService()
+				.registerEventTimeTimer(cleanupDeadline(timestamp, -lowerBound));
+		},
+		onTimer: async (
+			timestamp: number,
+			context: KeyedCoProcessOnTimerContext<K>,
+		) => {
+			if (!leftBuffer || !rightBuffer) {
+				throw new Error("Interval join state is not open");
+			}
+			const leftTimestamp =
+				upperBound > 0 ? addTimestamp(timestamp, -upperBound) : timestamp;
+			const rightTimestamp =
+				lowerBound < 0 ? addTimestamp(timestamp, lowerBound) : timestamp;
+			leftBuffer.remove(leftTimestamp);
+			rightBuffer.remove(rightTimestamp);
+			const indexes = timestampIndexes.get(
+				keyedValueToken(context.getCurrentKey()),
+			);
+			indexes?.left.remove(leftTimestamp);
+			indexes?.right.remove(rightTimestamp);
+		},
+		close: () => joinFunction.close?.(),
+	};
+}
+
+async function emitIntervalJoinPair<K, IN1, IN2, OUT>(
+	joinFunction: ProcessJoinFunction<IN1, IN2, OUT>,
+	context: KeyedCoProcessContext<K>,
+	output: StreamCollector<OUT>,
+	pair: {
+		readonly left: IN1;
+		readonly right: IN2;
+		readonly leftTimestamp: number;
+		readonly rightTimestamp: number;
+	},
+): Promise<void> {
+	const { leftTimestamp, rightTimestamp } = pair;
+	const outputTimestamp = Math.max(leftTimestamp, rightTimestamp);
+	const joinContext: IntervalJoinContext = {
+		leftTimestamp: () => leftTimestamp,
+		rightTimestamp: () => rightTimestamp,
+		timestamp: () => outputTimestamp,
+		output: (tag, value) => context.output(tag, value, outputTimestamp),
+	};
+	const pairOutput: StreamCollector<OUT> = {
+		collect(value, timestamp = outputTimestamp) {
+			output.collect(value, timestamp);
+		},
+	};
+	await joinFunction.processElement(
+		pair.left,
+		pair.right,
+		joinContext,
+		pairOutput,
+	);
 }
 
 interface IntervalJoinTimestampIndexes {

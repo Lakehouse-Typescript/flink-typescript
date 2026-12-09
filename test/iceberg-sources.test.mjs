@@ -1767,6 +1767,7 @@ test("parallel table sources validate planning support and skip zero-limit plann
 
 	const scheduled = icebergTableSource(taskGroupTable([[task("file-a")]]), {
 		limit: 5,
+		snapshotId: 9n,
 	});
 	await assert.rejects(
 		scheduled.createSubtaskSources(
@@ -1864,6 +1865,152 @@ test("parallel table sources validate planning support and skip zero-limit plann
 			/taskGroupConcurrency/u,
 		);
 	}
+});
+
+function twoWorkerContext(workerIndex) {
+	return sourceContext({
+		operatorId: 5,
+		workerRuntime: {
+			workerIndex,
+			workerCount: 2,
+			schedule: {
+				tasks: [
+					{ kind: "operator", id: 5, subtaskIndex: 0, workerId: "worker-0" },
+					{ kind: "operator", id: 5, subtaskIndex: 1, workerId: "worker-1" },
+				],
+				workerLoads: [{ workerId: "worker-0" }, { workerId: "worker-1" }],
+			},
+		},
+	});
+}
+
+test("distributed parallel scans restore the job-wide row limit budget", async () => {
+	const table = {
+		scan(_options, tasks) {
+			const file = tasks[0].file.path;
+			return (async function* () {
+				for (let row = 0; row < 50; row += 1) yield { file, row };
+			})();
+		},
+		async *iterateTaskGroups() {
+			yield [task("file-a")];
+			yield [task("file-b")];
+			yield [task("file-c")];
+			yield [task("file-d")];
+		},
+	};
+	const source = icebergTableSource(table, { limit: 100, snapshotId: 9n });
+	const saved = {
+		version: 2,
+		snapshotId: 9n,
+		completedGroups: new Map(),
+		rowsEmitted: 30n,
+		finished: false,
+	};
+
+	// Each worker restores both readers' states (60 rows in total) and may
+	// emit only its share of the 40 rows left under the limit.
+	let emitted = 60;
+	for (const workerIndex of [0, 1]) {
+		const readers = await source.createSubtaskSources(
+			2,
+			twoWorkerContext(workerIndex),
+			[saved, saved],
+		);
+		const reader = readers[workerIndex];
+		const rows = (await collect(reader.openWithCheckpoints(sourceContext())))
+			.filter(({ kind }) => kind === "record")
+			.map(({ value }) => value);
+		assert.equal(rows.length, 20);
+		assert.equal(reader.snapshotState().rowsEmitted, 50n);
+		emitted += rows.length;
+	}
+	assert.equal(emitted, 100);
+
+	await assert.rejects(
+		source.createSubtaskSources(2, twoWorkerContext(0), [
+			{ ...saved, rowsEmitted: 60n },
+			{ ...saved, rowsEmitted: 41n },
+		]),
+		/exceeds the scan row limit/u,
+	);
+});
+
+test("distributed parallel scans plan one snapshot when the table changes between worker loads", async () => {
+	const pinnedGroups = [[task("file-a")], [task("file-b")], [task("file-c")]];
+	let unpinnedLoads = 0;
+	const plannedSnapshots = [];
+	// Every unpinned load sees a newer snapshot that adds a file in front.
+	const table = {
+		scan(_options, tasks) {
+			const file = tasks[0].file.path;
+			return (async function* () {
+				yield { file };
+			})();
+		},
+		async *iterateTaskGroups(options) {
+			plannedSnapshots.push(options.snapshotId);
+			if (options.snapshotId === 9n) {
+				yield* pinnedGroups;
+				return;
+			}
+			unpinnedLoads += 1;
+			const snapshotId = 9n + BigInt(unpinnedLoads);
+			yield [task(`new-${unpinnedLoads}`, snapshotId)];
+			for (const [group] of pinnedGroups) {
+				yield [task(group.file.path, snapshotId)];
+			}
+		},
+	};
+
+	const unpinned = icebergTableSource(table);
+	for (const workerIndex of [0, 1]) {
+		await assert.rejects(
+			unpinned.createSubtaskSources(2, twoWorkerContext(workerIndex), [
+				undefined,
+				undefined,
+			]),
+			/require the snapshotId scan option/u,
+		);
+	}
+	assert.equal(unpinnedLoads, 0);
+
+	const pinned = icebergTableSource(table, { snapshotId: 9n });
+	const files = [];
+	const states = [];
+	for (const workerIndex of [0, 1]) {
+		unpinnedLoads += 1; // the table moves on between the workers' loads
+		const readers = await pinned.createSubtaskSources(
+			2,
+			twoWorkerContext(workerIndex),
+			[undefined, undefined],
+		);
+		const reader = readers[workerIndex];
+		for (const event of await collect(
+			reader.openWithCheckpoints(sourceContext()),
+		)) {
+			if (event.kind === "record") files.push(event.value.file);
+		}
+		states.push(reader.snapshotState());
+	}
+	assert.deepEqual(files.sort(), ["file-a", "file-b", "file-c"]);
+	assert.deepEqual(
+		states.map(({ snapshotId }) => snapshotId),
+		[9n, 9n],
+	);
+
+	// After a restore, the checkpointed snapshot pins planning on every worker.
+	const restarted = await unpinned.createSubtaskSources(
+		2,
+		twoWorkerContext(1),
+		states.map((state) => ({
+			...state,
+			completedGroups: new Map(),
+			finished: false,
+		})),
+	);
+	assert.equal(restarted[1].snapshotState().snapshotId, 9n);
+	assert.deepEqual(plannedSnapshots, [9n, 9n, 9n]);
 });
 
 test("parallel task readers stop at shared row limits between groups and after scan cancellation", async () => {

@@ -1,7 +1,11 @@
 import type { DataStream } from "./data-stream.js";
 import type { StreamExecutionEnvironment } from "./execution-environment.js";
 import type { MaybePromise } from "./types.js";
-import { TableQueryError, parseSelectQuery } from "./table-sql.js";
+import {
+	TableQueryError,
+	parseSelectQuery,
+	readSqlColumn,
+} from "./table-sql.js";
 import type { SqlColumnProjection } from "./table-sql.js";
 
 export class Table<Row extends object> {
@@ -59,8 +63,23 @@ export class Table<Row extends object> {
 	}
 }
 
+/** Options for a temporary view registered with `createTemporaryView()`. */
+export interface TemporaryViewOptions {
+	/**
+	 * The view's column names. With a schema, SQL queries that name any other
+	 * column fail when the query is planned. A declared column missing from a
+	 * row reads as SQL NULL either way.
+	 */
+	readonly columns?: readonly string[];
+}
+
+interface TemporaryView {
+	readonly table: unknown;
+	readonly columns: ReadonlySet<string> | undefined;
+}
+
 export class TableEnvironment {
-	private readonly views = new Map<string, unknown>();
+	private readonly views = new Map<string, TemporaryView>();
 
 	private constructor(
 		readonly executionEnvironment: StreamExecutionEnvironment,
@@ -82,22 +101,19 @@ export class TableEnvironment {
 	}
 
 	from<Row extends object = Record<string, unknown>>(name: string): Table<Row> {
-		const normalizedName = normalizeViewName(name);
-		const table = this.views.get(normalizedName);
-		if (!(table instanceof Table)) {
-			throw new TableQueryError(`Unknown temporary view ${name}`);
-		}
-		return table as Table<Row>;
+		return this.view(name).table as Table<Row>;
 	}
 
 	createTemporaryView<Row extends object>(
 		name: string,
 		source: DataStream<Row> | Table<Row>,
+		options?: TemporaryViewOptions,
 	): void {
 		const normalizedName = normalizeViewName(name);
 		if (this.views.has(normalizedName)) {
 			throw new Error(`Temporary view ${name} is already registered`);
 		}
+		const columns = viewColumns(options);
 		const table =
 			source instanceof Table ? source : this.fromDataStream(source);
 		if (table.environment !== this.executionEnvironment) {
@@ -105,7 +121,7 @@ export class TableEnvironment {
 				"Temporary views must belong to the same execution environment",
 			);
 		}
-		this.views.set(normalizedName, table);
+		this.views.set(normalizedName, { table, columns });
 	}
 
 	dropTemporaryView(name: string): boolean {
@@ -114,7 +130,15 @@ export class TableEnvironment {
 
 	sqlQuery(statement: string): Table<Record<string, unknown>> {
 		const query = parseSelectQuery(statement);
-		let table = this.from(query.viewName);
+		const view = this.view(query.viewName);
+		if (view.columns) {
+			for (const { column, position } of query.columnReferences) {
+				if (!view.columns.has(column)) {
+					throw new TableQueryError(`Unknown column ${column}`, position);
+				}
+			}
+		}
+		let table = view.table as Table<Record<string, unknown>>;
 		if (query.predicate) {
 			table = table.where(query.predicate);
 		}
@@ -124,6 +148,32 @@ export class TableEnvironment {
 		const projections = query.projections;
 		return table.select((row) => projectColumns(row, projections));
 	}
+
+	private view(name: string): TemporaryView {
+		const view = this.views.get(normalizeViewName(name));
+		if (!view) {
+			throw new TableQueryError(`Unknown temporary view ${name}`);
+		}
+		return view;
+	}
+}
+
+function viewColumns(
+	options: TemporaryViewOptions | undefined,
+): ReadonlySet<string> | undefined {
+	if (options === undefined) return undefined;
+	if (!options || typeof options !== "object") {
+		throw new TypeError("Temporary view options must be an object");
+	}
+	const { columns } = options;
+	if (columns === undefined) return undefined;
+	if (
+		!Array.isArray(columns) ||
+		columns.some((column) => typeof column !== "string" || column.length === 0)
+	) {
+		throw new TypeError("Temporary view columns must be non-empty strings");
+	}
+	return new Set(columns);
 }
 
 function normalizeViewName(name: string): string {
@@ -149,13 +199,10 @@ function projectColumns(
 	assertTableRow(row);
 	const projected: Record<string, unknown> = {};
 	for (const { column, alias } of projections) {
-		if (!Object.prototype.hasOwnProperty.call(row, column)) {
-			throw new TableQueryError(`Unknown column ${column}`);
-		}
 		Object.defineProperty(projected, alias, {
 			configurable: true,
 			enumerable: true,
-			value: row[column],
+			value: readSqlColumn(row, column),
 			writable: true,
 		});
 	}

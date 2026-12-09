@@ -3,10 +3,17 @@ export interface SqlColumnProjection {
 	readonly alias: string;
 }
 
+export interface SqlColumnReference {
+	readonly column: string;
+	readonly position: number;
+}
+
 export interface ParsedSelectQuery {
 	readonly viewName: string;
 	readonly projections: readonly SqlColumnProjection[] | "*";
 	readonly predicate?: (row: Readonly<Record<string, unknown>>) => boolean;
+	/** Every column named in the projection or `WHERE` clause. */
+	readonly columnReferences: readonly SqlColumnReference[];
 }
 
 export class TableQueryError extends Error {
@@ -45,6 +52,7 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 		throw new TableQueryError("SQL query must not be empty");
 	}
 	const tokens = tokenize(statement);
+	const columnReferences: SqlColumnReference[] = [];
 	let index = 0;
 	const current = (): SqlToken | undefined => tokens[index];
 	const fail = (message: string): never => {
@@ -82,7 +90,9 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 	} else {
 		const columns: SqlColumnProjection[] = [];
 		do {
+			const position = current()?.position ?? statement.length;
 			const column = parseIdentifier();
+			columnReferences.push({ column, position });
 			const alias = consumeKeyword("AS") ? parseIdentifier() : column;
 			columns.push({ column, alias });
 		} while (consumeSymbol(","));
@@ -103,6 +113,7 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 		viewName,
 		projections: projections!,
 		...(predicate && { predicate }),
+		columnReferences,
 	};
 
 	function parseOrExpression(): SqlPredicateExpression {
@@ -166,15 +177,16 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 				? () => BigInt(token.value)
 				: () => Number(token.value);
 		}
-		if (token.kind === "quoted-identifier") {
-			return (row) => readColumn(row, token);
-		}
 		if (token.kind === "identifier") {
 			const keyword = token.value.toUpperCase();
 			if (keyword === "NULL") return () => null;
 			if (keyword === "TRUE") return () => true;
 			if (keyword === "FALSE") return () => false;
-			return (row) => readColumn(row, token);
+		}
+		if (token.kind === "identifier" || token.kind === "quoted-identifier") {
+			const column = token.value;
+			columnReferences.push({ column, position: token.position });
+			return (row) => readSqlColumn(row, column);
 		}
 		return fail("Expected a column or literal");
 	}
@@ -312,12 +324,14 @@ function normalizeNumericPair(
 	return [left, right];
 }
 
-function readColumn(
+/**
+ * Read a column from a row. Rows of a stream need not carry every column, so
+ * a missing own property is SQL NULL: `IS NULL` holds and comparisons are
+ * UNKNOWN. Inherited properties are never columns.
+ */
+export function readSqlColumn(
 	row: Readonly<Record<string, unknown>>,
-	token: SqlToken,
+	column: string,
 ): SqlValue {
-	if (!Object.prototype.hasOwnProperty.call(row, token.value)) {
-		throw new TableQueryError(`Unknown column ${token.value}`, token.position);
-	}
-	return row[token.value];
+	return Object.prototype.hasOwnProperty.call(row, column) ? row[column] : null;
 }

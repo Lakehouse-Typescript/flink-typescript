@@ -110,7 +110,17 @@ const rows = env.fromSource(
 The scan pins a snapshot and emits rows as groups make progress.
 `limit` caps the combined row count across readers. A checkpoint
 records the snapshot ID and completed groups so recovery can
-redistribute the remaining work.
+redistribute the remaining work. On recovery, the rows already
+emitted by every reader count against `limit`, and the rows still
+allowed are divided among the workers that run the readers.
+
+When the readers run on more than one [worker](workers.md), each
+worker plans task groups with its own table handle, and every worker
+must plan the same snapshot. Pass the `snapshotId` scan option for a
+fresh start, for example a snapshot ID the job submitter resolves once
+and hands to every worker. Without it the source throws instead of
+risking duplicate or missing rows. Recovery from a checkpoint reuses
+the checkpointed snapshot ID, so it needs no option.
 
 ## Follow new appends
 
@@ -175,6 +185,14 @@ both IDs and the branch on recovery. The default branch is `main`.
 - Set `checkpointEveryRecords` to cap the rows held in memory for a
   checkpoint batch. Larger batches spill to a temporary directory and
   are removed after staging.
+- Checkpointed sinks copy each row as plain data when it arrives, using
+  Node's `v8` serializer (the structured clone algorithm), whether the
+  batch stays in memory or spills. The writer receives the copy: class
+  instances become plain objects with only their own enumerable
+  properties, prototype getters and methods are dropped, and changes
+  made to a row after the sink received it are not written. Rows that
+  hold values the algorithm can't copy, such as functions or symbols,
+  fail with a `TypeError` as they arrive.
 - Set `temporaryDirectory` to choose the spill location. It defaults to
   the operating system's temporary directory.
 - Set `writerParallelism` to stage a checkpoint batch with more than

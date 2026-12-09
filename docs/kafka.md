@@ -38,15 +38,50 @@ env.fromSource(orders, 'Kafka Orders')
 await env.execute('order-analytics');
 ```
 
-Source state records the next offset for each topic partition. When a
-checkpoint completes, the source commits the offsets captured by that
-checkpoint to Kafka. On recovery, records before the saved offsets are skipped
-after the consumer seeks each assigned partition to its saved position. The
-source uses bounded buffering, controlled with `maxBufferedRecords`. During
-recovery, the source uses KafkaJS's `fromBeginning` reset policy for partitions
-without saved positions, so newly assigned partitions join the restored job. Set
-`partitionsConsumedConcurrently` to configure KafkaJS partition read
-concurrency within this single source reader.
+The Kafka source always runs as one source reader: its parallelism is fixed
+at 1, and calling `setParallelism()` with any other value on the source stream
+throws. One KafkaJS consumer reads every assigned partition. Set
+`partitionsConsumedConcurrently` to let that consumer process several
+partitions concurrently, and give downstream operators their own parallelism
+to spread the work.
+
+Source state records the next offset for each topic partition. The source uses
+bounded buffering, controlled with `maxBufferedRecords`.
+
+### Where reading starts
+
+KafkaJS decides the start position of each partition the consumer has no
+explicit position for:
+
+- If the consumer group already has a committed offset for the partition,
+  KafkaJS resumes from that committed offset. `fromBeginning` is ignored for
+  that partition.
+- Only when the group has no valid committed offset does `fromBeginning`
+  apply: `true` starts at the earliest retained offset, and `false` (the
+  KafkaJS default) starts at the latest offset.
+
+On a fresh start, reuse of an existing `groupId` therefore resumes from the
+group's committed offsets. On recovery, the source seeks every partition that
+has a saved position in the checkpoint to that position, so committed offsets
+do not matter for those partitions. Partitions without a saved position follow
+the rules above, with `fromBeginning` forced to `true`: they resume from the
+group's committed offset when one exists, and otherwise read from the earliest
+retained offset.
+
+### Offset commits
+
+When a checkpoint completes, the source commits the offsets captured by that
+checkpoint to the consumer group in the background. The checkpoint does not
+wait for the broker. Commits run one at a time in checkpoint order; if several
+checkpoints complete while a commit is in flight, only the newest one is
+committed next. Closing the source waits for the in-flight commit.
+
+Commits only report progress to Kafka, for example for consumer lag
+monitoring. Recovery reads offsets from checkpoint state, so a failed commit
+never fails the checkpoint or the job. The source counts commits in the
+`commitsSucceeded` and `commitsFailed` metrics, and passes each failure to
+`onCommitError(error, { checkpointId, offsets })`. Without `onCommitError`, the
+source logs a warning with `console.warn`.
 
 ## Write to a topic
 

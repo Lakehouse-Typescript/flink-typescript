@@ -4,6 +4,10 @@ import type {
 	WatermarkAlignmentRuntime,
 	WatermarkAlignmentState,
 } from "./watermark-alignment.js";
+import {
+	oversizedCheckpointError,
+	WorkerFrameSizeError,
+} from "./worker-network.js";
 import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
 
 const defaultRequestTimeoutMs = 300_000;
@@ -132,6 +136,11 @@ export interface WorkerCheckpointClientOptions {
 	 * reply within this many milliseconds. Defaults to five minutes.
 	 */
 	readonly requestTimeoutMs?: number;
+	/**
+	 * @internal Names the operator behind a checkpoint state key, such as
+	 * `operator:3:0`, for errors about checkpoint state that is too large.
+	 */
+	readonly describeStateKey?: (stateKey: string) => string | undefined;
 }
 
 /**
@@ -281,6 +290,9 @@ type WorkerCheckpointRequest =
 export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 	private sequence = 0;
 	private readonly requestTimeoutMs: number;
+	private readonly describeStateKey:
+		| ((stateKey: string) => string | undefined)
+		| undefined;
 	private closed = false;
 	private failure: Error | undefined;
 	private readonly pendingCalls = new Map<string, PendingCall>();
@@ -362,6 +374,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			defaultRequestTimeoutMs,
 			"Worker checkpoint request timeout",
 		);
+		this.describeStateKey = options.describeStateKey;
 		if (!Number.isSafeInteger(workerCount) || workerCount < 1) {
 			throw new RangeError("Worker count must be a positive safe integer");
 		}
@@ -493,13 +506,14 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			await this.acknowledger(checkpointSinkId, barrier, committable);
 			return;
 		}
-		const response = await this.request(
+		const response = await this.requestWithBarrier(
 			{
 				type: "checkpoint-ack-request",
 				checkpointSinkId,
 				barrier,
 				committable,
 			},
+			`the acknowledgement from sink ${checkpointSinkId}`,
 			signal,
 		);
 		if (response.type !== "checkpoint-ack-result") {
@@ -557,16 +571,19 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (ownerWorkerIndex < 0 || ownerWorkerIndex >= this.workerCount) {
 			throw new RangeError("Sink commit owner is outside the worker group");
 		}
-		const response = await this.request({
-			type: "checkpoint-commit-request",
-			ownerWorkerIndex,
-			sinkId,
-			barrier,
-			committable,
-			...(hasPendingCheckpointCommit !== undefined && {
-				hasPendingCheckpointCommit,
-			}),
-		});
+		const response = await this.requestWithBarrier(
+			{
+				type: "checkpoint-commit-request",
+				ownerWorkerIndex,
+				sinkId,
+				barrier,
+				committable,
+				...(hasPendingCheckpointCommit !== undefined && {
+					hasPendingCheckpointCommit,
+				}),
+			},
+			`the commit request for sink ${sinkId} to worker ${ownerWorkerIndex}`,
+		);
 		if (response.type !== "checkpoint-commit-result") {
 			throw new Error("Worker received an invalid sink commit response");
 		}
@@ -1002,6 +1019,30 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			committable,
 			hasPendingCheckpointCommit,
 		);
+	}
+
+	/**
+	 * Send a request that carries a checkpoint barrier, and explain a
+	 * barrier whose state does not fit a frame.
+	 */
+	private async requestWithBarrier(
+		message: WorkerCheckpointRequest & {
+			readonly barrier: StreamCheckpointBarrier;
+		},
+		route: string,
+		signal?: AbortSignal,
+	): Promise<WorkerCheckpointMessage> {
+		try {
+			return await this.request(message, signal);
+		} catch (error) {
+			if (!(error instanceof WorkerFrameSizeError)) throw error;
+			throw oversizedCheckpointError(
+				error,
+				message.barrier,
+				route,
+				this.describeStateKey,
+			);
+		}
 	}
 
 	private async request(

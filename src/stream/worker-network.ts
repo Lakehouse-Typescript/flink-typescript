@@ -1,5 +1,6 @@
 import type { Duplex } from "node:stream";
 import { deserialize, serialize } from "node:v8";
+import type { StreamCheckpointBarrier } from "./types.js";
 
 const defaultMaxFrameBytes = 64 * 1024 * 1024;
 const defaultHeartbeatTimeoutFactor = 6;
@@ -145,9 +146,12 @@ export class WorkerSocketChannel<TMessage> {
 			: this.maxUnauthenticatedFrameBytes;
 		if (payload.byteLength === 0 || payload.byteLength > limit) {
 			return Promise.reject(
-				new RangeError(
-					`Worker message is ${payload.byteLength} bytes; maximum frame size is ` +
-						`${limit}`,
+				new WorkerFrameSizeError(
+					payload.byteLength,
+					limit,
+					this.authenticated
+						? "; raise maxFrameBytes to send larger messages"
+						: "",
 				),
 			);
 		}
@@ -401,6 +405,62 @@ export class WorkerSocketChannel<TMessage> {
 		}
 		this.closeListeners.clear();
 		this.messageListeners.clear();
+	}
+}
+
+/**
+ * @internal Rejects a message that is larger than a channel's frame limit.
+ * Nothing of the message has been written when it is thrown.
+ */
+export class WorkerFrameSizeError extends RangeError {
+	constructor(
+		readonly messageBytes: number,
+		readonly maxFrameBytes: number,
+		hint = "",
+	) {
+		super(
+			`Worker message is ${messageBytes} bytes; maximum frame size is ` +
+				`${maxFrameBytes}${hint}`,
+		);
+	}
+}
+
+/**
+ * @internal Explains checkpoint state that does not fit a frame. It names
+ * the checkpoint, the largest states the barrier carries, with the
+ * operator behind each where `describeStateKey` knows it, and the
+ * `maxFrameBytes` option that raises the limit.
+ */
+export function oversizedCheckpointError(
+	frameError: WorkerFrameSizeError,
+	barrier: StreamCheckpointBarrier,
+	route: string,
+	describeStateKey?: (stateKey: string) => string | undefined,
+): RangeError {
+	const largest = [...barrier.states]
+		.map(([stateKey, state]) => ({ stateKey, bytes: encodedSize(state) }))
+		.sort((left, right) => right.bytes - left.bytes)
+		.slice(0, 3)
+		.map(({ stateKey, bytes }) => {
+			const operator = describeStateKey?.(stateKey);
+			return `${stateKey}${operator === undefined ? "" : ` of ${operator}`}, ${bytes} bytes`;
+		});
+	return new RangeError(
+		`Checkpoint ${barrier.checkpointId} state does not fit a worker network frame: ` +
+			`${route} is ${frameError.messageBytes} bytes, over the maxFrameBytes ` +
+			`limit of ${frameError.maxFrameBytes} bytes. ` +
+			(largest.length === 0 ? "" : `Largest states: ${largest.join("; ")}. `) +
+			"Raise maxFrameBytes in the startRemoteWorkerGroup() options to send " +
+			"larger checkpoint state between workers.",
+		{ cause: frameError },
+	);
+}
+
+function encodedSize(value: unknown): number {
+	try {
+		return serialize(value).byteLength;
+	} catch {
+		return 0;
 	}
 }
 

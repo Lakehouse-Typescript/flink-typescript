@@ -1022,21 +1022,22 @@ class RemoteWorkerSession {
 		const { workerIndex, workerCount } = assigned;
 		const { requestTimeoutMs } = this.settings;
 		const send = (message: WorkerNetworkEnvelope) => this.channel.send(message);
+		const describeStateKey = (stateKey: string) =>
+			operatorNameForStateKey(this.taskSchedule, stateKey);
+		// The channel encodes each batch once, when it sends it, and rejects a
+		// batch that does not fit a frame before writing it. The exchange
+		// client then splits the batch, so it does not measure it first.
 		const exchange = new WorkerExchangeClient(
 			workerIndex,
 			workerCount,
-			{
-				maxFrameBytes: this.options.endpoint.maxFrameBytes,
-				measure: (message) => serialize(message).byteLength,
-				send,
-			},
-			{ requestTimeoutMs },
+			{ maxFrameBytes: this.options.endpoint.maxFrameBytes, send },
+			{ requestTimeoutMs, describeStateKey },
 		);
 		const checkpoints = new WorkerCheckpointClient(
 			workerIndex,
 			workerCount,
 			{ send },
-			{ requestTimeoutMs },
+			{ requestTimeoutMs, describeStateKey },
 		);
 		this.exchange = exchange;
 		this.checkpoints = checkpoints;
@@ -1653,6 +1654,22 @@ function describeWorkerError(error: unknown): WorkerError {
 		};
 	}
 	return { name: "Error", message: String(error) };
+}
+
+/**
+ * The name of the operator whose checkpoint state is stored under
+ * `stateKey`, such as `operator:3:0`, from the worker's task schedule.
+ */
+function operatorNameForStateKey(
+	schedule: StreamTaskSchedule | undefined,
+	stateKey: string,
+): string | undefined {
+	const match = /^(?:source|operator):(\d+)(?::\d+)?$/u.exec(stateKey);
+	if (!match || !schedule) return undefined;
+	const id = Number(match[1]);
+	return schedule.tasks.find(
+		(task) => task.kind === "operator" && task.id === id,
+	)?.name;
 }
 
 function asError(error: unknown): Error {

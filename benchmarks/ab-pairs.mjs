@@ -5,11 +5,12 @@ import { pathToFileURL } from "node:url";
  * Runs `measure(build)` for a candidate build and, when given, a baseline
  * build in interleaved pairs, alternating which build goes first, so load
  * from other processes affects both sides of a pair alike. `measure`
- * resolves with a number where lower is better, such as milliseconds.
+ * resolves with a number where lower is better, such as milliseconds, or
+ * with an object of such numbers to report several metrics of one run.
  *
- * Prints one JSON line with each build's median and the median of the
- * per-pair ratios candidate / baseline (below 1 means the candidate is
- * faster).
+ * Prints one JSON line per metric with each build's median and the median
+ * of the per-pair ratios candidate / baseline (below 1 means the candidate
+ * is faster).
  */
 export async function runPairs(name, builds, measure, { warmups, samples }) {
 	for (let index = 0; index < warmups; index += 1) {
@@ -20,26 +21,33 @@ export async function runPairs(name, builds, measure, { warmups, samples }) {
 		const order = builds.map((_, position) => position);
 		if (index % 2 === 1) order.reverse();
 		for (const position of order) {
-			results[position].push(await measure(builds[position]));
+			const result = await measure(builds[position]);
+			results[position].push(
+				typeof result === "number" ? { "": result } : result,
+			);
 		}
 	}
-	const [candidate, baseline] = results;
-	console.log(
-		JSON.stringify({
-			benchmark: name,
-			candidate: summarize(candidate),
-			...(baseline && {
-				baseline: summarize(baseline),
-				pairRatios: candidate.map((value, index) =>
-					round(value / baseline[index], 3),
-				),
-				medianPairRatio: round(
-					median(candidate.map((value, index) => value / baseline[index])),
-					3,
-				),
+	for (const metric of Object.keys(results[0][0])) {
+		const [candidate, baseline] = results.map((runs) =>
+			runs.map((run) => run[metric]),
+		);
+		console.log(
+			JSON.stringify({
+				benchmark: metric ? `${name} ${metric}` : name,
+				candidate: summarize(candidate),
+				...(baseline && {
+					baseline: summarize(baseline),
+					pairRatios: candidate.map((value, index) =>
+						round(value / baseline[index], 3),
+					),
+					medianPairRatio: round(
+						median(candidate.map((value, index) => value / baseline[index])),
+						3,
+					),
+				}),
 			}),
-		}),
-	);
+		);
+	}
 }
 
 /** Loads `dist/<module>` from each build directory given on the command line. */

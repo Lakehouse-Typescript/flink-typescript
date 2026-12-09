@@ -212,6 +212,7 @@ const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
 | `heartbeatIntervalMs` | 5 s | remote relays and workers |
 | `heartbeatTimeoutMs` | 30 s | remote relays and workers |
 | `connectTimeoutMs` | 30 s | remote workers |
+| `maxFrameBytes` | 64 MiB | remote relays |
 
 ## Connect workers on separate hosts
 
@@ -263,6 +264,19 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 `runRemoteWorkerModule()` refuses a plaintext connection to a relay
 outside loopback. On a network that already authenticates and encrypts
 traffic, set `allowInsecure: true` to connect without TLS.
+
+Every message between the relay and a worker must fit in
+`maxFrameBytes`, 64 MiB by default; workers take the limit from
+`group.endpoint`. Exchanges split record batches to fit, but a single
+record must fit in one message. So must a checkpoint's state where it
+crosses between workers: a checkpoint barrier carries the state
+snapshots of the operators it has passed, and a sink on another worker
+sends the barrier to worker 0 when it acknowledges the checkpoint.
+When a record or a checkpoint's state does not fit, the job fails with
+a `RangeError` that gives its size and the limit. For a checkpoint, the
+error names the checkpoint and its largest states, with the operator
+that each belongs to. Raise `maxFrameBytes` in the
+`startRemoteWorkerGroup()` options to allow larger messages.
 
 A worker tries again when the relay refuses or resets its connection,
 or closes it before assigning the worker, for example while the relay

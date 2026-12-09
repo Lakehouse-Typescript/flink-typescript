@@ -831,16 +831,7 @@ function startRequest<IN, OUT>(
 				throw new TypeError("Async retry canRetry() must return a boolean");
 			}
 			if (shouldRetry && canRetry && strategy) {
-				const delay = strategy.getBackoffTimeMillis(currentAttempts);
-				if (
-					!Number.isSafeInteger(delay) ||
-					delay < 0 ||
-					delay > MAX_TIMER_DELAY_MS
-				) {
-					throw new RangeError(
-						"Async retry backoff must be an integer from 0 to 2147483647",
-					);
-				}
+				const delay = asyncRetryBackoff(strategy, currentAttempts);
 				retryTimer = setTimeout(() => {
 					retryTimer = undefined;
 					currentAttempts += 1;
@@ -885,13 +876,10 @@ function startRequest<IN, OUT>(
 
 	const invokeAttempt = (): void => {
 		const resultFuture = createResultFuture(true);
-		try {
-			Promise.resolve(asyncFunction.asyncInvoke(input, resultFuture)).catch(
-				resultFuture.completeExceptionally,
-			);
-		} catch (error) {
-			resultFuture.completeExceptionally(error);
-		}
+		invokeWithResultFuture(
+			() => asyncFunction.asyncInvoke(input, resultFuture),
+			resultFuture,
+		);
 	};
 
 	const handleTimeout = (): void => {
@@ -909,13 +897,10 @@ function startRequest<IN, OUT>(
 			return;
 		}
 		const resultFuture = createResultFuture(false);
-		try {
-			Promise.resolve(asyncFunction.timeout(input, resultFuture)).catch(
-				resultFuture.completeExceptionally,
-			);
-		} catch (error) {
-			resultFuture.completeExceptionally(error);
-		}
+		invokeWithResultFuture(
+			() => asyncFunction.timeout!(input, resultFuture),
+			resultFuture,
+		);
 	};
 
 	timeoutTimer = setTimeout(handleTimeout, timeoutMs);
@@ -935,4 +920,29 @@ function startRequest<IN, OUT>(
 			invokeAttempt();
 		},
 	};
+}
+
+/** Run a user callback, routing a thrown or rejected failure to its future. */
+function invokeWithResultFuture<OUT>(
+	call: () => unknown,
+	resultFuture: ResultFuture<OUT>,
+): void {
+	try {
+		Promise.resolve(call()).catch(resultFuture.completeExceptionally);
+	} catch (error) {
+		resultFuture.completeExceptionally(error);
+	}
+}
+
+function asyncRetryBackoff<OUT>(
+	strategy: AsyncRetryStrategy<OUT>,
+	attempts: number,
+): number {
+	const delay = strategy.getBackoffTimeMillis(attempts);
+	if (!Number.isSafeInteger(delay) || delay < 0 || delay > MAX_TIMER_DELAY_MS) {
+		throw new RangeError(
+			"Async retry backoff must be an integer from 0 to 2147483647",
+		);
+	}
+	return delay;
 }

@@ -231,7 +231,9 @@ both IDs and the branch on recovery. The default branch is `main`.
 - Set `temporaryDirectory` to choose the spill location. It defaults to
   the operating system's temporary directory.
 - Set `writerParallelism` to stage a checkpoint batch with more than
-  one Iceberg writer. The table's partition spec controls row routing.
+  one Iceberg writer. Rows are assigned to writers by a hash of their
+  content, not by partition, so each writer can write to any partition;
+  the table's partition spec still decides each row's partition.
 - Set the table property `write.target-file-size-bytes` to target a
   file size. Pass `maxRowsPerFile` in `writeOptions` to cap rows per file.
 - Pass `partitionWriter: { mode: 'bounded', maxOpenFiles: 16 }` in

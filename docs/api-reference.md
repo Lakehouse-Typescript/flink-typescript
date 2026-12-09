@@ -18,10 +18,10 @@ types and calls.
 | --- | --- |
 | `StreamExecutionEnvironment` | `fromElements()`, `fromCollection()`, `fromSequence()`, `fromAsyncIterable()`, `fromSource()`, `executionPlan()`, `execute()` |
 | `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
-| `KeyedStream<K, T>` | `reduce()`, `aggregate()`, `sum()`, `countWindow()`, time-window methods, keyed `process()` |
+| `KeyedStream<K, T>` | `reduce()`, `sum()`, `min()`, `max()`, `minBy()`, `maxBy()`, `countWindow()`, time-window methods, keyed `process()` |
 | `DataStreamSink<T, TValue>` | `setParallelism()` before execution and `valueFrom(result)` after it. Name a sink with `sinkTo(sink, name)` |
 
-`mapSync()`, `keyBySync()`, and `reduceSync()` accept synchronous callbacks
+`mapSync()`, `keyBySync()`, and the window `reduceSync()` accept synchronous callbacks
 and let the runtime use its synchronous execution path. The regular variants
 also accept promise-returning callbacks. See [Build a stream](streams.md).
 
@@ -58,7 +58,7 @@ watermarks](windows.md), including the [process-window example](windows.md#use-w
 | `MapStateDescriptor<K, V>` | Store a map per key or describe broadcast state |
 | `OutputTag<T>` | Name a typed side output |
 | `KeyedProcessFunction<K, IN, OUT>` | Process keyed records with keyed state and event-time or processing-time timers |
-| `ProcessFunction<IN, OUT>` | Process unkeyed records with operator state and timers |
+| `ProcessFunction<IN, OUT>` | Process unkeyed records with operator state and side outputs. Timers need a keyed stream: use `KeyedProcessFunction` |
 
 `StreamExecutionEnvironment.setStateBackend()` accepts a `StateBackend`.
 `FileSpillStateBackend` keeps managed value, list, and map state in local files

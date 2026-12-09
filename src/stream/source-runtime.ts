@@ -2,6 +2,7 @@
 // barriers a source emits between records, and the readers of parallel and
 // split sources. StreamGraphBuilder wires these into source nodes.
 
+import { types as utilTypes } from "node:util";
 import {
 	asMaybeAsyncIterable,
 	DETACHED_CLEANUP_GRACE_MS,
@@ -97,19 +98,86 @@ function raceSourceWithRequest<T>(
 	]);
 }
 
-async function raceSourceWithCheckpoint<T>(
-	source: Promise<IteratorResult<T>>,
+/**
+ * One wait for the next checkpoint request, shared by the source reads that
+ * start before the request arrives. Waiting once per request instead of once
+ * per read keeps the per-record cost of a checkpointed source low.
+ */
+interface CheckpointRequestWait {
+	/** Whether the wait ended, with `checkpointId` or `error`. */
+	settled: boolean;
+	failed: boolean;
+	checkpointId: bigint | undefined;
+	error: unknown;
+	/** Ends the read that currently waits on this request, if any. */
+	wake: (() => void) | undefined;
+}
+
+function waitForCheckpointRequest(
 	triggerReader: CheckpointTriggerReader,
+): CheckpointRequestWait {
+	const wait: CheckpointRequestWait = {
+		settled: false,
+		failed: false,
+		checkpointId: undefined,
+		error: undefined,
+		wake: undefined,
+	};
+	triggerReader.waitForCheckpoint().then(
+		(checkpointId) => {
+			wait.settled = true;
+			wait.checkpointId = checkpointId;
+			wait.wake?.();
+		},
+		(error: unknown) => {
+			wait.settled = true;
+			wait.failed = true;
+			wait.error = error;
+			wait.wake?.();
+		},
+	);
+	return wait;
+}
+
+/**
+ * Like {@link raceSourceWithRequest}, for a request wait that outlives the
+ * read. A read that already finished still wins over a request that is
+ * already there: its reaction is registered first. `startWait` returns a
+ * wait that has not ended yet, so the request always ends the race through
+ * `wake`.
+ */
+function raceSourceWithRequestWait<T>(
+	source: Promise<IteratorResult<T>>,
+	startWait: () => CheckpointRequestWait,
 ): Promise<SourceReadEvent<T>> {
-	const waitController = new AbortController();
-	try {
-		return await raceSourceWithRequest(
-			source,
-			triggerReader.waitForCheckpoint(waitController.signal),
+	return new Promise((resolve, reject) => {
+		let request: CheckpointRequestWait | undefined;
+		// Ends the race once; the source and the request can both settle.
+		const finish = (): boolean => {
+			if (request === undefined || request.wake !== wake) return false;
+			request.wake = undefined;
+			return true;
+		};
+		const wake = () => {
+			if (!finish()) return;
+			if (request!.failed) reject(request!.error);
+			else
+				resolve({
+					kind: "checkpoint-request",
+					checkpointId: request!.checkpointId!,
+				});
+		};
+		source.then(
+			(result) => {
+				if (finish()) resolve({ kind: "source", result });
+			},
+			(error: unknown) => {
+				if (finish()) reject(error);
+			},
 		);
-	} finally {
-		waitController.abort(new Error("Source read completed before checkpoint"));
-	}
+		request = startWait();
+		request.wake = wake;
+	});
 }
 
 async function nextSourceValue<T>(
@@ -437,6 +505,18 @@ class SourceCheckpointSession<T> {
 	private recordsSinceSafeState = false;
 	/** The checkpoint of the last barrier this source emitted. */
 	private lastBarrierId: bigint | undefined;
+	/** The wait for the next checkpoint request that reads share. */
+	private requestWait: CheckpointRequestWait | undefined;
+	private readonly startRequestWait = (): CheckpointRequestWait => {
+		let wait = this.requestWait;
+		// A request that already arrived may have been handled since; ask
+		// the reader again rather than reuse its ID.
+		if (wait === undefined || wait.settled) {
+			wait = waitForCheckpointRequest(this.triggerReader!);
+			this.requestWait = wait;
+		}
+		return wait;
+	};
 
 	private constructor(
 		private readonly read: SourceRead<T>,
@@ -560,7 +640,7 @@ class SourceCheckpointSession<T> {
 	): Promise<SourceReadEvent<R>> {
 		if (this.triggerReader) {
 			if (this.pendingCheckpointId === undefined) {
-				return raceSourceWithCheckpoint(next, this.triggerReader);
+				return raceSourceWithRequestWait(next, this.startRequestWait);
 			}
 			if (canEmitBarrier) {
 				return raceSourceWithRequest(
@@ -1405,7 +1485,11 @@ async function returnSourceIterator(
 	});
 }
 
-/** Copies source state for a checkpoint; primitive states need no copy. */
+/**
+ * Copies source state for a checkpoint; primitive states need no copy. A
+ * plain object of primitive values, the usual shape of a source position,
+ * gets the same copy as `structuredClone` without its serialization cost.
+ */
 function cloneSourceState<T>(state: T): T {
 	switch (typeof state) {
 		case "number":
@@ -1415,6 +1499,46 @@ function cloneSourceState<T>(state: T): T {
 		case "undefined":
 			return state;
 		default:
-			return state === null ? state : cloneCheckpointState(state);
+			if (state === null) return state;
+			return (
+				(copyFlatPlainObject(state) as T | undefined) ??
+				cloneCheckpointState(state)
+			);
 	}
+}
+
+/** The most properties {@link copyFlatPlainObject} copies itself. */
+const FLAT_STATE_MAX_KEYS = 16;
+
+/**
+ * Copies a plain object whose own enumerable properties all hold primitive
+ * values `structuredClone` can copy, or returns `undefined` for any other
+ * value. Such a copy equals what `structuredClone` returns.
+ */
+function copyFlatPlainObject(state: unknown): object | undefined {
+	if (typeof state !== "object" || state === null) return undefined;
+	if (Object.getPrototypeOf(state) !== Object.prototype) return undefined;
+	// structuredClone rejects a proxy.
+	if (utilTypes.isProxy(state)) return undefined;
+	const keys = Object.keys(state);
+	if (keys.length > FLAT_STATE_MAX_KEYS) return undefined;
+	const source = state as Record<string, unknown>;
+	const copy: Record<string, unknown> = {};
+	for (const key of keys) {
+		if (key === "__proto__") return undefined;
+		const value = source[key];
+		switch (typeof value) {
+			case "number":
+			case "string":
+			case "boolean":
+			case "bigint":
+			case "undefined":
+				copy[key] = value;
+				break;
+			default:
+				if (value !== null) return undefined;
+				copy[key] = value;
+		}
+	}
+	return copy;
 }

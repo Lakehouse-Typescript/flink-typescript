@@ -3,6 +3,7 @@ import {
 	asMaybeAsyncIterator,
 	awaitWithAbort,
 	closeAsyncIteratorWithoutWaiting,
+	trackDetachedCleanup,
 	isAbortSafeForRead,
 	markAbortSafe,
 	STREAM_FAST_NEXT,
@@ -974,7 +975,9 @@ class RecordExchange<T> {
 		if (this.signal.aborted) {
 			this.abortProducer();
 		}
-		this.produce().catch(() => {});
+		// The producer closes this exchange's input when it stops, so the job
+		// attempt waits for it before a restart opens the input again.
+		trackDetachedCleanup(this.produce());
 		return this.queues.map((queue) => this.consumer(queue));
 	}
 

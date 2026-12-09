@@ -107,6 +107,17 @@ function detachCleanup(cleanup: Promise<void>): void {
 	void cleanup.then(() => cleanups.delete(cleanup));
 }
 
+/**
+ * Lets the current job attempt wait, after it ends, for work started without
+ * waiting, such as an exchange's producer, which closes its input when it
+ * stops. The wait is bounded by {@link DETACHED_CLEANUP_GRACE_MS}.
+ */
+export function trackDetachedCleanup(cleanup: Promise<unknown>): void {
+	detachCleanup(cleanup.then(ignoreResult, ignoreResult));
+}
+
+function ignoreResult(): void {}
+
 export function closeAsyncIteratorWithoutWaiting<T>(
 	iterator: AsyncIterator<T>,
 ): void {

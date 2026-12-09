@@ -13,6 +13,7 @@ import type {
 } from "./types.js";
 import { isPromiseLike } from "./types.js";
 import {
+	closeAsyncIteratorWithoutWaiting,
 	STREAM_FAST_NEXT,
 	STREAM_FAST_NEXT_DONE,
 	STREAM_FAST_NEXT_RECORDS_ONLY,
@@ -506,6 +507,12 @@ function recordsWithMetrics<T>(
 			const recordInput = metrics.recordInput;
 			const recordRecordInput = metrics.recordRecordInput;
 			const slicer = new EventLoopSlicer();
+			// A rejected next() ends the sink's `for await` without calling
+			// return(), so close the input here or the source stays open.
+			const failCheckpoint = (error: unknown): never => {
+				closeAsyncIteratorWithoutWaiting(iterator);
+				throw error;
+			};
 			let yieldDue = false;
 			let prefetchedElement: StreamElement<T> | undefined;
 			let hasPrefetchedElement = false;
@@ -533,6 +540,7 @@ function recordsWithMetrics<T>(
 							case "checkpoint":
 								return onCheckpoint(element as StreamCheckpointBarrier).then(
 									() => next(),
+									failCheckpoint,
 								);
 							case "watermark":
 							case "watermark-status":

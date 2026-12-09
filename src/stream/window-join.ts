@@ -429,139 +429,14 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 			: (functionOrFactory as F);
 		if (!fn)
 			throw new TypeError("Window function factory returned no function");
-		let leftBuffer: MapState<number, IN1[]> | undefined;
-		let rightBuffer: MapState<number, IN2[]> | undefined;
-		let sessionEnds: MapState<number, number> | undefined;
-		const requireBuffers = () => {
-			if (!leftBuffer || !rightBuffer || !sessionEnds) {
-				throw new Error("Window join state is not open");
-			}
-			return { leftBuffer, rightBuffer, sessionEnds };
-		};
-		const registerWindowTimer = (
-			timestamp: number,
-			context: KeyedCoProcessContext<K>,
-		) => {
-			if (assigner.timeDomain === "event-time") {
-				context.timerService().registerEventTimeTimer(timestamp);
-			} else {
-				context.timerService().registerProcessingTimeTimer(timestamp);
-			}
-		};
-		const deleteWindowTimer = (
-			timestamp: number,
-			timerService: ReturnType<KeyedCoProcessContext<K>["timerService"]>,
-		) => {
-			if (assigner.timeDomain === "event-time") {
-				timerService.deleteEventTimeTimer(timestamp);
-			} else {
-				timerService.deleteProcessingTimeTimer(timestamp);
-			}
-		};
-		const addSessionRecord = (
-			value: IN1 | IN2,
-			timestamp: number,
-			context: KeyedCoProcessContext<K>,
-			side: "left" | "right",
-		) => {
-			const buffers = requireBuffers();
-			let start = BigInt(timestamp);
-			let end = start + BigInt(assigner.sizeMs);
-			safeWindowBoundary(end, "end");
-			const currentWatermark = context.currentWatermark();
-
-			const merged = new Map<number, number>();
-			let changed = true;
-			while (changed) {
-				changed = false;
-				for (const [
-					existingStart,
-					existingEnd,
-				] of buffers.sessionEnds.entriesWhere(
-					(existingStart) => BigInt(existingStart) <= end,
-				)) {
-					if (merged.has(existingStart)) continue;
-					const existingStartValue = BigInt(existingStart);
-					const existingEndValue = BigInt(existingEnd);
-					if (
-						sessionsConnect(
-							Number(start),
-							Number(end),
-							existingStart,
-							existingEnd,
-						)
-					) {
-						merged.set(existingStart, existingEnd);
-						if (existingStartValue < start) start = existingStartValue;
-						if (existingEndValue > end) end = existingEndValue;
-						safeWindowBoundary(start, "start");
-						safeWindowBoundary(end, "end");
-						changed = true;
-					}
-				}
-			}
-
-			const sessionStart = safeWindowBoundary(start, "start");
-			const sessionEnd = safeWindowBoundary(end, "end");
-			const sessionMaxTimestamp = safeWindowBoundary(end - 1n, "max timestamp");
-			if (
-				assigner.timeDomain === "event-time" &&
-				sessionMaxTimestamp <= currentWatermark
-			) {
-				return;
-			}
-			if (merged.size === 0) {
-				if (side === "left") {
-					appendWindowBuffer(buffers.leftBuffer, sessionStart, value as IN1);
-				} else {
-					appendWindowBuffer(buffers.rightBuffer, sessionStart, value as IN2);
-				}
-				buffers.sessionEnds.put(sessionStart, sessionEnd);
-				registerWindowTimer(sessionEnd - 1, context);
-				return;
-			}
-
-			if (merged.size === 1) {
-				const [existingStart, existingEnd] = merged.entries().next().value!;
-				if (sessionStart === existingStart) {
-					if (side === "left") {
-						appendWindowBuffer(buffers.leftBuffer, sessionStart, value as IN1);
-					} else {
-						appendWindowBuffer(buffers.rightBuffer, sessionStart, value as IN2);
-					}
-					if (sessionEnd !== existingEnd) {
-						buffers.sessionEnds.put(sessionStart, sessionEnd);
-						deleteWindowTimer(existingEnd - 1, context.timerService());
-						registerWindowTimer(sessionEnd - 1, context);
-					}
-					return;
-				}
-			}
-
-			const leftValues: IN1[] = [];
-			const rightValues: IN2[] = [];
-			for (const [existingStart, existingEnd] of [...merged].sort(
-				([a], [b]) => a - b,
-			)) {
-				leftValues.push(...(buffers.leftBuffer.get(existingStart) ?? []));
-				rightValues.push(...(buffers.rightBuffer.get(existingStart) ?? []));
-				buffers.leftBuffer.remove(existingStart);
-				buffers.rightBuffer.remove(existingStart);
-				buffers.sessionEnds.remove(existingStart);
-				deleteWindowTimer(existingEnd - 1, context.timerService());
-			}
-
-			if (side === "left") leftValues.push(value as IN1);
-			else rightValues.push(value as IN2);
-			buffers.leftBuffer.put(sessionStart, leftValues);
-			buffers.rightBuffer.put(sessionStart, rightValues);
-			buffers.sessionEnds.put(sessionStart, sessionEnd);
-			registerWindowTimer(sessionEnd - 1, context);
+		let buffers: WindowPairBuffers<IN1, IN2> | undefined;
+		const requireBuffers = (): WindowPairBuffers<IN1, IN2> => {
+			if (!buffers) throw new Error("Window join state is not open");
+			return buffers;
 		};
 		const addRecord = (
-			value: IN1 | IN2,
+			record: WindowPairRecord<IN1, IN2>,
 			context: KeyedCoProcessContext<K>,
-			side: "left" | "right",
 		) => {
 			const timestamp =
 				assigner.timeDomain === "event-time"
@@ -570,42 +445,38 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 							context.timerService().currentProcessingTime(),
 						);
 			if (assigner.kind === "session") {
-				addSessionRecord(value, timestamp, context, side);
-				return;
-			}
-			const buffers = requireBuffers();
-			for (const window of windowsForTimestamp(
-				timestamp,
-				assigner as JoinWindowAssigner & {
-					readonly kind: "tumbling" | "sliding";
-				},
-			)) {
-				if (
-					assigner.timeDomain === "event-time" &&
-					window.maxTimestamp <= context.currentWatermark()
-				)
-					continue;
-				if (side === "left") {
-					appendWindowBuffer(buffers.leftBuffer, window.start, value as IN1);
-				} else {
-					appendWindowBuffer(buffers.rightBuffer, window.start, value as IN2);
-				}
-				registerWindowTimer(window.maxTimestamp, context);
+				addSessionRecord(
+					assigner,
+					requireBuffers(),
+					record,
+					timestamp,
+					context,
+				);
+			} else {
+				addFixedWindowRecord(
+					assigner as FixedJoinWindowAssigner,
+					requireBuffers(),
+					record,
+					timestamp,
+					context,
+				);
 			}
 		};
 
 		return {
 			open: async (state: KeyedStateContext<K>) => {
-				leftBuffer = state.getMapState(leftBufferDescriptor);
-				rightBuffer = state.getMapState(rightBufferDescriptor);
-				sessionEnds = state.getMapState(sessionEndDescriptor);
+				buffers = {
+					leftBuffer: state.getMapState(leftBufferDescriptor),
+					rightBuffer: state.getMapState(rightBufferDescriptor),
+					sessionEnds: state.getMapState(sessionEndDescriptor),
+				};
 				await fn.open?.();
 			},
 			processElement1(value, context) {
-				addRecord(value, context, "left");
+				addRecord({ side: "left", value }, context);
 			},
 			processElement2(value, context) {
-				addRecord(value, context, "right");
+				addRecord({ side: "right", value }, context);
 			},
 			onTimer: async (
 				timestamp: number,
@@ -613,32 +484,13 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 				output,
 			) => {
 				if (timerContext.timeDomain !== assigner.timeDomain) return;
-				const buffers = requireBuffers();
-				const session =
-					assigner.kind === "session"
-						? [
-								...buffers.sessionEnds.entriesWhere(
-									(_start, end) => end - 1 === timestamp,
-								),
-							][0]
-						: undefined;
-				if (assigner.kind === "session" && !session) return;
-				const end = session
-					? session[1]
-					: safeWindowBoundary(BigInt(timestamp) + 1n, "end");
-				const start = session
-					? session[0]
-					: safeWindowBoundary(BigInt(end) - BigInt(assigner.sizeMs), "start");
-				const leftValues = buffers.leftBuffer.get(start) ?? [];
-				const rightValues = buffers.rightBuffer.get(start) ?? [];
-				buffers.leftBuffer.remove(start);
-				buffers.rightBuffer.remove(start);
-				buffers.sessionEnds.remove(start);
+				const window = takeFiredWindow(assigner, requireBuffers(), timestamp);
+				if (!window) return;
 				await applyWindow(
 					fn,
-					leftValues,
-					rightValues,
-					{ start, end, maxTimestamp: timestamp },
+					window.leftValues,
+					window.rightValues,
+					window.info,
 					windowTimestampedCollector(output, timestamp),
 				);
 			},
@@ -649,6 +501,227 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 	return isFactory
 		? streams.process(createOperator, name)
 		: streams.process(createOperator(), name);
+}
+
+interface WindowPairBuffers<IN1, IN2> {
+	readonly leftBuffer: MapState<number, IN1[]>;
+	readonly rightBuffer: MapState<number, IN2[]>;
+	/** Session window ends by session start. */
+	readonly sessionEnds: MapState<number, number>;
+}
+
+type WindowPairRecord<IN1, IN2> =
+	| { readonly side: "left"; readonly value: IN1 }
+	| { readonly side: "right"; readonly value: IN2 };
+
+type FixedJoinWindowAssigner = NormalizedJoinWindowAssigner & {
+	readonly kind: "tumbling" | "sliding";
+};
+
+type WindowTimerService = ReturnType<
+	KeyedCoProcessContext<unknown>["timerService"]
+>;
+
+function appendWindowPairRecord<IN1, IN2>(
+	buffers: WindowPairBuffers<IN1, IN2>,
+	start: number,
+	record: WindowPairRecord<IN1, IN2>,
+): void {
+	if (record.side === "left") {
+		appendWindowBuffer(buffers.leftBuffer, start, record.value);
+	} else {
+		appendWindowBuffer(buffers.rightBuffer, start, record.value);
+	}
+}
+
+function registerWindowTimer(
+	assigner: NormalizedJoinWindowAssigner,
+	timestamp: number,
+	timerService: WindowTimerService,
+): void {
+	if (assigner.timeDomain === "event-time") {
+		timerService.registerEventTimeTimer(timestamp);
+	} else {
+		timerService.registerProcessingTimeTimer(timestamp);
+	}
+}
+
+function deleteWindowTimer(
+	assigner: NormalizedJoinWindowAssigner,
+	timestamp: number,
+	timerService: WindowTimerService,
+): void {
+	if (assigner.timeDomain === "event-time") {
+		timerService.deleteEventTimeTimer(timestamp);
+	} else {
+		timerService.deleteProcessingTimeTimer(timestamp);
+	}
+}
+
+function addFixedWindowRecord<K, IN1, IN2>(
+	assigner: FixedJoinWindowAssigner,
+	buffers: WindowPairBuffers<IN1, IN2>,
+	record: WindowPairRecord<IN1, IN2>,
+	timestamp: number,
+	context: KeyedCoProcessContext<K>,
+): void {
+	for (const window of windowsForTimestamp(timestamp, assigner)) {
+		if (
+			assigner.timeDomain === "event-time" &&
+			window.maxTimestamp <= context.currentWatermark()
+		)
+			continue;
+		appendWindowPairRecord(buffers, window.start, record);
+		registerWindowTimer(assigner, window.maxTimestamp, context.timerService());
+	}
+}
+
+/**
+ * Find the buffered sessions that a new session `[start, end)` connects,
+ * directly or through other merged sessions, and the merged bounds.
+ */
+function connectedSessions(
+	sessionEnds: MapState<number, number>,
+	initialStart: bigint,
+	initialEnd: bigint,
+): {
+	readonly merged: ReadonlyMap<number, number>;
+	readonly start: bigint;
+	readonly end: bigint;
+} {
+	let start = initialStart;
+	let end = initialEnd;
+	const merged = new Map<number, number>();
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const [existingStart, existingEnd] of sessionEnds.entriesWhere(
+			(existingStart) => BigInt(existingStart) <= end,
+		)) {
+			if (merged.has(existingStart)) continue;
+			if (
+				!sessionsConnect(Number(start), Number(end), existingStart, existingEnd)
+			) {
+				continue;
+			}
+			merged.set(existingStart, existingEnd);
+			const existingStartValue = BigInt(existingStart);
+			const existingEndValue = BigInt(existingEnd);
+			if (existingStartValue < start) start = existingStartValue;
+			if (existingEndValue > end) end = existingEndValue;
+			safeWindowBoundary(start, "start");
+			safeWindowBoundary(end, "end");
+			changed = true;
+		}
+	}
+	return { merged, start, end };
+}
+
+function addSessionRecord<K, IN1, IN2>(
+	assigner: NormalizedJoinWindowAssigner,
+	buffers: WindowPairBuffers<IN1, IN2>,
+	record: WindowPairRecord<IN1, IN2>,
+	timestamp: number,
+	context: KeyedCoProcessContext<K>,
+): void {
+	const initialStart = BigInt(timestamp);
+	const initialEnd = initialStart + BigInt(assigner.sizeMs);
+	safeWindowBoundary(initialEnd, "end");
+	const currentWatermark = context.currentWatermark();
+	const { merged, start, end } = connectedSessions(
+		buffers.sessionEnds,
+		initialStart,
+		initialEnd,
+	);
+
+	const sessionStart = safeWindowBoundary(start, "start");
+	const sessionEnd = safeWindowBoundary(end, "end");
+	const sessionMaxTimestamp = safeWindowBoundary(end - 1n, "max timestamp");
+	if (
+		assigner.timeDomain === "event-time" &&
+		sessionMaxTimestamp <= currentWatermark
+	) {
+		return;
+	}
+	const timerService = context.timerService();
+	if (merged.size === 0) {
+		appendWindowPairRecord(buffers, sessionStart, record);
+		buffers.sessionEnds.put(sessionStart, sessionEnd);
+		registerWindowTimer(assigner, sessionEnd - 1, timerService);
+		return;
+	}
+
+	if (merged.size === 1) {
+		const [existingStart, existingEnd] = merged.entries().next().value!;
+		if (sessionStart === existingStart) {
+			appendWindowPairRecord(buffers, sessionStart, record);
+			if (sessionEnd !== existingEnd) {
+				buffers.sessionEnds.put(sessionStart, sessionEnd);
+				deleteWindowTimer(assigner, existingEnd - 1, timerService);
+				registerWindowTimer(assigner, sessionEnd - 1, timerService);
+			}
+			return;
+		}
+	}
+
+	const leftValues: IN1[] = [];
+	const rightValues: IN2[] = [];
+	for (const [existingStart, existingEnd] of [...merged].sort(
+		([a], [b]) => a - b,
+	)) {
+		leftValues.push(...(buffers.leftBuffer.get(existingStart) ?? []));
+		rightValues.push(...(buffers.rightBuffer.get(existingStart) ?? []));
+		buffers.leftBuffer.remove(existingStart);
+		buffers.rightBuffer.remove(existingStart);
+		buffers.sessionEnds.remove(existingStart);
+		deleteWindowTimer(assigner, existingEnd - 1, timerService);
+	}
+
+	if (record.side === "left") leftValues.push(record.value);
+	else rightValues.push(record.value);
+	buffers.leftBuffer.put(sessionStart, leftValues);
+	buffers.rightBuffer.put(sessionStart, rightValues);
+	buffers.sessionEnds.put(sessionStart, sessionEnd);
+	registerWindowTimer(assigner, sessionEnd - 1, timerService);
+}
+
+/** Remove and return the buffered window whose timer fired at `timestamp`. */
+function takeFiredWindow<IN1, IN2>(
+	assigner: NormalizedJoinWindowAssigner,
+	buffers: WindowPairBuffers<IN1, IN2>,
+	timestamp: number,
+):
+	| {
+			readonly leftValues: readonly IN1[];
+			readonly rightValues: readonly IN2[];
+			readonly info: WindowInfo;
+	  }
+	| undefined {
+	const session =
+		assigner.kind === "session"
+			? [
+					...buffers.sessionEnds.entriesWhere(
+						(_start, end) => end - 1 === timestamp,
+					),
+				][0]
+			: undefined;
+	if (assigner.kind === "session" && !session) return undefined;
+	const end = session
+		? session[1]
+		: safeWindowBoundary(BigInt(timestamp) + 1n, "end");
+	const start = session
+		? session[0]
+		: safeWindowBoundary(BigInt(end) - BigInt(assigner.sizeMs), "start");
+	const leftValues = buffers.leftBuffer.get(start) ?? [];
+	const rightValues = buffers.rightBuffer.get(start) ?? [];
+	buffers.leftBuffer.remove(start);
+	buffers.rightBuffer.remove(start);
+	buffers.sessionEnds.remove(start);
+	return {
+		leftValues,
+		rightValues,
+		info: { start, end, maxTimestamp: timestamp },
+	};
 }
 
 function windowTimestampedCollector<T>(

@@ -40,6 +40,13 @@ async function waitForConnected(group) {
 	assert.equal(group.workerChannels.size, 1, "remote worker should register");
 }
 
+/** Reply to a registration as a relay: JSON first, then structured frames. */
+function assign(channel, assignment) {
+	const sent = channel.send(assignment);
+	channel.markAuthenticated();
+	return sent;
+}
+
 function waitForMessage(channel, type) {
 	return new Promise((resolve) => {
 		const remove = channel.onMessage((message) => {
@@ -374,9 +381,13 @@ test("remote groups cover TLS setup, post-bind abort, and closed socket cleanup"
 			tls: false,
 			maxFrameBytes: 10,
 		},
-		"token",
-		"direct-group",
-		16,
+		{
+			token: "token",
+			jobName: "direct-group",
+			registrationTimeoutMs: 60_000,
+			heartbeatIntervalMs: 5_000,
+			heartbeatTimeoutMs: 30_000,
+		},
 		preAborted.signal,
 	);
 	await assert.rejects(
@@ -437,11 +448,11 @@ test("remote group cleans up after listen throws synchronously", async () => {
 	const listenError = new Error("synchronous listen failure");
 	let destroyed = false;
 	Server.prototype.listen = function () {
-		this.emit("connection", {
-			destroy() {
-				destroyed = true;
-			},
-		});
+		const socket = new Socket();
+		socket.destroy = () => {
+			destroyed = true;
+		};
+		this.emit("connection", socket);
 		throw listenError;
 	};
 	try {
@@ -462,11 +473,11 @@ test("remote group stops if cancellation arrives just after bind", async () => {
 	let destroyed = false;
 	const originalListen = Server.prototype.listen;
 	Server.prototype.listen = function (...args) {
-		this.emit("connection", {
-			destroy() {
-				destroyed = true;
-			},
-		});
+		const socket = new Socket();
+		socket.destroy = () => {
+			destroyed = true;
+		};
+		this.emit("connection", socket);
 		return originalListen.apply(this, args);
 	};
 	const signal = {
@@ -520,7 +531,9 @@ test("remote relay accepts worker exchange messages and routes source requests",
 	const group = await connectedGroup();
 	const completion = assert.rejects(group.completion, /exchange cleanup/u);
 	const socket = connect(group.endpoint.port, group.endpoint.host);
-	const channel = new WorkerSocketChannel(socket);
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+	});
 	let resolveAssignment;
 	let resolveRequest;
 	const assigned = new Promise((resolve) => {
@@ -530,7 +543,10 @@ test("remote relay accepts worker exchange messages and routes source requests",
 		resolveRequest = resolve;
 	});
 	channel.onMessage((message) => {
-		if (message.type === "remote-assigned") resolveAssignment(message);
+		if (message.type === "remote-assigned") {
+			channel.markAuthenticated();
+			resolveAssignment(message);
+		}
 		if (message.type === "source-split-request") resolveRequest(message);
 	});
 	await new Promise((resolve, reject) => {
@@ -540,7 +556,7 @@ test("remote relay accepts worker exchange messages and routes source requests",
 	try {
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 1,
+			protocolVersion: 2,
 			workerId: "remote-0",
 			token: group.endpoint.token,
 		});
@@ -628,7 +644,9 @@ test("remote worker source requests round-trip through the exchange coordinator"
 	});
 	const completion = assert.rejects(group.completion, /source relay cleanup/u);
 	const socket = connect(group.endpoint.port, group.endpoint.host);
-	const channel = new WorkerSocketChannel(socket);
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+	});
 	let resolveAssignment;
 	let resolveRequest;
 	const assigned = new Promise((resolve) => {
@@ -639,6 +657,7 @@ test("remote worker source requests round-trip through the exchange coordinator"
 	});
 	channel.onMessage(async (message) => {
 		if (message.type === "remote-assigned") {
+			channel.markAuthenticated();
 			resolveAssignment(message);
 		} else if (message.type === "source-split-request") {
 			resolveRequest(message);
@@ -651,7 +670,7 @@ test("remote worker source requests round-trip through the exchange coordinator"
 	try {
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 1,
+			protocolVersion: 2,
 			workerId: "remote-0",
 			token: group.endpoint.token,
 		});
@@ -690,10 +709,12 @@ test("remote workers relay checkpoint reports and cancel on coordinator handler 
 		resolveReport = resolve;
 	});
 	const server = createServer((socket) => {
-		channel = new WorkerSocketChannel(socket);
+		channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(async (message) => {
 			if (message.type === "remote-register") {
-				await channel.send({
+				await assign(channel, {
 					type: "remote-assigned",
 					workerIndex: 1,
 					workerCount: 2,
@@ -754,21 +775,28 @@ test("remote workers relay checkpoint reports and cancel on coordinator handler 
 
 test("remote registration rejects bad credentials and duplicate worker IDs", async () => {
 	const group = await connectedGroup({ jobName: "remote-job" });
-	for (const token of [{ unexpected: true }, "x".repeat(513)]) {
+	for (const token of [{ unexpected: true }, "x".repeat(513), "wrong"]) {
 		const socket = connect(group.endpoint.port, group.endpoint.host);
 		await new Promise((resolve, reject) => {
 			socket.once("connect", resolve);
 			socket.once("error", reject);
 		});
-		const channel = new WorkerSocketChannel(socket);
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		const rejection = waitForMessage(channel, "remote-rejected");
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 1,
+			protocolVersion: 2,
 			workerId: "remote-0",
 			token,
 		});
-		assert.match((await rejection).reason, /identity or registration token/u);
+		assert.match(
+			(await rejection).reason,
+			token === "wrong"
+				? /identity or registration token/u
+				: /registration message is invalid/u,
+		);
 		channel.close();
 	}
 	await assert.rejects(
@@ -802,7 +830,9 @@ test("remote relay rejects unregistered and incompatible clients and closes clea
 		socket.once("connect", resolve);
 		socket.once("error", reject);
 	});
-	const channel = new WorkerSocketChannel(socket);
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+	});
 	const rejection = new Promise((resolve) => {
 		channel.onMessage((message) => {
 			if (message.type === "remote-rejected") resolve(message);
@@ -827,7 +857,9 @@ test("remote relay rejects unregistered and incompatible clients and closes clea
 		rejectedSocket.once("connect", resolve);
 		rejectedSocket.once("error", reject);
 	});
-	const rejectedChannel = new WorkerSocketChannel(rejectedSocket);
+	const rejectedChannel = new WorkerSocketChannel(rejectedSocket, {
+		initiallyAuthenticated: false,
+	});
 	const versionRejection = new Promise((resolve) => {
 		rejectedChannel.onMessage((message) => {
 			if (message.type === "remote-rejected") resolve(message);
@@ -835,7 +867,7 @@ test("remote relay rejects unregistered and incompatible clients and closes clea
 	});
 	await rejectedChannel.send({
 		type: "remote-register",
-		protocolVersion: 2,
+		protocolVersion: 3,
 		workerId: "remote-0",
 		token: "shared-secret",
 	});
@@ -853,8 +885,9 @@ test("remote relay rejects oversized frames before worker registration", async (
 		socket.once("error", reject);
 	});
 	const closed = new Promise((resolve) => socket.once("close", resolve));
-	const header = Buffer.alloc(4);
+	const header = Buffer.alloc(5);
 	header.writeUInt32BE(16 * 1024 + 1);
+	header.writeUInt8(1, 4);
 	socket.write(header);
 	const wasClosed = await Promise.race([
 		closed.then(() => true),
@@ -876,15 +909,20 @@ test("remote relay fails workers that send an invalid client protocol message", 
 		socket.once("connect", resolve);
 		socket.once("error", reject);
 	});
-	const channel = new WorkerSocketChannel(socket);
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+	});
 	const assignment = new Promise((resolve) => {
 		channel.onMessage((message) => {
-			if (message.type === "remote-assigned") resolve(message);
+			if (message.type === "remote-assigned") {
+				channel.markAuthenticated();
+				resolve(message);
+			}
 		});
 	});
 	await channel.send({
 		type: "remote-register",
-		protocolVersion: 1,
+		protocolVersion: 2,
 		workerId: "remote-0",
 		token: "shared-secret",
 	});
@@ -897,10 +935,12 @@ test("remote relay fails workers that send an invalid client protocol message", 
 
 test("remote worker rejects malformed coordinator assignments", async () => {
 	const server = createServer((socket) => {
-		const channel = new WorkerSocketChannel(socket);
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(async (message) => {
 			if (message.type === "remote-register") {
-				await channel.send({
+				await assign(channel, {
 					type: "remote-assigned",
 					workerIndex: 0,
 					workerCount: 0,
@@ -936,7 +976,9 @@ test("remote worker rejects malformed coordinator assignments", async () => {
 
 test("remote worker rejects an empty coordinator rejection reason", async () => {
 	const server = createServer((socket) => {
-		const channel = new WorkerSocketChannel(socket);
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(async (message) => {
 			if (message.type === "remote-register") {
 				await channel.send({ type: "remote-rejected", reason: " " });
@@ -976,10 +1018,12 @@ test("remote worker rejects invalid coordinator messages and duplicate schedules
 	]) {
 		let channel;
 		const server = createServer((socket) => {
-			channel = new WorkerSocketChannel(socket);
+			channel = new WorkerSocketChannel(socket, {
+				initiallyAuthenticated: false,
+			});
 			channel.onMessage(async (message) => {
 				if (message.type === "remote-register") {
-					await channel.send({
+					await assign(channel, {
 						type: "remote-assigned",
 						workerIndex: 0,
 						workerCount: 1,
@@ -1052,7 +1096,9 @@ test("remote worker surfaces connection failures and malformed rejection payload
 
 test("remote worker cancellation closes a connection before assignment", async () => {
 	const server = createServer((socket) => {
-		const channel = new WorkerSocketChannel(socket);
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(() => {});
 	});
 	await new Promise((resolve, reject) => {
@@ -1182,10 +1228,12 @@ test("remote worker runs queued savepoint controls after scheduling", async () =
 		resolveSavepoints = resolve;
 	});
 	const server = createServer((socket) => {
-		const channel = new WorkerSocketChannel(socket);
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(async (message) => {
 			if (message.type === "remote-register") {
-				await channel.send({
+				await assign(channel, {
 					type: "remote-assigned",
 					workerIndex: 0,
 					workerCount: 1,
@@ -1268,10 +1316,12 @@ test("remote worker handles controls while its job is running", async () => {
 		resolveSavepoints = resolve;
 	});
 	const server = createServer((socket) => {
-		channel = new WorkerSocketChannel(socket);
+		channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: false,
+		});
 		channel.onMessage(async (message) => {
 			if (message.type === "remote-register") {
-				await channel.send({
+				await assign(channel, {
 					type: "remote-assigned",
 					workerIndex: 0,
 					workerCount: 1,

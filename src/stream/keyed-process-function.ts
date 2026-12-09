@@ -3,10 +3,10 @@ import {
 	withAbort,
 } from "./async-iterable.js";
 import {
-	cloneCheckpointState,
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	closeUserFunction,
 	createKeyedRuntimeContext,

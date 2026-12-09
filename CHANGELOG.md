@@ -40,6 +40,13 @@
 - A pending savepoint in a worker group fails when worker 0 completes,
   instead of waiting for the rest of the group.
 - A remote worker connection must register within 5 seconds.
+- The published types no longer include the environment's graph-building
+  methods (`stream()`, `addTransform()`, `addTwoInputTransform()`,
+  `addUnion()`, `registerSink()`, `setNodeUid()`, `setNodeParallelism()`,
+  `setNodeMaxParallelism()`, `setSinkParallelism()`, and
+  `markNodeKeyedStateful()`), the constructors of the stream classes and
+  `RunningStreamJob`, or `DataStream`'s graph fields. Build streams with the
+  environment's source methods and the stream operators instead.
 
 ### Added
 
@@ -139,8 +146,9 @@
   about 2 s.
 - Count windows append without `Array#shift`, window state is cloned once
   per barrier, and split watermarks aggregate incrementally.
-- `addTransform()` and `addTwoInputTransform()` take an options object, and
-  no function in the source is longer than 150 lines.
+- No function in the source is longer than 150 lines, and the source has no
+  import cycles. Operator fusion, the per-attempt runtime, worker-group
+  checkpoints, and the source runtime have their own modules.
 - Biome's recommended lint rules are on.
 - `npm run check:docs` typechecks every documentation example and runs each
   one that shows its output, failing when the output differs.

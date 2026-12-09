@@ -1,6 +1,6 @@
 import { SOURCE_SPLIT_FINISHED_STATUS } from "./async-iterable.js";
 import { validateParallelism } from "./local-exchange.js";
-import { cloneCheckpointState } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type {
 	CheckpointableStreamSource,
 	ParallelCheckpointableStreamSource,

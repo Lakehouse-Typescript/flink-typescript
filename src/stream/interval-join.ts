@@ -32,6 +32,7 @@ export interface ProcessJoinFunction<IN1, IN2, OUT> {
 }
 
 export class IntervalJoinedStreams<K, IN1, IN2> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(private readonly streams: KeyedConnectedStreams<K, IN1, IN2>) {}
 
 	between(
@@ -47,6 +48,7 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 	private lowerIsExclusive = false;
 	private upperIsExclusive = false;
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly streams: KeyedConnectedStreams<K, IN1, IN2>,
 		private readonly lowerBoundMs: number,

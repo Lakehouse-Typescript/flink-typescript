@@ -32,10 +32,10 @@ import {
 	isPromiseLike,
 } from "./types.js";
 import {
-	cloneCheckpointState,
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	keyedProcessTransform,
 	keyedRichOperatorTransform,
@@ -127,11 +127,12 @@ export type TimestampAssigner<T> = (
 ) => MaybePromise<number | Date>;
 
 export class DataStream<T> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
-		readonly environment: StreamExecutionEnvironment,
-		readonly nodeId: number,
-		readonly inputPartitioner?: StreamEdgePartitioner,
-		readonly parallelismTargets: readonly number[] = [],
+		/** @internal */ readonly environment: StreamExecutionEnvironment,
+		/** @internal */ readonly nodeId: number,
+		/** @internal */ readonly inputPartitioner?: StreamEdgePartitioner,
+		/** @internal */ readonly parallelismTargets: readonly number[] = [],
 	) {}
 
 	setParallelism(parallelism: number): this {
@@ -902,21 +903,31 @@ export class DataStream<T> {
 	}
 }
 
-export class KeyedStream<K, T> {
+/**
+ * A stream partitioned by key. `PARALLELISM` is the parallelism set with
+ * setParallelism(), so windows over the stream accept a shared process
+ * function only when it is 1.
+ */
+export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	private parallelism = 1;
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
 	) {}
 
-	keyBy<K2>(selector: (value: T) => MaybePromise<K2>): KeyedStream<K2, T> {
-		return this.input.keyBy(selector).setParallelism(this.parallelism);
+	keyBy<K2>(
+		selector: (value: T) => MaybePromise<K2>,
+	): KeyedStream<K2, T, PARALLELISM> {
+		return this.input
+			.keyBy(selector)
+			.setParallelism(this.parallelism as PARALLELISM);
 	}
 
-	keyBySync<K2>(selector: (value: T) => K2): KeyedStream<K2, T> {
+	keyBySync<K2>(selector: (value: T) => K2): KeyedStream<K2, T, PARALLELISM> {
 		return new KeyedStream(this.input, selector).setParallelism(
-			this.parallelism,
+			this.parallelism as PARALLELISM,
 		);
 	}
 
@@ -1249,9 +1260,15 @@ export class KeyedStream<K, T> {
 		return new ConnectedStreams(this.input, stream);
 	}
 
-	setParallelism(parallelism: number): this {
+	/**
+	 * Sets the parallelism of the keyed operators and windows that follow,
+	 * and returns this stream typed with it.
+	 */
+	setParallelism<NEXT_PARALLELISM extends number>(
+		parallelism: NEXT_PARALLELISM,
+	): KeyedStream<K, T, NEXT_PARALLELISM> {
 		this.parallelism = validateParallelism(parallelism);
-		return this;
+		return this as unknown as KeyedStream<K, T, NEXT_PARALLELISM>;
 	}
 
 	intervalJoin<IN2>(
@@ -1645,9 +1662,12 @@ export class KeyedStream<K, T> {
 		return new PatternStream(matches);
 	}
 
-	windowTumbling(sizeMs: number, offsetMs = 0): TimeWindowedStream<K, T> {
+	windowTumbling(
+		sizeMs: number,
+		offsetMs = 0,
+	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateWindow(sizeMs, offsetMs);
-		return new TimeWindowedStream(
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
@@ -1659,8 +1679,8 @@ export class KeyedStream<K, T> {
 	}
 
 	/** Create one never-firing global window per key. */
-	windowGlobal(): TimeWindowedStream<K, T> {
-		return new TimeWindowedStream(
+	windowGlobal(): TimeWindowedStream<K, T, PARALLELISM> {
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			0,
@@ -1674,9 +1694,9 @@ export class KeyedStream<K, T> {
 	windowTumblingProcessingTime(
 		sizeMs: number,
 		offsetMs = 0,
-	): TimeWindowedStream<K, T> {
+	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateWindow(sizeMs, offsetMs);
-		return new TimeWindowedStream(
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
@@ -1691,9 +1711,9 @@ export class KeyedStream<K, T> {
 		sizeMs: number,
 		slideMs: number,
 		offsetMs = 0,
-	): TimeWindowedStream<K, T> {
+	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateSlidingWindow(sizeMs, slideMs, offsetMs);
-		return new TimeWindowedStream(
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
@@ -1714,9 +1734,9 @@ export class KeyedStream<K, T> {
 		sizeMs: number,
 		slideMs: number,
 		offsetMs = 0,
-	): TimeWindowedStream<K, T> {
+	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateSlidingWindow(sizeMs, slideMs, offsetMs);
-		return new TimeWindowedStream(
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
@@ -1733,14 +1753,14 @@ export class KeyedStream<K, T> {
 		);
 	}
 
-	windowSession(gapMs: number): TimeWindowedStream<K, T>;
+	windowSession(gapMs: number): TimeWindowedStream<K, T, PARALLELISM>;
 	windowSession(
 		gapForValue: (value: T) => MaybePromise<number>,
-	): TimeWindowedStream<K, T>;
+	): TimeWindowedStream<K, T, PARALLELISM>;
 	windowSession(
 		gap: number | ((value: T) => MaybePromise<number>),
-	): TimeWindowedStream<K, T> {
-		return new TimeWindowedStream(
+	): TimeWindowedStream<K, T, PARALLELISM> {
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			0,
@@ -1751,14 +1771,16 @@ export class KeyedStream<K, T> {
 		);
 	}
 
-	windowSessionProcessingTime(gapMs: number): TimeWindowedStream<K, T>;
+	windowSessionProcessingTime(
+		gapMs: number,
+	): TimeWindowedStream<K, T, PARALLELISM>;
 	windowSessionProcessingTime(
 		gapForValue: (value: T) => MaybePromise<number>,
-	): TimeWindowedStream<K, T>;
+	): TimeWindowedStream<K, T, PARALLELISM>;
 	windowSessionProcessingTime(
 		gap: number | ((value: T) => MaybePromise<number>),
-	): TimeWindowedStream<K, T> {
-		return new TimeWindowedStream(
+	): TimeWindowedStream<K, T, PARALLELISM> {
+		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			0,
@@ -1783,6 +1805,7 @@ export class KeyedStream<K, T> {
 export class BroadcastStream<T> extends DataStream<T> {
 	readonly stateDescriptors: readonly AnyMapStateDescriptor[];
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		stream: DataStream<T>,
 		stateDescriptors: readonly AnyMapStateDescriptor[],
@@ -1819,6 +1842,7 @@ export function recordResultEnvironment(
 
 // biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
 export class DataStreamSink<T = unknown, TValue = unknown> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly id: number,
 		readonly nodeId: number,

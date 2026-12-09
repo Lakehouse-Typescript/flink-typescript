@@ -1,7 +1,7 @@
 import {
 	cloneCheckpointState,
 	isImmutableCheckpointValue,
-} from "./checkpoint-storage.js";
+} from "./checkpoint-values.js";
 import { isDeepStrictEqual } from "node:util";
 import { MetricRegistry } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";

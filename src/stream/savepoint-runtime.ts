@@ -1,7 +1,5 @@
-import {
-	checkpointStateKey,
-	cloneCheckpointState,
-} from "./checkpoint-storage.js";
+import { checkpointStateKey } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type {
 	StreamCheckpointSnapshot,
 	StreamSavepointOperatorState,

@@ -64,6 +64,7 @@ export interface StateBackend {
 
 export class ValueStateDescriptor<T> {
 	readonly kind = "value" as const;
+	declare readonly __stateType?: (value: T) => T;
 
 	constructor(
 		readonly name: string,
@@ -141,6 +142,14 @@ export interface ReadOnlyBroadcastState<UK, UV> {
  */
 export type AnyMapStateDescriptor = MapStateDescriptor<never, unknown>;
 
+/** Any value state descriptor, whatever its value type. */
+export interface AnyValueStateDescriptor {
+	readonly kind: "value";
+	readonly name: string;
+	readonly defaultValue?: unknown;
+	readonly __stateType?: (value: never) => unknown;
+}
+
 /** Any list state descriptor, whatever its element type. */
 export interface AnyListStateDescriptor {
 	readonly kind: "list";
@@ -150,7 +159,7 @@ export interface AnyListStateDescriptor {
 
 /** Any value, list, or map state descriptor, whatever its types. */
 export type ManagedStateDescriptor =
-	| ValueStateDescriptor<unknown>
+	| AnyValueStateDescriptor
 	| AnyListStateDescriptor
 	| AnyMapStateDescriptor;
 

@@ -38,6 +38,7 @@ import {
 	validateParallelism,
 } from "./local-exchange.js";
 import { parallelKeyedOperator } from "./parallel-keyed-operator.js";
+import type { KeyedSubtaskRunner } from "./parallel-keyed-operator.js";
 import type {
 	KeyedRichFilterFunction,
 	KeyedRichFlatMapFunction,
@@ -81,7 +82,11 @@ import {
 	slidingWindowAssigner,
 	validateWindow,
 } from "./window-runtime.js";
-import type { KeyedComparableValue } from "./window-runtime.js";
+import type {
+	KeyedComparableValue,
+	WindowAssigner,
+	WindowTimeDomain,
+} from "./window-runtime.js";
 import { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 
 /**
@@ -498,29 +503,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		name = "Keyed Reduce",
 	): DataStream<T> {
 		const selector = this.selector;
-		const parallelism = this.parallelism;
-		let nodeId = 0;
-		nodeId = this.input.environment.addTransform<T, T>(
-			this.input.nodeId,
+		return this.addKeyedOperator<T>(
 			name,
-			(input, context) =>
-				parallelKeyedOperator(
-					input,
-					context,
-					nodeId,
-					parallelism,
-					selector,
-					keyedReduceSubtask(context, nodeId, selector, reducer),
-				),
-			{
-				parallelism,
-				rescaleState: rescaleKeyedReduceState<K, T>,
-				inputPartitioner: this.input.inputPartitioner,
-				manualIoMetrics: true,
-			},
+			(context, nodeId) =>
+				keyedReduceSubtask(context, nodeId, selector, reducer),
+			{ rescaleState: rescaleKeyedReduceState<K, T>, keyedStateful: true },
 		);
-		this.input.environment.markNodeKeyedStateful(nodeId);
-		return this.input.environment.stream<T>(nodeId);
 	}
 
 	/**
@@ -659,6 +647,10 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		return this.reduce(maxByReducer(selector, first), name);
 	}
 
+	/**
+	 * Adds an operator that runs `transform` on each subtask, with the
+	 * subtask's index in its context.
+	 */
 	private transform<U>(
 		name: string,
 		transform: (
@@ -668,6 +660,40 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		) => AsyncIterable<StreamElement<U>>,
 		rescaleState?: StateRescaler,
 		keyedStateful = false,
+	): DataStream<U> {
+		return this.addKeyedOperator<U>(
+			name,
+			(context, nodeId) => (taskInput, subtaskIndex) =>
+				transform(
+					taskInput,
+					subtaskIndex === undefined ? context : { ...context, subtaskIndex },
+					() => nodeId,
+				),
+			{ rescaleState, keyedStateful },
+		);
+	}
+
+	/**
+	 * Adds an operator that runs at this stream's parallelism with its input
+	 * partitioned by key, and records its own I/O metrics. `createSubtask`
+	 * makes the function that runs each subtask, from the operator's context
+	 * and node ID.
+	 */
+	private addKeyedOperator<U>(
+		name: string,
+		createSubtask: (
+			context: SourceContext,
+			nodeId: number,
+		) => KeyedSubtaskRunner<T, U>,
+		{
+			rescaleState,
+			keyedStateful,
+			sideOutputMode,
+		}: {
+			readonly rescaleState: StateRescaler | undefined;
+			readonly keyedStateful: boolean;
+			readonly sideOutputMode?: "emit";
+		},
 	): DataStream<U> {
 		const selector = this.selector;
 		const parallelism = this.parallelism;
@@ -682,20 +708,14 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					nodeId,
 					parallelism,
 					selector,
-					(taskInput, subtaskIndex) =>
-						transform(
-							taskInput,
-							subtaskIndex === undefined
-								? context
-								: { ...context, subtaskIndex },
-							() => nodeId,
-						),
+					createSubtask(context, nodeId),
 				),
 			{
 				parallelism,
 				rescaleState,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
+				...(sideOutputMode && { sideOutputMode }),
 			},
 		);
 		if (keyedStateful) {
@@ -736,39 +756,25 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				"Parallel keyed process functions must be created by a factory",
 			);
 		}
-		let nodeId = 0;
-		nodeId = this.input.environment.addTransform<T, O>(
-			this.input.nodeId,
+		return this.addKeyedOperator<O>(
 			name,
-			(input, context) =>
-				parallelKeyedOperator(
-					input,
-					context,
-					nodeId,
-					parallelism,
+			(context, nodeId) => (taskInput, subtaskIndex) => {
+				const processor = isFactory
+					? (processorOrFactory as () => KeyedProcessFunction<K, T, O>)()
+					: (processorOrFactory as KeyedProcessFunction<K, T, O>);
+				return keyedProcessTransform(
 					this.selector,
-					(taskInput, subtaskIndex) => {
-						const processor = isFactory
-							? (processorOrFactory as () => KeyedProcessFunction<K, T, O>)()
-							: (processorOrFactory as KeyedProcessFunction<K, T, O>);
-						return keyedProcessTransform(
-							this.selector,
-							processor,
-							() => nodeId,
-							subtaskIndex,
-						)(taskInput, context);
-					},
-				),
+					processor,
+					() => nodeId,
+					subtaskIndex,
+				)(taskInput, context);
+			},
 			{
-				parallelism,
 				rescaleState: rescaleKeyedProcessNodeState,
-				inputPartitioner: this.input.inputPartitioner,
-				manualIoMetrics: true,
+				keyedStateful: true,
 				sideOutputMode: "emit",
 			},
 		);
-		this.input.environment.markNodeKeyedStateful(nodeId);
-		return this.input.environment.stream<O>(nodeId);
 	}
 
 	/**
@@ -817,28 +823,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateWindow(sizeMs, offsetMs);
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
-			sizeMs,
-			offsetMs,
-			undefined,
-			this.parallelism,
-			"event-time",
-		);
+		return this.windows("event-time", undefined, sizeMs, offsetMs);
 	}
 
 	/** Create one never-firing global window per key. */
 	windowGlobal(): TimeWindowedStream<K, T, PARALLELISM> {
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
-			0,
-			0,
-			globalWindowAssigner(),
-			this.parallelism,
-			"event-time",
-		);
+		return this.windows("event-time", globalWindowAssigner());
 	}
 
 	/**
@@ -854,15 +844,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
 		validateWindow(sizeMs, offsetMs);
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
-			sizeMs,
-			offsetMs,
-			undefined,
-			this.parallelism,
-			"processing-time",
-		);
+		return this.windows("processing-time", undefined, sizeMs, offsetMs);
 	}
 
 	/**
@@ -878,14 +860,11 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
+		return this.windows(
+			"event-time",
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			sizeMs,
 			offsetMs,
-			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
-			this.parallelism,
-			"event-time",
 		);
 	}
 
@@ -902,14 +881,11 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
+		return this.windows(
+			"processing-time",
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			sizeMs,
 			offsetMs,
-			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
-			this.parallelism,
-			"processing-time",
 		);
 	}
 
@@ -932,15 +908,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	windowSession(
 		gap: number | ((value: T) => MaybePromise<number>),
 	): TimeWindowedStream<K, T, PARALLELISM> {
-		return new TimeWindowedStream<K, T, PARALLELISM>(
-			this.input,
-			this.selector,
-			0,
-			0,
-			sessionWindowAssigner(gap),
-			this.parallelism,
-			"event-time",
-		);
+		return this.windows("event-time", sessionWindowAssigner(gap));
 	}
 
 	/**
@@ -963,14 +931,28 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	windowSessionProcessingTime(
 		gap: number | ((value: T) => MaybePromise<number>),
 	): TimeWindowedStream<K, T, PARALLELISM> {
+		return this.windows("processing-time", sessionWindowAssigner(gap));
+	}
+
+	/**
+	 * Groups each key's records into windows that `assigner` places them in,
+	 * at this stream's parallelism. Without an assigner, the windows are
+	 * tumbling windows of `sizeMs`, aligned to the epoch plus `offsetMs`.
+	 */
+	private windows(
+		timeDomain: WindowTimeDomain,
+		assigner: WindowAssigner<T> | undefined,
+		sizeMs = 0,
+		offsetMs = 0,
+	): TimeWindowedStream<K, T, PARALLELISM> {
 		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
-			0,
-			0,
-			sessionWindowAssigner(gap),
+			sizeMs,
+			offsetMs,
+			assigner,
 			this.parallelism,
-			"processing-time",
+			timeDomain,
 		);
 	}
 

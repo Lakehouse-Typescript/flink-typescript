@@ -14,17 +14,20 @@ import {
 } from "./metrics.js";
 import type { OperatorIoMetrics } from "./metrics.js";
 
+/** Runs one subtask of a keyed operator over the records routed to it. */
+export type KeyedSubtaskRunner<T, U> = (
+	input: AsyncIterable<StreamElement<T>>,
+	subtaskIndex: number | undefined,
+	metrics: OperatorIoMetrics,
+) => AsyncIterable<StreamElement<U>>;
+
 export function parallelKeyedOperator<T, U, K>(
 	input: AsyncIterable<StreamElement<T>>,
 	context: SourceContext,
 	operatorId: number,
 	parallelism: number,
 	selector: (value: T) => MaybePromise<K>,
-	runSubtask: (
-		input: AsyncIterable<StreamElement<T>>,
-		subtaskIndex: number | undefined,
-		metrics: OperatorIoMetrics,
-	) => AsyncIterable<StreamElement<U>>,
+	runSubtask: KeyedSubtaskRunner<T, U>,
 	trackLateRecordsDropped = false,
 	recordInputInline = false,
 ): AsyncIterable<StreamElement<U>> {

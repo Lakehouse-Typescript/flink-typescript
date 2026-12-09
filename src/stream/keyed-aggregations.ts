@@ -9,8 +9,8 @@ import {
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import { readRoutedKey } from "./local-exchange.js";
 import { keyedValueToken } from "./managed-state.js";
-import type { OperatorIoMetrics } from "./metrics.js";
-import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
+import type { KeyedSubtaskRunner } from "./parallel-keyed-operator.js";
+import type { MaybePromise, SourceContext } from "./types.js";
 import {
 	isPromiseLike,
 	isStreamCheckpointBarrier,
@@ -40,11 +40,7 @@ export function keyedReduceSubtask<K, T>(
 	nodeId: number,
 	selector: (value: T) => MaybePromise<K>,
 	reducer: KeyedReducer<T>,
-): (
-	taskInput: AsyncIterable<StreamElement<T>>,
-	subtaskIndex: number | undefined,
-	metrics: OperatorIoMetrics,
-) => AsyncIterable<StreamElement<T>> {
+): KeyedSubtaskRunner<T, T> {
 	return (taskInput, subtaskIndex, metrics) => {
 		const stateKey = checkpointStateKey("operator", nodeId, subtaskIndex);
 		const restored = context.restoredState.get(stateKey);

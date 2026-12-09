@@ -72,11 +72,21 @@ const retryableConnectionErrors = new Set([
 	"EPIPE",
 ]);
 
+/**
+ * Where and how remote workers reach a relay, from the relay's `endpoint`.
+ * It holds the shared registration token, so hand it to workers as a
+ * secret, for example as JSON.
+ */
 export interface RemoteWorkerEndpoint {
+	/** Host workers connect to: the relay's `advertiseHost`, or else its bind host. */
 	readonly host: string;
+	/** Port the relay listens on. */
 	readonly port: number;
+	/** Shared registration secret. */
 	readonly token: string;
+	/** Whether the relay accepts only TLS connections. */
 	readonly tls: boolean;
+	/** Largest message frame, in bytes, on relay connections. */
 	readonly maxFrameBytes: number;
 	/** Heartbeat interval used by the relay; workers use it by default. */
 	readonly heartbeatIntervalMs?: number;
@@ -84,10 +94,16 @@ export interface RemoteWorkerEndpoint {
 	readonly heartbeatTimeoutMs?: number;
 }
 
+/** Options for {@link startRemoteWorkerGroup}. */
 export interface RemoteWorkerGroupOptions {
+	/** Name every worker runs the job under. Defaults to `"typescript-flink-job"`. */
 	readonly jobName?: string;
 	/** Address to bind; defaults to loopback. */
 	readonly host?: string;
+	/**
+	 * Port to listen on. Defaults to 0, which picks a free port; read it from
+	 * `endpoint.port`.
+	 */
 	readonly port?: number;
 	/** Address remote workers use when the bind host is not reachable directly. */
 	readonly advertiseHost?: string;
@@ -107,6 +123,10 @@ export interface RemoteWorkerGroupOptions {
 	 * `rejectUnauthorized` with a `ca` to require client certificates.
 	 */
 	readonly tls?: TlsOptions;
+	/**
+	 * Largest message frame, in bytes, on worker connections. A record that
+	 * does not fit one frame cannot cross workers. Defaults to 64 MiB.
+	 */
 	readonly maxFrameBytes?: number;
 	/**
 	 * Connections that may wait for registration at once. Defaults to
@@ -118,15 +138,25 @@ export interface RemoteWorkerGroupOptions {
 	readonly registrationTimeoutMs?: number;
 	/** Heartbeat interval on worker connections. Defaults to 5 seconds. */
 	readonly heartbeatIntervalMs?: number;
-	/** Fail a worker that sends nothing for this long. Defaults to 30 seconds. */
+	/**
+	 * Fail a worker that sends nothing for this long. Defaults to 30 seconds,
+	 * or twice `heartbeatIntervalMs` if that is longer.
+	 */
 	readonly heartbeatTimeoutMs?: number;
 	/** After `cancel()`, fail the group if workers have not stopped. Defaults to 10 seconds. */
 	readonly cancelTimeoutMs?: number;
+	/**
+	 * Aborting it before the relay listens rejects the start with its reason;
+	 * aborting it later closes the group at once, as `close()` does.
+	 */
 	readonly signal?: AbortSignal;
 }
 
+/** Options for {@link runRemoteWorkerModule}. */
 export interface RemoteWorkerConnectionOptions {
+	/** The relay's `endpoint`. */
 	readonly endpoint: RemoteWorkerEndpoint;
+	/** This worker's ID, one of the IDs the relay was started with. */
 	readonly workerId: string;
 	/** This worker's registration secret. Defaults to `endpoint.token`. */
 	readonly token?: string;
@@ -144,10 +174,17 @@ export interface RemoteWorkerConnectionOptions {
 	readonly connectTimeoutMs?: number;
 	/** Defaults to the endpoint's value, then 5 seconds. */
 	readonly heartbeatIntervalMs?: number;
-	/** Defaults to the endpoint's value, then 30 seconds. */
+	/**
+	 * Defaults to the endpoint's value, then 30 seconds or twice
+	 * `heartbeatIntervalMs`, whichever is longer.
+	 */
 	readonly heartbeatTimeoutMs?: number;
 	/** Reply deadline for request/reply calls to other workers. Defaults to five minutes. */
 	readonly requestTimeoutMs?: number;
+	/**
+	 * Aborting it cancels this worker's job, or closes the connection if the
+	 * job has not started.
+	 */
 	readonly signal?: AbortSignal;
 }
 
@@ -265,8 +302,18 @@ type SavepointControl = Extract<
 	{ type: "savepoint" }
 >;
 
+/** A running relay that coordinates a worker group on separate hosts. */
 export class RunningRemoteWorkerGroup {
+	/**
+	 * Resolves with every worker's result once all workers complete. Rejects
+	 * when a worker fails, disconnects, or misses its registration or
+	 * heartbeat deadline, and when the group is cancelled or closed.
+	 */
 	readonly completion: Promise<WorkerGroupExecutionResult>;
+	/**
+	 * Where workers connect, including the shared registration token. Treat
+	 * it as a secret.
+	 */
 	readonly endpoint: RemoteWorkerEndpoint;
 	private readonly channels = new Set<RemoteChannel>();
 	private readonly unauthenticatedChannels = new Set<RemoteChannel>();
@@ -301,15 +348,29 @@ export class RunningRemoteWorkerGroup {
 		);
 	}
 
+	/**
+	 * Ask every worker to stop. If the group has not stopped within the
+	 * cancel timeout, it fails and the worker connections close. While a
+	 * worker is not connected, it closes the group at once instead.
+	 */
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
 		if (this.workerChannels.size < this.workers.length) this.close(reason);
 		else this.coordinator.cancel(reason);
 	}
 
+	/**
+	 * Request a savepoint through the group's leader worker, worker 0, and
+	 * resolve with the path it reports. Rejects with a `TypeError` for an
+	 * empty path, and with an error once the group has completed.
+	 */
 	triggerSavepoint(path: string): Promise<string> {
 		return this.coordinator.triggerSavepoint(path);
 	}
 
+	/**
+	 * Fail the group at once and stop listening. Registered workers receive a
+	 * final cancel before their connections close.
+	 */
 	close(reason: unknown = new Error("Remote worker group closed")): void {
 		if (this.closed) return;
 		this.coordinator.close(reason);
@@ -487,7 +548,41 @@ export class RunningRemoteWorkerGroup {
 	}
 }
 
-/** Start a TCP or TLS relay for workers launched on separate machines. */
+/**
+ * Start a TCP or TLS relay for workers launched on separate machines.
+ *
+ * The relay is listening once this resolves. Start one
+ * {@link runRemoteWorkerModule} call for each entry of `workers`, with the
+ * relay's `endpoint` and that worker's ID. The relay checks each worker's
+ * registration token, schedules the job across the worker slots, and
+ * coordinates data exchanges, checkpoints, and savepoints. It requires
+ * `tls` when it binds or advertises an address outside loopback.
+ *
+ * @throws The signal's reason if `options.signal` aborts before the relay
+ * listens, or the server's error if it cannot listen.
+ * @throws RangeError if `workers` is empty, or a slot count, `port`,
+ * `maxFrameBytes`, `maxUnauthenticatedConnections`, timeout, or heartbeat
+ * setting is out of range.
+ * @throws TypeError if a worker ID, `jobName`, `host`, or `advertiseHost` is
+ * empty, or a token is empty or longer than 512 characters.
+ * @throws Error if two workers share an ID, `tls` is missing for an address
+ * outside loopback, `advertiseHost` is missing for a wildcard bind address,
+ * or `workerTokens` names an unknown worker.
+ * @example
+ * ```ts
+ * const group = await startRemoteWorkerGroup(
+ *   [{ id: 'worker-a', slots: 2 }, { id: 'worker-b', slots: 2 }],
+ *   {
+ *     jobName: 'orders',
+ *     host: '0.0.0.0',
+ *     advertiseHost: 'coordinator.example.net',
+ *     tls: { key: readFileSync('key.pem'), cert: readFileSync('cert.pem') },
+ *   },
+ * );
+ * // Give each worker JSON.stringify(group.endpoint) as a secret.
+ * const { workers } = await group.completion;
+ * ```
+ */
 export async function startRemoteWorkerGroup(
 	workers: readonly WorkerSlotPoolEntry[],
 	options: RemoteWorkerGroupOptions = {},
@@ -617,7 +712,38 @@ function peerAddress(socket: Socket): string {
 	return address.startsWith("::ffff:") ? address.slice(7) : address;
 }
 
-/** Connect a remote worker process to a running worker-group relay. */
+/**
+ * Connect a remote worker process to a running worker-group relay.
+ *
+ * The worker registers with `token`, or else the endpoint's token. It
+ * retries a refused or reset connection, or one the relay closes before
+ * assigning the worker, waiting from 50 ms up to 2 seconds between tries,
+ * until `connectTimeoutMs` has passed; a rejected registration fails at
+ * once. The worker then imports the job module into this process, builds
+ * the job as `submitJobModule()` does, runs its share, and resolves with
+ * its own result. It rejects when the job fails or is cancelled, or the
+ * connection to the relay drops.
+ *
+ * For a TLS endpoint the worker connects with the `tls` settings, and
+ * Node.js verifies the relay's certificate unless those settings turn
+ * verification off. For a plaintext endpoint it ignores them.
+ *
+ * @throws TypeError if `workerId` or the endpoint is invalid, or `token` is
+ * empty or longer than 512 characters.
+ * @throws Error if the endpoint is plaintext and outside loopback, and
+ * `allowInsecure` is not `true`.
+ * @throws RangeError if a timeout is not a positive safe integer, or
+ * `heartbeatTimeoutMs` is not greater than `heartbeatIntervalMs`.
+ * @example
+ * ```ts
+ * const endpoint = JSON.parse(process.env.WORKER_ENDPOINT!) as RemoteWorkerEndpoint;
+ * await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
+ *   endpoint,
+ *   workerId: 'worker-a',
+ *   tls: { ca: readFileSync('coordinator-ca.pem') },
+ * });
+ * ```
+ */
 export async function runRemoteWorkerModule(
 	modulePath: string | URL,
 	options: RemoteWorkerConnectionOptions,

@@ -35,10 +35,19 @@ import type {
 	StagedIcebergAppend,
 } from "./sink-wap.js";
 
+/** A table handle that {@link icebergAppendSink} appends to. */
 export interface IcebergAppendTarget<T extends object, TOptions, TResult> {
+	/** Append rows with the given write options. */
 	append(rows: AppendRows<T>, options?: TOptions): Promise<TResult>;
 }
 
+/**
+ * Append a bounded stream to a table handle with a single `table.append()`
+ * call that reads the rows as they arrive. The sink's result is the result
+ * of `append()`. The sink is not coordinated with checkpoints, so writing
+ * fails when checkpointing is enabled; use
+ * {@link icebergCheckpointedAppendSink} instead. It runs at parallelism 1.
+ */
 export function icebergAppendSink<T extends object, TOptions, TResult>(
 	table: IcebergAppendTarget<T, TOptions, TResult>,
 	options?: TOptions,
@@ -52,12 +61,14 @@ export function icebergAppendSink<T extends object, TOptions, TResult>(
 	};
 }
 
+/** A REST catalog that {@link restIcebergAppendSink} appends through. */
 export interface RestIcebergAppendCatalog<
 	T extends object,
 	TIdentifier,
 	TOptions,
 	TResult,
 > {
+	/** Append rows to the identified table with the given write options. */
 	append(
 		identifier: TIdentifier,
 		rows: AppendRows<T>,
@@ -65,6 +76,12 @@ export interface RestIcebergAppendCatalog<
 	): Promise<TResult>;
 }
 
+/**
+ * Append a bounded stream to a REST catalog table with a single
+ * `catalog.append()` call that reads the rows as they arrive. Like
+ * {@link icebergAppendSink}, it fails when checkpointing is enabled; use
+ * {@link restIcebergCheckpointedAppendSink} instead.
+ */
 export function restIcebergAppendSink<
 	T extends object,
 	TIdentifier,
@@ -99,50 +116,102 @@ function assertAppendSinkCheckpointingDisabled(
 	}
 }
 
+/**
+ * Write options that the checkpointed sinks set on every append, so the
+ * table's write options must accept them. `writeOptions` cannot set them.
+ */
 export interface IcebergCheckpointAppendControls {
+	/** Branch to commit to: the sink's `branch`. */
 	readonly branch?: string;
+	/** The job's cancellation signal. */
 	readonly signal?: AbortSignal;
+	/** Snapshot summary properties, including the sink's progress. */
 	readonly snapshotSummary?: Readonly<Record<string, string>>;
+	/** Catalog commit retries. The sink passes 0 and retries commits itself. */
 	readonly retries?: number;
+	/** Stage the append as an unpublished write-audit-publish snapshot. */
 	readonly stageOnly?: boolean;
+	/** Write-audit-publish ID of the staged snapshot. */
 	readonly wapId?: string;
 }
 
+/** Options for the checkpointed Iceberg append sinks. */
 export interface IcebergCheckpointedAppendOptions<
 	TWriteOptions extends IcebergCheckpointAppendControls,
 > {
+	/**
+	 * Stable ID of the job, recorded with the sink's progress in the table.
+	 * Reuse it on recovery. With checkpointing, a run that restores no
+	 * checkpoint fails if the table already holds progress for this `jobId`
+	 * and `sinkId`.
+	 */
 	readonly jobId: string;
+	/** Stable ID of this sink within the job. Reuse it on recovery. */
 	readonly sinkId: string;
+	/** Branch to publish to. Defaults to `"main"`. Reuse it on recovery. */
 	readonly branch?: string;
 	/** Memory batch size before spill; also controls non-checkpoint append batches. */
 	readonly checkpointEveryRecords?: number;
 	/** Directory used to spill large checkpoint batches; defaults to the OS temp directory. */
 	readonly temporaryDirectory?: string;
-	/** Number of concurrent local Iceberg writers for each checkpoint batch. */
+	/**
+	 * Number of Iceberg writers that stage each checkpoint batch concurrently,
+	 * each as its own snapshot. Rows are split among them by a hash of the
+	 * row. Defaults to 1.
+	 */
 	readonly writerParallelism?: number;
+	/**
+	 * Times to retry a staging or publishing commit that fails with a commit
+	 * conflict or an unknown commit state. Defaults to 3.
+	 */
 	readonly retries?: number;
 	/** Allow a new sink ID to start when retained snapshot ancestry is incomplete. */
 	readonly allowFreshStartWithIncompleteHistory?: boolean;
+	/** Extra summary properties for every snapshot the sink writes. */
 	readonly snapshotSummary?: Readonly<Record<string, string>>;
+	/**
+	 * Other write options for every append, such as `maxRowsPerFile` or
+	 * `partitionWriter`.
+	 */
 	readonly writeOptions?: Omit<
 		TWriteOptions,
 		keyof IcebergCheckpointAppendControls
 	>;
 }
 
+/** Result of a checkpointed Iceberg sink when its input ends. */
 export interface IcebergCheckpointedSinkResult {
 	readonly jobId: string;
 	readonly sinkId: string;
+	/**
+	 * Last checkpoint the sink published, or `undefined` if it has published
+	 * none. Without checkpointing, each batch the sink appends counts as a
+	 * checkpoint.
+	 */
 	readonly checkpointId: bigint | undefined;
+	/** Rows the sink has published, counting progress restored from a checkpoint. */
 	readonly recordsCommitted: bigint;
 }
 
+/**
+ * A table handle that {@link icebergCheckpointedAppendSink} writes to, such
+ * as a `LocalTable` from iceberg-typescript.
+ */
 export interface LocalIcebergCheckpointedAppendTarget<
 	T extends object,
 	TWriteOptions extends IcebergCheckpointAppendControls,
 > {
+	/**
+	 * Table metadata with its snapshots and refs. The sink reads it from the
+	 * handle that `refresh()` returns.
+	 */
 	readonly metadata: IcebergCheckpointMetadata;
+	/** Load the latest table metadata into a new handle. */
 	refresh(): Promise<LocalIcebergCheckpointedAppendTarget<T, TWriteOptions>>;
+	/**
+	 * Run `work` in one table transaction. The sink stages appends with it,
+	 * and publishes several writers' snapshots together.
+	 */
 	transaction(
 		work: (transaction: {
 			readonly table: {
@@ -160,6 +229,7 @@ export interface LocalIcebergCheckpointedAppendTarget<
 		}) => void | Promise<void>,
 		options?: { readonly signal?: AbortSignal },
 	): Promise<unknown>;
+	/** Publish a staged snapshot to a branch, for a checkpoint with one writer. */
 	cherryPick(
 		snapshotId: bigint,
 		options?: {
@@ -170,6 +240,36 @@ export interface LocalIcebergCheckpointedAppendTarget<
 	): Promise<LocalIcebergCheckpointedAppendTarget<T, TWriteOptions>>;
 }
 
+/**
+ * Append a stream to an Iceberg table handle exactly once, in step with job
+ * checkpoints.
+ *
+ * At each checkpoint barrier, the sink stages the rows it received since the
+ * previous barrier as unpublished write-audit-publish (WAP) snapshots, one
+ * per writer. Once the checkpoint that records them is saved, it publishes
+ * them to the branch in one commit, with the checkpoint ID and cumulative
+ * row count in the snapshot summary. Recovery and retries read that
+ * progress back from the table to finish or verify a publication instead of
+ * appending twice. Rows become visible when their checkpoint completes; the
+ * final checkpoint at the end of the input publishes the rest.
+ *
+ * Without checkpointing, the sink appends a snapshot for every
+ * `checkpointEveryRecords` rows as they arrive, and one for the rest at the
+ * end. It runs at parallelism 1.
+ *
+ * @throws TypeError if `jobId`, `sinkId`, `branch`, or `temporaryDirectory`
+ * is empty, or `allowFreshStartWithIncompleteHistory` is not a boolean.
+ * @throws RangeError if `checkpointEveryRecords` or `writerParallelism` is
+ * not a positive safe integer, or `retries` is not a non-negative one.
+ * @example
+ * ```ts
+ * const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+ * env.fromElements({ customer_id: 'a', amount: 12 }).sinkTo(
+ *   icebergCheckpointedAppendSink(table, { jobId: 'purchases', sinkId: 'purchase-table' }),
+ * );
+ * await env.execute('purchases');
+ * ```
+ */
 export function icebergCheckpointedAppendSink<
 	T extends object,
 	TWriteOptions extends IcebergCheckpointAppendControls,
@@ -216,11 +316,13 @@ function localCheckpointedAppendTable<
 	};
 }
 
+/** A REST catalog that {@link restIcebergCheckpointedAppendSink} writes through. */
 export interface RestIcebergCheckpointedAppendCatalog<
 	T extends object,
 	TIdentifier,
 	TWriteOptions extends IcebergCheckpointAppendControls,
 > {
+	/** Load the table's metadata. The sink always asks for all snapshots. */
 	loadTableMetadata(
 		identifier: TIdentifier,
 		options?: {
@@ -228,6 +330,11 @@ export interface RestIcebergCheckpointedAppendCatalog<
 			readonly snapshots?: "all";
 		},
 	): Promise<{ readonly metadata: IcebergCheckpointMetadata }>;
+	/**
+	 * Run `work` in one table transaction. The sink passes `retries: 0` and
+	 * retries itself. The transaction's `cherryPick` is needed only to
+	 * publish several writers' snapshots together.
+	 */
 	transaction(
 		identifier: TIdentifier,
 		work: (transaction: {
@@ -249,6 +356,7 @@ export interface RestIcebergCheckpointedAppendCatalog<
 			readonly retries?: number;
 		},
 	): Promise<unknown>;
+	/** Publish a staged snapshot to a branch, for a checkpoint with one writer. */
 	cherryPick(
 		identifier: TIdentifier,
 		snapshotId: bigint,
@@ -260,6 +368,18 @@ export interface RestIcebergCheckpointedAppendCatalog<
 	): Promise<unknown>;
 }
 
+/**
+ * Append a stream to a REST catalog table exactly once, in step with job
+ * checkpoints. It stages, publishes, and recovers like
+ * {@link icebergCheckpointedAppendSink}. Publishing several writers'
+ * snapshots together, as `writerParallelism` above 1 can require, fails
+ * unless the catalog's transaction provides `cherryPick()`.
+ *
+ * @throws TypeError if `jobId`, `sinkId`, `branch`, or `temporaryDirectory`
+ * is empty, or `allowFreshStartWithIncompleteHistory` is not a boolean.
+ * @throws RangeError if `checkpointEveryRecords` or `writerParallelism` is
+ * not a positive safe integer, or `retries` is not a non-negative one.
+ */
 export function restIcebergCheckpointedAppendSink<
 	T extends object,
 	TIdentifier,

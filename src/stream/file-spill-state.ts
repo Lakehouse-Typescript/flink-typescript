@@ -41,14 +41,32 @@ interface StoredMapStateEntry {
 	readonly order: number;
 }
 
+/** Options for {@link FileSpillStateBackend}. */
 export interface FileSpillStateBackendOptions {
+	/**
+	 * Directory for the state files, resolved against the working directory.
+	 * The backend creates it when needed.
+	 */
 	readonly directory: string;
 }
 
+/**
+ * A state backend that keeps managed state values in local files instead of
+ * the JavaScript heap. The files only back a running execution: each run
+ * opens empty stores and restores state from its checkpoint, and an
+ * execution's files are deleted when it ends. The backend creates its
+ * directories and files with owner-only permissions, and on first use
+ * removes files left by processes that have exited.
+ */
 export class FileSpillStateBackend implements StateBackend {
 	private readonly directory: string;
 	private started = false;
 
+	/**
+	 * Create a backend that stores state under `options.directory`.
+	 *
+	 * @throws TypeError if `options.directory` is empty.
+	 */
 	constructor(options: FileSpillStateBackendOptions) {
 		if (!options.directory.trim()) {
 			throw new TypeError("State backend directory must not be empty");
@@ -95,6 +113,11 @@ export class FileSpillStateBackend implements StateBackend {
 		return storage;
 	}
 
+	/**
+	 * Close every store of an execution and delete its files. The execution
+	 * environment calls it when an execution ends; later use of a closed
+	 * store throws.
+	 */
 	cleanupExecution(
 		executionId: string,
 		storageExecutionId = executionId,

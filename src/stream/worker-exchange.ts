@@ -6,8 +6,11 @@ import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
 
 export const MAX_WORKER_EXCHANGE_BATCH_SIZE = 1_024;
 
+/** An upstream subtask that feeds an exchange input. */
 export interface WorkerExchangeProducer {
+	/** Index of the worker that runs the subtask. */
 	readonly workerIndex: number;
+	/** The subtask's index within its operator. */
 	readonly subtaskIndex: number;
 }
 
@@ -20,6 +23,11 @@ type ExchangePayload =
 	| { readonly kind: "end" }
 	| { readonly kind: "failure"; readonly message: string };
 
+/**
+ * A message between a worker's exchange client and the group coordinator:
+ * stream data for another worker, its delivery acknowledgements and
+ * failures, and calls between source readers and their split enumerator.
+ */
 export type WorkerExchangeMessage =
 	| {
 			readonly type: "exchange-publish";
@@ -99,12 +107,24 @@ export type WorkerExchangeMessage =
 			readonly sourceSubtask: number;
 	  };
 
+/** Carries an exchange client's messages to the group coordinator. */
 export interface WorkerExchangeTransport {
+	/**
+	 * Send a message to the group coordinator. A failed send of a publish or
+	 * a source call rejects that publish or call.
+	 */
 	send(message: WorkerExchangeMessage): Promise<void>;
+	/**
+	 * Largest message, in bytes, the transport can carry. With `measure`,
+	 * the client splits record batches to fit, and a single record that does
+	 * not fit fails with a `RangeError`.
+	 */
 	readonly maxFrameBytes?: number;
+	/** Return the encoded size of a message in bytes, for `maxFrameBytes`. */
 	measure?(message: WorkerExchangeMessage): number;
 }
 
+/** Options for a `WorkerExchangeClient`. */
 export interface WorkerExchangeClientOptions {
 	/**
 	 * Fail a source-coordinator relay call that gets no reply within this
@@ -167,13 +187,23 @@ export function isWorkerExchangeMessage(
 	}
 }
 
+/**
+ * What a job running in a worker group knows about its worker. A job
+ * module's environment factory receives it, and source, operator, and sink
+ * contexts expose it as `workerRuntime`.
+ */
 export interface WorkerRuntimeContext {
+	/** Zero-based position of this worker in the group. Worker 0 leads it. */
 	readonly workerIndex: number;
+	/** Number of workers in the group. */
 	readonly workerCount: number;
+	/** This worker's configured ID. */
 	readonly workerId: string;
 	/** Assigned after the worker has built its graph and before execution starts. */
 	readonly schedule?: StreamTaskSchedule | undefined;
+	/** Moves stream data and source split calls between workers. */
 	readonly exchange: WorkerExchangeClient;
+	/** Coordinates checkpoints and watermark alignment with worker 0. */
 	readonly checkpoints: WorkerCheckpointRuntime;
 }
 

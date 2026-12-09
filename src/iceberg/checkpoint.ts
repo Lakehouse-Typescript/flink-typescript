@@ -1,9 +1,16 @@
+/** Snapshot summary keys in which the checkpointed sinks record their progress. */
 export const FLINK_CHECKPOINT_SUMMARY = {
+	/** The sink's job ID. */
 	jobId: "flink.job-id",
+	/** The sink's ID. */
 	sinkId: "flink.sink-id",
+	/** The checkpoint that the snapshot publishes. */
 	checkpointId: "flink.max-committed-checkpoint-id",
+	/** Rows the sink has published up to and including this snapshot. */
 	recordsCommitted: "flink.typescript.records-committed",
+	/** SHA-256 hash of a staged batch's rows, in hexadecimal. */
 	batchHash: "flink.typescript.batch-sha256",
+	/** Version of the progress format; the sinks write `"1"`. */
 	version: "flink.typescript.checkpoint-version",
 } as const;
 
@@ -19,27 +26,38 @@ export interface IcebergSinkWapEvidence {
 	readonly formatVersion?: 3 | 4;
 }
 
+/** The parts of an Iceberg snapshot that the sink checkpoint functions read. */
 export interface IcebergSnapshotMetadata {
 	readonly "snapshot-id": bigint | number | string;
+	/** The parent snapshot; absent or `null` for a snapshot without one. */
 	readonly "parent-snapshot-id"?: bigint | number | string | null;
+	/** Snapshot summary properties, where the sinks record their progress. */
 	readonly summary?: Readonly<Record<string, string>>;
 }
 
+/** The parts of Iceberg table metadata that the sink checkpoint functions read. */
 export interface IcebergCheckpointMetadata {
+	/** Head of the `main` branch; absent, `null`, or -1 when it has none. */
 	readonly "current-snapshot-id"?: bigint | number | string | null;
+	/** Branch heads by name, read for branches other than `main`. */
 	readonly refs?: Readonly<
 		Record<string, { readonly "snapshot-id": bigint | number | string }>
 	>;
+	/** Retained snapshots, through which branch ancestry is followed. */
 	readonly snapshots?: readonly IcebergSnapshotMetadata[];
 }
 
+/** Progress of a checkpointed Iceberg sink. */
 export interface IcebergSinkCheckpoint {
 	readonly jobId: string;
 	readonly sinkId: string;
+	/** The last checkpoint the sink published. */
 	readonly checkpointId: bigint;
+	/** Rows the sink has published up to and including that checkpoint. */
 	readonly recordsCommitted: bigint;
 }
 
+/** Options for {@link readIcebergSinkCheckpoint}. */
 export interface ReadIcebergSinkCheckpointOptions {
 	/** Fail when expired ancestry prevents checking all prior sink progress. */
 	readonly rejectIncompleteHistory?: boolean;
@@ -52,7 +70,14 @@ export interface IcebergSinkWapAncestryOptions {
 	readonly allowIncompleteHistory?: boolean;
 }
 
+/**
+ * Thrown when a branch's retained ancestry ends at an expired snapshot
+ * before it shows any progress of a sink, so the sink cannot tell what it
+ * published before. Restore the matching job checkpoint, or set
+ * `allowFreshStartWithIncompleteHistory` to start a new sink identity.
+ */
 export class IncompleteIcebergSinkCheckpointHistoryError extends Error {
+	/** Create the error for the sink with these job and sink IDs. */
 	constructor(jobId: string, sinkId: string) {
 		super(
 			`Iceberg checkpoint history for job ${jobId} and sink ${sinkId} ` +
@@ -70,6 +95,11 @@ interface ParsedIcebergWapId extends IcebergSinkCheckpoint {
 	readonly rowCount?: number;
 }
 
+/**
+ * Return the key under which a checkpointed sink with these IDs keeps its
+ * progress in job checkpoint state. `branch` defaults to `"main"`, which
+ * adds nothing to the key.
+ */
 export function icebergSinkStateKey(
 	jobId: string,
 	sinkId: string,
@@ -151,6 +181,16 @@ export function isIcebergSinkWapIdForCheckpoint(
 	);
 }
 
+/**
+ * Return the latest progress of a checkpointed sink on `branch`, or
+ * `undefined` when the retained ancestry of the branch head holds none.
+ *
+ * @throws IncompleteIcebergSinkCheckpointHistoryError if
+ * `rejectIncompleteHistory` is set and the ancestry ends at an expired
+ * snapshot before any progress of the sink.
+ * @throws Error if the metadata is inconsistent, for example a missing
+ * branch head snapshot or an ancestry cycle, or the progress is malformed.
+ */
 export function readIcebergSinkCheckpoint(
 	metadata: IcebergCheckpointMetadata,
 	branch: string,

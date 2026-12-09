@@ -9,7 +9,12 @@ import type {
 	StreamSourceEvent,
 } from "./types.js";
 
+/** A Kafka record key or value as text or bytes, or `null` when it has none. */
 export type KafkaByteValue = string | Uint8Array | null;
+/**
+ * A Kafka header value. An array holds every value of a header that appears
+ * more than once.
+ */
 export type KafkaHeaderValue =
 	| string
 	| Uint8Array
@@ -17,14 +22,29 @@ export type KafkaHeaderValue =
 	| readonly (string | Uint8Array | null)[]
 	| undefined;
 
+/** A Kafka record in the shape KafkaJS reads and writes. */
 export interface KafkaMessage {
+	/** Record key; `null` or absent for a record without a key. */
 	readonly key?: KafkaByteValue | undefined;
+	/** Record value; `null` for a tombstone. */
 	readonly value: KafkaByteValue;
+	/**
+	 * Partition to write to. When it is absent, the producer's partitioner
+	 * chooses one. Records read by the source carry their partition in
+	 * {@link KafkaSourceRecord} instead.
+	 */
 	readonly partition?: number | undefined;
+	/**
+	 * Record timestamp in milliseconds since the Unix epoch, as a decimal
+	 * string. The source emits it as the record's event timestamp when it is
+	 * a safe integer.
+	 */
 	readonly timestamp?: string | undefined;
+	/** Record headers by name. */
 	readonly headers?: Readonly<Record<string, KafkaHeaderValue>> | undefined;
 }
 
+/** A position in one topic partition. */
 export interface KafkaOffset {
 	readonly topic: string;
 	readonly partition: number;
@@ -32,9 +52,11 @@ export interface KafkaOffset {
 	readonly offset: string;
 }
 
+/** A record fetched by the Kafka source, as `deserialize` receives it. */
 export interface KafkaSourceRecord {
 	readonly topic: string;
 	readonly partition: number;
+	/** The record, with its offset as a decimal string. */
 	readonly message: KafkaMessage & { readonly offset: string };
 }
 
@@ -61,15 +83,37 @@ interface KafkaConsumerRunOptions {
 
 /** Structural subset of the KafkaJS Consumer API used by `kafkaSource()`. */
 export interface KafkaConsumerClient {
+	/** Connect to the brokers. The source calls it once when it opens. */
 	connect(): MaybePromise<void>;
+	/**
+	 * Subscribe to one topic. The source calls it once for each configured
+	 * topic, before `run()`.
+	 */
 	subscribe(options: {
 		readonly topic: string;
 		readonly fromBeginning?: boolean;
 	}): MaybePromise<void>;
+	/**
+	 * Start consuming. The source turns off auto commit and automatic offset
+	 * resolution, and receives records through `eachBatch`. A rejection
+	 * fails the source.
+	 */
 	run(options: KafkaConsumerRunOptions): MaybePromise<void>;
+	/**
+	 * Commit offsets to the consumer group; each offset is the next record
+	 * to read. The source calls it in the background after a checkpoint
+	 * completes.
+	 */
 	commitOffsets(offsets: readonly KafkaOffset[]): MaybePromise<void>;
+	/**
+	 * Move a partition to an offset. The source calls it on the first batch
+	 * of a partition restored from a checkpoint, and again after KafkaJS
+	 * restarts a crashed consumer.
+	 */
 	seek(offset: KafkaOffset): MaybePromise<void>;
+	/** Stop consuming. The source calls it when it closes or a batch fails. */
 	stop(): MaybePromise<void>;
+	/** Disconnect from the brokers. The source calls it after `stop()` on close. */
 	disconnect(): MaybePromise<void>;
 	/**
 	 * Subscribe to the KafkaJS `consumer.crash` instrumentation event and return
@@ -89,23 +133,57 @@ export interface KafkaConsumerClient {
 	): () => void;
 }
 
+/**
+ * Create the consumer for one source execution. The source calls it each
+ * time it opens, including after a restart, so each execution owns its
+ * consumer.
+ */
 export type KafkaConsumerFactory = (
 	context: SourceContext,
 ) => MaybePromise<KafkaConsumerClient>;
 
 /** A completed checkpoint's offsets whose commit to Kafka failed. */
 export interface KafkaOffsetCommitFailure {
+	/** The completed checkpoint whose offsets the source tried to commit. */
 	readonly checkpointId: bigint;
+	/** The checkpoint's offsets: the next record to read in each partition. */
 	readonly offsets: readonly KafkaOffset[];
 }
 
+/** Options for {@link kafkaSource}. */
 export interface KafkaSourceOptions<T> {
+	/** Creates the KafkaJS consumer for each source execution. */
 	readonly createConsumer: KafkaConsumerFactory;
+	/** Topics to subscribe to, by exact name. At least one is required. */
 	readonly topics: readonly string[];
+	/**
+	 * Where a partition starts when the consumer group has no committed
+	 * offset for it: `true` reads from the earliest retained offset, `false`
+	 * from the latest. Defaults to the KafkaJS default, `false`. On recovery
+	 * the source passes `true`, and partitions saved in the checkpoint start
+	 * at their saved offsets instead.
+	 */
 	readonly fromBeginning?: boolean;
+	/**
+	 * Deserialized records the source buffers ahead of the job. When the
+	 * buffer is full, the consumer waits and keeps sending heartbeats.
+	 * Defaults to 256.
+	 */
 	readonly maxBufferedRecords?: number;
+	/**
+	 * Partitions the single consumer processes at once, passed to KafkaJS
+	 * `consumer.run()`. Defaults to the KafkaJS default of 1.
+	 */
 	readonly partitionsConsumedConcurrently?: number;
+	/**
+	 * Convert a fetched record to a stream value. The source calls it in
+	 * offset order within each partition; an error fails the source.
+	 */
 	readonly deserialize: (record: KafkaSourceRecord) => MaybePromise<T>;
+	/**
+	 * Not read by the source. Name the source stream with the `name`
+	 * argument of `fromSource()` instead.
+	 */
 	readonly name?: string;
 	/**
 	 * Observe a failed offset commit. Commits only report progress to the
@@ -166,6 +244,30 @@ interface KafkaSourceRuntime<T> {
 /**
  * Create a checkpoint-aware Kafka source for a KafkaJS consumer factory.
  * The source commits offsets when the matching stream checkpoint completes.
+ *
+ * A checkpoint saves the next offset of each partition the source has
+ * emitted from. Recovery seeks those partitions back to the saved offsets,
+ * so records emitted after the last completed checkpoint are read again.
+ * Offset commits only report progress to the consumer group: they run in
+ * the background, never fail a checkpoint, and do not happen without
+ * checkpointing. The source runs at parallelism 1.
+ *
+ * @throws Error if `topics` is empty or contains an empty name.
+ * @throws RangeError if `maxBufferedRecords` or
+ * `partitionsConsumedConcurrently` is not a positive safe integer.
+ * @example
+ * ```ts
+ * const kafka = new Kafka({ brokers: ['localhost:9092'] });
+ * const orders = kafkaSource({
+ *   createConsumer: () => kafka.consumer({ groupId: 'order-analytics' }),
+ *   topics: ['orders'],
+ *   deserialize: ({ message }) => {
+ *     if (message.value === null) throw new Error('Order has no value');
+ *     return JSON.parse(Buffer.from(message.value).toString('utf8'));
+ *   },
+ * });
+ * env.fromSource(orders, 'Kafka Orders');
+ * ```
  */
 export function kafkaSource<T>(
 	options: KafkaSourceOptions<T>,
@@ -443,32 +545,78 @@ async function queueKafkaBatch<T>(
 
 /** Structural subset of the KafkaJS Producer API used by `kafkaSink()`. */
 export interface KafkaProducerClient {
+	/** Connect to the brokers. Each writer calls it once when it opens. */
 	connect(): MaybePromise<void>;
+	/**
+	 * Send messages to one topic. A writer waits for every send of a flush,
+	 * and a rejection fails the job.
+	 */
 	send(request: {
 		readonly topic: string;
 		readonly messages: KafkaMessage[];
 	}): MaybePromise<unknown>;
+	/** Disconnect from the brokers. A writer calls it on close, after its final flush. */
 	disconnect(): MaybePromise<void>;
 }
 
+/** Create the producer for one sink writer. Each writer calls it once when it opens. */
 export type KafkaProducerFactory = (
 	context: SinkWriterContext,
 ) => MaybePromise<KafkaProducerClient>;
 
+/** Options for {@link kafkaSink}. */
 export interface KafkaSinkOptions<T> {
+	/** Creates the KafkaJS producer for each writer. */
 	readonly createProducer: KafkaProducerFactory;
+	/**
+	 * Topic to write to, or a function that picks the topic for each record
+	 * from its value and timestamp. An empty topic name fails the write.
+	 */
 	readonly topic:
 		| string
 		| ((value: T, timestamp: number | undefined) => string);
+	/**
+	 * Convert a record to a Kafka message. `timestamp` is the record's event
+	 * time in milliseconds, if it has one; set the message's `timestamp` to
+	 * keep it in Kafka.
+	 */
 	readonly serialize: (
 		value: T,
 		timestamp: number | undefined,
 	) => MaybePromise<KafkaMessage>;
+	/**
+	 * Messages a writer buffers, across all topics, before it sends them.
+	 * Defaults to 100.
+	 */
 	readonly batchSize?: number;
+	/**
+	 * Name of the sink and of its writers. Defaults to `"Kafka Sink"` for the
+	 * sink and `"Kafka Sink Writer"` for each writer.
+	 */
 	readonly name?: string;
 }
 
-/** Create an at-least-once KafkaJS sink with one producer per writer. */
+/**
+ * Create an at-least-once KafkaJS sink with one producer per writer.
+ *
+ * Each writer buffers messages by topic and sends them when `batchSize`
+ * messages are buffered, before it acknowledges a checkpoint barrier, when
+ * its input ends, and when it closes. When a job recovers from a
+ * checkpoint, the records it replays are written again, so Kafka can hold
+ * duplicates. Each writer's result is the number of records it wrote.
+ *
+ * @throws Error if `topic` is an empty string.
+ * @throws RangeError if `batchSize` is not a positive safe integer.
+ * @example
+ * ```ts
+ * const kafka = new Kafka({ brokers: ['localhost:9092'] });
+ * orders.sinkTo(kafkaSink<Order>({
+ *   createProducer: () => kafka.producer(),
+ *   topic: 'orders-enriched',
+ *   serialize: (order) => ({ key: order.customerId, value: JSON.stringify(order) }),
+ * }));
+ * ```
+ */
 export function kafkaSink<T>(
 	options: KafkaSinkOptions<T>,
 ): StreamSinkFactory<T, number> {

@@ -11,6 +11,7 @@ On this page
 - [Run one writer per sink subtask](#run-one-writer-per-sink-subtask)
 - [Run a local worker group](#run-a-local-worker-group)
 - [Connect workers on separate hosts](#connect-workers-on-separate-hosts)
+- [Authenticate each worker](#authenticate-each-worker)
 
 | Where to run | API |
 | --- | --- |
@@ -309,3 +310,74 @@ a missed 5-second registration deadline, the worker's error gives the
 relay's reason. A connection that the relay closes to make room gets
 no reason; if workers then do not register in time, the group's error
 says how many waiting connections the relay closed.
+
+## Authenticate each worker
+
+By default every worker registers with the shared token in
+`group.endpoint`, so anyone who holds it can register as any worker ID.
+To give each worker its own secret, pass `workerTokens`, a map from
+worker ID to token. A listed worker registers only with its own token,
+never with the shared one, so one worker's token cannot register
+another. Workers that are not listed keep using the shared token; list
+every worker so that the shared token registers none of them. Each
+worker passes its own token as `token`, which overrides the token in
+the endpoint.
+
+To require TLS client certificates as well, set `requestCert` and
+`rejectUnauthorized` in the relay's `tls` options, with a `ca` that
+signs the workers' certificates:
+
+```ts
+import { readFileSync } from 'node:fs';
+import { startRemoteWorkerGroup } from 'flink-typescript/worker';
+
+const group = await startRemoteWorkerGroup(
+  [{ id: 'worker-a', slots: 2 }, { id: 'worker-b', slots: 2 }],
+  {
+    jobName: 'orders',
+    host: '0.0.0.0',
+    advertiseHost: 'coordinator.example.net',
+    workerTokens: {
+      'worker-a': process.env.WORKER_A_TOKEN!,
+      'worker-b': process.env.WORKER_B_TOKEN!,
+    },
+    tls: {
+      key: readFileSync('./coordinator-key.pem'),
+      cert: readFileSync('./coordinator-cert.pem'),
+      ca: readFileSync('./worker-ca.pem'),
+      requestCert: true,
+      rejectUnauthorized: true,
+    },
+  },
+);
+```
+
+Each worker then passes its own `token`, and its key and certificate
+in `tls`:
+
+```ts
+import { readFileSync } from 'node:fs';
+import {
+  runRemoteWorkerModule,
+  type RemoteWorkerEndpoint,
+} from 'flink-typescript/worker';
+
+const endpoint = JSON.parse(process.env.WORKER_ENDPOINT!) as RemoteWorkerEndpoint;
+
+await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
+  endpoint,
+  workerId: 'worker-a',
+  token: process.env.WORKER_A_TOKEN!,
+  tls: {
+    ca: readFileSync('./coordinator-ca.pem'),
+    key: readFileSync('./worker-a-key.pem'),
+    cert: readFileSync('./worker-a-cert.pem'),
+  },
+});
+```
+
+The relay accepts any certificate that the `ca` signed and does not
+match certificates to worker IDs; the tokens tie each connection to
+one worker. A worker without a certificate fails its TLS handshake. A
+worker whose certificate the relay does not accept sees the connection
+close and tries again until `connectTimeoutMs`.

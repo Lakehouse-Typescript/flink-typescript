@@ -198,7 +198,7 @@ test("remote workers register, receive savepoints, schedule, and complete over T
  * A throwaway self-signed certificate for 127.0.0.1 and localhost, made with
  * the openssl command, or undefined when openssl is not installed.
  */
-function selfSignedCertificate() {
+function selfSignedCertificate(commonName = "localhost") {
 	const directory = mkdtempSync(join(tmpdir(), "flink-tls-"));
 	try {
 		execFileSync(
@@ -218,7 +218,7 @@ function selfSignedCertificate() {
 				"-days",
 				"1",
 				"-subj",
-				"/CN=localhost",
+				`/CN=${commonName}`,
 				"-addext",
 				"subjectAltName=DNS:localhost,IP:127.0.0.1",
 			],
@@ -271,6 +271,124 @@ test("remote workers complete a job over a verified TLS connection", async (t) =
 	assert.equal(result.jobName, "tls-job");
 	const completion = await group.completion;
 	assert.equal(completion.workers[0].result.jobName, "tls-job");
+});
+
+test("remote workers can each have their own registration token", async () => {
+	const pair = [
+		{ id: "remote-0", slots: 1 },
+		{ id: "remote-1", slots: 1 },
+	];
+	await assert.rejects(
+		startRemoteWorkerGroup(pair, { workerTokens: { other: "secret" } }),
+		/^Error: A registration token is given for unknown worker other$/u,
+	);
+	await assert.rejects(
+		startRemoteWorkerGroup(pair, { workerTokens: { "remote-0": " " } }),
+		/^TypeError: Registration token of worker remote-0 must contain 1 to 512 characters$/u,
+	);
+	await assert.rejects(
+		startRemoteWorkerGroup(pair, { workerTokens: "secret" }),
+		/^TypeError: Remote worker tokens must map worker IDs to tokens$/u,
+	);
+	const group = await startRemoteWorkerGroup(pair, {
+		token: "shared-secret",
+		workerTokens: { "remote-0": "secret-0" },
+	});
+	await assert.rejects(
+		runRemoteWorkerModule(modulePath, {
+			endpoint: group.endpoint,
+			workerId: "remote-0",
+			token: "x".repeat(513),
+		}),
+		/^TypeError: Remote worker token must contain 1 to 512 characters$/u,
+	);
+	// The shared token does not register a worker that has its own token,
+	// and one worker's token does not register another worker.
+	await assert.rejects(
+		runRemoteWorkerModule(modulePath, {
+			endpoint: group.endpoint,
+			workerId: "remote-0",
+		}),
+		/^Error: Worker identity or registration token is invalid$/u,
+	);
+	await assert.rejects(
+		runRemoteWorkerModule(modulePath, {
+			endpoint: group.endpoint,
+			workerId: "remote-1",
+			token: "secret-0",
+		}),
+		/^Error: Worker identity or registration token is invalid$/u,
+	);
+	const results = await Promise.all([
+		runRemoteWorkerModule(modulePath, {
+			endpoint: group.endpoint,
+			workerId: "remote-0",
+			token: "secret-0",
+		}),
+		runRemoteWorkerModule(modulePath, {
+			endpoint: group.endpoint,
+			workerId: "remote-1",
+		}),
+	]);
+	assert.deepEqual(
+		results.map(({ jobName }) => jobName),
+		["typescript-flink-job", "typescript-flink-job"],
+	);
+	const completion = await group.completion;
+	assert.deepEqual(
+		completion.workers.map(({ workerId }) => workerId),
+		["remote-0", "remote-1"],
+	);
+});
+
+test("a relay can require TLS client certificates from its workers", async (t) => {
+	const relay = selfSignedCertificate();
+	const worker = selfSignedCertificate("remote-0");
+	const stranger = selfSignedCertificate("stranger");
+	if (!relay || !worker || !stranger) {
+		t.skip("openssl is not installed");
+		return;
+	}
+	const group = await connectedGroup({
+		jobName: "mutual-tls-job",
+		tls: {
+			key: relay.key,
+			cert: relay.cert,
+			ca: worker.cert,
+			requestCert: true,
+			rejectUnauthorized: true,
+		},
+	});
+	const jobUrl = new URL("./worker-entry-control-job.mjs", import.meta.url);
+	// A worker without a client certificate fails its handshake.
+	await assert.rejects(
+		runRemoteWorkerModule(jobUrl, {
+			endpoint: group.endpoint,
+			workerId: "remote-0",
+			tls: { ca: relay.cert },
+		}),
+		{ code: "ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED" },
+	);
+	// The relay closes a connection whose certificate it does not trust.
+	await assert.rejects(
+		runRemoteWorkerModule(jobUrl, {
+			endpoint: group.endpoint,
+			workerId: "remote-0",
+			tls: { ca: relay.cert, key: stranger.key, cert: stranger.cert },
+			connectTimeoutMs: 300,
+		}),
+		/(closed|reset) the connection.* before assigning this worker/u,
+	);
+	assert.equal(group.workerChannels.size, 0);
+
+	const result = await runRemoteWorkerModule(jobUrl, {
+		endpoint: group.endpoint,
+		workerId: "remote-0",
+		tls: { ca: relay.cert, key: worker.key, cert: worker.cert },
+	});
+	assert.equal(result.jobName, "mutual-tls-job");
+	const completion = await group.completion;
+	assert.equal(completion.workers[0].result.jobName, "mutual-tls-job");
 });
 
 test("remote group cancellation closes an unregistered group and accepts generated defaults", async () => {

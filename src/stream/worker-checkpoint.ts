@@ -4,6 +4,19 @@ import type {
 	WatermarkAlignmentRuntime,
 	WatermarkAlignmentState,
 } from "./watermark-alignment.js";
+import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+
+const defaultRequestTimeoutMs = 300_000;
+
+/**
+ * Requests whose reply depends on job progress (checkpoint completion,
+ * watermark alignment, or every worker finishing) wait without a deadline.
+ */
+const progressDependentRequests = new Set<WorkerCheckpointRequest["type"]>([
+	"checkpoint-ack-request",
+	"watermark-alignment-wait-request",
+	"worker-group-finish-request",
+]);
 
 export type WorkerCheckpointMessage =
 	| {
@@ -100,6 +113,14 @@ export interface WorkerCheckpointTransport {
 	send(message: WorkerCheckpointMessage): Promise<void>;
 }
 
+export interface WorkerCheckpointClientOptions {
+	/**
+	 * Fail a sink-commit or watermark-alignment-state request that gets no
+	 * reply within this many milliseconds. Defaults to five minutes.
+	 */
+	readonly requestTimeoutMs?: number;
+}
+
 export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 	readonly workerIndex: number;
 	readonly workerCount: number;
@@ -160,6 +181,7 @@ interface PendingCall {
 	readonly resolve: (message: WorkerCheckpointMessage) => void;
 	readonly reject: (error: Error) => void;
 	cleanup?: () => void;
+	timer?: NodeJS.Timeout | undefined;
 }
 
 type WorkerCheckpointRequest =
@@ -193,6 +215,7 @@ type WorkerCheckpointRequest =
 /** Provides the worker-side RPC endpoint for group checkpoint coordination. */
 export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 	private sequence = 0;
+	private readonly requestTimeoutMs: number;
 	private closed = false;
 	private failure: Error | undefined;
 	private readonly pendingCalls = new Map<string, PendingCall>();
@@ -259,7 +282,13 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		readonly workerIndex: number,
 		readonly workerCount: number,
 		private readonly transport: WorkerCheckpointTransport,
+		options: WorkerCheckpointClientOptions = {},
 	) {
+		this.requestTimeoutMs = resolveTimeoutMs(
+			options.requestTimeoutMs,
+			defaultRequestTimeoutMs,
+			"Worker checkpoint request timeout",
+		);
 		if (!Number.isSafeInteger(workerCount) || workerCount < 1) {
 			throw new RangeError("Worker count must be a positive safe integer");
 		}
@@ -686,11 +715,9 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (this.closed) return;
 		this.closed = true;
 		this.failure = asError(error);
-		for (const pending of this.pendingCalls.values()) {
-			pending.cleanup?.();
-			pending.reject(this.failure);
+		for (const requestId of [...this.pendingCalls.keys()]) {
+			this.takePendingCall(requestId)?.reject(this.failure);
 		}
-		this.pendingCalls.clear();
 		for (const waiter of this.snapshotWaiters.splice(0)) {
 			if (waiter.signal && waiter.abort) {
 				waiter.signal.removeEventListener("abort", waiter.abort);
@@ -897,9 +924,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			this.pendingCalls.set(requestId, pending);
 			if (signal) {
 				const abort = () => {
-					if (this.pendingCalls.get(requestId) !== pending) return;
-					this.pendingCalls.delete(requestId);
-					pending.cleanup?.();
+					if (!this.takePendingCall(requestId)) return;
 					if (message.type === "watermark-alignment-wait-request") {
 						void this.transport
 							.send({
@@ -915,13 +940,29 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				if (signal.aborted) abort();
 			}
 			if (!this.pendingCalls.has(requestId)) return;
+			if (!progressDependentRequests.has(message.type)) {
+				pending.timer = startTimeout(this.requestTimeoutMs, () =>
+					this.takePendingCall(requestId)?.reject(
+						new Error(
+							`Worker ${this.workerIndex} got no reply to ${message.type} ` +
+								`${requestId} within ${this.requestTimeoutMs} ms`,
+						),
+					),
+				);
+			}
 			void this.transport.send({ ...message, requestId }).catch((error) => {
-				if (this.pendingCalls.get(requestId) !== pending) return;
-				this.pendingCalls.delete(requestId);
-				pending.cleanup?.();
-				reject(asError(error));
+				this.takePendingCall(requestId)?.reject(asError(error));
 			});
 		});
+	}
+
+	private takePendingCall(requestId: string): PendingCall | undefined {
+		const pending = this.pendingCalls.get(requestId);
+		if (!pending) return undefined;
+		this.pendingCalls.delete(requestId);
+		clearTimeout(pending.timer);
+		pending.cleanup?.();
+		return pending;
 	}
 
 	private resolveSnapshot(
@@ -949,11 +990,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			}
 		>,
 	): void {
-		const pending = this.pendingCalls.get(message.requestId);
-		if (!pending) return;
-		this.pendingCalls.delete(message.requestId);
-		pending.cleanup?.();
-		pending.resolve(message);
+		this.takePendingCall(message.requestId)?.resolve(message);
 	}
 
 	private requireWatermarkAlignmentHandler(): WatermarkAlignmentRuntime {

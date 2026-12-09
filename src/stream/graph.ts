@@ -955,14 +955,20 @@ export class StreamGraphBuilder {
 				: transformed;
 		};
 		if (!spec.parallelizable || parallelism === 1) {
-			const subtaskInput =
-				distributed || spec.inputPartitioner
-					? (mergeStreamElements(partitionInput()) as AsyncIterable<
-							StreamElement<T>
-						>)
-					: input;
-			if (distributed && localSubtasks.length === 0) {
-				return mergeStreamElements([]);
+			let subtaskInput = input;
+			if (distributed) {
+				const subtaskInputs = partitionInput();
+				if (localSubtasks.length === 0) {
+					return mergeStreamElements([]);
+				}
+				// Merge only the inputs of this worker's subtasks. The input of a
+				// subtask on another worker ends only when the whole exchange
+				// does, so merging it would hold back every checkpoint barrier.
+				subtaskInput = mergeStreamElements(
+					localSubtasks.map((subtaskIndex) => subtaskInputs[subtaskIndex]!),
+				);
+			} else if (spec.inputPartitioner) {
+				subtaskInput = mergeStreamElements(partitionInput());
 			}
 			return runSubtask(
 				subtaskInput,

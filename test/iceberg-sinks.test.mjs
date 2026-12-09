@@ -1870,6 +1870,48 @@ test("checkpointed sink restores table progress only with matching graph state",
 	);
 });
 
+test("checkpointed sink rejects table progress one checkpoint ahead of the restored job checkpoint", async () => {
+	// The table already holds checkpoint 2. Restoring job checkpoint 1 would
+	// replay source records that checkpoint 2 published.
+	const table = createLocalTable({
+		"snapshot-id": 2n,
+		"parent-snapshot-id": null,
+		summary: {
+			[FLINK_CHECKPOINT_SUMMARY.jobId]: "job",
+			[FLINK_CHECKPOINT_SUMMARY.sinkId]: "sink",
+			[FLINK_CHECKPOINT_SUMMARY.checkpointId]: "2",
+			[FLINK_CHECKPOINT_SUMMARY.recordsCommitted]: "7",
+			[FLINK_CHECKPOINT_SUMMARY.version]: "1",
+		},
+	});
+	const sink = icebergCheckpointedAppendSink(table, {
+		jobId: "job",
+		sinkId: "sink",
+	});
+	const restoredAt = (checkpointId, recordsCommitted) =>
+		sinkContext({
+			checkpointingEnabled: true,
+			restoredCheckpointId: checkpointId,
+			restoredState: new Map([
+				[
+					sink.stateKey,
+					{ jobId: "job", sinkId: "sink", checkpointId, recordsCommitted },
+				],
+			]),
+		});
+
+	await assert.rejects(
+		sink.restoreState(restoredAt(1n, 5n)),
+		/Iceberg sink checkpoint 2 has no matching source and operator checkpoint/u,
+	);
+	assert.deepEqual(await sink.restoreState(restoredAt(2n, 7n)), {
+		jobId: "job",
+		sinkId: "sink",
+		checkpointId: 2n,
+		recordsCommitted: 7n,
+	});
+});
+
 test("checkpointed sink rejects incomplete history by default and allows an explicit fresh sink", async () => {
 	const table = createLocalTable({
 		"snapshot-id": 2n,

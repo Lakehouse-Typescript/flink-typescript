@@ -28,7 +28,9 @@ import { CheckpointCoordinator } from "./checkpoint-coordinator.js";
 import type { CheckpointSink } from "./checkpoint-coordinator.js";
 import {
 	attachCheckpointTriggers,
+	type CheckpointFailure,
 	CheckpointTriggerCoordinator,
+	validateCheckpointTriggerOptions,
 } from "./checkpoint-triggers.js";
 import {
 	cloneCheckpointState,
@@ -751,12 +753,14 @@ export class StreamExecutionEnvironment {
 				"Checkpoint intervalMs must be an integer from 1 to 2147483647",
 			);
 		}
+		validateCheckpointTriggerOptions(options);
 		this.checkpointOptions = options;
 		return this;
 	}
 
 	setCheckpointStorage(storage: StreamCheckpointStorage): this {
 		this.checkpointOptions = {
+			...this.checkpointOptions,
 			intervalMs: this.checkpointOptions?.intervalMs ?? 1_000,
 			storage,
 		};
@@ -1128,6 +1132,8 @@ class ExecutionAttempt {
 	/** Whether this process coordinates checkpoints: worker 0 or a local run. */
 	private readonly leadsCheckpoints: boolean;
 	private primaryFailure: unknown;
+	/** Set once the attempt has created its checkpoint coordinator. */
+	private checkpointCoordinator: CheckpointCoordinator | undefined;
 	private hasPrimaryFailure = false;
 
 	constructor(private readonly settings: ExecutionAttemptSettings) {
@@ -1192,8 +1198,10 @@ class ExecutionAttempt {
 			this.settings.metricReporterRegistrations,
 			{ jobName, executionId },
 		);
-		const checkpointTriggers =
-			await this.createCheckpointTriggers(checkpointSnapshot);
+		const checkpointTriggers = await this.createCheckpointTriggers(
+			checkpointSnapshot,
+			metricRegistry,
+		);
 		const alignment = this.createWatermarkAlignment();
 		const sourceContext = this.createSourceContext(
 			restoredState,
@@ -1217,6 +1225,7 @@ class ExecutionAttempt {
 			checkpointSnapshot,
 			checkpointTriggers,
 		);
+		this.checkpointCoordinator = coordinator;
 		const sinkContexts = this.createSinkContexts(
 			sourceContext,
 			metricRegistry,
@@ -1315,6 +1324,7 @@ class ExecutionAttempt {
 	 */
 	private async createCheckpointTriggers(
 		checkpointSnapshot: StreamCheckpointSnapshot | undefined,
+		metricRegistry: MetricRegistry,
 	): Promise<CheckpointTriggerCoordinator | undefined> {
 		const { checkpointOptions } = this.settings;
 		const workerGroup = this.workerGroup;
@@ -1334,8 +1344,28 @@ class ExecutionAttempt {
 									});
 							}
 						: undefined,
+					{
+						...(checkpointOptions.checkpointTimeoutMs !== undefined && {
+							checkpointTimeoutMs: checkpointOptions.checkpointTimeoutMs,
+						}),
+						...(checkpointOptions.tolerableCheckpointFailures !== undefined && {
+							tolerableCheckpointFailures:
+								checkpointOptions.tolerableCheckpointFailures,
+						}),
+						onCheckpointFailure: (failure) =>
+							this.handleCheckpointFailure(failure),
+					},
 				)
 			: undefined;
+		if (checkpointTriggers) {
+			const triggers = checkpointTriggers;
+			metricRegistry.rootGroup
+				.addGroup("checkpoints")
+				.gauge(
+					"numberOfFailedCheckpoints",
+					() => triggers.failedCheckpointCount,
+				);
+		}
 		if (workerGroup && workerGroup.workerIndex !== 0) {
 			workerGroup.checkpoints.registerTriggerHandler((checkpointId) =>
 				checkpointTriggers?.trigger(checkpointId),
@@ -1348,6 +1378,26 @@ class ExecutionAttempt {
 			);
 		}
 		return checkpointTriggers;
+	}
+
+	/**
+	 * Handles a checkpoint that expired before completing. A tolerated expiry
+	 * discards the pending checkpoint so the next one can start; a fatal one
+	 * fails the job, and the restart strategy restores the latest completed
+	 * checkpoint.
+	 */
+	private handleCheckpointFailure(failure: CheckpointFailure): void {
+		const coordinator = this.checkpointCoordinator;
+		if (failure.fatal) {
+			void coordinator?.fail(failure.error, failure.checkpointId);
+			if (!this.controller.signal.aborted) {
+				this.controller.abort(failure.error);
+			}
+			return;
+		}
+		void coordinator?.abortCheckpoint(failure.checkpointId).catch((error) => {
+			if (!this.controller.signal.aborted) this.controller.abort(error);
+		});
 	}
 
 	/**

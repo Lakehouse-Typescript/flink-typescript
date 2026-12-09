@@ -436,133 +436,87 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		descriptor: MapStateDescriptor<UK, UV>,
 	): MapState<UK, UV> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
-		const spilledMapState = this.stateValueStorage?.mapState;
-		const spilledMapContext = (create: boolean) => {
-			const active = this.requireActiveKey();
-			const values = this.valuesForCurrentKey(create);
-			if (!values) return undefined;
-			if (!values.has(descriptor.name)) {
-				if (!create) return undefined;
-				values.set(descriptor.name, SPILLED_STATE_VALUE);
-			}
-			return active;
+		const readMap = (create: boolean) =>
+			this.readCurrentMap<UK, UV>(descriptor.name, create);
+		const shared = {
+			entries: () => this.iterateMapEntries(readMap(false)),
+			entriesWhere: (predicate: (key: UK, value: UV) => boolean) =>
+				this.iterateMapEntries(readMap(false), predicate),
+			keys: () =>
+				cloneCheckpointState(
+					[...(readMap(false)?.values() ?? [])].map(({ key }) => key),
+				),
+			values: () =>
+				cloneCheckpointState(
+					[...(readMap(false)?.values() ?? [])].map(({ value }) => value),
+				),
+			clear: () => this.clearValue(descriptor.name),
 		};
-		const readMap = (
+		const spilled = this.stateValueStorage?.mapState;
+		return spilled
+			? { ...shared, ...this.spilledMapOperations(descriptor, spilled) }
+			: { ...shared, ...this.heapMapOperations(descriptor, readMap) };
+	}
+
+	/** Reads the current key's map, creating an empty one when asked to. */
+	private readCurrentMap<UK, UV>(
+		stateName: string,
+		create: boolean,
+	): Map<string, { key: UK; value: UV }> | undefined {
+		const active = this.requireActiveKey();
+		const values = this.valuesForCurrentKey(create);
+		const stored = values?.has(stateName)
+			? this.readStateValue(active.token, stateName, values.get(stateName))
+			: undefined;
+		if (stored === undefined && create) {
+			const map = new Map<string, { key: UK; value: UV }>();
+			this.writeStateValue(
+				active.token,
+				this.entries.get(active.token)!,
+				stateName,
+				map,
+			);
+			return map;
+		}
+		if (stored !== undefined && !(stored instanceof Map)) {
+			throw new Error(`Restored MapState ${stateName} is invalid`);
+		}
+		return stored as Map<string, { key: UK; value: UV }> | undefined;
+	}
+
+	/** Map operations on a map held in memory for the current key. */
+	private heapMapOperations<UK, UV>(
+		descriptor: MapStateDescriptor<UK, UV>,
+		readMap: (
 			create: boolean,
-		): Map<string, { key: UK; value: UV }> | undefined => {
-			const active = this.requireActiveKey();
-			const values = this.valuesForCurrentKey(create);
-			const stored = values?.has(descriptor.name)
-				? this.readStateValue(
-						active.token,
-						descriptor.name,
-						values.get(descriptor.name),
-					)
-				: undefined;
-			if (stored === undefined && create) {
-				const map = new Map<string, { key: UK; value: UV }>();
-				this.writeStateValue(
-					active.token,
-					this.entries.get(active.token)!,
-					descriptor.name,
-					map,
-				);
-				return map;
+		) => Map<string, { key: UK; value: UV }> | undefined,
+	): Omit<
+		MapState<UK, UV>,
+		"entries" | "entriesWhere" | "keys" | "values" | "clear"
+	> {
+		const putEntries = (items: Iterable<readonly [UK, UV]>) => {
+			const map = readMap(true)!;
+			for (const [key, value] of items) {
+				map.set(keyedValueToken(key), {
+					key: cloneCheckpointState(key),
+					value: cloneCheckpointState(value),
+				});
 			}
-			if (stored !== undefined && !(stored instanceof Map)) {
-				throw new Error(`Restored MapState ${descriptor.name} is invalid`);
-			}
-			return stored as Map<string, { key: UK; value: UV }> | undefined;
+			this.setCurrentStateValue(descriptor.name, map);
 		};
 		return {
 			get: (key) => {
-				if (spilledMapState) {
-					const active = spilledMapContext(false);
-					const stored = active
-						? spilledMapState.get(
-								active.token,
-								descriptor.name,
-								keyedValueToken(key),
-							)
-						: undefined;
-					return stored === undefined
-						? undefined
-						: cloneCheckpointState(stored.value as UV);
-				}
 				const stored = readMap(false)?.get(keyedValueToken(key));
 				return stored === undefined
 					? undefined
 					: cloneCheckpointState(stored.value);
 			},
-			put: (key, value) => {
-				if (spilledMapState) {
-					const active = spilledMapContext(true)!;
-					spilledMapState.put(
-						active.token,
-						descriptor.name,
-						keyedValueToken(key),
-						{
-							key: cloneCheckpointState(key),
-							value: cloneCheckpointState(value),
-						},
-					);
-					return;
-				}
-				const map = readMap(true)!;
-				map.set(keyedValueToken(key), {
-					key: cloneCheckpointState(key),
-					value: cloneCheckpointState(value),
-				});
-				this.setCurrentStateValue(descriptor.name, map);
-			},
+			put: (key, value) => putEntries([[key, value]]),
 			putAll: (items) => {
 				const additions = [...items];
-				if (additions.length === 0) return;
-				if (spilledMapState) {
-					const active = spilledMapContext(true)!;
-					for (const [key, value] of additions) {
-						spilledMapState.put(
-							active.token,
-							descriptor.name,
-							keyedValueToken(key),
-							{
-								key: cloneCheckpointState(key),
-								value: cloneCheckpointState(value),
-							},
-						);
-					}
-					return;
-				}
-				const map = readMap(true)!;
-				for (const [key, value] of additions) {
-					map.set(keyedValueToken(key), {
-						key: cloneCheckpointState(key),
-						value: cloneCheckpointState(value),
-					});
-				}
-				this.setCurrentStateValue(descriptor.name, map);
+				if (additions.length > 0) putEntries(additions);
 			},
 			appendToList: (key, value) => {
-				if (spilledMapState) {
-					const active = spilledMapContext(true)!;
-					const token = keyedValueToken(key);
-					const stored = spilledMapState.get(
-						active.token,
-						descriptor.name,
-						token,
-					);
-					const list = stored?.value ?? [];
-					if (!Array.isArray(list)) {
-						throw new Error(
-							`MapState ${descriptor.name} list append requires array values`,
-						);
-					}
-					spilledMapState.put(active.token, descriptor.name, token, {
-						key: stored?.key ?? cloneCheckpointState(key),
-						value: [...list, cloneCheckpointState(value)],
-					});
-					return;
-				}
 				const map = readMap(true)!;
 				const token = keyedValueToken(key);
 				let stored = map.get(token);
@@ -582,21 +536,6 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				this.setCurrentStateValue(descriptor.name, map);
 			},
 			remove: (key) => {
-				if (spilledMapState) {
-					const active = spilledMapContext(false);
-					if (
-						active &&
-						spilledMapState.delete(
-							active.token,
-							descriptor.name,
-							keyedValueToken(key),
-						) &&
-						spilledMapState.size(active.token, descriptor.name) === 0
-					) {
-						this.clearValue(descriptor.name);
-					}
-					return;
-				}
 				const map = readMap(false);
 				map?.delete(keyedValueToken(key));
 				if (map?.size === 0) {
@@ -605,40 +544,86 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					this.setCurrentStateValue(descriptor.name, map);
 				}
 			},
+			contains: (key) => readMap(false)?.has(keyedValueToken(key)) ?? false,
+			isEmpty: () => (readMap(false)?.size ?? 0) === 0,
+		};
+	}
+
+	/** Map operations that read and write single entries in spill storage. */
+	private spilledMapOperations<UK, UV>(
+		descriptor: MapStateDescriptor<UK, UV>,
+		store: NonNullable<StateValueStorage["mapState"]>,
+	): Omit<
+		MapState<UK, UV>,
+		"entries" | "entriesWhere" | "keys" | "values" | "clear"
+	> {
+		const name = descriptor.name;
+		// The current key's state, marked as spilled when created.
+		const activeKey = (create: boolean) => {
+			const active = this.requireActiveKey();
+			const values = this.valuesForCurrentKey(create);
+			if (!values) return undefined;
+			if (!values.has(name)) {
+				if (!create) return undefined;
+				values.set(name, SPILLED_STATE_VALUE);
+			}
+			return active;
+		};
+		const putEntry = (token: string, key: UK, value: UV) =>
+			store.put(token, name, keyedValueToken(key), {
+				key: cloneCheckpointState(key),
+				value: cloneCheckpointState(value),
+			});
+		return {
+			get: (key) => {
+				const active = activeKey(false);
+				const stored = active
+					? store.get(active.token, name, keyedValueToken(key))
+					: undefined;
+				return stored === undefined
+					? undefined
+					: cloneCheckpointState(stored.value as UV);
+			},
+			put: (key, value) => putEntry(activeKey(true)!.token, key, value),
+			putAll: (items) => {
+				const additions = [...items];
+				if (additions.length === 0) return;
+				const { token } = activeKey(true)!;
+				for (const [key, value] of additions) putEntry(token, key, value);
+			},
+			appendToList: (key, value) => {
+				const active = activeKey(true)!;
+				const token = keyedValueToken(key);
+				const stored = store.get(active.token, name, token);
+				const list = stored?.value ?? [];
+				if (!Array.isArray(list)) {
+					throw new Error(`MapState ${name} list append requires array values`);
+				}
+				store.put(active.token, name, token, {
+					key: stored?.key ?? cloneCheckpointState(key),
+					value: [...list, cloneCheckpointState(value)],
+				});
+			},
+			remove: (key) => {
+				const active = activeKey(false);
+				if (
+					active &&
+					store.delete(active.token, name, keyedValueToken(key)) &&
+					store.size(active.token, name) === 0
+				) {
+					this.clearValue(name);
+				}
+			},
 			contains: (key) => {
-				if (spilledMapState) {
-					const active = spilledMapContext(false);
-					return active
-						? spilledMapState.has(
-								active.token,
-								descriptor.name,
-								keyedValueToken(key),
-							)
-						: false;
-				}
-				return readMap(false)?.has(keyedValueToken(key)) ?? false;
+				const active = activeKey(false);
+				return active
+					? store.has(active.token, name, keyedValueToken(key))
+					: false;
 			},
-			entries: () => this.iterateMapEntries(readMap(false)),
-			entriesWhere: (predicate) =>
-				this.iterateMapEntries(readMap(false), predicate),
-			keys: () =>
-				cloneCheckpointState(
-					[...(readMap(false)?.values() ?? [])].map(({ key }) => key),
-				),
-			values: () =>
-				cloneCheckpointState(
-					[...(readMap(false)?.values() ?? [])].map(({ value }) => value),
-				),
 			isEmpty: () => {
-				if (spilledMapState) {
-					const active = spilledMapContext(false);
-					return (
-						!active || spilledMapState.size(active.token, descriptor.name) === 0
-					);
-				}
-				return (readMap(false)?.size ?? 0) === 0;
+				const active = activeKey(false);
+				return !active || store.size(active.token, name) === 0;
 			},
-			clear: () => this.clearValue(descriptor.name),
 		};
 	}
 
@@ -972,7 +957,62 @@ export function rescaleOperatorState(
 			"Operator state rescaling requires state from every saved subtask",
 		);
 	}
+	const orderedSnapshots = orderOperatorSnapshots(states, oldParallelism);
+	const descriptors = mergeOperatorDescriptors(orderedSnapshots);
+	const { listValues, broadcastMapValues } = collectOperatorStateValues(
+		orderedSnapshots,
+		descriptors,
+	);
+	const valuesBySubtask = distributeOperatorStateValues(
+		descriptors,
+		listValues,
+		broadcastMapValues,
+		newParallelism,
+	);
+	const { descriptorKinds, listStateRedistributions, broadcastStateNames } =
+		descriptors;
+	const result = new Map<number | undefined, unknown>();
+	for (let index = 0; index < newParallelism; index += 1) {
+		const values = valuesBySubtask[index]!;
+		const state: OperatorStateSnapshot = {
+			version: 1,
+			entries:
+				values.size === 0
+					? new Map()
+					: new Map([["undefined", { key: undefined, values }]]),
+			descriptorKinds,
+			listStateRedistributions,
+			...(broadcastStateNames.size > 0 && {
+				broadcastStateNames: new Set(broadcastStateNames),
+			}),
+		};
+		result.set(
+			newParallelism === 1 ? undefined : index,
+			cloneCheckpointState(state),
+		);
+	}
+	return result;
+}
 
+interface MergedOperatorDescriptors {
+	readonly descriptorKinds: Map<string, KeyedStateKind>;
+	readonly listStateRedistributions: Map<
+		string,
+		OperatorListStateRedistribution
+	>;
+	readonly broadcastStateNames: Set<string>;
+}
+
+type BroadcastMapValues = Map<
+	string,
+	Map<string, { readonly key: unknown; readonly value: unknown }>
+>;
+
+/** Validates the saved snapshots and orders them by subtask index. */
+function orderOperatorSnapshots(
+	states: ReadonlyMap<number | undefined, unknown>,
+	oldParallelism: number,
+): OperatorStateSnapshot[] {
 	const orderedSnapshots: OperatorStateSnapshot[] = [];
 	for (const [subtaskIndex, value] of states) {
 		validateOperatorStateSubtaskIndex(subtaskIndex, oldParallelism);
@@ -984,6 +1024,13 @@ export function rescaleOperatorState(
 		orderedSnapshots[subtaskIndex ?? 0] = value;
 	}
 
+	return orderedSnapshots;
+}
+
+/** Combines descriptor kinds and modes, rejecting subtasks that disagree. */
+function mergeOperatorDescriptors(
+	orderedSnapshots: readonly OperatorStateSnapshot[],
+): MergedOperatorDescriptors {
 	const descriptorKinds = new Map<string, KeyedStateKind>();
 	const listStateRedistributions = new Map<
 		string,
@@ -1032,6 +1079,17 @@ export function rescaleOperatorState(
 		}
 	}
 
+	return { descriptorKinds, listStateRedistributions, broadcastStateNames };
+}
+
+/** Gathers list items from every subtask and the shared broadcast maps. */
+function collectOperatorStateValues(
+	orderedSnapshots: readonly OperatorStateSnapshot[],
+	{ descriptorKinds, broadcastStateNames }: MergedOperatorDescriptors,
+): {
+	readonly listValues: Map<string, unknown[]>;
+	readonly broadcastMapValues: BroadcastMapValues;
+} {
 	const listValues = new Map<string, unknown[]>();
 	const broadcastMapValues = new Map<
 		string,
@@ -1105,6 +1163,16 @@ export function rescaleOperatorState(
 		}
 	}
 
+	return { listValues, broadcastMapValues };
+}
+
+/** Splits or unions list state and copies broadcast maps to each subtask. */
+function distributeOperatorStateValues(
+	{ descriptorKinds, listStateRedistributions }: MergedOperatorDescriptors,
+	listValues: ReadonlyMap<string, unknown[]>,
+	broadcastMapValues: BroadcastMapValues,
+	newParallelism: number,
+): Map<string, unknown>[] {
 	const valuesBySubtask = Array.from(
 		{ length: newParallelism },
 		() => new Map<string, unknown>(),
@@ -1144,27 +1212,7 @@ export function rescaleOperatorState(
 		}
 	}
 
-	const result = new Map<number | undefined, unknown>();
-	for (let index = 0; index < newParallelism; index += 1) {
-		const values = valuesBySubtask[index]!;
-		const state: OperatorStateSnapshot = {
-			version: 1,
-			entries:
-				values.size === 0
-					? new Map()
-					: new Map([["undefined", { key: undefined, values }]]),
-			descriptorKinds,
-			listStateRedistributions,
-			...(broadcastStateNames.size > 0 && {
-				broadcastStateNames: new Set(broadcastStateNames),
-			}),
-		};
-		result.set(
-			newParallelism === 1 ? undefined : index,
-			cloneCheckpointState(state),
-		);
-	}
-	return result;
+	return valuesBySubtask;
 }
 
 export function keyedValueToken(value: unknown): string {

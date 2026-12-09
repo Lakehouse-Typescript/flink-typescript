@@ -969,6 +969,11 @@ export class StreamExecutionEnvironment {
 					if (options.signal?.aborted) {
 						throw error;
 					}
+					if (distributedWorkers) {
+						// A worker cannot rerun its share of the graph alone: its
+						// exchanges with the other workers are already consumed.
+						throw workerGroupExecutionFailure(error, restartStrategy);
+					}
 					if (
 						!restartStrategy ||
 						restartAttempts >= restartStrategy.maxAttempts
@@ -1889,6 +1894,23 @@ function dropSideOutputElements<T>(
 			}
 		},
 	};
+}
+
+/**
+ * Worker groups do not restart yet. Keep the original failure, and when a
+ * restart strategy was configured, say why it was not applied.
+ */
+function workerGroupExecutionFailure(
+	error: unknown,
+	restartStrategy: FixedDelayRestartStrategyOptions | undefined,
+): unknown {
+	if (!restartStrategy || restartStrategy.maxAttempts === 0) return error;
+	const reason = error instanceof Error ? error.message : String(error);
+	return new Error(
+		"Restart strategies are not supported in worker groups yet, so the " +
+			`configured restart strategy was not applied: ${reason}`,
+		{ cause: error },
+	);
 }
 
 function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {

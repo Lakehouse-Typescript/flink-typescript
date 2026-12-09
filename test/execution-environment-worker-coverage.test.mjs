@@ -1450,3 +1450,54 @@ test("distributed checkpoint handlers reject unknown acknowledgements and commit
 	releaseWrite.resolve();
 	await commitCompletion;
 });
+
+test("worker groups fail without per-worker restarts and explain an ignored restart strategy", async () => {
+	const taskSchedule = {
+		workerLoads: [{ workerId: "worker-0" }, { workerId: "worker-1" }],
+		tasks: [
+			{ kind: "operator", id: 1, subtaskIndex: 0, workerId: "worker-0" },
+			{ kind: "sink", id: 1, subtaskIndex: 0, workerId: "worker-0" },
+		],
+	};
+	const run = async (
+		restartStrategy,
+		failure = new Error("transient worker failure"),
+	) => {
+		let writes = 0;
+		const environment = new StreamExecutionEnvironment();
+		if (restartStrategy) environment.setRestartStrategy(restartStrategy);
+		environment.fromElements("value").sinkTo({
+			async write(records) {
+				writes += 1;
+				if (writes === 1) throw failure;
+				for await (const _record of records) {
+				}
+			},
+		});
+		const error = await environment
+			.execute("worker-group-restart", {
+				workerRuntime: workerRuntime(0, new ExchangeNetwork(), taskSchedule),
+			})
+			.then(
+				() => assert.fail("a worker group attempt must not restart alone"),
+				(caught) => caught,
+			);
+		assert.equal(writes, 1);
+		return { error, failure };
+	};
+
+	const configured = await run({ maxAttempts: 2, delayMs: 0 });
+	assert.match(
+		configured.error.message,
+		/^Restart strategies are not supported in worker groups yet, so the configured restart strategy was not applied: transient worker failure$/u,
+	);
+	assert.equal(configured.error.cause, configured.failure);
+	const nonError = await run({ maxAttempts: 1, delayMs: 0 }, "plain failure");
+	assert.match(nonError.error.message, /was not applied: plain failure$/u);
+	assert.equal(nonError.error.cause, "plain failure");
+
+	const unconfigured = await run(undefined);
+	assert.equal(unconfigured.error, unconfigured.failure);
+	const disabled = await run({ maxAttempts: 0, delayMs: 0 });
+	assert.equal(disabled.error, disabled.failure);
+});

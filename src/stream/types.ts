@@ -225,7 +225,17 @@ export interface CheckpointableStreamSource<T> {
 		context?: SourceContext,
 	): MaybePromise<void>;
 	close?(context: SourceContext): MaybePromise<void>;
-	/** Control when the source snapshots state for checkpoint barriers. */
+	/**
+	 * Control when the source snapshots state for checkpoint barriers.
+	 *
+	 * By default the runtime snapshots a synchronous input only when it emits
+	 * a barrier. It snapshots an asynchronous input before each read, because
+	 * a checkpoint request can arrive while that read is pending. `"request"`
+	 * declares that `snapshotState()` can run at any time, including while a
+	 * read is pending, and covers exactly the records the source has emitted.
+	 * The runtime then snapshots only when it emits a barrier. `"end"` emits a
+	 * single barrier after the input ends.
+	 */
 	readonly checkpointMode?: "end" | "request";
 	readonly supportsRestore?: boolean;
 }

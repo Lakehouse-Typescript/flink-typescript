@@ -1,5 +1,6 @@
 import {
 	asMaybeAsyncIterable,
+	DETACHED_CLEANUP_GRACE_MS,
 	markAbortSafe,
 	mergeStreamElements,
 	STREAM_FAST_NEXT_ABORT_NEUTRAL,
@@ -13,6 +14,7 @@ import {
 } from "./async-iterable.js";
 import type {
 	StreamFastNextIterator,
+	StreamFastNextReader,
 	StreamFastNextReaderSet,
 } from "./async-iterable.js";
 import { AsyncBroadcast } from "./async-broadcast.js";
@@ -274,7 +276,7 @@ export class StreamGraphBuilder {
 					id,
 					nodeParallelism.value,
 				);
-				const trackProducerSubtask = this.sourceNeedsProducerSubtask(id);
+				const trackProducerSubtask = this.nodeNeedsProducerSubtask(id);
 				if (
 					operatorContext.workerRuntime?.schedule &&
 					localSubtasks.length === 0
@@ -300,21 +302,16 @@ export class StreamGraphBuilder {
 						0,
 					);
 					let abortSafe = false;
-					const output = this.readSource(
+					const output = readSourceInput(
 						id,
 						source,
 						sourceContext,
 						metrics,
 						(safe) => (abortSafe = safe),
 					);
-					return withProducerSubtask(
-						markAbortSafe(output, () => abortSafe),
-						id,
-						1,
-						0,
-					);
+					return markAbortSafe(output, () => abortSafe);
 				}
-				return this.readParallelSource(
+				return readParallelSource(
 					id,
 					parallelCheckpointableSource,
 					nodeParallelism.value,
@@ -404,137 +401,21 @@ export class StreamGraphBuilder {
 					processElementInPlaceSync: true,
 				}),
 			sideOutputMode,
-			create: (inputs, context) => {
-				const operatorContext = withOperatorMetricGroup(
+			create: (inputs, context) =>
+				this.createTransformOutput(
+					{
+						id,
+						name,
+						inputId,
+						nodeParallelism,
+						parallelizable,
+						inputPartitioner,
+						manualIoMetrics,
+						transform,
+					},
+					inputs,
 					context,
-					id,
-					name,
-					nodeParallelism.maxParallelism,
-					nodeParallelism.value,
-				);
-				const input = inputs[0];
-				if (!input) {
-					throw new Error(`Operator ${name} has no input stream`);
-				}
-				let typedInput = input as AsyncIterable<StreamElement<T>>;
-				const parentParallelism = this.nodes.find(
-					(candidate) => candidate.id === inputId,
-				)!.parallelism;
-				const defaultPartitioner =
-					parentParallelism === nodeParallelism.value
-						? ({ kind: "forward" } as const)
-						: ({ kind: "rebalance" } as const);
-				const workerRuntime = operatorContext.workerRuntime;
-				const distributed = (workerRuntime?.workerCount ?? 1) > 1;
-				const localSubtasks = workerSubtaskIndices(
-					workerRuntime,
-					"operator",
-					id,
-					nodeParallelism.value,
-				);
-				if (!parallelizable || nodeParallelism.value === 1) {
-					if (distributed) {
-						const partitioner = inputPartitioner ?? defaultPartitioner;
-						typedInput = mergeStreamElements(
-							workerPartition(
-								typedInput,
-								partitioner,
-								parentParallelism,
-								nodeParallelism.value,
-								operatorContext.signal,
-								workerRuntime!,
-								`operator-input-${id}`,
-								"operator",
-								id,
-							),
-						) as AsyncIterable<StreamElement<T>>;
-					} else if (inputPartitioner) {
-						typedInput = mergeStreamElements(
-							partitionStream(
-								typedInput,
-								inputPartitioner,
-								parentParallelism,
-								nodeParallelism.value,
-								operatorContext.signal,
-							),
-						) as AsyncIterable<StreamElement<T>>;
-					}
-					if (distributed && localSubtasks.length === 0) {
-						return mergeStreamElements([]);
-					}
-				}
-				if (!parallelizable || nodeParallelism.value === 1) {
-					const metrics = manualIoMetrics
-						? undefined
-						: createOperatorIoMetrics(
-								subtaskMetricGroup(
-									operatorContext.metricGroup,
-									operatorContext.subtaskIndex,
-								),
-								1,
-							);
-					const inputWithMetrics = metrics
-						? observeOperatorInput(typedInput, metrics)
-						: typedInput;
-					const transformed = transform(
-						inputWithMetrics,
-						operatorContext,
-					) as AsyncIterable<StreamElement<unknown>>;
-					const output = metrics
-						? observeOperatorOutput(transformed, metrics)
-						: transformed;
-					return nodeParallelism.value === 1
-						? withProducerSubtask(output, id, 1, 0)
-						: output;
-				}
-				const partitioner = inputPartitioner ?? defaultPartitioner;
-				const subtaskInputs = distributed
-					? workerPartition(
-							typedInput,
-							partitioner,
-							parentParallelism,
-							nodeParallelism.value,
-							operatorContext.signal,
-							workerRuntime!,
-							`operator-input-${id}`,
-							"operator",
-							id,
-						)
-					: partitionStream(
-							typedInput,
-							partitioner,
-							parentParallelism,
-							nodeParallelism.value,
-							operatorContext.signal,
-						);
-				return mergeStreamElements(
-					localSubtasks.map((subtaskIndex) => {
-						const subtaskInput = subtaskInputs[subtaskIndex]!;
-						const metrics = manualIoMetrics
-							? undefined
-							: createOperatorIoMetrics(
-									subtaskMetricGroup(operatorContext.metricGroup, subtaskIndex),
-									1,
-								);
-						const inputWithMetrics = metrics
-							? observeOperatorInput(subtaskInput, metrics)
-							: subtaskInput;
-						const transformed = transform(inputWithMetrics, {
-							...operatorContext,
-							subtaskIndex,
-						}) as AsyncIterable<StreamElement<unknown>>;
-						const output = metrics
-							? observeOperatorOutput(transformed, metrics)
-							: transformed;
-						return withProducerSubtask(
-							output,
-							id,
-							nodeParallelism.value,
-							subtaskIndex,
-						);
-					}),
-				);
-			},
+				),
 		};
 		this.nodes.push(node);
 		this.parallelismByNode.set(id, nodeParallelism);
@@ -609,164 +490,19 @@ export class StreamGraphBuilder {
 			...(rescaleState && { rescaleState }),
 			sideOutputMode,
 			parents: [...inputIds],
-			create: (inputs, context) => {
-				const operatorContext = withOperatorMetricGroup(
+			create: (inputs, context) =>
+				this.createTwoInputOutput(
+					{
+						id,
+						name,
+						inputIds,
+						nodeParallelism,
+						inputDistributions,
+						transform,
+					},
+					inputs,
 					context,
-					id,
-					name,
-					nodeParallelism.maxParallelism,
-					nodeParallelism.value,
-				);
-				const firstInput = inputs[0] as
-					| AsyncIterable<StreamElement<T1>>
-					| undefined;
-				const secondInput = inputs[1] as
-					| AsyncIterable<StreamElement<T2>>
-					| undefined;
-				if (!firstInput || !secondInput) {
-					throw new Error(`Operator ${name} requires two input streams`);
-				}
-				const distributeInput = <T>(
-					input: AsyncIterable<StreamElement<T>>,
-					inputIndex: 0 | 1,
-				): readonly AsyncIterable<StreamElement<T>>[] => {
-					const distribution = inputDistributions[inputIndex];
-					if (distribution.kind === "broadcast") {
-						const workerRuntime = operatorContext.workerRuntime;
-						if (workerRuntime && workerRuntime.workerCount > 1) {
-							return workerBroadcast(
-								input,
-								nodeParallelism.value,
-								operatorContext.signal,
-								workerRuntime,
-								`broadcast-input-${id}-${inputIndex}`,
-								id,
-							);
-						}
-						if (nodeParallelism.value === 1) return [input];
-						const broadcast = new AsyncBroadcast(
-							input,
-							nodeParallelism.value,
-							operatorContext.signal,
-						);
-						return Array.from({ length: nodeParallelism.value }, () =>
-							broadcast.subscribe(),
-						);
-					}
-					if (distribution.kind === "keyed") {
-						const workerRuntime = operatorContext.workerRuntime;
-						return workerRuntime && workerRuntime.workerCount > 1
-							? workerKeyedShuffle(
-									input,
-									nodeParallelism.value,
-									distribution.keySelector,
-									operatorContext.signal,
-									workerRuntime,
-									`keyed-input-${id}-${inputIndex}`,
-									id,
-									nodeParallelism.maxParallelism,
-								)
-							: keyedShuffle(
-									input,
-									nodeParallelism.value,
-									distribution.keySelector,
-									operatorContext.signal,
-									nodeParallelism.maxParallelism,
-								);
-					}
-					const parentParallelism = this.nodes.find(
-						(candidate) => candidate.id === inputIds[inputIndex],
-					)!.parallelism;
-					if (distribution.partitioner) {
-						return operatorContext.workerRuntime &&
-							operatorContext.workerRuntime.workerCount > 1
-							? workerPartition(
-									input,
-									distribution.partitioner,
-									parentParallelism,
-									nodeParallelism.value,
-									operatorContext.signal,
-									operatorContext.workerRuntime,
-									`partitioned-input-${id}-${inputIndex}`,
-									"operator",
-									id,
-								)
-							: partitionStream(
-									input,
-									distribution.partitioner,
-									parentParallelism,
-									nodeParallelism.value,
-									operatorContext.signal,
-								);
-					}
-					if (
-						operatorContext.workerRuntime &&
-						operatorContext.workerRuntime.workerCount > 1
-					) {
-						return workerPartition(
-							input,
-							{ kind: "rebalance" },
-							parentParallelism,
-							nodeParallelism.value,
-							operatorContext.signal,
-							operatorContext.workerRuntime,
-							`partitioned-input-${id}-${inputIndex}`,
-							"operator",
-							id,
-						);
-					}
-					if (nodeParallelism.value === 1) return [input];
-					return roundRobinShuffle(
-						input,
-						nodeParallelism.value,
-						operatorContext.signal,
-					);
-				};
-				const firstInputs = distributeInput(firstInput, 0);
-				const secondInputs = distributeInput(secondInput, 1);
-				const runSubtask = (
-					subtaskIndex: number,
-				): AsyncIterable<StreamElement<U>> => {
-					const subtaskContext = {
-						...operatorContext,
-						subtaskIndex,
-					};
-					const metrics = createOperatorIoMetrics(
-						subtaskMetricGroup(operatorContext.metricGroup, subtaskIndex),
-						2,
-					);
-					const output = transform(
-						[
-							observeOperatorInput(firstInputs[subtaskIndex]!, metrics, 0),
-							observeOperatorInput(secondInputs[subtaskIndex]!, metrics, 1),
-						],
-						subtaskContext,
-					);
-					return observeOperatorOutput(output, metrics);
-				};
-
-				const localSubtasks = workerSubtaskIndices(
-					operatorContext.workerRuntime,
-					"operator",
-					id,
-					nodeParallelism.value,
-				);
-				if (
-					operatorContext.workerRuntime?.schedule &&
-					localSubtasks.length === 0
-				)
-					return mergeStreamElements([]);
-				return mergeStreamElements(
-					localSubtasks.map((subtaskIndex) =>
-						withProducerSubtask(
-							runSubtask(subtaskIndex),
-							id,
-							nodeParallelism.value,
-							subtaskIndex,
-						),
-					),
-				);
-			},
+				),
 		};
 		this.nodes.push(node);
 		this.parallelismByNode.set(id, nodeParallelism);
@@ -1056,1240 +792,331 @@ export class StreamGraphBuilder {
 		};
 	}
 
-	private readSource<T>(
-		id: number,
-		source: StreamSource<T>,
+	private createTransformOutput<T, U>(
+		spec: OneInputTransformSpec<T, U>,
+		inputs: readonly AsyncIterable<StreamElement<unknown>>[],
 		context: SourceContext,
-		metrics?: OperatorIoMetrics,
-		onReadMode?: (abortSafe: boolean) => void,
-	): AsyncIterable<StreamElement<T>> {
-		const checkpointable =
-			typeof source === "function"
-				? undefined
-				: (source as CheckpointableStreamSource<T>);
-		if (!context.checkpointingEnabled && !checkpointable?.openWithCheckpoints) {
-			return this.readUncheckpointedSource(
-				id,
-				source,
-				context,
-				metrics,
-				onReadMode,
-			);
-		}
-		return this.readSourceWithCheckpoints(
-			id,
-			source,
+	): AsyncIterable<StreamElement<unknown>> {
+		const { id, name, nodeParallelism } = spec;
+		const parallelism = nodeParallelism.value;
+		const operatorContext = withOperatorMetricGroup(
 			context,
-			metrics,
-			onReadMode,
+			id,
+			name,
+			nodeParallelism.maxParallelism,
+			parallelism,
+		);
+		const input = inputs[0] as AsyncIterable<StreamElement<T>> | undefined;
+		if (!input) {
+			throw new Error(`Operator ${name} has no input stream`);
+		}
+		const parentParallelism = this.parallelismOf(spec.inputId);
+		const workerRuntime = operatorContext.workerRuntime;
+		const distributed = (workerRuntime?.workerCount ?? 1) > 1;
+		const localSubtasks = workerSubtaskIndices(
+			workerRuntime,
+			"operator",
+			id,
+			parallelism,
+		);
+		const partitioner =
+			spec.inputPartitioner ??
+			(parentParallelism === parallelism
+				? ({ kind: "forward" } as const)
+				: ({ kind: "rebalance" } as const));
+		const partitionInput = () =>
+			distributed
+				? workerPartition(
+						input,
+						partitioner,
+						parentParallelism,
+						parallelism,
+						operatorContext.signal,
+						workerRuntime!,
+						`operator-input-${id}`,
+						"operator",
+						id,
+					)
+				: partitionStream(
+						input,
+						partitioner,
+						parentParallelism,
+						parallelism,
+						operatorContext.signal,
+					);
+		const runSubtask = (
+			subtaskInput: AsyncIterable<StreamElement<T>>,
+			subtaskContext: SourceContext,
+			subtaskIndex: number | undefined,
+		): AsyncIterable<StreamElement<unknown>> => {
+			const metrics = spec.manualIoMetrics
+				? undefined
+				: createOperatorIoMetrics(
+						subtaskMetricGroup(operatorContext.metricGroup, subtaskIndex),
+						1,
+					);
+			const transformed = spec.transform(
+				metrics ? observeOperatorInput(subtaskInput, metrics) : subtaskInput,
+				subtaskContext,
+			) as AsyncIterable<StreamElement<unknown>>;
+			return metrics
+				? observeOperatorOutput(transformed, metrics)
+				: transformed;
+		};
+		if (!spec.parallelizable || parallelism === 1) {
+			const subtaskInput =
+				distributed || spec.inputPartitioner
+					? (mergeStreamElements(partitionInput()) as AsyncIterable<
+							StreamElement<T>
+						>)
+					: input;
+			if (distributed && localSubtasks.length === 0) {
+				return mergeStreamElements([]);
+			}
+			return runSubtask(
+				subtaskInput,
+				operatorContext,
+				operatorContext.subtaskIndex,
+			);
+		}
+		const subtaskInputs = partitionInput();
+		const tagProducer = this.nodeNeedsProducerSubtask(id);
+		return mergeStreamElements(
+			localSubtasks.map((subtaskIndex) => {
+				const output = runSubtask(
+					subtaskInputs[subtaskIndex]!,
+					{ ...operatorContext, subtaskIndex },
+					subtaskIndex,
+				);
+				return tagProducer
+					? withProducerSubtask(output, id, parallelism, subtaskIndex)
+					: output;
+			}),
 		);
 	}
 
-	private readUncheckpointedSource<T>(
-		id: number,
-		source: StreamSource<T>,
+	private createTwoInputOutput<T1, T2, U>(
+		spec: TwoInputTransformSpec<T1, T2, U>,
+		inputs: readonly AsyncIterable<StreamElement<unknown>>[],
 		context: SourceContext,
-		metrics?: OperatorIoMetrics,
-		onReadMode?: (abortSafe: boolean) => void,
-	): AsyncIterable<StreamElement<T>> {
-		const checkpointable =
-			typeof source === "function"
-				? undefined
-				: (source as CheckpointableStreamSource<T>);
-		const closeSource = async () => checkpointable?.close?.(context);
-		const recordOutput = metrics
-			? (value: T): StreamElement<T> => {
-					metrics.recordRecordOutput();
-					return { value, timestamp: undefined };
-				}
-			: (value: T): StreamElement<T> => ({ value, timestamp: undefined });
-		return asMaybeAsyncIterable({
-			[Symbol.asyncIterator]() {
-				let iterator: Iterator<T> | AsyncIterator<T> | undefined;
-				let sourceFastNext: StreamFastNextIterator<T>[typeof STREAM_FAST_NEXT];
-				let sourceFastNextAbortNeutral = false;
-				let sourceFastNextNoFallback = false;
-				let synchronous = false;
-				let openStarted = false;
-				let opening: Promise<void> | undefined;
-				let finished = false;
-				let closed = false;
-				let fastClose: Promise<void> | undefined;
-
-				const close = async (returnIterator: boolean): Promise<void> => {
-					if (closed) return;
-					closed = true;
-					if (returnIterator) {
-						try {
-							await iterator?.return?.();
-						} catch {
-							// Preserve the original source or execution failure.
-						}
-					}
-					await closeSource();
-				};
-				const finishFastSource = ():
-					| typeof STREAM_FAST_NEXT_DONE
-					| undefined => {
-					finished = true;
-					const closing = checkpointable?.close?.(context);
-					if (isPromiseLike(closing)) {
-						closed = true;
-						fastClose = Promise.resolve(closing).then(() => undefined);
-						return undefined;
-					}
-					closed = true;
-					return STREAM_FAST_NEXT_DONE;
-				};
-				const initialize = (input: StreamInput<T>): void => {
-					const opened = sourceIterator(input);
-					iterator = opened.iterator;
-					const fastIterator = iterator as StreamFastNextIterator<T>;
-					sourceFastNext = fastIterator[STREAM_FAST_NEXT];
-					sourceFastNextAbortNeutral =
-						fastIterator[STREAM_FAST_NEXT_ABORT_NEUTRAL] === true;
-					sourceFastNextNoFallback =
-						fastIterator[STREAM_FAST_NEXT_NO_FALLBACK] === true &&
-						sourceFastNext !== undefined &&
-						checkpointable?.close === undefined;
-					synchronous = opened.synchronous;
-					onReadMode?.(synchronous);
-				};
-				const open = (): void | Promise<void> => {
-					if (openStarted) return opening;
-					openStarted = true;
-					let input: StreamInput<T> | Promise<StreamInput<T>>;
-					try {
-						input = checkpointable
-							? checkpointable.open
-								? checkpointable.open(context)
-								: (() => {
-										throw new Error(
-											`Source ${id} does not provide an open function`,
-										);
-									})()
-							: (
-									source as (
-										context: SourceContext,
-									) => StreamInput<T> | Promise<StreamInput<T>>
-								)(context);
-						if (isPromiseLike(input)) {
-							opening = Promise.resolve(input)
-								.then((openedInput) => {
-									initialize(openedInput);
-									opening = undefined;
-								})
-								.catch(async (error: unknown) => {
-									onReadMode?.(false);
-									await close(false);
-									throw error;
-								});
-							return opening;
-						}
-						initialize(input);
-						return;
-					} catch (error) {
-						onReadMode?.(false);
-						opening = Promise.resolve(close(false)).then(() => {
-							throw error;
-						});
-						return opening;
-					}
-				};
-				const done = (): IteratorResult<StreamElement<T>> => ({
-					value: undefined,
-					done: true,
-				});
-				const fail = (
-					error: unknown,
-				): Promise<IteratorResult<StreamElement<T>>> => {
-					finished = true;
-					return close(true).then(() => {
-						throw error;
-					});
-				};
-				const nextAsync = async (): Promise<
-					IteratorResult<StreamElement<T>>
-				> => {
-					try {
-						if (context.signal.aborted) throw context.signal.reason;
-						const result = await nextSourceValue(
-							() => Promise.resolve(iterator!.next()),
-							context.signal,
-						);
-						if (context.signal.aborted) throw context.signal.reason;
-						if (result.done) {
-							finished = true;
-							await close(false);
-							return done();
-						}
-						return { value: recordOutput(result.value), done: false };
-					} catch (error) {
-						finished = true;
-						await close(true);
-						throw error;
-					}
-				};
-				const next = ():
-					| IteratorResult<StreamElement<T>>
-					| Promise<IteratorResult<StreamElement<T>>> => {
-					if (finished) {
-						const pendingClose = fastClose;
-						if (pendingClose) {
-							return pendingClose.then(() => {
-								if (fastClose === pendingClose) fastClose = undefined;
-								return done();
-							});
-						}
-						return done();
-					}
-					const opened = open();
-					if (isPromiseLike(opened)) {
-						return opened.then(() => next());
-					}
-					if (synchronous) {
-						try {
-							context.signal.throwIfAborted();
-							const result = (iterator as Iterator<T>).next();
-							context.signal.throwIfAborted();
-							if (result.done) {
-								finished = true;
-								return close(false).then(done);
-							}
-							return { value: recordOutput(result.value), done: false };
-						} catch (error) {
-							return fail(error);
-						}
-					}
-					return nextAsync();
-				};
-
-				return {
-					next,
-					get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
-						return true;
-					},
-					get [STREAM_FAST_NEXT_NO_FALLBACK]() {
-						return sourceFastNextNoFallback && synchronous && !fastClose;
-					},
-					[STREAM_FAST_NEXT](signal?: AbortSignal, abortChecked = false) {
-						if (finished) return fastClose ? undefined : STREAM_FAST_NEXT_DONE;
-						if (sourceFastNextNoFallback && synchronous) {
-							const readSignal = signal ?? context.signal;
-							if (!abortChecked && readSignal.aborted) {
-								throw readSignal.reason;
-							}
-							const fastValue = sourceFastNext!(readSignal, abortChecked);
-							if (!sourceFastNextAbortNeutral && readSignal.aborted) {
-								throw readSignal.reason;
-							}
-							if (fastValue === STREAM_FAST_NEXT_DONE) {
-								return finishFastSource();
-							}
-							metrics?.recordRecordOutput();
-							return { value: fastValue as T, timestamp: undefined };
-						}
-						if (!openStarted) {
-							const opened = open();
-							if (isPromiseLike(opened)) return undefined;
-						}
-						if (!synchronous) return undefined;
-						const readSignal = signal ?? context.signal;
-						if (!abortChecked && readSignal.aborted) throw readSignal.reason;
-						const fastValue = sourceFastNext?.(readSignal, abortChecked);
-						if (
-							sourceFastNext &&
-							!sourceFastNextAbortNeutral &&
-							readSignal.aborted
-						)
-							throw readSignal.reason;
-						if (fastValue === STREAM_FAST_NEXT_DONE) {
-							return finishFastSource();
-						}
-						if (fastValue !== undefined) return recordOutput(fastValue);
-						const result = (iterator as Iterator<T>).next();
-						if (readSignal.aborted) throw readSignal.reason;
-						if (result.done) return finishFastSource();
-						return recordOutput(result.value);
-					},
-					async return(): Promise<IteratorResult<StreamElement<T>>> {
-						if (!openStarted) {
-							finished = true;
-							return done();
-						}
-						try {
-							await opening;
-						} catch {
-							finished = true;
-							return done();
-						}
-						finished = true;
-						try {
-							await fastClose;
-						} catch {
-							// Preserve the original source or execution failure.
-						}
-						await close(true);
-						return done();
-					},
-				};
-			},
-		});
-	}
-
-	private async *readSourceWithCheckpoints<T>(
-		id: number,
-		source: StreamSource<T>,
-		context: SourceContext,
-		metrics?: OperatorIoMetrics,
-		onReadMode?: (abortSafe: boolean) => void,
-	): AsyncGenerator<StreamElement<T>, void, unknown> {
-		const checkpointable =
-			typeof source === "function"
-				? undefined
-				: (source as CheckpointableStreamSource<T>);
-		const closeSource = async () => {
-			await checkpointable?.close?.(context);
-		};
-		const recordOutput = (element: StreamElement<T>) => {
-			metrics?.recordOutput(element);
-			return element;
-		};
-		const stateKey = checkpointStateKey("source", id, context.subtaskIndex);
-		const triggerCoordinator = context.checkpointingEnabled
-			? checkpointTriggersFromContext(context)
-			: undefined;
-		if (context.checkpointingEnabled && !triggerCoordinator) {
-			throw new Error("Checkpoint trigger coordinator is unavailable");
-		}
-		if (
-			context.checkpointingEnabled &&
-			(!checkpointable || checkpointable.supportsRestore === false)
-		) {
-			await closeSource().catch(() => {});
-			throw new Error(
-				`Source ${id} must implement checkpoint snapshot and restore support`,
-			);
-		}
-		const triggerReader = triggerCoordinator?.subscribe();
-		if (context.checkpointingEnabled) {
-			const restored = context.restoredState.get(stateKey);
-			try {
-				await checkpointable!.restoreState(restored, context);
-			} catch (error) {
-				triggerReader?.close(error);
-				await closeSource().catch(() => {});
-				throw error;
-			}
-		}
-		const checkpointListener =
-			checkpointable &&
-			(checkpointable.notifyCheckpointComplete ||
-				checkpointable.notifyCheckpointAborted)
-				? {
-						...(checkpointable.notifyCheckpointComplete && {
-							notifyCheckpointComplete: (checkpointId: bigint) =>
-								checkpointable.notifyCheckpointComplete!.call(
-									checkpointable,
-									checkpointId,
-									context,
-								),
-						}),
-						...(checkpointable.notifyCheckpointAborted && {
-							notifyCheckpointAborted: (checkpointId: bigint) =>
-								checkpointable.notifyCheckpointAborted!.call(
-									checkpointable,
-									checkpointId,
-									context,
-								),
-						}),
-					}
-				: undefined;
-		const unregisterCheckpointListener =
-			triggerCoordinator && checkpointListener
-				? triggerCoordinator.registerCheckpointListener(checkpointListener)
-				: undefined;
-
-		if (checkpointable?.openWithCheckpoints) {
-			onReadMode?.(false);
-			let input: StreamInput<StreamSourceEvent<T>>;
-			try {
-				input = await checkpointable.openWithCheckpoints(context);
-			} catch (error) {
-				triggerReader?.close(error);
-				unregisterCheckpointListener?.();
-				await closeSource().catch(() => {});
-				throw error;
-			}
-			let iterator:
-				| Iterator<StreamSourceEvent<T>>
-				| AsyncIterator<StreamSourceEvent<T>>;
-			try {
-				iterator = sourceIterator(input).iterator;
-			} catch (error) {
-				triggerReader?.close(error);
-				unregisterCheckpointListener?.();
-				await closeSource().catch(() => {});
-				throw error;
-			}
-			let sourceFinished = false;
-			let safeState: unknown;
-			let hasSafeState = false;
-			let recordsSinceSafeState = false;
-			let pendingCheckpointId: bigint | undefined;
-			let next = observeRejection(
-				nextSourceValue(
-					() => Promise.resolve().then(() => iterator.next()),
-					context.signal,
-				),
-			);
-			const captureCheckpointRequest = () => {
-				if (pendingCheckpointId !== undefined) {
-					return;
-				}
-				const requested = triggerReader?.pendingCheckpointId;
-				if (requested !== undefined) {
-					pendingCheckpointId = requested;
-				}
-			};
-			const emitBarrier = (
-				checkpointId: bigint,
-				state: unknown,
-				isTerminal = false,
-			) => {
-				if (triggerReader?.pendingCheckpointId === checkpointId) {
-					triggerReader.markHandled(checkpointId);
-				}
-				pendingCheckpointId = undefined;
-				return {
-					kind: "checkpoint" as const,
-					checkpointId,
-					states: new Map([[stateKey, cloneCheckpointState(state)]]),
-					...(isTerminal && { isTerminal: true as const }),
-				};
-			};
-			try {
-				while (true) {
-					context.signal.throwIfAborted();
-					const event =
-						pendingCheckpointId === undefined && triggerReader
-							? await raceSourceWithCheckpoint(next, triggerReader)
-							: { kind: "source" as const, result: await next };
-					context.signal.throwIfAborted();
-					if (event.kind === "checkpoint-request") {
-						pendingCheckpointId = event.checkpointId;
-						if (checkpointable.checkpointMode === "request") {
-							safeState = cloneCheckpointState(
-								await checkpointable.snapshotState(context, event.checkpointId),
-							);
-							hasSafeState = true;
-							recordsSinceSafeState = false;
-							yield recordOutput(emitBarrier(event.checkpointId, safeState));
-						} else if (hasSafeState && !recordsSinceSafeState) {
-							yield recordOutput(emitBarrier(event.checkpointId, safeState));
-						}
-						continue;
-					}
-
-					captureCheckpointRequest();
-					const sourceEvent = event.result;
-					if (sourceEvent.done) {
-						sourceFinished = true;
-						break;
-					}
-					const sourceEventValue = sourceEvent.value;
-					if (sourceEventValue.kind === "checkpoint") {
-						if (context.checkpointingEnabled) {
-							safeState = cloneCheckpointState(
-								await checkpointable.snapshotState(
-									context,
-									pendingCheckpointId,
-								),
-							);
-							hasSafeState = true;
-							recordsSinceSafeState = false;
-							captureCheckpointRequest();
-							if (pendingCheckpointId !== undefined) {
-								yield recordOutput(emitBarrier(pendingCheckpointId, safeState));
-							}
-						}
-					} else if (sourceEventValue.kind === "record") {
-						if (
-							context.checkpointingEnabled &&
-							hasSafeState &&
-							!recordsSinceSafeState
-						) {
-							captureCheckpointRequest();
-							if (pendingCheckpointId !== undefined) {
-								yield recordOutput(emitBarrier(pendingCheckpointId, safeState));
-							}
-						}
-						recordsSinceSafeState = true;
-						yield recordOutput({
-							value: sourceEventValue.value,
-							timestamp: sourceEventValue.timestamp,
-							...sourceSplitMetadata(
-								sourceEventValue.splitId,
-								id,
-								context.subtaskIndex ?? 0,
-							),
-						});
-						captureCheckpointRequest();
-						if (
-							checkpointable.checkpointMode === "request" &&
-							pendingCheckpointId !== undefined
-						) {
-							safeState = cloneCheckpointState(
-								await checkpointable.snapshotState(
-									context,
-									pendingCheckpointId,
-								),
-							);
-							hasSafeState = true;
-							recordsSinceSafeState = false;
-							yield recordOutput(emitBarrier(pendingCheckpointId, safeState));
-						}
-					} else if (sourceEventValue.kind === "watermark") {
-						yield recordOutput({
-							kind: "watermark",
-							timestamp: sourceEventValue.timestamp,
-							...sourceSplitMetadata(
-								sourceEventValue.splitId,
-								id,
-								context.subtaskIndex ?? 0,
-							),
-						});
-						captureCheckpointRequest();
-						if (
-							checkpointable.checkpointMode === "request" &&
-							pendingCheckpointId !== undefined
-						) {
-							safeState = cloneCheckpointState(
-								await checkpointable.snapshotState(
-									context,
-									pendingCheckpointId,
-								),
-							);
-							hasSafeState = true;
-							recordsSinceSafeState = false;
-							yield recordOutput(emitBarrier(pendingCheckpointId, safeState));
-						}
-					} else if (sourceEventValue.kind === "watermark-status") {
-						yield recordOutput({
-							kind: "watermark-status",
-							status: sourceEventValue.status,
-							...sourceSplitMetadata(
-								sourceEventValue.splitId,
-								id,
-								context.subtaskIndex ?? 0,
-							),
-						});
-						captureCheckpointRequest();
-						if (
-							checkpointable.checkpointMode === "request" &&
-							pendingCheckpointId !== undefined
-						) {
-							safeState = cloneCheckpointState(
-								await checkpointable.snapshotState(
-									context,
-									pendingCheckpointId,
-								),
-							);
-							hasSafeState = true;
-							recordsSinceSafeState = false;
-							yield recordOutput(emitBarrier(pendingCheckpointId, safeState));
-						}
-					} else {
-						throw new Error(`Source ${id} emitted an invalid source event`);
-					}
-					captureCheckpointRequest();
-					next = observeRejection(
-						nextSourceValue(
-							() => Promise.resolve().then(() => iterator.next()),
-							context.signal,
-						),
-					);
-				}
-				if (context.checkpointingEnabled) {
-					const checkpointId = await finalCheckpointId(
-						pendingCheckpointId,
-						triggerReader,
-						triggerCoordinator!,
-					);
-					const state = await checkpointable.snapshotState(
-						context,
-						checkpointId,
-					);
-					yield recordOutput(emitBarrier(checkpointId, state, true));
-				}
-			} finally {
-				triggerReader?.close();
-				if (!sourceFinished) {
-					try {
-						await iterator.return?.();
-					} catch {
-						// Preserve the original source or checkpoint failure.
-					}
-				}
-				unregisterCheckpointListener?.();
-				await closeSource();
-			}
-			return;
-		}
-
-		let input: StreamInput<T>;
-		try {
-			input = checkpointable
-				? checkpointable.open
-					? await checkpointable.open(context)
-					: (() => {
-							throw new Error(`Source ${id} does not provide an open function`);
-						})()
-				: await (
-						source as (
-							context: SourceContext,
-						) => StreamInput<T> | Promise<StreamInput<T>>
-					)(context);
-		} catch (error) {
-			triggerReader?.close(error);
-			unregisterCheckpointListener?.();
-			await closeSource().catch(() => {});
-			throw error;
-		}
-		let iterator: Iterator<T> | AsyncIterator<T>;
-		let synchronousInput: boolean;
-		try {
-			const source = sourceIterator(input as StreamInput<T>);
-			iterator = source.iterator;
-			synchronousInput = source.synchronous;
-			onReadMode?.(!context.checkpointingEnabled && synchronousInput);
-		} catch (error) {
-			triggerReader?.close(error);
-			unregisterCheckpointListener?.();
-			await closeSource().catch(() => {});
-			throw error;
-		}
-		if (!context.checkpointingEnabled && synchronousInput) {
-			const syncIterator = iterator as Iterator<T>;
-			let sourceFinished = false;
-			try {
-				while (true) {
-					context.signal.throwIfAborted();
-					const result = syncIterator.next();
-					context.signal.throwIfAborted();
-					if (result.done) {
-						sourceFinished = true;
-						break;
-					}
-					yield recordOutput({ value: result.value, timestamp: undefined });
-				}
-			} finally {
-				if (!sourceFinished) {
-					try {
-						await syncIterator.return?.();
-					} catch {
-						// Preserve the original source or execution failure.
-					}
-				}
-				unregisterCheckpointListener?.();
-				await closeSource();
-			}
-			return;
-		}
-		let sourceFinished = false;
-		let pendingCheckpointId: bigint | undefined;
-		let lastSafeState: unknown;
-		if (context.checkpointingEnabled) {
-			try {
-				lastSafeState = cloneCheckpointState(
-					await checkpointable!.snapshotState(context),
-				);
-			} catch (error) {
-				triggerReader?.close(error);
-				try {
-					await iterator.return?.();
-				} catch {
-					// Preserve the original snapshot failure.
-				}
-				unregisterCheckpointListener?.();
-				await closeSource().catch(() => {});
-				throw error;
-			}
-		}
-		let next = observeRejection(
-			nextSourceValue(
-				() => Promise.resolve().then(() => iterator.next()),
-				context.signal,
-			),
+	): AsyncIterable<StreamElement<unknown>> {
+		const { id, name, nodeParallelism } = spec;
+		const parallelism = nodeParallelism.value;
+		const operatorContext = withOperatorMetricGroup(
+			context,
+			id,
+			name,
+			nodeParallelism.maxParallelism,
+			parallelism,
 		);
-		const captureCheckpointRequest = () => {
-			if (pendingCheckpointId !== undefined) {
-				return;
-			}
-			const requested = triggerReader?.pendingCheckpointId;
-			if (requested !== undefined) {
-				pendingCheckpointId = requested;
-			}
-		};
-		const emitBarrier = (
-			checkpointId: bigint,
-			state: unknown,
-			isTerminal = false,
-		) => {
-			if (triggerReader?.pendingCheckpointId === checkpointId) {
-				triggerReader.markHandled(checkpointId);
-			}
-			pendingCheckpointId = undefined;
-			return {
-				kind: "checkpoint" as const,
-				checkpointId,
-				states: new Map([[stateKey, cloneCheckpointState(state)]]),
-				...(isTerminal && { isTerminal: true as const }),
-			};
-		};
-		try {
-			while (true) {
-				context.signal.throwIfAborted();
-				const event =
-					pendingCheckpointId === undefined && triggerReader
-						? await raceSourceWithCheckpoint(next, triggerReader)
-						: { kind: "source" as const, result: await next };
-				if (event.kind === "checkpoint-request") {
-					pendingCheckpointId = event.checkpointId;
-					if (checkpointable?.checkpointMode !== "end") {
-						yield recordOutput(emitBarrier(event.checkpointId, lastSafeState));
-					}
-					continue;
-				}
-
-				captureCheckpointRequest();
-				if (event.result.done) {
-					sourceFinished = true;
-					break;
-				}
-				context.signal.throwIfAborted();
-				if (
-					context.checkpointingEnabled &&
-					checkpointable?.checkpointMode !== "end"
-				) {
-					lastSafeState = cloneCheckpointState(
-						await checkpointable!.snapshotState(context, pendingCheckpointId),
-					);
-				}
-				yield recordOutput({ value: event.result.value, timestamp: undefined });
-				captureCheckpointRequest();
-				if (
-					pendingCheckpointId !== undefined &&
-					checkpointable?.checkpointMode !== "end"
-				) {
-					yield recordOutput(emitBarrier(pendingCheckpointId, lastSafeState));
-				}
-				next = observeRejection(
-					nextSourceValue(
-						() => Promise.resolve().then(() => iterator.next()),
-						context.signal,
-					),
-				);
-			}
-			if (context.checkpointingEnabled && checkpointable) {
-				const checkpointId = await finalCheckpointId(
-					pendingCheckpointId,
-					triggerReader,
-					triggerCoordinator!,
-				);
-				const state = await checkpointable.snapshotState(context, checkpointId);
-				yield recordOutput(emitBarrier(checkpointId, state, true));
-			}
-		} finally {
-			triggerReader?.close();
-			if (!sourceFinished) {
-				try {
-					await iterator.return?.();
-				} catch {
-					// Preserve the original source or checkpoint failure.
-				}
-			}
-			unregisterCheckpointListener?.();
-			await closeSource();
-		}
-	}
-
-	private readParallelSource<T>(
-		id: number,
-		source: ParallelCheckpointableStreamSource<T>,
-		parallelism: number,
-		context: SourceContext,
-		assignedSubtasks: readonly number[],
-		trackProducerSubtask: boolean,
-	): AsyncIterable<StreamElement<T>> {
-		const graph = this;
-		let initializedReaders = 0;
-		let synchronousReaders = 0;
-		let initializationStarted = false;
-		let initialization: Promise<void> | undefined;
-		let mergedIterator: AsyncIterator<StreamElement<T>> | undefined;
-		let mergedFastNext: StreamFastNextIterator<
-			StreamElement<T>
-		>[typeof STREAM_FAST_NEXT];
-		let readerFastNexts: StreamFastNextIterator<
-			StreamElement<T>
-		>[typeof STREAM_FAST_NEXT][] = [];
-		let directFastReaders:
-			| StreamFastNextReaderSet<StreamElement<T>>
+		const firstInput = inputs[0] as
+			| AsyncIterable<StreamElement<T1>>
 			| undefined;
-		let prefetchedElements: (StreamElement<T> | undefined)[] = [];
-		let hasPrefetchedElements = new Uint8Array(0);
-		let prefetchedErrors: unknown[] = [];
-		let hasPrefetchedErrors = new Uint8Array(0);
-		let returnReaders: (() => Promise<void>)[] = [];
-		let directSourceMerge = false;
-		let nextDirectSource = 0;
-		let directRecordsRemaining = 0;
-		let endedDirectSources = new Uint8Array(0);
-		let endedDirectSourceCount = 0;
-		let directSourceNoFallback = false;
-		let readersProduceRecordsOnly = false;
-		let completed = false;
-		const initialize = (signal?: AbortSignal): void | Promise<void> => {
-			if (initializationStarted) return initialization;
-			initializationStarted = true;
-			const readSignal = signal ?? context.signal;
-			if (readSignal.aborted) throw readSignal.reason;
-			if (context.signal.aborted) throw context.signal.reason;
-			if (context.checkpointingEnabled && source.supportsRestore === false) {
-				throw new Error(`Source ${id} does not support checkpoint restoration`);
-			}
-			const restoredStates = Array.from(
-				{ length: parallelism },
-				(_, subtaskIndex) => {
-					const subtaskStateKey = checkpointStateKey(
-						"source",
-						id,
-						subtaskIndex,
-					);
-					if (context.restoredState.has(subtaskStateKey)) {
-						return context.restoredState.get(subtaskStateKey);
-					}
-					return parallelism === 1 && subtaskIndex === 0
-						? context.restoredState.get(checkpointStateKey("source", id))
-						: undefined;
-				},
+		const secondInput = inputs[1] as
+			| AsyncIterable<StreamElement<T2>>
+			| undefined;
+		if (!firstInput || !secondInput) {
+			throw new Error(`Operator ${name} requires two input streams`);
+		}
+		const distribute = <T>(
+			input: AsyncIterable<StreamElement<T>>,
+			inputIndex: 0 | 1,
+		): readonly AsyncIterable<StreamElement<T>>[] =>
+			distributeTwoInputStream(
+				input,
+				spec.inputDistributions[inputIndex],
+				inputIndex,
+				id,
+				nodeParallelism,
+				() => this.parallelismOf(spec.inputIds[inputIndex]),
+				operatorContext,
 			);
-			const initializeReaders = (
-				sources: readonly CheckpointableStreamSource<T>[],
-				readerSignal: AbortSignal,
-			): void => {
-				if (readerSignal.aborted) throw readerSignal.reason;
-				if (context.signal.aborted) throw context.signal.reason;
-				if (sources.length !== parallelism) {
-					throw new Error(
-						`Source ${id} created ${sources.length} reader sources for ` +
-							`parallelism ${parallelism}`,
-					);
-				}
-				const readers = assignedSubtasks.map((subtaskIndex) => {
-					const subtaskSource = sources[subtaskIndex];
-					if (!subtaskSource) {
-						throw new Error(`Source ${id} is missing reader ${subtaskIndex}`);
-					}
-					const sourceContext = withSubtaskMetricGroup(context, subtaskIndex);
-					const metrics = createOperatorIoMetrics(
-						sourceContext.metricGroup!,
-						0,
-					);
-					const reader = graph.readSource(
-						id,
-						subtaskSource,
-						sourceContext,
-						metrics,
-						(abortSafe) => {
-							initializedReaders += 1;
-							if (abortSafe) synchronousReaders += 1;
-						},
-					);
-					return trackProducerSubtask
-						? withProducerSubtask(reader, id, parallelism, subtaskIndex)
-						: reader;
-				});
-				const readerIterators = readers.map((reader) =>
-					reader[Symbol.asyncIterator](),
+		const firstInputs = distribute(firstInput, 0);
+		const secondInputs = distribute(secondInput, 1);
+		const localSubtasks = workerSubtaskIndices(
+			operatorContext.workerRuntime,
+			"operator",
+			id,
+			parallelism,
+		);
+		if (operatorContext.workerRuntime?.schedule && localSubtasks.length === 0) {
+			return mergeStreamElements([]);
+		}
+		const tagProducer = this.nodeNeedsProducerSubtask(id);
+		return mergeStreamElements(
+			localSubtasks.map((subtaskIndex) => {
+				const metrics = createOperatorIoMetrics(
+					subtaskMetricGroup(operatorContext.metricGroup, subtaskIndex),
+					2,
 				);
-				readersProduceRecordsOnly = readerIterators.every(
-					(reader) =>
-						(reader as StreamFastNextIterator<StreamElement<T>>)[
-							STREAM_FAST_NEXT_RECORDS_ONLY
-						] === true,
-				);
-				readerFastNexts = readerIterators.map(
-					(reader) =>
-						(reader as StreamFastNextIterator<StreamElement<T>>)[
-							STREAM_FAST_NEXT
+				const output = observeOperatorOutput(
+					spec.transform(
+						[
+							observeOperatorInput(firstInputs[subtaskIndex]!, metrics, 0),
+							observeOperatorInput(secondInputs[subtaskIndex]!, metrics, 1),
 						],
+						{ ...operatorContext, subtaskIndex },
+					) as AsyncIterable<StreamElement<unknown>>,
+					metrics,
 				);
-				prefetchedElements = new Array(readers.length);
-				hasPrefetchedElements = new Uint8Array(readers.length);
-				prefetchedErrors = new Array(readers.length);
-				hasPrefetchedErrors = new Uint8Array(readers.length);
-				endedDirectSources = new Uint8Array(readers.length);
-				endedDirectSourceCount = 0;
-				returnReaders = [];
-				const sharedReaders = readerIterators.map((reader, index) => {
-					let returnPromise: Promise<void> | undefined;
-					const returnReader = (): Promise<void> => {
-						if (!returnPromise) {
-							returnPromise = Promise.resolve(reader.return?.()).then(
-								() => undefined,
-							);
-						}
-						return returnPromise;
-					};
-					returnReaders.push(returnReader);
-					const iterator = {
-						next: ():
-							| IteratorResult<StreamElement<T>>
-							| Promise<IteratorResult<StreamElement<T>>> => {
-							if (hasPrefetchedErrors[index]) {
-								hasPrefetchedErrors[index] = 0;
-								const error = prefetchedErrors[index];
-								prefetchedErrors[index] = undefined;
-								throw error;
-							}
-							if (hasPrefetchedElements[index]) {
-								hasPrefetchedElements[index] = 0;
-								const element = prefetchedElements[index]!;
-								prefetchedElements[index] = undefined;
-								return {
-									value: element,
-									done: false,
-								};
-							}
-							return reader.next();
-						},
-						async return() {
-							await returnReader();
-							return { value: undefined, done: true };
-						},
-					};
-					return asMaybeAsyncIterable({
-						[Symbol.asyncIterator]: () => iterator,
-					});
-				});
-				directSourceMerge = false;
-				if (
-					!context.checkpointingEnabled &&
-					!trackProducerSubtask &&
-					readerFastNexts.length > 0 &&
-					readerFastNexts.every((fastNext) => fastNext !== undefined)
-				) {
-					directSourceMerge = true;
-					for (let index = 0; index < readerFastNexts.length; index += 1) {
-						try {
-							const element = readerFastNexts[index]!(readerSignal, true);
-							if (
-								element === undefined ||
-								element === STREAM_FAST_NEXT_DONE ||
-								"kind" in element
-							) {
-								if (
-									element !== undefined &&
-									element !== STREAM_FAST_NEXT_DONE
-								) {
-									prefetchedElements[index] = element;
-									hasPrefetchedElements[index] = 1;
-								}
-								directSourceMerge = false;
-								break;
-							}
-							prefetchedElements[index] = element;
-							hasPrefetchedElements[index] = 1;
-						} catch (error) {
-							prefetchedErrors[index] = error;
-							hasPrefetchedErrors[index] = 1;
-							directSourceMerge = false;
-							break;
-						}
-					}
-				}
-				directRecordsRemaining = directSourceMerge ? readerFastNexts.length : 0;
-				directSourceNoFallback =
-					directSourceMerge &&
-					readerIterators.every(
-						(reader) =>
-							(reader as StreamFastNextIterator<StreamElement<T>>)[
-								STREAM_FAST_NEXT_NO_FALLBACK
-							] === true,
-					);
-				directFastReaders = directSourceNoFallback
-					? {
-							readers: readerFastNexts.map((readFastNext) => readFastNext!),
-							get nextIndex() {
-								return nextDirectSource;
-							},
-							get prefetchedCount() {
-								return directRecordsRemaining;
-							},
-							takePrefetched(index) {
-								if (!hasPrefetchedElements[index]) return undefined;
-								hasPrefetchedElements[index] = 0;
-								const element = prefetchedElements[index]!;
-								prefetchedElements[index] = undefined;
-								directRecordsRemaining -= 1;
-								return element;
-							},
-						}
-					: undefined;
-				mergedIterator =
-					mergeStreamElements(sharedReaders)[Symbol.asyncIterator]();
-				mergedFastNext = (
-					mergedIterator as StreamFastNextIterator<StreamElement<T>>
-				)[STREAM_FAST_NEXT];
-			};
-			const sources = source.createSubtaskSources(
-				parallelism,
-				{ ...context, operatorId: id },
-				restoredStates,
-			);
-			if (isPromiseLike(sources)) {
-				initialization = Promise.resolve(sources).then((resolved) => {
-					initializeReaders(resolved, readSignal);
-					initialization = undefined;
-				});
-				return initialization;
-			}
-			initializeReaders(sources, readSignal);
-		};
-		const done = (): IteratorResult<StreamElement<T>> => ({
-			value: undefined,
-			done: true,
-		});
-		const takeDirectRecord = (
-			signal: AbortSignal,
-		): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined => {
-			const sourceCount = readerFastNexts.length;
-			if (directRecordsRemaining > 0) {
-				const index = nextDirectSource;
-				const element = prefetchedElements[index]!;
-				prefetchedElements[index] = undefined;
-				hasPrefetchedElements[index] = 0;
-				directRecordsRemaining -= 1;
-				nextDirectSource = index + 1;
-				if (nextDirectSource === sourceCount) nextDirectSource = 0;
-				return element;
-			}
-			for (let attempt = 0; attempt < sourceCount; attempt += 1) {
-				const index = nextDirectSource;
-				if (endedDirectSources[index]) {
-					nextDirectSource = index + 1;
-					if (nextDirectSource === sourceCount) nextDirectSource = 0;
-					continue;
-				}
-				const element = readerFastNexts[index]!(signal, true);
-				if (element === STREAM_FAST_NEXT_DONE) {
-					endedDirectSources[index] = 1;
-					endedDirectSourceCount += 1;
-					nextDirectSource = index + 1;
-					if (nextDirectSource === sourceCount) nextDirectSource = 0;
-					if (endedDirectSourceCount === sourceCount) {
-						directSourceMerge = false;
-						return STREAM_FAST_NEXT_DONE;
-					}
-					continue;
-				}
-				if (element === undefined) {
-					directSourceMerge = false;
-					return undefined;
-				}
-				if (
-					(element as StreamElement<T> & { readonly kind?: unknown }).kind !==
-					undefined
-				) {
-					prefetchedElements[index] = element;
-					hasPrefetchedElements[index] = 1;
-					directSourceMerge = false;
-					return undefined;
-				}
-				nextDirectSource = index + 1;
-				if (nextDirectSource === sourceCount) nextDirectSource = 0;
-				return element;
-			}
-			directSourceMerge = false;
-			return STREAM_FAST_NEXT_DONE;
-		};
-		const nextDirectRecord = (
-			signal: AbortSignal,
-		): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined => {
-			if (!directSourceMerge) return undefined;
-			if (signal.aborted) throw signal.reason;
-			return takeDirectRecord(signal);
-		};
-		const next = ():
-			| IteratorResult<StreamElement<T>>
-			| Promise<IteratorResult<StreamElement<T>>> => {
-			if (completed) return done();
-			let initialized: void | Promise<void>;
-			try {
-				initialized = initialize();
-			} catch (error) {
-				completed = true;
-				return Promise.reject(error);
-			}
-			if (isPromiseLike(initialized)) {
-				return initialized.then(
-					() => next(),
-					(error: unknown) => {
-						completed = true;
-						throw error;
-					},
-				);
-			}
-			try {
-				const directElement = nextDirectRecord(context.signal);
-				if (directElement === STREAM_FAST_NEXT_DONE) {
-					completed = true;
-					return done();
-				}
-				if (directElement !== undefined) {
-					return { value: directElement, done: false };
-				}
-				const result = readStreamIteratorNext(mergedIterator!);
-				if (isPromiseLike(result)) {
-					return Promise.resolve(result).then(
-						(ready) => {
-							if (ready.done) completed = true;
-							return ready;
-						},
-						(error: unknown) => {
-							completed = true;
-							throw error;
-						},
-					);
-				}
-				if (result.done) completed = true;
-				return result;
-			} catch (error) {
-				completed = true;
-				return Promise.reject(error);
-			}
-		};
-		const iterator: AsyncIterator<StreamElement<T>> &
-			StreamFastNextIterator<StreamElement<T>> = {
-			next: next as AsyncIterator<StreamElement<T>>["next"],
-			[STREAM_FAST_NEXT_CHECKS_ABORT]: true,
-			get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
-				return readersProduceRecordsOnly;
-			},
-			get [STREAM_FAST_NEXT_NO_FALLBACK]() {
-				return directSourceMerge && directSourceNoFallback;
-			},
-			get [STREAM_FAST_NEXT_READERS]() {
-				return directSourceNoFallback ? directFastReaders : undefined;
-			},
-			[STREAM_FAST_NEXT](signal?: AbortSignal) {
-				if (completed) return STREAM_FAST_NEXT_DONE;
-				const readSignal = signal ?? context.signal;
-				if (readSignal.aborted) throw readSignal.reason;
-				if (!initializationStarted) {
-					const initialized = initialize(readSignal);
-					if (isPromiseLike(initialized)) return undefined;
-				}
-				if (directSourceMerge) {
-					let directElement:
-						| StreamElement<T>
-						| typeof STREAM_FAST_NEXT_DONE
-						| undefined;
-					if (directSourceNoFallback && directRecordsRemaining === 0) {
-						const sourceCount = readerFastNexts.length;
-						const index = nextDirectSource;
-						if (endedDirectSources[index]) {
-							directElement = takeDirectRecord(readSignal);
-						} else {
-							directElement = readerFastNexts[index]!(readSignal, true);
-							nextDirectSource = index + 1;
-							if (nextDirectSource === sourceCount) nextDirectSource = 0;
-							if (directElement === STREAM_FAST_NEXT_DONE) {
-								endedDirectSources[index] = 1;
-								endedDirectSourceCount += 1;
-								if (endedDirectSourceCount === sourceCount) {
-									directSourceMerge = false;
-								} else {
-									directElement = takeDirectRecord(readSignal);
-								}
-							} else if (directElement === undefined) {
-								directSourceMerge = false;
-							}
-						}
-					} else {
-						directElement = takeDirectRecord(readSignal);
-					}
-					if (directElement === STREAM_FAST_NEXT_DONE) {
-						completed = true;
-						return STREAM_FAST_NEXT_DONE;
-					}
-					if (directElement !== undefined) return directElement;
-				}
-				if (!mergedFastNext) return undefined;
-				const result = mergedFastNext();
-				if (result === STREAM_FAST_NEXT_DONE) completed = true;
-				return result;
-			},
-			async return(): Promise<IteratorResult<StreamElement<T>>> {
-				if (!initializationStarted) {
-					completed = true;
-					return done();
-				}
-				try {
-					await initialization;
-				} catch {
-					completed = true;
-					return done();
-				}
-				completed = true;
-				await mergedIterator?.return?.();
-				await Promise.all(returnReaders.map((returnReader) => returnReader()));
-				return done();
-			},
-		};
-		const output: AsyncIterable<StreamElement<T>> = {
-			[Symbol.asyncIterator]: () => iterator,
-		};
-		return markAbortSafe(
-			output,
-			() =>
-				assignedSubtasks.length > 0 &&
-				initializedReaders === assignedSubtasks.length &&
-				synchronousReaders === assignedSubtasks.length,
+				return tagProducer
+					? withProducerSubtask(output, id, parallelism, subtaskIndex)
+					: output;
+			}),
 		);
 	}
 
-	private sourceNeedsProducerSubtask(sourceId: number): boolean {
+	private parallelismOf(nodeId: number): number {
+		return this.nodes.find((candidate) => candidate.id === nodeId)!.parallelism;
+	}
+
+	/**
+	 * Reports whether an edge leaving the node routes records by the subtask
+	 * that produced them, so the node must tag its parallel outputs.
+	 */
+	/**
+	 * Whether a consumer of the node routes records by their producer subtask.
+	 * Tagging records costs a wrapper and a lookup per record, so other
+	 * outputs skip it.
+	 */
+	private nodeNeedsProducerSubtask(nodeId: number): boolean {
 		for (const node of this.nodes) {
-			const inputIndex = node.parents.indexOf(sourceId);
+			const inputIndex = node.parents.indexOf(nodeId);
 			if (inputIndex < 0 || node.parallelism === 1) continue;
 			const partitioning =
 				node.inputPartitionings?.[inputIndex] ?? node.inputPartitioning;
-			if (
-				partitioning === undefined ||
-				partitioning === "forward" ||
-				partitioning === "rebalance" ||
-				partitioning === "rescale"
-			) {
-				return true;
-			}
+			if (routesByProducerSubtask(partitioning)) return true;
 		}
 		for (const sink of this.sinks) {
-			if (sink.nodeId !== sourceId || sink.parallelism === 1) continue;
-			const partitioning = sink.inputPartitioner?.kind;
-			if (
-				partitioning === undefined ||
-				partitioning === "forward" ||
-				partitioning === "rebalance" ||
-				partitioning === "rescale"
-			) {
-				return true;
-			}
+			if (sink.nodeId !== nodeId || sink.parallelism === 1) continue;
+			if (routesByProducerSubtask(sink.inputPartitioner?.kind)) return true;
 		}
 		return false;
 	}
+}
+
+interface NodeParallelismSetting {
+	value: number;
+	maxParallelism: number;
+	maxParallelismExplicit: boolean;
+}
+
+interface OneInputTransformSpec<T, U> {
+	readonly id: number;
+	readonly name: string;
+	readonly inputId: number;
+	readonly nodeParallelism: NodeParallelismSetting;
+	readonly parallelizable: boolean;
+	readonly inputPartitioner: StreamEdgePartitioner | undefined;
+	readonly manualIoMetrics: boolean;
+	readonly transform: (
+		input: AsyncIterable<StreamElement<T>>,
+		context: SourceContext,
+	) => AsyncIterable<StreamElement<U>>;
+}
+
+interface TwoInputTransformSpec<T1, T2, U> {
+	readonly id: number;
+	readonly name: string;
+	readonly inputIds: readonly [number, number];
+	readonly nodeParallelism: NodeParallelismSetting;
+	readonly inputDistributions: readonly [
+		StreamInputDistribution,
+		StreamInputDistribution,
+	];
+	readonly transform: (
+		inputs: readonly [
+			AsyncIterable<StreamElement<T1>>,
+			AsyncIterable<StreamElement<T2>>,
+		],
+		context: SourceContext,
+	) => AsyncIterable<StreamElement<U>>;
+}
+
+function routesByProducerSubtask(
+	partitioning: StreamInputPartitioning | undefined,
+): boolean {
+	return (
+		partitioning === undefined ||
+		partitioning === "forward" ||
+		partitioning === "rebalance" ||
+		partitioning === "rescale"
+	);
+}
+
+function distributeTwoInputStream<T>(
+	input: AsyncIterable<StreamElement<T>>,
+	distribution: StreamInputDistribution,
+	inputIndex: 0 | 1,
+	nodeId: number,
+	nodeParallelism: NodeParallelismSetting,
+	parentParallelism: () => number,
+	context: SourceContext,
+): readonly AsyncIterable<StreamElement<T>>[] {
+	const parallelism = nodeParallelism.value;
+	const workerRuntime =
+		context.workerRuntime && context.workerRuntime.workerCount > 1
+			? context.workerRuntime
+			: undefined;
+	if (distribution.kind === "broadcast") {
+		if (workerRuntime) {
+			return workerBroadcast(
+				input,
+				parallelism,
+				context.signal,
+				workerRuntime,
+				`broadcast-input-${nodeId}-${inputIndex}`,
+				nodeId,
+			);
+		}
+		if (parallelism === 1) return [input];
+		const broadcast = new AsyncBroadcast(input, parallelism, context.signal);
+		return Array.from({ length: parallelism }, () => broadcast.subscribe());
+	}
+	if (distribution.kind === "keyed") {
+		return workerRuntime
+			? workerKeyedShuffle(
+					input,
+					parallelism,
+					distribution.keySelector,
+					context.signal,
+					workerRuntime,
+					`keyed-input-${nodeId}-${inputIndex}`,
+					nodeId,
+					nodeParallelism.maxParallelism,
+				)
+			: keyedShuffle(
+					input,
+					parallelism,
+					distribution.keySelector,
+					context.signal,
+					nodeParallelism.maxParallelism,
+				);
+	}
+	if (workerRuntime) {
+		return workerPartition(
+			input,
+			distribution.partitioner ?? { kind: "rebalance" },
+			parentParallelism(),
+			parallelism,
+			context.signal,
+			workerRuntime,
+			`partitioned-input-${nodeId}-${inputIndex}`,
+			"operator",
+			nodeId,
+		);
+	}
+	if (distribution.partitioner) {
+		return partitionStream(
+			input,
+			distribution.partitioner,
+			parentParallelism(),
+			parallelism,
+			context.signal,
+		);
+	}
+	if (parallelism === 1) return [input];
+	return roundRobinShuffle(input, parallelism, context.signal);
 }
 
 function withOperatorMetricGroup(
@@ -2393,6 +1220,11 @@ async function nextSourceValue<T>(
 ): Promise<IteratorResult<T>> {
 	signal.throwIfAborted();
 	const next = readNext();
+	if (signal.aborted) {
+		// The read itself aborted the job, so no abort event will follow.
+		observeRejection(next);
+		throw signal.reason;
+	}
 	let onAbort!: () => void;
 	const aborted = new Promise<never>((_resolve, reject) => {
 		onAbort = () => reject(signal.reason);
@@ -2421,4 +1253,1219 @@ function sourceIterator<T>(input: StreamInput<T>): {
 function observeRejection<T>(promise: Promise<T>): Promise<T> {
 	promise.catch(() => {});
 	return promise;
+}
+
+type SourceReadModeListener = (abortSafe: boolean) => void;
+
+/** Everything a source reader needs to open and read one source subtask. */
+interface SourceRead<T> {
+	readonly id: number;
+	readonly source: StreamSource<T>;
+	readonly checkpointable: CheckpointableStreamSource<T> | undefined;
+	readonly context: SourceContext;
+	readonly metrics: OperatorIoMetrics | undefined;
+	readonly onReadMode: SourceReadModeListener | undefined;
+}
+
+type SourceReadEvent<R> =
+	| { readonly kind: "source"; readonly result: IteratorResult<R> }
+	| { readonly kind: "checkpoint-request"; readonly checkpointId: bigint };
+
+function readSourceInput<T>(
+	id: number,
+	source: StreamSource<T>,
+	context: SourceContext,
+	metrics?: OperatorIoMetrics,
+	onReadMode?: SourceReadModeListener,
+): AsyncIterable<StreamElement<T>> {
+	const checkpointable =
+		typeof source === "function"
+			? undefined
+			: (source as CheckpointableStreamSource<T>);
+	const read: SourceRead<T> = {
+		id,
+		source,
+		checkpointable,
+		context,
+		metrics,
+		onReadMode,
+	};
+	if (checkpointable?.openWithCheckpoints) return readSourceEvents(read);
+	if (context.checkpointingEnabled) return readCheckpointedRecords(read);
+	return asMaybeAsyncIterable({
+		[Symbol.asyncIterator]: () => new UncheckpointedSourceIterator(read),
+	});
+}
+
+function openSourceInput<T>(
+	read: SourceRead<T>,
+): StreamInput<T> | Promise<StreamInput<T>> {
+	const { checkpointable, context } = read;
+	if (!checkpointable) {
+		return (
+			read.source as (
+				context: SourceContext,
+			) => StreamInput<T> | Promise<StreamInput<T>>
+		)(context);
+	}
+	if (!checkpointable.open) {
+		throw new Error(`Source ${read.id} does not provide an open function`);
+	}
+	return checkpointable.open(context);
+}
+
+async function closeSourceRead<T>(read: SourceRead<T>): Promise<void> {
+	await read.checkpointable?.close?.(read.context);
+}
+
+/** Reads a source without checkpoints, synchronously when the input allows. */
+class UncheckpointedSourceIterator<T> {
+	private iterator: Iterator<T> | AsyncIterator<T> | undefined;
+	private sourceFastNext: StreamFastNextReader<T> | undefined;
+	private sourceFastNextAbortNeutral = false;
+	private sourceFastNextNoFallback = false;
+	private synchronous = false;
+	private openStarted = false;
+	private opening: Promise<void> | undefined;
+	private finished = false;
+	private closed = false;
+	private fastClose: Promise<void> | undefined;
+	private readonly signal: AbortSignal;
+	private readonly metrics: OperatorIoMetrics | undefined;
+
+	constructor(private readonly read: SourceRead<T>) {
+		this.signal = read.context.signal;
+		this.metrics = read.metrics;
+	}
+
+	get [STREAM_FAST_NEXT_RECORDS_ONLY](): boolean {
+		return true;
+	}
+
+	get [STREAM_FAST_NEXT_NO_FALLBACK](): boolean {
+		return this.sourceFastNextNoFallback && this.synchronous && !this.fastClose;
+	}
+
+	readonly [STREAM_FAST_NEXT] = (
+		signal?: AbortSignal,
+		abortChecked = false,
+	): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined => {
+		if (this.finished)
+			return this.fastClose ? undefined : STREAM_FAST_NEXT_DONE;
+		const readSignal = signal ?? this.signal;
+		if (this.sourceFastNextNoFallback && this.synchronous) {
+			if (!abortChecked && readSignal.aborted) throw readSignal.reason;
+			const readFastNext = this.sourceFastNext!;
+			const fastValue = readFastNext(readSignal, abortChecked);
+			if (!this.sourceFastNextAbortNeutral && readSignal.aborted) {
+				throw readSignal.reason;
+			}
+			if (fastValue === STREAM_FAST_NEXT_DONE) return this.finishFastSource();
+			this.metrics?.recordRecordOutput();
+			return { value: fastValue as T, timestamp: undefined };
+		}
+		if (!this.openStarted && isPromiseLike(this.open())) return undefined;
+		if (!this.synchronous) return undefined;
+		if (!abortChecked && readSignal.aborted) throw readSignal.reason;
+		const readFastNext = this.sourceFastNext;
+		if (readFastNext) {
+			const fastValue = readFastNext(readSignal, abortChecked);
+			if (!this.sourceFastNextAbortNeutral && readSignal.aborted) {
+				throw readSignal.reason;
+			}
+			if (fastValue === STREAM_FAST_NEXT_DONE) return this.finishFastSource();
+			if (fastValue !== undefined) return this.output(fastValue);
+		}
+		const result = (this.iterator as Iterator<T>).next();
+		if (readSignal.aborted) throw readSignal.reason;
+		if (result.done) return this.finishFastSource();
+		return this.output(result.value);
+	};
+
+	next():
+		| IteratorResult<StreamElement<T>>
+		| Promise<IteratorResult<StreamElement<T>>> {
+		if (this.finished) {
+			const pendingClose = this.fastClose;
+			if (pendingClose) {
+				return pendingClose.then(() => {
+					if (this.fastClose === pendingClose) this.fastClose = undefined;
+					return doneResult<StreamElement<T>>();
+				});
+			}
+			return doneResult();
+		}
+		const opened = this.open();
+		if (isPromiseLike(opened)) return opened.then(() => this.next());
+		if (!this.synchronous) return this.nextAsync();
+		const signal = this.signal;
+		try {
+			signal.throwIfAborted();
+			const result = (this.iterator as Iterator<T>).next();
+			signal.throwIfAborted();
+			if (result.done) {
+				this.finished = true;
+				return this.close(false).then(() => doneResult());
+			}
+			return { value: this.output(result.value), done: false };
+		} catch (error) {
+			this.finished = true;
+			return this.close(true).then(() => {
+				throw error;
+			});
+		}
+	}
+
+	async return(): Promise<IteratorResult<StreamElement<T>>> {
+		if (!this.openStarted) {
+			this.finished = true;
+			return doneResult();
+		}
+		try {
+			await this.opening;
+		} catch {
+			this.finished = true;
+			return doneResult();
+		}
+		this.finished = true;
+		try {
+			await this.fastClose;
+		} catch {
+			// Preserve the original source or execution failure.
+		}
+		await this.close(true);
+		return doneResult();
+	}
+
+	private output(value: T): StreamElement<T> {
+		this.metrics?.recordRecordOutput();
+		return { value, timestamp: undefined };
+	}
+
+	private async nextAsync(): Promise<IteratorResult<StreamElement<T>>> {
+		const signal = this.signal;
+		try {
+			if (signal.aborted) throw signal.reason;
+			const iterator = this.iterator!;
+			const result = await nextSourceValue(
+				() => Promise.resolve(iterator.next()),
+				signal,
+			);
+			if (signal.aborted) throw signal.reason;
+			if (result.done) {
+				this.finished = true;
+				await this.close(false);
+				return doneResult();
+			}
+			return { value: this.output(result.value), done: false };
+		} catch (error) {
+			this.finished = true;
+			await this.close(true);
+			throw error;
+		}
+	}
+
+	private open(): void | Promise<void> {
+		if (this.openStarted) return this.opening;
+		this.openStarted = true;
+		try {
+			const input = openSourceInput(this.read);
+			if (isPromiseLike(input)) {
+				this.opening = Promise.resolve(input)
+					.then((openedInput) => {
+						this.initialize(openedInput);
+						this.opening = undefined;
+					})
+					.catch((error: unknown) => this.failOpen(error));
+			} else {
+				this.initialize(input);
+			}
+		} catch (error) {
+			this.opening = this.failOpen(error);
+		}
+		// A fast read can start the open and return before anyone awaits it.
+		if (this.opening) observeRejection(this.opening);
+		return this.opening;
+	}
+
+	private async failOpen(error: unknown): Promise<never> {
+		this.read.onReadMode?.(false);
+		await this.close(false);
+		throw error;
+	}
+
+	private initialize(input: StreamInput<T>): void {
+		const opened = sourceIterator(input);
+		this.iterator = opened.iterator;
+		const fastIterator = opened.iterator as StreamFastNextIterator<T>;
+		this.sourceFastNext = fastIterator[STREAM_FAST_NEXT];
+		this.sourceFastNextAbortNeutral =
+			fastIterator[STREAM_FAST_NEXT_ABORT_NEUTRAL] === true;
+		this.sourceFastNextNoFallback =
+			fastIterator[STREAM_FAST_NEXT_NO_FALLBACK] === true &&
+			this.sourceFastNext !== undefined &&
+			this.read.checkpointable?.close === undefined;
+		this.synchronous = opened.synchronous;
+		this.read.onReadMode?.(this.synchronous);
+	}
+
+	private finishFastSource(): typeof STREAM_FAST_NEXT_DONE | undefined {
+		this.finished = true;
+		const closing = this.read.checkpointable?.close?.(this.read.context);
+		this.closed = true;
+		if (!isPromiseLike(closing)) return STREAM_FAST_NEXT_DONE;
+		// The close can fail before the reader asks for the end of the input.
+		this.fastClose = observeRejection(
+			Promise.resolve(closing).then(() => undefined),
+		);
+		return undefined;
+	}
+
+	private async close(returnIterator: boolean): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		if (returnIterator) {
+			await returnSourceIterator(this.iterator, this.read.context.signal);
+		}
+		await closeSourceRead(this.read);
+	}
+}
+
+/** Checkpoint barrier bookkeeping shared by the checkpointed source readers. */
+class SourceCheckpointSession<T> {
+	pendingCheckpointId: bigint | undefined;
+	private safeState: unknown;
+	private hasSafeState = false;
+	private recordsSinceSafeState = false;
+
+	private constructor(
+		private readonly read: SourceRead<T>,
+		private readonly stateKey: string,
+		private readonly triggerCoordinator:
+			| CheckpointTriggerCoordinator
+			| undefined,
+		private readonly triggerReader: CheckpointTriggerReader | undefined,
+		private readonly unregisterCheckpointListener: (() => void) | undefined,
+	) {}
+
+	/** Restores the source and subscribes it to checkpoint requests. */
+	static async open<T>(
+		read: SourceRead<T>,
+	): Promise<SourceCheckpointSession<T>> {
+		const { checkpointable, context } = read;
+		const stateKey = checkpointStateKey(
+			"source",
+			read.id,
+			context.subtaskIndex,
+		);
+		const triggerCoordinator = context.checkpointingEnabled
+			? checkpointTriggersFromContext(context)
+			: undefined;
+		if (context.checkpointingEnabled && !triggerCoordinator) {
+			throw new Error("Checkpoint trigger coordinator is unavailable");
+		}
+		if (
+			context.checkpointingEnabled &&
+			(!checkpointable || checkpointable.supportsRestore === false)
+		) {
+			await closeSourceRead(read).catch(() => {});
+			throw new Error(
+				`Source ${read.id} must implement checkpoint snapshot and restore support`,
+			);
+		}
+		const triggerReader = triggerCoordinator?.subscribe();
+		if (context.checkpointingEnabled) {
+			try {
+				await checkpointable!.restoreState(
+					context.restoredState.get(stateKey),
+					context,
+				);
+			} catch (error) {
+				triggerReader?.close(error);
+				await closeSourceRead(read).catch(() => {});
+				throw error;
+			}
+		}
+		return new SourceCheckpointSession(
+			read,
+			stateKey,
+			triggerCoordinator,
+			triggerReader,
+			triggerCoordinator && checkpointable
+				? registerSourceCheckpointListener(
+						triggerCoordinator,
+						checkpointable,
+						context,
+					)
+				: undefined,
+		);
+	}
+
+	/** Whether the saved state covers exactly the records emitted so far. */
+	get safeStateIsCurrent(): boolean {
+		return this.hasSafeState && !this.recordsSinceSafeState;
+	}
+
+	/** Runs a source opening step and releases the session when it fails. */
+	async openInput<I>(open: () => I | Promise<I>): Promise<I> {
+		try {
+			return await open();
+		} catch (error) {
+			await this.abort(error);
+			throw error;
+		}
+	}
+
+	/** Releases the session after a startup failure, keeping that failure. */
+	async abort(
+		error: unknown,
+		iterator?: Iterator<unknown> | AsyncIterator<unknown>,
+	): Promise<void> {
+		this.triggerReader?.close(error);
+		await returnSourceIterator(iterator, this.read.context.signal);
+		this.unregisterCheckpointListener?.();
+		await closeSourceRead(this.read).catch(() => {});
+	}
+
+	/** Releases the session once reading stops. */
+	async finish(
+		iterator: Iterator<unknown> | AsyncIterator<unknown>,
+		sourceFinished: boolean,
+	): Promise<void> {
+		this.triggerReader?.close();
+		if (!sourceFinished) {
+			await returnSourceIterator(iterator, this.read.context.signal);
+		}
+		this.unregisterCheckpointListener?.();
+		await closeSourceRead(this.read);
+	}
+
+	/** Takes a checkpoint request that arrived while the source was busy. */
+	capturePending(): bigint | undefined {
+		if (this.pendingCheckpointId === undefined) {
+			this.pendingCheckpointId = this.triggerReader?.pendingCheckpointId;
+		}
+		return this.pendingCheckpointId;
+	}
+
+	/** Waits for the next source result or a checkpoint request. */
+	readEvent<R>(next: Promise<IteratorResult<R>>): Promise<SourceReadEvent<R>> {
+		return this.pendingCheckpointId === undefined && this.triggerReader
+			? raceSourceWithCheckpoint(next, this.triggerReader)
+			: next.then((result) => ({ kind: "source" as const, result }));
+	}
+
+	markRecordEmitted(): void {
+		this.recordsSinceSafeState = true;
+	}
+
+	async snapshot(checkpointId?: bigint): Promise<void> {
+		this.safeState = cloneSourceState(
+			await this.read.checkpointable!.snapshotState(
+				this.read.context,
+				checkpointId,
+			),
+		);
+		this.hasSafeState = true;
+		this.recordsSinceSafeState = false;
+	}
+
+	/** Emits a barrier that carries the saved state. */
+	barrier(checkpointId: bigint): StreamElement<T> {
+		return this.emitBarrier(checkpointId, this.safeState, false);
+	}
+
+	/** Snapshots the finished source and emits its final barrier. */
+	async terminalBarrier(): Promise<StreamElement<T>> {
+		const checkpointId = finalCheckpointId(
+			this.pendingCheckpointId,
+			this.triggerReader,
+			this.triggerCoordinator!,
+		);
+		const state = await this.read.checkpointable!.snapshotState(
+			this.read.context,
+			checkpointId,
+		);
+		return this.emitBarrier(checkpointId, state, true);
+	}
+
+	output(element: StreamElement<T>): StreamElement<T> {
+		this.read.metrics?.recordOutput(element);
+		return element;
+	}
+
+	private emitBarrier(
+		checkpointId: bigint,
+		state: unknown,
+		isTerminal: boolean,
+	): StreamElement<T> {
+		if (this.triggerReader?.pendingCheckpointId === checkpointId) {
+			this.triggerReader.markHandled(checkpointId);
+		}
+		this.pendingCheckpointId = undefined;
+		return this.output({
+			kind: "checkpoint",
+			checkpointId,
+			states: new Map([[this.stateKey, cloneSourceState(state)]]),
+			...(isTerminal && { isTerminal: true as const }),
+		});
+	}
+}
+
+function registerSourceCheckpointListener<T>(
+	coordinator: CheckpointTriggerCoordinator,
+	source: CheckpointableStreamSource<T>,
+	context: SourceContext,
+): (() => void) | undefined {
+	const { notifyCheckpointComplete, notifyCheckpointAborted } = source;
+	if (!notifyCheckpointComplete && !notifyCheckpointAborted) return undefined;
+	return coordinator.registerCheckpointListener({
+		...(notifyCheckpointComplete && {
+			notifyCheckpointComplete: (checkpointId: bigint) =>
+				notifyCheckpointComplete.call(source, checkpointId, context),
+		}),
+		...(notifyCheckpointAborted && {
+			notifyCheckpointAborted: (checkpointId: bigint) =>
+				notifyCheckpointAborted.call(source, checkpointId, context),
+		}),
+	});
+}
+
+/** Reads a source that reports its own checkpoint-safe positions. */
+async function* readSourceEvents<T>(
+	read: SourceRead<T>,
+): AsyncGenerator<StreamElement<T>, void, unknown> {
+	const { id, context } = read;
+	const checkpointable = read.checkpointable!;
+	const session = await SourceCheckpointSession.open(read);
+	read.onReadMode?.(false);
+	const iterator = await session.openInput(
+		async () =>
+			sourceIterator(await checkpointable.openWithCheckpoints!(context))
+				.iterator,
+	);
+	const checkpointing = Boolean(context.checkpointingEnabled);
+	const snapshotOnRequest = checkpointable.checkpointMode === "request";
+	const subtaskIndex = context.subtaskIndex ?? 0;
+	let sourceFinished = false;
+	try {
+		let next = prefetchSourceValue(iterator, context.signal);
+		while (true) {
+			context.signal.throwIfAborted();
+			const event = await session.readEvent(next);
+			context.signal.throwIfAborted();
+			if (event.kind === "checkpoint-request") {
+				session.pendingCheckpointId = event.checkpointId;
+				if (snapshotOnRequest) await session.snapshot(event.checkpointId);
+				if (snapshotOnRequest || session.safeStateIsCurrent) {
+					yield session.barrier(event.checkpointId);
+				}
+				continue;
+			}
+			session.capturePending();
+			if (event.result.done) {
+				sourceFinished = true;
+				break;
+			}
+			const sourceEvent = event.result.value;
+			if (sourceEvent.kind === "checkpoint") {
+				if (checkpointing) {
+					await session.snapshot(session.pendingCheckpointId);
+					const pending = session.capturePending();
+					if (pending !== undefined) yield session.barrier(pending);
+				}
+			} else {
+				const isRecord = sourceEvent.kind === "record";
+				if (isRecord && checkpointing && session.safeStateIsCurrent) {
+					const pending = session.capturePending();
+					if (pending !== undefined) yield session.barrier(pending);
+				}
+				const element = sourceEventElement(sourceEvent, id, subtaskIndex);
+				if (isRecord) session.markRecordEmitted();
+				yield session.output(element);
+				const pending = session.capturePending();
+				if (snapshotOnRequest && pending !== undefined) {
+					await session.snapshot(pending);
+					yield session.barrier(pending);
+				}
+			}
+			session.capturePending();
+			next = prefetchSourceValue(iterator, context.signal);
+		}
+		if (checkpointing) yield await session.terminalBarrier();
+	} finally {
+		await session.finish(iterator, sourceFinished);
+	}
+}
+
+function sourceEventElement<T>(
+	event: StreamSourceEvent<T>,
+	sourceId: number,
+	subtaskIndex: number,
+): StreamElement<T> {
+	switch (event.kind) {
+		case "record":
+			return {
+				value: event.value,
+				timestamp: event.timestamp,
+				...sourceSplitMetadata(event.splitId, sourceId, subtaskIndex),
+			};
+		case "watermark":
+			return {
+				kind: "watermark",
+				timestamp: event.timestamp,
+				...sourceSplitMetadata(event.splitId, sourceId, subtaskIndex),
+			};
+		case "watermark-status":
+			return {
+				kind: "watermark-status",
+				status: event.status,
+				...sourceSplitMetadata(event.splitId, sourceId, subtaskIndex),
+			};
+		default:
+			throw new Error(`Source ${sourceId} emitted an invalid source event`);
+	}
+}
+
+/**
+ * Reads a plain checkpointed source and emits a barrier for each checkpoint
+ * request. A barrier carries the state for exactly the records before it.
+ *
+ * The source is snapshotted when a barrier needs it, not for each record,
+ * because a synchronous read cannot overlap a request. An asynchronous read
+ * can stay pending through a request. Unless the source declares that its
+ * snapshot is safe at any time (`checkpointMode: "request"`), the reader
+ * snapshots before each asynchronous read so that the barrier can be emitted
+ * without waiting for that read.
+ */
+async function* readCheckpointedRecords<T>(
+	read: SourceRead<T>,
+): AsyncGenerator<StreamElement<T>, void, unknown> {
+	const { context } = read;
+	const session = await SourceCheckpointSession.open(read);
+	const { iterator, synchronous } = await session.openInput(async () =>
+		sourceIterator(await openSourceInput(read)),
+	);
+	read.onReadMode?.(false);
+	try {
+		await session.snapshot();
+	} catch (error) {
+		await session.abort(error, iterator);
+		throw error;
+	}
+	const checkpointMode = read.checkpointable!.checkpointMode;
+	const barrierOnRequest = checkpointMode !== "end";
+	let sourceFinished = false;
+	try {
+		if (synchronous) {
+			const syncIterator = iterator as Iterator<T>;
+			while (true) {
+				context.signal.throwIfAborted();
+				const pending = session.capturePending();
+				if (pending !== undefined && barrierOnRequest) {
+					if (!session.safeStateIsCurrent) await session.snapshot(pending);
+					yield session.barrier(pending);
+					continue;
+				}
+				const result = syncIterator.next();
+				context.signal.throwIfAborted();
+				if (result.done) {
+					sourceFinished = true;
+					break;
+				}
+				session.markRecordEmitted();
+				yield session.output({ value: result.value, timestamp: undefined });
+			}
+		} else {
+			const snapshotBeforeRead = checkpointMode === undefined;
+			let next = prefetchSourceValue(iterator, context.signal);
+			while (true) {
+				context.signal.throwIfAborted();
+				const event = await session.readEvent(next);
+				if (event.kind === "checkpoint-request") {
+					session.pendingCheckpointId = event.checkpointId;
+					if (barrierOnRequest) {
+						if (!session.safeStateIsCurrent) {
+							await session.snapshot(event.checkpointId);
+						}
+						yield session.barrier(event.checkpointId);
+					}
+					continue;
+				}
+				session.capturePending();
+				if (event.result.done) {
+					sourceFinished = true;
+					break;
+				}
+				context.signal.throwIfAborted();
+				if (snapshotBeforeRead) {
+					await session.snapshot(session.pendingCheckpointId);
+				} else {
+					session.markRecordEmitted();
+				}
+				yield session.output({
+					value: event.result.value,
+					timestamp: undefined,
+				});
+				const pending = session.capturePending();
+				if (pending !== undefined && barrierOnRequest) {
+					if (!session.safeStateIsCurrent) await session.snapshot(pending);
+					yield session.barrier(pending);
+				}
+				next = prefetchSourceValue(iterator, context.signal);
+			}
+		}
+		yield await session.terminalBarrier();
+	} finally {
+		await session.finish(iterator, sourceFinished);
+	}
+}
+
+/** Reads the subtasks of a parallel source that run on this worker. */
+function readParallelSource<T>(
+	id: number,
+	source: ParallelCheckpointableStreamSource<T>,
+	parallelism: number,
+	context: SourceContext,
+	assignedSubtasks: readonly number[],
+	trackProducerSubtask: boolean,
+): AsyncIterable<StreamElement<T>> {
+	const reader = new ParallelSourceReader(
+		id,
+		source,
+		parallelism,
+		context,
+		assignedSubtasks,
+		trackProducerSubtask,
+	);
+	const output: AsyncIterable<StreamElement<T>> = {
+		[Symbol.asyncIterator]: () => reader as AsyncIterator<StreamElement<T>>,
+	};
+	return markAbortSafe(output, () => reader.readsWithoutAbortRace());
+}
+
+/**
+ * Merges the readers of a parallel source. When every reader can read
+ * records synchronously, records are taken round-robin from the readers
+ * without going through the generic stream merge.
+ */
+class ParallelSourceReader<T> {
+	private initializedReaders = 0;
+	private synchronousReaders = 0;
+	private initializationStarted = false;
+	private initialization: Promise<void> | undefined;
+	private mergedIterator: AsyncIterator<StreamElement<T>> | undefined;
+	private mergedFastNext: StreamFastNextReader<StreamElement<T>> | undefined;
+	private readerFastNexts: (
+		| StreamFastNextReader<StreamElement<T>>
+		| undefined
+	)[] = [];
+	private directFastReaders:
+		| StreamFastNextReaderSet<StreamElement<T>>
+		| undefined;
+	private prefetchedElements: (StreamElement<T> | undefined)[] = [];
+	private hasPrefetchedElements = new Uint8Array(0);
+	private prefetchedErrors: unknown[] = [];
+	private hasPrefetchedErrors = new Uint8Array(0);
+	private returnReaders: (() => Promise<void>)[] = [];
+	private directSourceMerge = false;
+	private nextDirectSource = 0;
+	private directRecordsRemaining = 0;
+	private endedDirectSources = new Uint8Array(0);
+	private endedDirectSourceCount = 0;
+	private directSourceNoFallback = false;
+	private readersProduceRecordsOnly = false;
+	private completed = false;
+
+	constructor(
+		private readonly id: number,
+		private readonly source: ParallelCheckpointableStreamSource<T>,
+		private readonly parallelism: number,
+		private readonly context: SourceContext,
+		private readonly assignedSubtasks: readonly number[],
+		private readonly trackProducerSubtask: boolean,
+	) {}
+
+	readonly [STREAM_FAST_NEXT_CHECKS_ABORT] = true;
+
+	get [STREAM_FAST_NEXT_RECORDS_ONLY](): boolean {
+		return this.readersProduceRecordsOnly;
+	}
+
+	get [STREAM_FAST_NEXT_NO_FALLBACK](): boolean {
+		return this.directSourceMerge && this.directSourceNoFallback;
+	}
+
+	get [STREAM_FAST_NEXT_READERS]():
+		| StreamFastNextReaderSet<StreamElement<T>>
+		| undefined {
+		return this.directSourceNoFallback ? this.directFastReaders : undefined;
+	}
+
+	readsWithoutAbortRace(): boolean {
+		const assigned = this.assignedSubtasks.length;
+		return (
+			assigned > 0 &&
+			this.initializedReaders === assigned &&
+			this.synchronousReaders === assigned
+		);
+	}
+
+	readonly next = ():
+		| IteratorResult<StreamElement<T>>
+		| Promise<IteratorResult<StreamElement<T>>> => {
+		if (this.completed) return doneResult();
+		let initialized: void | Promise<void>;
+		try {
+			initialized = this.initialize();
+		} catch (error) {
+			this.completed = true;
+			return Promise.reject(error);
+		}
+		if (isPromiseLike(initialized)) {
+			return initialized.then(
+				() => this.next(),
+				(error: unknown) => {
+					this.completed = true;
+					throw error;
+				},
+			);
+		}
+		try {
+			let directElement:
+				| StreamElement<T>
+				| typeof STREAM_FAST_NEXT_DONE
+				| undefined;
+			if (this.directSourceMerge) {
+				const signal = this.context.signal;
+				if (signal.aborted) throw signal.reason;
+				directElement = this.takeDirectRecord(signal);
+			}
+			if (directElement === STREAM_FAST_NEXT_DONE) {
+				this.completed = true;
+				return doneResult();
+			}
+			if (directElement !== undefined) {
+				return { value: directElement, done: false };
+			}
+			const result = readStreamIteratorNext(this.mergedIterator!);
+			if (isPromiseLike(result)) {
+				return Promise.resolve(result).then(
+					(ready) => {
+						if (ready.done) this.completed = true;
+						return ready;
+					},
+					(error: unknown) => {
+						this.completed = true;
+						throw error;
+					},
+				);
+			}
+			if (result.done) this.completed = true;
+			return result;
+		} catch (error) {
+			this.completed = true;
+			return Promise.reject(error);
+		}
+	};
+
+	readonly [STREAM_FAST_NEXT] = (
+		signal?: AbortSignal,
+	): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined => {
+		if (this.completed) return STREAM_FAST_NEXT_DONE;
+		const readSignal = signal ?? this.context.signal;
+		if (readSignal.aborted) throw readSignal.reason;
+		if (
+			!this.initializationStarted &&
+			isPromiseLike(this.initialize(readSignal))
+		) {
+			return undefined;
+		}
+		if (this.directSourceMerge) {
+			const directElement =
+				this.directSourceNoFallback && this.directRecordsRemaining === 0
+					? this.readNextDirectSource(readSignal)
+					: this.takeDirectRecord(readSignal);
+			if (directElement === STREAM_FAST_NEXT_DONE) {
+				this.completed = true;
+				return STREAM_FAST_NEXT_DONE;
+			}
+			if (directElement !== undefined) return directElement;
+		}
+		const mergedFastNext = this.mergedFastNext;
+		if (!mergedFastNext) return undefined;
+		const result = mergedFastNext();
+		if (result === STREAM_FAST_NEXT_DONE) this.completed = true;
+		return result;
+	};
+
+	async return(): Promise<IteratorResult<StreamElement<T>>> {
+		if (!this.initializationStarted) {
+			this.completed = true;
+			return doneResult();
+		}
+		try {
+			await this.initialization;
+		} catch {
+			this.completed = true;
+			return doneResult();
+		}
+		this.completed = true;
+		await this.mergedIterator?.return?.();
+		await Promise.all(this.returnReaders.map((returnReader) => returnReader()));
+		return doneResult();
+	}
+
+	private initialize(signal?: AbortSignal): void | Promise<void> {
+		if (this.initializationStarted) return this.initialization;
+		this.initializationStarted = true;
+		const { context, id } = this;
+		const readSignal = signal ?? context.signal;
+		if (readSignal.aborted) throw readSignal.reason;
+		if (context.signal.aborted) throw context.signal.reason;
+		if (context.checkpointingEnabled && this.source.supportsRestore === false) {
+			throw new Error(`Source ${id} does not support checkpoint restoration`);
+		}
+		const sources = this.source.createSubtaskSources(
+			this.parallelism,
+			{ ...context, operatorId: id },
+			this.restoredSubtaskStates(),
+		);
+		if (!isPromiseLike(sources)) {
+			this.initializeReaders(sources, readSignal);
+			return;
+		}
+		// A fast read can start initialization and return before anyone awaits it.
+		this.initialization = observeRejection(
+			Promise.resolve(sources).then((resolved) => {
+				this.initializeReaders(resolved, readSignal);
+				this.initialization = undefined;
+			}),
+		);
+		return this.initialization;
+	}
+
+	private restoredSubtaskStates(): unknown[] {
+		const { context, id, parallelism } = this;
+		return Array.from({ length: parallelism }, (_, subtaskIndex) => {
+			const subtaskStateKey = checkpointStateKey("source", id, subtaskIndex);
+			if (context.restoredState.has(subtaskStateKey)) {
+				return context.restoredState.get(subtaskStateKey);
+			}
+			return parallelism === 1 && subtaskIndex === 0
+				? context.restoredState.get(checkpointStateKey("source", id))
+				: undefined;
+		});
+	}
+
+	private initializeReaders(
+		sources: readonly CheckpointableStreamSource<T>[],
+		readerSignal: AbortSignal,
+	): void {
+		if (readerSignal.aborted) throw readerSignal.reason;
+		if (this.context.signal.aborted) throw this.context.signal.reason;
+		if (sources.length !== this.parallelism) {
+			throw new Error(
+				`Source ${this.id} created ${sources.length} reader sources for ` +
+					`parallelism ${this.parallelism}`,
+			);
+		}
+		const readers = this.assignedSubtasks.map((subtaskIndex) =>
+			this.openReader(sources, subtaskIndex),
+		);
+		const readerIterators = readers.map(
+			(reader) =>
+				reader[Symbol.asyncIterator]() as AsyncIterator<StreamElement<T>> &
+					StreamFastNextIterator<StreamElement<T>>,
+		);
+		this.readersProduceRecordsOnly = readerIterators.every(
+			(reader) => reader[STREAM_FAST_NEXT_RECORDS_ONLY] === true,
+		);
+		this.readerFastNexts = readerIterators.map(
+			(reader) => reader[STREAM_FAST_NEXT],
+		);
+		const readerCount = readerIterators.length;
+		this.prefetchedElements = new Array(readerCount);
+		this.hasPrefetchedElements = new Uint8Array(readerCount);
+		this.prefetchedErrors = new Array(readerCount);
+		this.hasPrefetchedErrors = new Uint8Array(readerCount);
+		this.endedDirectSources = new Uint8Array(readerCount);
+		this.endedDirectSourceCount = 0;
+		this.returnReaders = [];
+		const sharedReaders = readerIterators.map((reader, index) =>
+			this.sharedReader(reader, index),
+		);
+		this.directSourceMerge = this.prefetchDirectRecords(readerSignal);
+		this.directRecordsRemaining = this.directSourceMerge ? readerCount : 0;
+		this.directSourceNoFallback =
+			this.directSourceMerge &&
+			readerIterators.every(
+				(reader) => reader[STREAM_FAST_NEXT_NO_FALLBACK] === true,
+			);
+		this.directFastReaders = this.directSourceNoFallback
+			? this.createDirectFastReaders()
+			: undefined;
+		this.mergedIterator =
+			mergeStreamElements(sharedReaders)[Symbol.asyncIterator]();
+		this.mergedFastNext = (
+			this.mergedIterator as StreamFastNextIterator<StreamElement<T>>
+		)[STREAM_FAST_NEXT];
+	}
+
+	private openReader(
+		sources: readonly CheckpointableStreamSource<T>[],
+		subtaskIndex: number,
+	): AsyncIterable<StreamElement<T>> {
+		const subtaskSource = sources[subtaskIndex];
+		if (!subtaskSource) {
+			throw new Error(`Source ${this.id} is missing reader ${subtaskIndex}`);
+		}
+		const sourceContext = withSubtaskMetricGroup(this.context, subtaskIndex);
+		const reader = readSourceInput(
+			this.id,
+			subtaskSource,
+			sourceContext,
+			createOperatorIoMetrics(sourceContext.metricGroup!, 0),
+			(abortSafe) => {
+				this.initializedReaders += 1;
+				if (abortSafe) this.synchronousReaders += 1;
+			},
+		);
+		return this.trackProducerSubtask
+			? withProducerSubtask(reader, this.id, this.parallelism, subtaskIndex)
+			: reader;
+	}
+
+	/** Wraps a reader so the merge first sees what the direct merge prefetched. */
+	private sharedReader(
+		reader: AsyncIterator<StreamElement<T>>,
+		index: number,
+	): AsyncIterable<StreamElement<T>> {
+		let returnPromise: Promise<void> | undefined;
+		const returnReader = (): Promise<void> => {
+			returnPromise ??= Promise.resolve(reader.return?.()).then(
+				() => undefined,
+			);
+			return returnPromise;
+		};
+		this.returnReaders.push(returnReader);
+		const iterator = {
+			next: ():
+				| IteratorResult<StreamElement<T>>
+				| Promise<IteratorResult<StreamElement<T>>> => {
+				if (this.hasPrefetchedErrors[index]) {
+					this.hasPrefetchedErrors[index] = 0;
+					const error = this.prefetchedErrors[index];
+					this.prefetchedErrors[index] = undefined;
+					throw error;
+				}
+				if (this.hasPrefetchedElements[index]) {
+					this.hasPrefetchedElements[index] = 0;
+					const element = this.prefetchedElements[index]!;
+					this.prefetchedElements[index] = undefined;
+					return { value: element, done: false };
+				}
+				return reader.next();
+			},
+			async return() {
+				await returnReader();
+				return { value: undefined, done: true };
+			},
+		};
+		return asMaybeAsyncIterable({ [Symbol.asyncIterator]: () => iterator });
+	}
+
+	/** Reads one record from each reader to see if the direct merge applies. */
+	private prefetchDirectRecords(readerSignal: AbortSignal): boolean {
+		const fastNexts = this.readerFastNexts;
+		if (
+			this.context.checkpointingEnabled ||
+			this.trackProducerSubtask ||
+			fastNexts.length === 0 ||
+			!fastNexts.every((fastNext) => fastNext !== undefined)
+		) {
+			return false;
+		}
+		for (let index = 0; index < fastNexts.length; index += 1) {
+			let element: StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined;
+			try {
+				element = fastNexts[index]!(readerSignal, true);
+			} catch (error) {
+				this.prefetchedErrors[index] = error;
+				this.hasPrefetchedErrors[index] = 1;
+				return false;
+			}
+			if (element === undefined || element === STREAM_FAST_NEXT_DONE) {
+				return false;
+			}
+			this.prefetchedElements[index] = element;
+			this.hasPrefetchedElements[index] = 1;
+			if ("kind" in element) return false;
+		}
+		return true;
+	}
+
+	private createDirectFastReaders(): StreamFastNextReaderSet<StreamElement<T>> {
+		const reader = this;
+		return {
+			readers: this.readerFastNexts.map((readFastNext) => readFastNext!),
+			get nextIndex() {
+				return reader.nextDirectSource;
+			},
+			get prefetchedCount() {
+				return reader.directRecordsRemaining;
+			},
+			takePrefetched(index) {
+				if (!reader.hasPrefetchedElements[index]) return undefined;
+				reader.hasPrefetchedElements[index] = 0;
+				const element = reader.prefetchedElements[index]!;
+				reader.prefetchedElements[index] = undefined;
+				reader.directRecordsRemaining -= 1;
+				return element;
+			},
+		};
+	}
+
+	/** Reads the next reader in turn while no record is prefetched. */
+	private readNextDirectSource(
+		signal: AbortSignal,
+	): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined {
+		const sourceCount = this.readerFastNexts.length;
+		const index = this.nextDirectSource;
+		if (this.endedDirectSources[index]) return this.takeDirectRecord(signal);
+		const element = this.readerFastNexts[index]!(signal, true);
+		this.nextDirectSource = index + 1 === sourceCount ? 0 : index + 1;
+		if (element === undefined) {
+			this.directSourceMerge = false;
+		} else if (element === STREAM_FAST_NEXT_DONE) {
+			this.endedDirectSources[index] = 1;
+			this.endedDirectSourceCount += 1;
+			if (this.endedDirectSourceCount === sourceCount) {
+				this.directSourceMerge = false;
+				return STREAM_FAST_NEXT_DONE;
+			}
+			return this.takeDirectRecord(signal);
+		}
+		return element;
+	}
+
+	/** Takes the next record in turn, starting with the prefetched ones. */
+	private takeDirectRecord(
+		signal: AbortSignal,
+	): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined {
+		const sourceCount = this.readerFastNexts.length;
+		if (this.directRecordsRemaining > 0) {
+			const index = this.nextDirectSource;
+			const element = this.prefetchedElements[index]!;
+			this.prefetchedElements[index] = undefined;
+			this.hasPrefetchedElements[index] = 0;
+			this.directRecordsRemaining -= 1;
+			this.nextDirectSource = index + 1 === sourceCount ? 0 : index + 1;
+			return element;
+		}
+		for (let attempt = 0; attempt < sourceCount; attempt += 1) {
+			const index = this.nextDirectSource;
+			const following = index + 1 === sourceCount ? 0 : index + 1;
+			if (this.endedDirectSources[index]) {
+				this.nextDirectSource = following;
+				continue;
+			}
+			const element = this.readerFastNexts[index]!(signal, true);
+			if (element === STREAM_FAST_NEXT_DONE) {
+				this.endedDirectSources[index] = 1;
+				this.endedDirectSourceCount += 1;
+				this.nextDirectSource = following;
+				if (this.endedDirectSourceCount === sourceCount) break;
+				continue;
+			}
+			if (element === undefined) {
+				this.directSourceMerge = false;
+				return undefined;
+			}
+			if (
+				(element as StreamElement<T> & { readonly kind?: unknown }).kind !==
+				undefined
+			) {
+				this.prefetchedElements[index] = element;
+				this.hasPrefetchedElements[index] = 1;
+				this.directSourceMerge = false;
+				return undefined;
+			}
+			this.nextDirectSource = following;
+			return element;
+		}
+		this.directSourceMerge = false;
+		return STREAM_FAST_NEXT_DONE;
+	}
+}
+
+function doneResult<T>(): IteratorResult<T> {
+	return { value: undefined, done: true };
+}
+
+/** Starts the next read of an asynchronous source; its failure is kept. */
+function prefetchSourceValue<T>(
+	iterator: Iterator<T> | AsyncIterator<T>,
+	signal: AbortSignal,
+): Promise<IteratorResult<T>> {
+	return observeRejection(
+		nextSourceValue(
+			() => Promise.resolve().then(() => iterator.next()),
+			signal,
+		),
+	);
+}
+
+/**
+ * Closes a source iterator, but stops waiting for the close once the job has
+ * been aborted for the cleanup grace period. An async generator paused on an
+ * await queues its return() behind that await, which may never finish; the
+ * close then keeps running in the background.
+ */
+async function returnSourceIterator(
+	iterator: Iterator<unknown> | AsyncIterator<unknown> | undefined,
+	signal: AbortSignal,
+	graceMs = DETACHED_CLEANUP_GRACE_MS,
+): Promise<void> {
+	let closing: unknown;
+	try {
+		closing = iterator?.return?.();
+	} catch {
+		// Preserve the original source or execution failure.
+		return;
+	}
+	if (!isPromiseLike(closing)) return;
+	// A failed close keeps the original source or execution failure.
+	const closed = Promise.resolve(closing).then(
+		() => undefined,
+		() => undefined,
+	);
+	await new Promise<void>((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const startGrace = () => {
+			timer = setTimeout(finish, graceMs);
+		};
+		const finish = () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", startGrace);
+			resolve();
+		};
+		void closed.then(finish);
+		if (signal.aborted) startGrace();
+		else signal.addEventListener("abort", startGrace, { once: true });
+	});
+}
+
+/** Copies source state for a checkpoint; primitive states need no copy. */
+function cloneSourceState<T>(state: T): T {
+	switch (typeof state) {
+		case "number":
+		case "string":
+		case "boolean":
+		case "bigint":
+		case "undefined":
+			return state;
+		default:
+			return state === null ? state : cloneCheckpointState(state);
+	}
 }

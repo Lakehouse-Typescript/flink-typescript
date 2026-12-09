@@ -173,6 +173,13 @@ function splitSource(calls, options = {}) {
 	};
 }
 
+function sequenced(sequence, action) {
+	return {
+		kind: "event",
+		event: { __flinkTsSplitAction: { sequence, action } },
+	};
+}
+
 function calls() {
 	return {
 		addedReaders: [],
@@ -210,11 +217,13 @@ test("worker-zero split source schedules remote work and coordinates reader acti
 	assert.equal(typeof readerSource.openWithCheckpoints, "function");
 	assert.equal(typeof emptySource.open, "function");
 	assert.deepEqual(observed.localSplits, [{ id: "local" }]);
+	// Remote actions carry their per-reader sequence in a runtime envelope.
 	assert.deepEqual(
 		observed.remoteAssignments.map((args) => args.slice(0, 4)),
 		[
-			[8, 1, 1, { kind: "assign", split: { id: "remote" } }],
-			[8, 1, 1, { kind: "no-more" }],
+			[8, 1, 1, sequenced(1, { kind: "assign", split: { id: "remote" } })],
+			[8, 1, 1, sequenced(2, { kind: "no-more" })],
+			[8, 1, 1, sequenced(3, { kind: "event", event: { to: "remote" } })],
 		],
 	);
 	assert.ok(
@@ -223,7 +232,6 @@ test("worker-zero split source schedules remote work and coordinates reader acti
 		),
 	);
 	assert.deepEqual(observed.readerEvents, [{ to: "local" }]);
-	assert.deepEqual(observed.remoteReaderEvent.slice(0, 3), [8, 1, 1]);
 	assert.deepEqual(observed.addedReaders, [0]);
 	assert.deepEqual(
 		observed.enumeratorContext.registeredReaders(),
@@ -276,6 +284,7 @@ test("worker-zero split source schedules remote work and coordinates reader acti
 	assert.deepEqual(await readerSource.snapshotState(sourceContext, 5n), {
 		version: 1,
 		readerState: [{ id: 5n }],
+		appliedAction: 3,
 		enumeratorState: { checkpointId: 5n },
 	});
 	await readerSource.notifyCheckpointComplete(5n);
@@ -328,15 +337,29 @@ test("remote split readers register with the leader and apply relayed actions", 
 	assert.equal(typeof emptySource.open, "function");
 	assert.equal(observed.enumeratorContext, undefined);
 
-	await observed.readerAction({ kind: "assign", split: "split-a" });
-	await observed.readerAction({ kind: "no-more" });
+	await observed.readerAction(
+		sequenced(1, { kind: "assign", split: "split-a" }),
+	);
+	await observed.readerAction({ kind: "assign", split: "unsequenced" });
+	await observed.readerAction(sequenced(2, { kind: "no-more" }));
+	await assert.rejects(
+		observed.readerAction(sequenced(2, { kind: "no-more" })),
+		/delivered twice/u,
+	);
+	await assert.rejects(
+		observed.readerAction({
+			kind: "event",
+			event: { __flinkTsSplitAction: { sequence: 0 } },
+		}),
+		/Invalid split source action/u,
+	);
 	await observed.readerAction({ kind: "event", event: { type: "wake" } });
 	await observed.readerAction({
 		kind: "pause-resume",
 		splitsToPause: ["a"],
 		splitsToResume: ["b"],
 	});
-	assert.deepEqual(observed.localSplits, ["split-a"]);
+	assert.deepEqual(observed.localSplits, ["split-a", "unsequenced"]);
 	assert.equal(observed.noMore, 1);
 	assert.deepEqual(observed.readerEvents, [{ type: "wake" }]);
 	assert.deepEqual(observed.readerControls, [[["a"], ["b"]]]);

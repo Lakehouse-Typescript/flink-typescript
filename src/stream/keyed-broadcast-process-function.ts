@@ -35,55 +35,120 @@ import { rejectSharedParallelInstance } from "./rich-functions.js";
 import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
 import type { OutputTag } from "./types.js";
 
+/**
+ * Context of a `processElement()` call for a keyed record: the record's
+ * key and timers, and broadcast state to read.
+ */
 export interface KeyedBroadcastProcessReadOnlyContext<K> {
+	/** Returns the timestamp of the record or timer, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/** Returns the operator's watermark when the call started. */
 	currentWatermark(): number;
+	/** Returns the key of the record or timer being processed. */
 	getCurrentKey(): K;
+	/** Returns the timers of the current key. */
 	timerService(): KeyedTimerService;
+	/**
+	 * Returns the broadcast state of `descriptor`, read-only.
+	 *
+	 * @throws Error when the descriptor was not passed to `broadcast()`.
+	 */
 	getBroadcastState<UK, UV>(
 		descriptor: MapStateDescriptor<UK, UV>,
 	): ReadOnlyBroadcastState<UK, UV>;
+	/**
+	 * Sends `value` to the side output `tag`, with the record's or timer's
+	 * timestamp. Outputs are emitted when the call resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T): void;
 }
 
+/**
+ * Context of a `processBroadcastElement()` call. A broadcast record has no
+ * key, so there are no timers, and keyed state is reached only through
+ * `applyToKeyedState()`.
+ */
 export interface KeyedBroadcastProcessContext<K> {
+	/** Returns the timestamp of the broadcast record, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/** Returns the operator's watermark when the call started. */
 	currentWatermark(): number;
+	/**
+	 * Returns the broadcast state of `descriptor`, writable.
+	 *
+	 * @throws Error when the descriptor was not passed to `broadcast()`.
+	 */
 	getBroadcastState<UK, UV>(
 		descriptor: MapStateDescriptor<UK, UV>,
 	): BroadcastState<UK, UV>;
+	/**
+	 * Calls `apply` for each key of this subtask that has state for
+	 * `descriptor`, one key at a time, with that key's state.
+	 */
 	applyToKeyedState<Descriptor extends ManagedStateDescriptor>(
 		descriptor: Descriptor,
 		apply: KeyedStateFunction<K, Descriptor>,
 	): Promise<void>;
+	/**
+	 * Sends `value` to the side output `tag`, with the broadcast record's
+	 * timestamp. Outputs are emitted when the call resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T): void;
 }
 
+/** Context of a `KeyedBroadcastProcessFunction.onTimer()` call. */
 export interface KeyedBroadcastProcessOnTimerContext<K>
 	extends KeyedBroadcastProcessReadOnlyContext<K> {
+	/** Returns the timer's timestamp. */
 	timestamp(): number;
+	/** Whether an event-time or a processing-time timer fired. */
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/**
+ * Processes a keyed stream connected to a broadcast stream. Every subtask
+ * receives every broadcast record and keeps its own copy of the broadcast
+ * state, so broadcast records must update it the same way everywhere. The
+ * runtime calls `open()` before the first record, `processElement()` for
+ * each keyed record, `processBroadcastElement()` for each broadcast record,
+ * `onTimer()` for each timer, and `close()` at the end. Keyed state,
+ * broadcast state, and timers are included in checkpoints.
+ */
 export interface KeyedBroadcastProcessFunction<K, IN1, IN2, OUT> {
+	/**
+	 * Called once per attempt before the first record. Get keyed state
+	 * handles here; they act on the current key in later calls.
+	 */
 	open?(runtimeContext: KeyedStateContext<K>): MaybePromise<void>;
+	/** Called for each keyed record, with that record's key as the current key. */
 	processElement(
 		value: IN1,
 		context: KeyedBroadcastProcessReadOnlyContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/** Called for each broadcast record, with no current key. */
 	processBroadcastElement(
 		value: IN2,
 		context: KeyedBroadcastProcessContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called when a timer fires. Registering the same timer again while it
+	 * fires throws.
+	 */
 	onTimer?(
 		timestamp: number,
 		context: KeyedBroadcastProcessOnTimerContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called once when the inputs end or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 }
 

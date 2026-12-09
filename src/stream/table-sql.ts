@@ -16,9 +16,19 @@ export interface ParsedSelectQuery {
 	readonly columnReferences: readonly SqlColumnReference[];
 }
 
+/**
+ * A SQL query that cannot run. `sqlQuery()` throws it for an empty or
+ * invalid query, an unknown view, or an unknown column. The job fails with
+ * it when a `WHERE` clause compares values of different types or does not
+ * evaluate to a boolean for a row.
+ */
 export class TableQueryError extends Error {
 	constructor(
 		message: string,
+		/**
+		 * Character offset in the query, from 0, where the problem was found,
+		 * when known. The message ends with it.
+		 */
 		readonly position?: number,
 	) {
 		super(

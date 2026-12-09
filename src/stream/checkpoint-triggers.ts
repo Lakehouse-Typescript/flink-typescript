@@ -42,7 +42,9 @@ export interface CheckpointTriggerOptions {
 /** A checkpoint that did not complete within `checkpointTimeoutMs`. */
 export class CheckpointExpiredError extends Error {
 	constructor(
+		/** ID of the checkpoint that expired. */
 		readonly checkpointId: bigint,
+		/** The checkpoint timeout in milliseconds. */
 		readonly timeoutMs: number,
 	) {
 		super(

@@ -51,88 +51,190 @@ import {
 } from "./types.js";
 import { readRoutedKey, validateParallelism } from "./local-exchange.js";
 
+/**
+ * Timers of one non-keyed co-process subtask, at most one per timestamp
+ * and time domain. They are included in checkpoints.
+ */
 export interface CoProcessTimerService {
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/** Returns the subtask's watermark when the current call started. */
 	currentWatermark(): number;
+	/**
+	 * Registers a timer that fires once the watermark reaches `timestamp`.
+	 * When the input ends, all remaining event-time timers fire.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	registerEventTimeTimer(timestamp: number): void;
+	/**
+	 * Deletes the event-time timer at `timestamp`, if there is one.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	deleteEventTimeTimer(timestamp: number): void;
+	/**
+	 * Registers a timer that fires once `Date.now()` reaches `timestamp`,
+	 * while the inputs are still being read.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	registerProcessingTimeTimer(timestamp: number): void;
+	/**
+	 * Deletes the processing-time timer at `timestamp`, if there is one.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	deleteProcessingTimeTimer(timestamp: number): void;
 }
 
+/** Context of one `processElement1()` or `processElement2()` call. */
 export interface CoProcessContext {
+	/** Returns the timestamp of the record being processed, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the subtask's watermark when the call started. */
 	currentWatermark(): number;
+	/** Returns the subtask's timers. */
 	timerService(): CoProcessTimerService;
+	/**
+	 * Sends `value` to the side output `tag`, with the record's or timer's
+	 * timestamp. Outputs are emitted when the call resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T): void;
 }
 
+/** Context of a `CoProcessFunction.onTimer()` call. */
 export interface CoProcessOnTimerContext extends CoProcessContext {
+	/** Returns the timer's timestamp. */
 	timestamp(): number;
+	/** Whether an event-time or a processing-time timer fired. */
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/**
+ * Processes the records of two connected non-keyed streams, with operator
+ * state and per-subtask timers. The runtime calls `open()` before the first
+ * record, `processElement1()` or `processElement2()` for each record of the
+ * first or second input as it arrives, `onTimer()` for each timer, and
+ * `close()` when both inputs end or the attempt fails. State and timers are
+ * included in checkpoints.
+ */
 export interface CoProcessFunction<IN1, IN2, OUT> {
+	/** Called once per attempt before the first record. Get state handles here. */
 	open?(context: OperatorRuntimeContext): MaybePromise<void>;
+	/** Called for each record of the first input. */
 	processElement1(
 		value: IN1,
 		context: CoProcessContext,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/** Called for each record of the second input. */
 	processElement2(
 		value: IN2,
 		context: CoProcessContext,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called when a timer fires. Registering the same timer again while it
+	 * fires throws.
+	 */
 	onTimer?(
 		timestamp: number,
 		context: CoProcessOnTimerContext,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called once when the inputs end or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 }
 
+/**
+ * Maps the records of two connected streams to one output type. Outputs
+ * keep the input record's timestamp.
+ */
 export interface CoMapFunction<IN1, IN2, OUT> {
+	/** Maps a record of the first input. */
 	map1(value: IN1): MaybePromise<OUT>;
+	/** Maps a record of the second input. */
 	map2(value: IN2): MaybePromise<OUT>;
 }
 
+/**
+ * Maps each record of two connected streams to any number of outputs. The
+ * outputs get the input record's timestamp unless they pass their own.
+ */
 export interface CoFlatMapFunction<IN1, IN2, OUT> {
+	/** Handles a record of the first input. */
 	flatMap1(value: IN1, output: StreamCollector<OUT>): MaybePromise<void>;
+	/** Handles a record of the second input. */
 	flatMap2(value: IN2, output: StreamCollector<OUT>): MaybePromise<void>;
 }
 
+/** Context of one call of a `KeyedCoProcessFunction`. */
 export interface KeyedCoProcessContext<K> {
+	/** Returns the key of the record or timer being processed. */
 	getCurrentKey(): K;
+	/** Returns the timestamp of the record being processed, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the operator's watermark when the call started. */
 	currentWatermark(): number;
+	/** Returns the timers of the current key. */
 	timerService(): KeyedTimerService;
+	/**
+	 * Sends `value` to the side output `tag`. The timestamp defaults to that
+	 * of the record or timer. Outputs are emitted when the call resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T, timestamp?: number): void;
 }
 
+/** Context of a `KeyedCoProcessFunction.onTimer()` call. */
 export interface KeyedCoProcessOnTimerContext<K>
 	extends KeyedCoProcessContext<K> {
+	/** Returns the timer's timestamp. */
 	timestamp(): number;
+	/** Whether an event-time or a processing-time timer fired. */
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/**
+ * Processes the records of two connected keyed streams, with keyed state
+ * and timers. Both inputs share the state of a key. The runtime calls the
+ * methods in the same order as for a `KeyedProcessFunction`, with
+ * `processElement1()` or `processElement2()` for each record.
+ */
 export interface KeyedCoProcessFunction<K, IN1, IN2, OUT> {
+	/**
+	 * Called once per attempt before the first record. Get state handles
+	 * here; they act on the current key in later calls.
+	 */
 	open?(context: KeyedStateContext<K>): MaybePromise<void>;
+	/** Called for each record of the first input. */
 	processElement1(
 		value: IN1,
 		context: KeyedCoProcessContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/** Called for each record of the second input. */
 	processElement2(
 		value: IN2,
 		context: KeyedCoProcessContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called when a timer fires. Registering the same timer again while it
+	 * fires throws.
+	 */
 	onTimer?(
 		timestamp: number,
 		context: KeyedCoProcessOnTimerContext<K>,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/**
+	 * Called once when the inputs end or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 }
 

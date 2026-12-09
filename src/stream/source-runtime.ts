@@ -79,24 +79,34 @@ export function isParallelCheckpointableStreamSource<T>(
 	);
 }
 
+/**
+ * Waits for a source read or a checkpoint request, whichever comes first. A
+ * read that already finished wins over a request that is already there, so
+ * a stream of requests cannot hold back the source.
+ */
+function raceSourceWithRequest<T>(
+	source: Promise<IteratorResult<T>>,
+	request: Promise<bigint>,
+): Promise<SourceReadEvent<T>> {
+	return Promise.race([
+		source.then((result) => ({ kind: "source" as const, result })),
+		request.then((checkpointId) => ({
+			kind: "checkpoint-request" as const,
+			checkpointId,
+		})),
+	]);
+}
+
 async function raceSourceWithCheckpoint<T>(
 	source: Promise<IteratorResult<T>>,
 	triggerReader: CheckpointTriggerReader,
-): Promise<
-	| { readonly kind: "source"; readonly result: IteratorResult<T> }
-	| { readonly kind: "checkpoint-request"; readonly checkpointId: bigint }
-> {
+): Promise<SourceReadEvent<T>> {
 	const waitController = new AbortController();
 	try {
-		return await Promise.race([
-			source.then((result) => ({ kind: "source" as const, result })),
-			triggerReader
-				.waitForCheckpoint(waitController.signal)
-				.then((checkpointId) => ({
-					kind: "checkpoint-request" as const,
-					checkpointId,
-				})),
-		]);
+		return await raceSourceWithRequest(
+			source,
+			triggerReader.waitForCheckpoint(waitController.signal),
+		);
 	} finally {
 		waitController.abort(new Error("Source read completed before checkpoint"));
 	}
@@ -538,11 +548,28 @@ class SourceCheckpointSession<T> {
 		return this.pendingCheckpointId;
 	}
 
-	/** Waits for the next source result or a checkpoint request. */
-	readEvent<R>(next: Promise<IteratorResult<R>>): Promise<SourceReadEvent<R>> {
-		return this.pendingCheckpointId === undefined && this.triggerReader
-			? raceSourceWithCheckpoint(next, this.triggerReader)
-			: next.then((result) => ({ kind: "source" as const, result }));
+	/**
+	 * Waits for the next source result or a checkpoint request. A request the
+	 * session already took competes with the read only when its barrier can
+	 * be emitted now (`canEmitBarrier`); otherwise the source must reach a
+	 * position it can save first.
+	 */
+	readEvent<R>(
+		next: Promise<IteratorResult<R>>,
+		canEmitBarrier = false,
+	): Promise<SourceReadEvent<R>> {
+		if (this.triggerReader) {
+			if (this.pendingCheckpointId === undefined) {
+				return raceSourceWithCheckpoint(next, this.triggerReader);
+			}
+			if (canEmitBarrier) {
+				return raceSourceWithRequest(
+					next,
+					Promise.resolve(this.pendingCheckpointId),
+				);
+			}
+		}
+		return next.then((result) => ({ kind: "source" as const, result }));
 	}
 
 	markRecordEmitted(): void {
@@ -667,7 +694,14 @@ async function* readSourceEvents<T>(
 		let next = prefetchSourceValue(iterator, context.signal);
 		while (true) {
 			context.signal.throwIfAborted();
-			const event = await session.readEvent(next);
+			// A request taken while the reader waited at a yield is served
+			// without waiting for the source when its barrier can be emitted
+			// now: an idle source may not produce another event before the
+			// checkpoint expires.
+			const event = await session.readEvent(
+				next,
+				snapshotOnRequest || session.safeStateIsCurrent,
+			);
 			context.signal.throwIfAborted();
 			if (event.kind === "checkpoint-request") {
 				session.pendingCheckpointId = event.checkpointId;

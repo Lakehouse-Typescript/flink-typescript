@@ -19,8 +19,9 @@ export interface ParsedSelectQuery {
 /**
  * A SQL query that cannot run. `sqlQuery()` throws it for an empty or
  * invalid query, an unknown view, or an unknown column. The job fails with
- * it when a `WHERE` clause compares values of different types or does not
- * evaluate to a boolean for a row.
+ * it when a `WHERE` clause does not evaluate to a boolean for a row, or
+ * compares two values that are not both numbers, both strings, or both
+ * booleans. That holds for `=` and `<>` as well as for ordering.
  */
 export class TableQueryError extends Error {
 	constructor(
@@ -272,66 +273,78 @@ function sqlOr(left: SqlBoolean, right: SqlBoolean): SqlBoolean {
 	return false;
 }
 
+/**
+ * Compares two values with a comparison operator. NULL on either side makes
+ * the result UNKNOWN (`null`). Otherwise both values must be numbers (a
+ * number or a bigint), both strings, or both booleans, and every operator
+ * compares them the same way:
+ *
+ * - Numbers compare by numeric value, exactly even between a number and a
+ *   bigint. `-0` equals `0`. As in IEEE 754, NaN is neither equal to nor
+ *   ordered with any number, itself included: `<>` is true and every other
+ *   operator false.
+ * - Strings compare by UTF-16 code units, as JavaScript does.
+ * - Booleans order FALSE before TRUE.
+ *
+ * Any other pair, such as a string and a number, or an object, throws a
+ * {@link TableQueryError}.
+ */
 function compareValues(
 	operator: string,
 	left: SqlValue,
 	right: SqlValue,
 ): SqlBoolean {
 	if (left == null || right == null) return null;
-	[left, right] = normalizeNumericPair(left, right);
-	if (operator === "=" || operator === "!=" || operator === "<>") {
-		const equal = Object.is(left, right);
-		return operator === "=" ? equal : !equal;
-	}
-	let comparison: number;
-	if (isSqlNumber(left) && isSqlNumber(right)) {
-		// JavaScript orders mixed number and bigint operands exactly, so a
-		// fractional column value can be compared with an integer literal.
-		comparison = left < right ? -1 : left > right ? 1 : 0;
-	} else if (typeof left === "string" && typeof right === "string") {
-		comparison = left < right ? -1 : left > right ? 1 : 0;
-	} else {
+	const leftType = sqlScalarType(left);
+	const rightType = sqlScalarType(right);
+	if (leftType === undefined || leftType !== rightType) {
 		throw new TableQueryError(
-			"Relational comparisons require values of the same scalar type",
+			"Comparisons require values of the same scalar type (number, " +
+				`string, or boolean), not ${leftType ?? typeof left} and ` +
+				(rightType ?? typeof right),
 		);
 	}
+	// Both values now have the same scalar type, for which JavaScript's
+	// relational operators follow the rules above: mixed number and bigint
+	// operands compare exactly, and NaN fails every comparison. Equality is
+	// both <= and >=, which -0 and 0 satisfy and NaN does not. The casts only
+	// let TypeScript accept operands it cannot see share a type.
+	const first = left as number;
+	const second = right as number;
 	switch (operator) {
+		case "=":
+			return first <= second && first >= second;
+		case "<>":
+		case "!=":
+			return !(first <= second && first >= second);
 		case "<":
-			return comparison < 0;
+			return first < second;
 		case "<=":
-			return comparison <= 0;
+			return first <= second;
 		case ">":
-			return comparison > 0;
+			return first > second;
 		case ">=":
-			return comparison >= 0;
+			return first >= second;
 		default:
 			throw new TableQueryError(`Unsupported comparison operator ${operator}`);
 	}
 }
 
-function isSqlNumber(value: SqlValue): value is number | bigint {
-	return typeof value === "number" || typeof value === "bigint";
-}
-
-function normalizeNumericPair(
-	left: SqlValue,
-	right: SqlValue,
-): [SqlValue, SqlValue] {
-	if (
-		typeof left === "bigint" &&
-		typeof right === "number" &&
-		Number.isInteger(right)
-	) {
-		return [left, BigInt(right)];
+/** The scalar type of a comparison operand, or undefined for other values. */
+function sqlScalarType(
+	value: SqlValue,
+): "number" | "string" | "boolean" | undefined {
+	switch (typeof value) {
+		case "number":
+		case "bigint":
+			return "number";
+		case "string":
+			return "string";
+		case "boolean":
+			return "boolean";
+		default:
+			return undefined;
 	}
-	if (
-		typeof left === "number" &&
-		typeof right === "bigint" &&
-		Number.isInteger(left)
-	) {
-		return [BigInt(left), right];
-	}
-	return [left, right];
 }
 
 /**

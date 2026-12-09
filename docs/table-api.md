@@ -86,9 +86,26 @@ console.log(orderRecords.map((record) => record.value));
 
 View names are resolved without case sensitivity. Column identifiers match
 the row's own property names, and SQL comparisons follow SQL null filtering
-rules. Use `from(name)` to build more Table API operations from a registered
-view, then call `toDataStream()` to attach the result to any DataStream sink or
-operator.
+rules, described [below](#comparisons). Use `from(name)` to build more Table
+API operations from a registered view, then call `toDataStream()` to attach
+the result to any DataStream sink or operator.
+
+### Comparisons
+
+A comparison with NULL on either side is unknown, so `WHERE` drops the row.
+Use `IS NULL` to keep it. Otherwise both sides must have the same scalar type,
+and `=`, `<>` (or `!=`), `<`, `<=`, `>`, and `>=` compare them consistently:
+
+| Operands | How they compare |
+| --- | --- |
+| Numbers, as `number` or `bigint` | By value, exactly even when one is a `number` and the other a `bigint`. `-0` equals `0`. As in IEEE 754, NaN equals no number, itself included, and is neither less nor greater than any: `<>` is true for it and every other operator false. |
+| Strings | By UTF-16 code units, like JavaScript's `<`. |
+| Booleans | `FALSE` sorts before `TRUE`. |
+
+Any other pair fails the job with a `TableQueryError`, whichever operator
+compares it: a string with a number, for example, or a value that is not a
+scalar, such as a `Date`. Numeric literals compare with `number` and `bigint`
+columns alike.
 
 ### Missing columns and view schemas
 

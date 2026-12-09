@@ -69,7 +69,7 @@ interface WatermarkSplitState {
 export function generateSplitAwareWatermarks<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	context: SourceContext,
-	strategy: WatermarkStrategy,
+	strategy: WatermarkStrategy<T>,
 	nodeId: number,
 ): AsyncIterable<StreamElement<T>> {
 	return new SplitAwareWatermarkGenerator<T>(context, strategy, nodeId).run(
@@ -303,7 +303,7 @@ class SplitAwareWatermarkGenerator<T> {
 
 	constructor(
 		private readonly context: SourceContext,
-		private readonly strategy: WatermarkStrategy,
+		private readonly strategy: WatermarkStrategy<T>,
 		private readonly nodeId: number,
 	) {}
 

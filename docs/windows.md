@@ -277,6 +277,15 @@ const aligned = env.fromSource(
 );
 ```
 
+A strategy takes its record type from its timestamp assigner or watermark
+generator. Here, `strategy` is a
+`WatermarkStrategy<{ occurredAt: number }>`. `fromSource()`,
+`assignTimestampsAndWatermarks()`, and `withWatermarks()` reject it for a
+stream of other records. A strategy with neither, such as
+`forBoundedOutOfOrderness(2_000)`, fits any stream. When you annotate a
+variable that holds a typed strategy, include the type argument: a bare
+`WatermarkStrategy` annotation only accepts strategies that fit any record.
+
 A source that gets ahead pauses when its watermark exceeds the group's
 minimum by more than the allowed drift. Worker groups coordinate the
 minimum across workers. [Split readers](streams.md#build-a-split-source)

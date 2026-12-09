@@ -639,7 +639,7 @@ export class DataStream<T> {
 	}
 
 	withWatermarks(
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Watermark Generator",
 	): DataStream<T> {
 		let nodeId = 0;
@@ -660,7 +660,7 @@ export class DataStream<T> {
 
 	assignTimestampsAndWatermarks(
 		assigner: TimestampAssigner<T>,
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Timestamps and Watermarks",
 	): DataStream<T> {
 		return this.assignTimestamps(
@@ -1116,7 +1116,7 @@ export class KeyedStream<K, T> {
 	}
 
 	withWatermarks(
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Keyed Watermark Generator",
 	): DataStream<T> {
 		const routed = this.transform<T>(
@@ -1132,7 +1132,7 @@ export class KeyedStream<K, T> {
 
 	assignTimestampsAndWatermarks(
 		assigner: TimestampAssigner<T>,
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Keyed Timestamps and Watermarks",
 	): DataStream<T> {
 		return this.assignTimestamps(assigner, `${name} Timestamp Assigner`)

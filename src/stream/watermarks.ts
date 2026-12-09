@@ -20,61 +20,70 @@ export interface WatermarkAlignmentConfig {
 	readonly updateIntervalMs: number;
 }
 
-export class WatermarkStrategy {
+/**
+ * Generates watermarks, and optionally assigns timestamps, for records of
+ * type `T`. The type comes from the timestamp assigner or watermark
+ * generator. A strategy fits streams of `T` and of its subtypes, so a
+ * strategy with neither, a `WatermarkStrategy<unknown>`, fits any stream.
+ * A bare `WatermarkStrategy` annotation means `WatermarkStrategy<unknown>`
+ * and does not accept a strategy typed for particular records.
+ */
+export class WatermarkStrategy<T = unknown> {
 	private constructor(
 		readonly maxOutOfOrdernessMs: number,
 		readonly idleTimeoutMs?: number,
 		readonly kind: "bounded" | "custom" | "none" = "bounded",
-		private readonly generatorFactory?: () => WatermarkGenerator<unknown>,
-		readonly timestampAssigner?: WatermarkTimestampAssigner<unknown>,
+		private readonly generatorFactory?: () => WatermarkGenerator<T>,
+		readonly timestampAssigner?: WatermarkTimestampAssigner<T>,
 		readonly watermarkAlignment?: WatermarkAlignmentConfig,
 	) {}
 
-	static forBoundedOutOfOrderness(
+	static forBoundedOutOfOrderness<T = unknown>(
 		maxOutOfOrdernessMs: number,
-	): WatermarkStrategy {
+	): WatermarkStrategy<T> {
 		if (!Number.isSafeInteger(maxOutOfOrdernessMs) || maxOutOfOrdernessMs < 0) {
 			throw new RangeError(
 				"Watermark out-of-orderness must be a non-negative safe integer",
 			);
 		}
-		return new WatermarkStrategy(maxOutOfOrdernessMs);
+		return new WatermarkStrategy<T>(maxOutOfOrdernessMs);
 	}
 
-	static forMonotonousTimestamps(): WatermarkStrategy {
-		return new WatermarkStrategy(0);
+	static forMonotonousTimestamps<T = unknown>(): WatermarkStrategy<T> {
+		return new WatermarkStrategy<T>(0);
 	}
 
 	static forGenerator<T>(
 		generatorFactory: () => WatermarkGenerator<T>,
-	): WatermarkStrategy {
+	): WatermarkStrategy<T> {
 		if (typeof generatorFactory !== "function") {
 			throw new TypeError("Watermark generator factory must be a function");
 		}
-		return new WatermarkStrategy(
-			0,
-			undefined,
-			"custom",
-			() => generatorFactory() as WatermarkGenerator<unknown>,
+		return new WatermarkStrategy<T>(0, undefined, "custom", () =>
+			generatorFactory(),
 		);
 	}
 
-	static noWatermarks(): WatermarkStrategy {
-		return new WatermarkStrategy(0, undefined, "none");
+	static noWatermarks<T = unknown>(): WatermarkStrategy<T> {
+		return new WatermarkStrategy<T>(0, undefined, "none");
 	}
 
-	withTimestampAssigner<T>(
-		assigner: WatermarkTimestampAssigner<T>,
-	): WatermarkStrategy {
+	/**
+	 * Returns this strategy with a timestamp assigner. The result's element
+	 * type is the assigner's, which must fit this strategy's element type.
+	 */
+	withTimestampAssigner<U extends T>(
+		assigner: WatermarkTimestampAssigner<U>,
+	): WatermarkStrategy<U> {
 		if (typeof assigner !== "function") {
 			throw new TypeError("Timestamp assigner must be a function");
 		}
-		return new WatermarkStrategy(
+		return new WatermarkStrategy<U>(
 			this.maxOutOfOrdernessMs,
 			this.idleTimeoutMs,
 			this.kind,
 			this.generatorFactory,
-			assigner as WatermarkTimestampAssigner<unknown>,
+			assigner,
 			this.watermarkAlignment,
 		);
 	}
@@ -83,7 +92,7 @@ export class WatermarkStrategy {
 		group: string,
 		maxAllowedDriftMs: number,
 		updateIntervalMs = 1_000,
-	): WatermarkStrategy {
+	): WatermarkStrategy<T> {
 		if (this.kind === "none") {
 			throw new Error("Watermark alignment requires a watermark strategy");
 		}
@@ -104,7 +113,7 @@ export class WatermarkStrategy {
 				"Watermark alignment update interval must be a positive safe integer",
 			);
 		}
-		return new WatermarkStrategy(
+		return new WatermarkStrategy<T>(
 			this.maxOutOfOrdernessMs,
 			this.idleTimeoutMs,
 			this.kind,
@@ -114,7 +123,7 @@ export class WatermarkStrategy {
 		);
 	}
 
-	createWatermarkGenerator(): WatermarkGenerator<unknown> | undefined {
+	createWatermarkGenerator(): WatermarkGenerator<T> | undefined {
 		if (!this.generatorFactory) return undefined;
 		const generator = this.generatorFactory();
 		if (
@@ -129,7 +138,7 @@ export class WatermarkStrategy {
 		return generator;
 	}
 
-	withIdleness(idleTimeoutMs: number): WatermarkStrategy {
+	withIdleness(idleTimeoutMs: number): WatermarkStrategy<T> {
 		if (
 			!Number.isSafeInteger(idleTimeoutMs) ||
 			idleTimeoutMs < 1 ||
@@ -139,7 +148,7 @@ export class WatermarkStrategy {
 				"Watermark idle timeout must be a positive safe integer",
 			);
 		}
-		return new WatermarkStrategy(
+		return new WatermarkStrategy<T>(
 			this.maxOutOfOrdernessMs,
 			idleTimeoutMs,
 			this.kind,

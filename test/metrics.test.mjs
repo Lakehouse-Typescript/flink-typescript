@@ -243,6 +243,67 @@ test("operator metrics track records, watermarks, statuses, and late drops", asy
 	assert.deepEqual(observedOutput, [{ value: 3, timestamp: 3 }]);
 });
 
+test("operator record rates count each record in the second it arrived", () => {
+	const registry = new MetricRegistry();
+	const now = Date.now;
+	try {
+		let clock = 0;
+		let clockReads = 0;
+		// Every reading is 2 ms after the last, so records never share one.
+		Date.now = () => {
+			clockReads += 1;
+			clock += 2;
+			return clock;
+		};
+		// Use up any reading that earlier records still share.
+		const warmup = createOperatorInputMetrics(
+			registry.rootGroup.addGroup("warmup"),
+		);
+		for (let index = 0; index < 64; index += 1) warmup.recordRecordInput();
+
+		const stepped = createOperatorInputMetrics(
+			registry.rootGroup.addGroup("stepped"),
+		);
+		clock = 99_998;
+		for (let index = 0; index < 1_500; index += 1) {
+			stepped.recordRecordInput();
+		}
+		const steppedRate = () =>
+			registry.snapshot().find(({ scope }) => scope === "stepped").metrics
+				.numRecordsInPerSecond;
+		// 500 records each in seconds 100 and 101, and 500 more after them.
+		Date.now = () => 103_000;
+		assert.deepEqual(steppedRate(), { type: "meter", count: 1_500, rate: 500 });
+		// Second 100 has left the 60 second window.
+		Date.now = () => 161_500;
+		assert.deepEqual(steppedRate(), {
+			type: "meter",
+			count: 1_500,
+			rate: 1_000_000 / 60_500,
+		});
+
+		// Records that arrive in the same millisecond share clock readings.
+		clockReads = 0;
+		Date.now = () => {
+			clockReads += 1;
+			return 200_000;
+		};
+		const burst = createOperatorInputMetrics(
+			registry.rootGroup.addGroup("burst"),
+		);
+		for (let index = 0; index < 1_000; index += 1) burst.recordRecordInput();
+		assert.ok(clockReads < 50, `read the clock ${clockReads} times`);
+		Date.now = () => 200_500;
+		assert.deepEqual(
+			registry.snapshot().find(({ scope }) => scope === "burst").metrics
+				.numRecordsInPerSecond,
+			{ type: "meter", count: 1_000, rate: 1_000 },
+		);
+	} finally {
+		Date.now = now;
+	}
+});
+
 test("metric scopes can be derived for operators, subtasks, and sinks", () => {
 	const registry = new MetricRegistry();
 	const root = registry.rootGroup;

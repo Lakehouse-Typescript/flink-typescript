@@ -115,6 +115,13 @@ without losing that output, so the checkpoint stays pending and later
 checkpoints wait for it; if it never completes, the following expirations
 fail the job.
 
+Once an attempt fails, it starts no new checkpoint save and no sink
+commit. A save it already started can still land, so the restart waits
+for that save to settle before it loads the latest checkpoint; a slow
+storage delays the restart, and cancelling the job stops the wait. The
+restarted attempt continues the checkpoint IDs of the failed one, so a
+checkpoint ID is never reused within one `execute()` call.
+
 ## Keep checkpoints in files
 
 `FileCheckpointStorage` writes each state value once as a content-addressed

@@ -483,7 +483,7 @@ test("validates node settings and checkpointable source contracts", async () => 
 	assert.throws(() => builder.setSinkParallelism(999, 1), /unknown sink/u);
 	assert.throws(
 		() => builder.setParallelism(transform, 2),
-		/does not support local parallelism/u,
+		/runs at parallelism 1 and cannot change it after it is created\. For a keyed operator, call setParallelism\(\) on the KeyedStream/u,
 	);
 	assert.doesNotThrow(() => builder.setParallelism(transform, 1));
 	assert.throws(() => builder.setUid(source, "  "), /UID must not be empty/u);

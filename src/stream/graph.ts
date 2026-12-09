@@ -566,7 +566,10 @@ export class StreamGraphBuilder {
 		if (!node.parallelizable) {
 			if (parallelism !== node.parallelism) {
 				throw new Error(
-					`Operator ${node.name} does not support local parallelism changes`,
+					`Operator ${node.name} runs at parallelism ${node.parallelism} and cannot ` +
+						`change it after it is created. For a keyed operator, call ` +
+						`setParallelism() on the KeyedStream before reduce(), aggregate(), ` +
+						`process(), or a window`,
 				);
 			}
 			return;

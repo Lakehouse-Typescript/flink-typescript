@@ -1,3 +1,4 @@
+import { SOURCE_SPLIT_FINISHED_STATUS } from "./async-iterable.js";
 import { validateParallelism } from "./local-exchange.js";
 import { cloneCheckpointState } from "./checkpoint-storage.js";
 import type {
@@ -433,8 +434,12 @@ export function toParallelCheckpointableSource<
 							throw error;
 						}
 						return (async function* () {
-							for await (const event of toAsyncIterable(input)) {
-								yield event;
+							for await (const event of toAsyncIterable(
+								input as StreamInput<SplitSourceReaderEvent<T>>,
+							)) {
+								yield event.kind === "split-finished"
+									? splitFinishedEvent(event)
+									: event;
 							}
 						})();
 					},
@@ -678,6 +683,35 @@ function emptyCheckpointableSource<T>(): CheckpointableStreamSource<T> {
 		open: () => [],
 		snapshotState: () => undefined,
 		restoreState: () => {},
+	};
+}
+
+/**
+ * Reader event that announces a split finished: the reader emits no more
+ * events for it, so watermark generation stops waiting for its progress.
+ * Readers yield it from `read()` after the split's last event.
+ */
+export interface SourceSplitFinishedEvent {
+	readonly kind: "split-finished";
+	readonly splitId: string;
+}
+
+/** Events a split source reader may emit from `read()`. */
+export type SplitSourceReaderEvent<T> =
+	| SourceReaderEvent<T>
+	| SourceSplitFinishedEvent;
+
+/** Carry a finished split through the source as a split status event. */
+function splitFinishedEvent<T>(
+	event: SourceSplitFinishedEvent,
+): SourceReaderEvent<T> {
+	if (typeof event.splitId !== "string" || event.splitId.length === 0) {
+		throw new TypeError("Finished source split IDs must be non-empty strings");
+	}
+	return {
+		kind: "watermark-status",
+		status: SOURCE_SPLIT_FINISHED_STATUS as "idle",
+		splitId: event.splitId,
 	};
 }
 

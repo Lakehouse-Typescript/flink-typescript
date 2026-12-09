@@ -1,4 +1,4 @@
-import { withAbort } from "./async-iterable.js";
+import { isSourceSplitFinished, withAbort } from "./async-iterable.js";
 import {
 	checkpointStateKey,
 	withCheckpointState,
@@ -63,6 +63,8 @@ interface WatermarkSplitState {
 /**
  * Generate watermarks per source split and combine them into one subtask
  * output: the minimum over active splits, or idle when no split is active.
+ * A split leaves the combination, and the checkpointed state, once its reader
+ * reports it finished.
  */
 export function generateSplitAwareWatermarks<T>(
 	input: AsyncIterable<StreamElement<T>>,
@@ -539,7 +541,9 @@ class SplitAwareWatermarkGenerator<T> {
 		} else if (isStreamSideOutput(element)) {
 			yield* this.onSideOutput(element);
 		} else if (isStreamWatermarkStatus(element)) {
-			yield* this.onSplitStatus(element);
+			yield* isSourceSplitFinished(element)
+				? this.onSplitFinished(element)
+				: this.onSplitStatus(element);
 		} else if (isStreamWatermark(element)) {
 			yield* this.onSplitWatermark(element);
 		} else {
@@ -571,6 +575,20 @@ class SplitAwareWatermarkGenerator<T> {
 		if (this.alignment && this.splits.hasRoutable) {
 			await this.updateSplitPauseState();
 		}
+	}
+
+	/** Drop a finished split from the combined watermark and from state. */
+	private async *onSplitFinished(
+		element: StreamWatermarkStatus,
+	): AsyncGenerator<StreamElement<T>> {
+		if (element.sourceSplitId === undefined) return;
+		const key = splitStateKey(
+			element.sourceSplitId,
+			element.sourceOperatorId,
+			element.sourceSubtaskIndex,
+		);
+		if (!this.deleteSplitState(key)) return;
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
 	}
 
 	private async *onSplitWatermark(

@@ -133,6 +133,49 @@ export function asMaybeAsyncIterable<T>(
 	return iterable as AsyncIterable<T>;
 }
 
+/**
+ * Watermark status a split source reader stream carries to announce that a
+ * split finished. Only the source emits it; the first merge after the source
+ * turns it into a {@link SourceSplitFinishedMarker}.
+ */
+export const SOURCE_SPLIT_FINISHED_STATUS = "finished";
+
+/**
+ * Status element that tells split-aware watermark generators that a source
+ * split finished. Its status repeats the status its producer last reported,
+ * so operators that do not know the marker forward it as a no-op.
+ */
+export interface SourceSplitFinishedMarker extends StreamWatermarkStatus {
+	readonly sourceSplitId: string;
+	readonly sourceSplitFinished: true;
+}
+
+/** Whether a status element announces a finished source split. */
+export function isSourceSplitFinished(element: StreamWatermarkStatus): boolean {
+	return (
+		(element as Partial<SourceSplitFinishedMarker>).sourceSplitFinished ===
+			true || (element.status as string) === SOURCE_SPLIT_FINISHED_STATUS
+	);
+}
+
+function sourceSplitFinishedMarker(
+	element: StreamWatermarkStatus,
+	status: "active" | "idle",
+): SourceSplitFinishedMarker {
+	return {
+		kind: "watermark-status",
+		status,
+		sourceSplitId: element.sourceSplitId!,
+		...(element.sourceOperatorId !== undefined && {
+			sourceOperatorId: element.sourceOperatorId,
+		}),
+		...(element.sourceSubtaskIndex !== undefined && {
+			sourceSubtaskIndex: element.sourceSubtaskIndex,
+		}),
+		sourceSplitFinished: true,
+	};
+}
+
 export function readStreamIteratorNext<T>(
 	iterator: AsyncIterator<T>,
 ): IteratorResult<T> | PromiseLike<IteratorResult<T>> {
@@ -972,6 +1015,16 @@ export function mergeStreamElements<T>(
 							resumeIndex = index;
 							return yielded(watermarkElement(watermark));
 						}
+					}
+				} else if (
+					element.kind === "watermark-status" &&
+					isSourceSplitFinished(element)
+				) {
+					// Split completion is not an input status change; forward it to
+					// the split-aware watermark generator downstream.
+					if (element.sourceSplitId !== undefined) {
+						resumeIndex = index;
+						return yielded(sourceSplitFinishedMarker(element, emittedStatus));
 					}
 				} else if (element.kind === "watermark-status") {
 					statuses[index] = element.status;

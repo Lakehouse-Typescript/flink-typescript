@@ -214,10 +214,12 @@ constructor calls.
   queries that name other columns fail, but `SELECT *` returns rows with
   every property they have. Register views over only the data a query's
   author may read.
-- **No size limits.** The parser has no limit on query length or
-  nesting depth. Deeply nested parentheses exhaust the call stack and
-  throw a `RangeError` instead of a `TableQueryError`, so bound the
-  length of queries you accept from others.
+- **Size limits.** A `WHERE` clause may nest parentheses and `NOT` at
+  most 100 levels deep, and `sqlQuery()` rejects a deeper one with a
+  `TableQueryError`. Chains of `AND` and `OR` are evaluated in a loop,
+  so their length is bounded only by memory; bound the length of
+  queries you accept from others.
 
-`Table.selectColumns()` copies columns with plain assignment instead,
-so use it with column names you control.
+`Table.selectColumns()` also defines columns as own properties and
+reads only a row's own properties, so a `__proto__` column is copied as
+data.

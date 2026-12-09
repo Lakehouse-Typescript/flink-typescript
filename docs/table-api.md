@@ -107,6 +107,10 @@ compares it: a string with a number, for example, or a value that is not a
 scalar, such as a `Date`. Numeric literals compare with `number` and `bigint`
 columns alike.
 
+A `WHERE` clause may join any number of conditions with `AND` and `OR`, but
+may nest parentheses and `NOT` at most 100 levels deep; `sqlQuery()` throws
+a `TableQueryError` for a deeper query.
+
 ### Missing columns and view schemas
 
 Stream rows don't need to carry every column. A property missing from a row

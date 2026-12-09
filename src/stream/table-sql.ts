@@ -59,6 +59,24 @@ type SqlPredicateExpression = (
 	row: Readonly<Record<string, unknown>>,
 ) => SqlBoolean;
 
+/** How deeply a WHERE clause may nest parentheses and NOT. */
+const MAX_SQL_NESTING = 100;
+
+/** Folds the results of a chain of conditions joined by one operator. */
+function combineConditions(
+	operands: readonly SqlPredicateExpression[],
+	combine: (left: boolean | null, right: boolean | null) => boolean | null,
+): SqlPredicateExpression {
+	if (operands.length === 1) return operands[0]!;
+	return (row) => {
+		let value = operands[0]!(row);
+		for (let index = 1; index < operands.length; index += 1) {
+			value = combine(value, operands[index]!(row));
+		}
+		return value;
+	};
+}
+
 export function parseSelectQuery(statement: string): ParsedSelectQuery {
 	if (!statement.trim()) {
 		throw new TableQueryError("SQL query must not be empty");
@@ -67,6 +85,15 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 	const columnReferences: SqlColumnReference[] = [];
 	let index = 0;
 	const current = (): SqlToken | undefined => tokens[index];
+	let nesting = 0;
+	const enterNesting = (): void => {
+		nesting += 1;
+		if (nesting > MAX_SQL_NESTING) {
+			fail(
+				`WHERE nests parentheses and NOT deeper than ${MAX_SQL_NESTING} levels`,
+			);
+		}
+	};
 	const fail = (message: string): never => {
 		throw new TableQueryError(message, current()?.position ?? statement.length);
 	};
@@ -128,37 +155,35 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 		columnReferences,
 	};
 
+	// A chain of OR or AND conditions is evaluated in a loop rather than as
+	// nested closures, so its length is not limited by the call stack.
 	function parseOrExpression(): SqlPredicateExpression {
-		let expression = parseAndExpression();
-		while (consumeKeyword("OR")) {
-			const left = expression;
-			const right = parseAndExpression();
-			expression = (row) => sqlOr(left(row), right(row));
-		}
-		return expression;
+		const operands = [parseAndExpression()];
+		while (consumeKeyword("OR")) operands.push(parseAndExpression());
+		return combineConditions(operands, sqlOr);
 	}
 
 	function parseAndExpression(): SqlPredicateExpression {
-		let expression = parseNotExpression();
-		while (consumeKeyword("AND")) {
-			const left = expression;
-			const right = parseNotExpression();
-			expression = (row) => sqlAnd(left(row), right(row));
-		}
-		return expression;
+		const operands = [parseNotExpression()];
+		while (consumeKeyword("AND")) operands.push(parseNotExpression());
+		return combineConditions(operands, sqlAnd);
 	}
 
 	function parseNotExpression(): SqlPredicateExpression {
 		if (consumeKeyword("NOT")) {
+			enterNesting();
 			const expression = parseNotExpression();
+			nesting -= 1;
 			return (row) => {
 				const value = expression(row);
 				return value === null ? null : !value;
 			};
 		}
 		if (consumeSymbol("(")) {
+			enterNesting();
 			const expression = parseOrExpression();
 			if (!consumeSymbol(")")) fail("Expected )");
+			nesting -= 1;
 			return expression;
 		}
 

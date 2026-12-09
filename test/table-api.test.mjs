@@ -521,3 +521,39 @@ test("a table cannot wrap a stream of another environment", () => {
 		/same execution environment/u,
 	);
 });
+
+test("SQL limits nesting with a query error and runs long condition chains", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tables = new TableEnvironment(environment);
+	tables.createTemporaryView(
+		"numbers",
+		environment.fromElements({ a: 1 }, { a: 7 }, { a: 25_000 }),
+	);
+	const nested = (depth) =>
+		`SELECT a FROM numbers WHERE ${"(".repeat(depth)}a = 1${")".repeat(depth)}`;
+	const negated = (depth) =>
+		`SELECT a FROM numbers WHERE ${"NOT ".repeat(depth)}a = 1`;
+	tables.sqlQuery(nested(100));
+	tables.sqlQuery(negated(100));
+	for (const query of [nested(101), nested(10_000), negated(10_000)]) {
+		assert.throws(
+			() => tables.sqlQuery(query),
+			(error) =>
+				error instanceof TableQueryError &&
+				/deeper than 100 levels/u.test(error.message),
+		);
+	}
+
+	const conditions = Array.from(
+		{ length: 20_000 },
+		(_, index) => `a = ${index}`,
+	);
+	const sink = tables
+		.sqlQuery(`SELECT a FROM numbers WHERE ${conditions.join(" OR ")}`)
+		.toDataStream()
+		.sinkTo(collectSink());
+	const rows = sink
+		.valueFrom(await environment.execute("long condition chain"))
+		.map(({ value }) => value.a);
+	assert.deepEqual(rows, [1, 7]);
+});

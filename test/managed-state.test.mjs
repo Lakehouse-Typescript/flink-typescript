@@ -252,9 +252,13 @@ test("file spill storage isolates and cleans up concurrent executions", async ()
 			sharedScope.executionId,
 			"shared-spill-job-1-run-a",
 		);
-		assert.throws(() => first.read("key-token", "count"), /ENOENT/u);
+		assert.throws(() => first.read("key-token", "count"), /was closed/u);
 		assert.equal(second.read("key-token", "count"), 8);
-		assert.equal((await filesUnder(directory)).length, 1);
+		assert.equal(
+			(await filesUnder(directory)).filter((file) => !file.endsWith(".owner"))
+				.length,
+			1,
+		);
 
 		backend.cleanupExecution(
 			sharedScope.executionId,

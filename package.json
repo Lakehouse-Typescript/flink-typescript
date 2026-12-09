@@ -47,7 +47,9 @@
     "format": "biome format --write",
     "format:check": "biome format",
     "lint": "biome lint",
-    "test": "npm run build && node --experimental-test-coverage --test --test-coverage-include='dist/**/*.js' --test-coverage-lines=95 --test-coverage-functions=95 --test-coverage-branches=95",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run check:docs",
+    "test": "npm run build && node --experimental-test-coverage --test --test-coverage-include=\"dist/**/*.js\" --test-coverage-lines=95 --test-coverage-functions=95 --test-coverage-branches=95",
     "prepack": "npm run build"
   },
   "peerDependencies": {

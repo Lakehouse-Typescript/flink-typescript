@@ -61,6 +61,7 @@ type SqlPredicateExpression = (
 
 /** How deeply a WHERE clause may nest parentheses and NOT. */
 const MAX_SQL_NESTING = 100;
+const SQL_NESTING_ERROR = `WHERE nests parentheses and NOT deeper than ${MAX_SQL_NESTING} levels`;
 
 /** Folds the results of a chain of conditions joined by one operator. */
 function combineConditions(
@@ -87,12 +88,7 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 	const current = (): SqlToken | undefined => tokens[index];
 	let nesting = 0;
 	const enterNesting = (): void => {
-		nesting += 1;
-		if (nesting > MAX_SQL_NESTING) {
-			fail(
-				`WHERE nests parentheses and NOT deeper than ${MAX_SQL_NESTING} levels`,
-			);
-		}
+		if (++nesting > MAX_SQL_NESTING) fail(SQL_NESTING_ERROR);
 	};
 	const fail = (message: string): never => {
 		throw new TableQueryError(message, current()?.position ?? statement.length);

@@ -167,6 +167,7 @@ export type {
 	ManagedStateContext,
 	AnyListStateDescriptor,
 	AnyMapStateDescriptor,
+	AnyValueStateDescriptor,
 	KeyedStateContext,
 	KeyedStateFunction,
 	KeyedStateKind,

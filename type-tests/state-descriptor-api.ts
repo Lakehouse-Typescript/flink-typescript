@@ -59,7 +59,7 @@ events
 // @ts-expect-error broadcast state is map state only.
 ruleUpdates.broadcast(seen);
 
-// Value and list descriptors are invariant in their state types, so a typed
+// Value, list, and map descriptors are invariant in their state types, so a typed
 // state handle can neither write values of another type nor read its values
 // as a narrower type.
 // @ts-expect-error a number value state does not hold strings.
@@ -72,6 +72,15 @@ const widenedSeen: ListStateDescriptor<string | number> = seen;
 const narrowedSeen: ListStateDescriptor<"r"> = seen;
 // @ts-expect-error a number map state can hold numbers other than 0.
 const narrowedLabels: MapStateDescriptor<string, 0> = labels;
+// @ts-expect-error a number map state does not hold strings.
+const widenedLabels: MapStateDescriptor<string, number | string> = labels;
+// @ts-expect-error a string-keyed map state does not take number keys.
+const widenedKeys: MapStateDescriptor<string | number, number> = labels;
+// @ts-expect-error a string-keyed map state can hold other keys.
+const narrowedKeys: MapStateDescriptor<"a", number> = labels;
+void widenedLabels;
+void widenedKeys;
+void narrowedKeys;
 void widenedCounts;
 void narrowedCounts;
 void widenedSeen;

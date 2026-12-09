@@ -85,7 +85,8 @@ export class ListStateDescriptor<T> {
 
 export class MapStateDescriptor<UK, UV> {
 	readonly kind = "map" as const;
-	declare readonly __stateType?: (key: UK) => UV;
+	// Takes and returns both types, so a descriptor is invariant in each.
+	declare readonly __stateType?: (key: UK, value: UV) => readonly [UK, UV];
 
 	constructor(readonly name: string) {
 		validateStateName(name);
@@ -136,11 +137,12 @@ export interface ReadOnlyBroadcastState<UK, UV> {
 	isEmpty(): boolean;
 }
 
-/**
- * Any map state descriptor, whatever its key and value types. Its type
- * marker takes a key, so only `never` accepts every key type.
- */
-export type AnyMapStateDescriptor = MapStateDescriptor<never, unknown>;
+/** Any map state descriptor, whatever its key and value types. */
+export interface AnyMapStateDescriptor {
+	readonly kind: "map";
+	readonly name: string;
+	readonly __stateType?: (key: never, value: never) => unknown;
+}
 
 /** Any value state descriptor, whatever its value type. */
 export interface AnyValueStateDescriptor {

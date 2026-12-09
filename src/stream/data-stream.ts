@@ -82,6 +82,7 @@ import type { Pattern } from "./cep.js";
 
 import {
 	compareKeyedComparableValues,
+	copyAggregateResult,
 	keyedComparableValue,
 	numericAggregateValue,
 	recordElement,
@@ -1305,7 +1306,12 @@ export class KeyedStream<K, T> {
 										key: previous ? previous.key : cloneCheckpointState(key),
 										value,
 									});
-									return recordElement({ ...element, value });
+									// The state keeps `value`; emit a copy that later stages
+									// and later reductions can change independently.
+									return recordElement({
+										...element,
+										value: copyAggregateResult(value),
+									});
 								};
 								return isPromiseLike(reduced)
 									? Promise.resolve(reduced).then(emit)

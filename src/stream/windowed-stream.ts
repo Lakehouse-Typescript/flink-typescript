@@ -43,6 +43,7 @@ import {
 	bufferWindowElement,
 	checkedWindowEnd,
 	cloneWindows,
+	copyAggregateResult,
 	createAggregateResultRuntime,
 	createProcessWindowRuntime,
 	createWindowValueRuntime,
@@ -224,7 +225,10 @@ async function* runCountWindowTask<K, T, OUT>(
 		window.nextWindowEnd = ((window.count - 1n) / slideCount + 1n) * slideCount;
 		window.push(element.value, size);
 		if (window.count === window.nextWindowEnd) {
-			const value = await evaluate(window.values, window.head);
+			// The result can be a record the window still buffers.
+			const value = copyAggregateResult(
+				await evaluate(window.values, window.head),
+			);
 			window.nextWindowEnd += slideCount;
 			yield recordElement({ ...element, value });
 		}
@@ -457,7 +461,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					processorOrName,
 					isFactory,
 					restored,
-					(value) => [value],
+					(value) => [copyAggregateResult(value)],
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),
@@ -602,7 +606,9 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					processorOrName,
 					isFactory,
 					restored,
-					async (value) => [await aggregateFunction.getResult(value)],
+					async (value) => [
+						copyAggregateResult(await aggregateFunction.getResult(value)),
+					],
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),

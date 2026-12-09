@@ -1,0 +1,2 @@
+# Savepoint fixtures are V8-serialized binary files.
+*.savepoint binary

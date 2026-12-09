@@ -3,6 +3,7 @@ import { connect, createServer } from "node:net";
 import test from "node:test";
 import { deserialize, serialize } from "node:v8";
 import {
+	relayTlsServerOptions,
 	runRemoteWorkerModule,
 	startRemoteWorkerGroup,
 } from "../dist/stream/remote-worker.js";
@@ -178,6 +179,18 @@ test("a TLS relay bounds handshakes and counts them as unauthenticated connectio
 	assert.ok((await olderLifetime) < 250);
 	assert.ok((await newerLifetime) >= 250);
 	await closeGroup(group);
+});
+
+test("an undefined TLS handshake timeout keeps the relay's default", () => {
+	assert.equal(relayTlsServerOptions({}).handshakeTimeout, 10_000);
+	assert.equal(
+		relayTlsServerOptions({ handshakeTimeout: undefined }).handshakeTimeout,
+		10_000,
+	);
+	assert.equal(
+		relayTlsServerOptions({ handshakeTimeout: 500 }).handshakeTimeout,
+		500,
+	);
 });
 
 test("remote workers need TLS to reach a relay outside loopback", async () => {

@@ -115,6 +115,9 @@ Both timers then fire and read the current total of 46.
   collection per key.
 - For deadlines based on the job's clock, call
   `context.timerService().registerProcessingTimeTimer(timestamp)`.
+  When a bounded input ends, processing-time timers that have not fired
+  are dropped, while the final watermark fires every event-time timer.
+  Use event-time timers for output a bounded job must produce.
 - Enable [checkpointing](checkpoints.md) to save state and pending
   timers for recovery.
 - A record output inherits the input timestamp. A timer output

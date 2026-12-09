@@ -166,11 +166,12 @@ directories as trusted input.
   the owner only. The stores write them to a temporary file with a
   random name, opened exclusively so that an existing file or link at
   that path fails the write, and then link or rename it into place. The
-  `<job>.checkpoint.previous` backup is a copy of the file it replaces,
-  with the same mode. The stores create missing directories with the
-  default mode, subject to the process umask. Create the checkpoint and
-  savepoint directories yourself, owned by the job's user and closed to
-  others, for example with mode `0700`.
+  `<job>.checkpoint.previous` backup is written the same way, so a link
+  at its path is replaced rather than followed. The stores create
+  missing directories with mode `0700`, subject to the process umask; a
+  directory that already exists keeps its mode. Create the checkpoint
+  and savepoint directories yourself, owned by the job's user and closed
+  to others, when other users can write to the parent directory.
 - **File names.** The checkpoint store names a job's files after the
   URL-encoded job name, so a job name cannot leave the directory.
   Savepoint paths are used as given, resolved against the working

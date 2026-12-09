@@ -52,7 +52,8 @@ renamed or computed output rows.
 Register a stream or table as a temporary view with
 `createTemporaryView()`. `sqlQuery()` accepts a single `SELECT` with a view in
 `FROM`, optional column aliases, and an optional `WHERE` clause. Projection
-supports `*` and named columns. Conditions support scalar comparisons,
+supports `*` and named columns; two columns with the same output name fail
+the query with a `TableQueryError`. Conditions support scalar comparisons,
 `IS NULL`, `IS NOT NULL`, `NOT`, `AND`, `OR`, and parentheses.
 
 ```ts

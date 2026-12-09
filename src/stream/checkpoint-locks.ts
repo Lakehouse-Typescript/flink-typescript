@@ -20,7 +20,7 @@ export interface CheckpointLease {
 export async function acquireCheckpointSaveLock(
 	lockPath: string,
 ): Promise<CheckpointLease> {
-	await mkdir(dirname(lockPath), { recursive: true });
+	await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
 	const waitStartedAt = Date.now();
 	while (true) {
 		await removeStaleOwnerFile(lockPath);
@@ -47,7 +47,7 @@ export function releaseCheckpointLease(lease: CheckpointLease): Promise<void> {
 export async function acquireCheckpointChunkWriter(
 	chunkDirectory: string,
 ): Promise<CheckpointLease> {
-	await mkdir(chunkDirectory, { recursive: true });
+	await mkdir(chunkDirectory, { recursive: true, mode: 0o700 });
 	const gcLockPath = join(chunkDirectory, ".gc-lock");
 	const waitStartedAt = Date.now();
 	while (true) {

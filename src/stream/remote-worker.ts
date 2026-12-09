@@ -656,6 +656,17 @@ export async function startRemoteWorkerGroup(
 }
 
 /**
+ * The relay's TLS server options. An explicit `handshakeTimeout: undefined`
+ * keeps the 10 second default instead of falling back to Node's 120 seconds.
+ */
+export function relayTlsServerOptions(tls: TlsOptions): TlsOptions {
+	return {
+		...tls,
+		handshakeTimeout: tls.handshakeTimeout ?? defaultTlsHandshakeTimeoutMs,
+	};
+}
+
+/**
  * Create the relay listener; TLS handshakes are bounded by default.
  * `onSocket` receives the socket to speak on and the raw connection that
  * was admitted for it.
@@ -675,20 +686,17 @@ function createRelayServer(
 	}
 	// A TLS socket shares its addresses with the raw connection it wraps.
 	const handshaking = new Map<string, Socket>();
-	const server = createTlsServer(
-		{ handshakeTimeout: defaultTlsHandshakeTimeoutMs, ...tls },
-		(socket) => {
-			const key = connectionKey(socket);
-			const admitted = handshaking.get(key);
-			if (!admitted) {
-				// The raw connection closed while the handshake finished.
-				socket.destroy();
-				return;
-			}
-			handshaking.delete(key);
-			onSocket(socket, admitted);
-		},
-	);
+	const server = createTlsServer(relayTlsServerOptions(tls), (socket) => {
+		const key = connectionKey(socket);
+		const admitted = handshaking.get(key);
+		if (!admitted) {
+			// The raw connection closed while the handshake finished.
+			socket.destroy();
+			return;
+		}
+		handshaking.delete(key);
+		onSocket(socket, admitted);
+	});
 	// Node reports a failed or timed-out handshake without closing the
 	// socket, which would keep its waiting slot taken.
 	server.on("tlsClientError", (_error, socket) => socket.destroy());

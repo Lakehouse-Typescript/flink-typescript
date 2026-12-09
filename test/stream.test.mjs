@@ -40,6 +40,16 @@ test("executes transforms, timestamps, unions, keyed reduction, and two sinks", 
 			),
 		/same execution environment/u,
 	);
+	// JavaScript callers can pass a keyed stream, which is not a DataStream.
+	assert.throws(() => left.connect(right.keyBy((item) => item.key)), {
+		name: "TypeError",
+		message: /connect the streams before keyBy\(\)/u,
+	});
+	assert.throws(
+		() =>
+			left.keyBy((item) => item.key).connect(right.keyBy((item) => item.key)),
+		{ name: "TypeError", message: /connect the streams before keyBy\(\)/u },
+	);
 	const reduced = left
 		.union(right)
 		.keyBy(async (item) => item.key)

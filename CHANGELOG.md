@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- A SQL query whose projection names the same output column twice, such
+  as `SELECT a AS x, b AS x`, fails with a `TableQueryError` instead of
+  keeping only the last column.
 - After a checkpoint completes, the interval waits as long as that
   checkpoint took before triggering the next, so checkpoints take at most
   about half of a job's time. Set `minPauseBetweenCheckpointsMs: 0` to
@@ -142,6 +145,15 @@
 
 ### Fixed
 
+- `FileCheckpointStorage` and `FileSavepointStorage` create missing
+  directories with mode `0700`, and the `.previous` backup is written to a
+  new file and renamed into place, so a link at its path is replaced
+  rather than followed.
+- A TLS relay given `handshakeTimeout: undefined` keeps the 10 second
+  default instead of Node's 120 seconds.
+- `connect()` given a keyed stream fails with a `TypeError` that says to
+  connect before `keyBy()`, instead of claiming the streams belong to
+  different environments.
 - `setParallelism()` after `assignTimestampsAndWatermarks()` now applies to
   the timestamp assigner as well as the watermark generator. Before, one
   assigner merged every partition, and parallel event-time jobs silently

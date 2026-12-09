@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import {
-	copyFile,
 	link,
 	mkdir,
 	open,
@@ -407,12 +406,12 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 		snapshot: StreamCheckpointSnapshot,
 		paths: CheckpointPaths,
 	): Promise<void> {
-		await mkdir(this.directory, { recursive: true });
+		await mkdir(this.directory, { recursive: true, mode: 0o700 });
 		const saveLease = await acquireCheckpointSaveLock(
 			`${paths.path}.save-lock`,
 		);
 		try {
-			await mkdir(paths.historyDirectory, { recursive: true });
+			await mkdir(paths.historyDirectory, { recursive: true, mode: 0o700 });
 			const writerLease = await acquireCheckpointChunkWriter(
 				paths.chunkDirectory,
 			);
@@ -522,8 +521,16 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 				primary &&
 				(await this.isValidCheckpointFile(primary, jobName, paths))
 			) {
-				await copyFile(paths.path, paths.backupPath);
-				await syncFile(paths.backupPath);
+				// Write the backup like the manifest, to a new file renamed into
+				// place, so a link at the backup path is replaced, not followed.
+				const backupTemporaryPath = `${paths.backupPath}.${randomUUID()}.tmp`;
+				try {
+					await writeNewFileDurably(backupTemporaryPath, primary);
+					await rename(backupTemporaryPath, paths.backupPath);
+				} catch (error) {
+					await rm(backupTemporaryPath, { force: true });
+					throw error;
+				}
 			}
 			await rename(temporaryPath, paths.path);
 			renamed = true;
@@ -606,7 +613,10 @@ async function removeStaleCheckpointFiles(
 	const escaped = basename(paths.path).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 	await removeStaleTemporaryFiles(
 		dirname(paths.path),
-		new RegExp(`^${escaped}(?:\\.save-lock)?${temporaryFileSuffix}$`, "u"),
+		new RegExp(
+			`^${escaped}(?:\\.save-lock|\\.previous)?${temporaryFileSuffix}$`,
+			"u",
+		),
 		staleTemporaryFileAgeMs,
 	);
 	const temporaryFile = new RegExp(`${temporaryFileSuffix}$`, "u");
@@ -616,15 +626,6 @@ async function removeStaleCheckpointFiles(
 			temporaryFile,
 			staleTemporaryFileAgeMs,
 		);
-	}
-}
-
-async function syncFile(path: string): Promise<void> {
-	const handle = await open(path, "r");
-	try {
-		await handle.sync();
-	} finally {
-		await closeFileHandleQuietly(handle);
 	}
 }
 
@@ -681,7 +682,7 @@ export class FileSavepointStorage implements StreamSavepointStorage {
 		if (!isSavepointSnapshot(snapshot)) {
 			throw new TypeError("Invalid savepoint snapshot");
 		}
-		await mkdir(dirname(filePath), { recursive: true });
+		await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
 		const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
 		const handle = await open(temporaryPath, "wx", 0o600);
 		let renamed = false;

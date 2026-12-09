@@ -129,6 +129,9 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 			const column = parseIdentifier();
 			columnReferences.push({ column, position });
 			const alias = consumeKeyword("AS") ? parseIdentifier() : column;
+			if (columns.some((projection) => projection.alias === alias)) {
+				throw new TableQueryError(`Duplicate output column ${alias}`, position);
+			}
 			columns.push({ column, alias });
 		} while (consumeSymbol(","));
 		projections = columns;

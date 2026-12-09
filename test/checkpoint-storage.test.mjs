@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
+	lstat,
 	mkdir,
 	mkdtemp,
 	readFile,
 	readdir,
 	rm,
+	stat,
+	symlink,
 	utimes,
 	writeFile,
 } from "node:fs/promises";
@@ -182,6 +185,52 @@ test("file checkpoint storage restores a valid backup when the primary is missin
 
 		await writeFile(path, "corrupt primary checkpoint");
 		assert.equal((await storage.load(jobName))?.checkpointId, 4n);
+	});
+});
+
+test("file checkpoint storage replaces a link at the backup path instead of writing through it", {
+	skip: process.platform === "win32",
+}, async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = new FileCheckpointStorage(join(directory, "checkpoints"));
+		const outside = join(directory, "outside.txt");
+		await writeFile(outside, "not a checkpoint");
+		await storage.save(checkpoint("linked-backup", 1));
+		const path = join(directory, "checkpoints", "linked-backup.checkpoint");
+		await symlink(outside, `${path}.previous`);
+
+		await storage.save(checkpoint("linked-backup", 2));
+
+		assert.equal(await readFile(outside, "utf8"), "not a checkpoint");
+		const backup = await lstat(`${path}.previous`);
+		assert.equal(backup.isSymbolicLink(), false);
+		assert.equal(backup.mode & 0o777, 0o600);
+		const restoredBackup = deserialize(await readFile(`${path}.previous`));
+		assert.equal(restoredBackup.snapshot.checkpointId, 1n);
+	});
+});
+
+test("file checkpoint and savepoint storage create missing directories closed to others", {
+	skip: process.platform === "win32",
+}, async () => {
+	await withTempDirectory(async (directory) => {
+		const checkpoints = join(directory, "checkpoints", "nested");
+		const storage = new FileCheckpointStorage(checkpoints);
+		await storage.save(checkpoint("private-directories", 1));
+		const savepoints = new FileSavepointStorage();
+		const savepointDirectory = join(directory, "savepoints", "nested");
+		await savepoints.save(
+			join(savepointDirectory, "private.savepoint"),
+			savepoint(),
+		);
+		const created = [
+			checkpoints,
+			join(checkpoints, "private-directories.checkpoint.history"),
+			savepointDirectory,
+		];
+		for (const path of created) {
+			assert.equal((await stat(path)).mode & 0o077, 0, path);
+		}
 	});
 });
 

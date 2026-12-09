@@ -263,12 +263,21 @@ export class DataStream<T> {
 	 * input keeps its partitioning. Call `keyBy()` on the result to partition
 	 * both inputs by key.
 	 *
+	 * @throws TypeError if `stream` is not a data stream, such as a keyed
+	 * stream.
 	 * @throws Error if `stream` belongs to another execution environment.
 	 */
 	connect<U>(stream: DataStream<U>): ConnectedStreams<T, U>;
 	connect<U>(
 		stream: DataStream<U>,
 	): ConnectedStreams<T, U> | BroadcastConnectedStreams<T, U> {
+		if (!(stream instanceof DataStream)) {
+			throw new TypeError(
+				"connect() takes a DataStream or a BroadcastStream. To connect " +
+					"keyed streams, connect the streams before keyBy() and call " +
+					"keyBy() on the connected streams",
+			);
+		}
 		if (stream.environment !== this.environment) {
 			throw new Error(
 				"Connected stream inputs must belong to the same execution environment",

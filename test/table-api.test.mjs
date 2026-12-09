@@ -160,6 +160,17 @@ test("SQL parser reports unsupported and malformed queries", () => {
 		() => tableEnvironment.sqlQuery("SELECT * FROM events WHERE (id > 1"),
 		/Expected \)/u,
 	);
+	// A second column with the same output name would overwrite the first.
+	for (const query of [
+		"SELECT a AS x, b AS x FROM events",
+		"SELECT a, a FROM events",
+		"SELECT a, b AS a FROM events",
+	]) {
+		assert.throws(() => tableEnvironment.sqlQuery(query), {
+			name: "TableQueryError",
+			message: /Duplicate output column/u,
+		});
+	}
 	assert.throws(
 		() => tableEnvironment.sqlQuery("SELECT * FROM events WHERE id @ 1"),
 		/Unsupported SQL token/u,

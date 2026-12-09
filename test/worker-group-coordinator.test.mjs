@@ -395,9 +395,12 @@ test("worker group completion rejects a savepoint that is still pending", async 
 	coordinator.receive(1, { type: "ready" });
 	const savepoint = coordinator.triggerSavepoint("/tmp/pending");
 
+	// Worker 0 takes savepoints, so the savepoint fails once worker 0 is done.
 	coordinator.receive(0, { type: "completed", payload: serialize(result) });
+	await assert.rejects(savepoint, {
+		message: "Worker 0 completed before the savepoint finished",
+	});
 	coordinator.receive(1, { type: "completed", payload: serialize(result) });
-	await assert.rejects(savepoint, /worker group completed/u);
 	await coordinator.completion;
 });
 

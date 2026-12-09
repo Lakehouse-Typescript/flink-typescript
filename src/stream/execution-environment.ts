@@ -1535,6 +1535,8 @@ class ExecutionAttempt {
 									),
 									barrier,
 									committable,
+									// Worker 0 may never answer once the attempt fails.
+									this.controller.signal,
 								)
 							: coordinator!.acknowledge(sink, barrier, committable, context),
 				}),
@@ -1812,7 +1814,14 @@ class ExecutionAttempt {
 			SinkExecutionResult | undefined
 		>[];
 		await this.settings.workerRuntime?.exchange.waitForExchanges();
-		if (this.workerGroup && runtime.alignsWatermarks) {
+		// Worker 0 coordinates checkpoints and watermark alignment for the whole
+		// group, so every worker stays up until all of them have finished: a
+		// sink on another worker may still need worker 0 to complete and commit
+		// its final checkpoint.
+		if (
+			this.workerGroup &&
+			(runtime.alignsWatermarks || this.settings.checkpointOptions)
+		) {
 			await this.workerGroup.checkpoints.awaitWorkerGroupCompletion(
 				this.controller.signal,
 			);

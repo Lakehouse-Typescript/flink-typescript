@@ -212,5 +212,8 @@ stores the merged checkpoint and shares restored state across the group
 before execution resumes. Configure `FileCheckpointStorage` on worker 0
 to keep that checkpoint across process restarts. The group aligns
 barriers across source readers and lets sink owners commit after storage
-succeeds. Use the group's `triggerSavepoint(path)` for a savepoint while
-the group is running. [Worker setup](workers.md#run-a-local-worker-group)
+succeeds. Worker 0 also completes the final checkpoint for sinks on
+every worker, so each worker waits for the whole group to finish before
+it exits, whatever order the workers finish in. Use the group's
+`triggerSavepoint(path)` for a savepoint while the group is running.
+[Worker setup](workers.md#run-a-local-worker-group)

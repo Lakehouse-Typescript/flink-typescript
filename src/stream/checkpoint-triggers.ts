@@ -220,6 +220,12 @@ export class CheckpointTriggerCoordinator {
 			this.lastCompletedCheckpointId = checkpointId;
 			this.consecutiveFailures = 0;
 		}
+		// In a worker group, a worker whose sources finish requests its final
+		// checkpoint itself. Worker 0 learns of that ID only when the checkpoint
+		// completes, and must not trigger the same ID again.
+		if (checkpointId >= this.nextCheckpointId) {
+			this.nextCheckpointId = checkpointId + 1n;
+		}
 		const waiters = this.completionWaiters.get(checkpointId);
 		this.completionWaiters.delete(checkpointId);
 		for (const waiter of waiters ?? []) {

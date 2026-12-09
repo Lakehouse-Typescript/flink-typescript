@@ -549,12 +549,12 @@ export class StreamExecutionEnvironment {
 	fromSource<T>(source: StreamSource<T>, name?: string): DataStream<T>;
 	fromSource<T>(
 		source: StreamSource<T>,
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name?: string,
 	): DataStream<T>;
 	fromSource<T>(
 		source: StreamSource<T>,
-		strategyOrName: WatermarkStrategy | string = "Source",
+		strategyOrName: WatermarkStrategy<T> | string = "Source",
 		name = "Source",
 	): DataStream<T> {
 		const strategy =

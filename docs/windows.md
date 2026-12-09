@@ -60,6 +60,14 @@ set the stream timestamp to `end - 1`. Use a process-window function to
 include the key or window bounds in an output. When a finite source ends,
 its final watermark closes the remaining event-time windows.
 
+`assignTimestampsAndWatermarks()` adds a timestamp assigner and a
+watermark generator. `setParallelism(n)` on the stream it returns sets
+both, and also the source when you pass the strategy to `fromSource()`.
+Give them the parallelism of their input so each generator reads one
+upstream partition in order. A generator that reads several merged
+partitions follows the fastest one, so a slower partition's records can
+arrive behind the watermark and count as late.
+
 ## Choose a window
 
 Durations are in milliseconds.
@@ -268,6 +276,15 @@ const aligned = env.fromSource(
   'Aligned purchases',
 );
 ```
+
+A strategy takes its record type from its timestamp assigner or watermark
+generator. Here, `strategy` is a
+`WatermarkStrategy<{ occurredAt: number }>`. `fromSource()`,
+`assignTimestampsAndWatermarks()`, and `withWatermarks()` reject it for a
+stream of other records. A strategy with neither, such as
+`forBoundedOutOfOrderness(2_000)`, fits any stream. When you annotate a
+variable that holds a typed strategy, include the type argument: a bare
+`WatermarkStrategy` annotation only accepts strategies that fit any record.
 
 A source that gets ahead pauses when its watermark exceeds the group's
 minimum by more than the allowed drift. Worker groups coordinate the

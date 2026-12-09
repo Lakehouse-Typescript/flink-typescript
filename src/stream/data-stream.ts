@@ -600,12 +600,7 @@ export class DataStream<T> {
 				processElementInPlace,
 			},
 		);
-		return this.environment.stream<T>(
-			nodeId,
-			this.parallelismTargets.length > 0
-				? [...this.parallelismTargets, this.nodeId]
-				: [],
-		);
+		return this.eventTimeStream(nodeId);
 	}
 
 	assignTimestampsSync(
@@ -640,16 +635,11 @@ export class DataStream<T> {
 				processElementInPlaceSync: true,
 			},
 		);
-		return this.environment.stream<T>(
-			nodeId,
-			this.parallelismTargets.length > 0
-				? [...this.parallelismTargets, this.nodeId]
-				: [],
-		);
+		return this.eventTimeStream(nodeId);
 	}
 
 	withWatermarks(
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Watermark Generator",
 	): DataStream<T> {
 		let nodeId = 0;
@@ -665,23 +655,37 @@ export class DataStream<T> {
 				watermarkAlignment: strategy.watermarkAlignment,
 			},
 		);
-		return this.environment.stream<T>(
-			nodeId,
-			this.parallelismTargets.length > 0
-				? [...this.parallelismTargets, this.nodeId]
-				: [],
-		);
+		return this.eventTimeStream(nodeId);
 	}
 
 	assignTimestampsAndWatermarks(
 		assigner: TimestampAssigner<T>,
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Timestamps and Watermarks",
 	): DataStream<T> {
 		return this.assignTimestamps(
 			assigner,
 			`${name} Timestamp Assigner`,
 		).withWatermarks(strategy, `${name} Generator`);
+	}
+
+	/**
+	 * Timestamp assigners and watermark generators that follow each other form
+	 * one event-time chain, which also holds the source when the strategy was
+	 * given to `fromSource`. `setParallelism` on the chain's last stream sets
+	 * every node in it, so each generator reads one upstream partition in order
+	 * over forward edges, as Flink's chained timestamps-and-watermarks operator
+	 * does. A generator at another parallelism than its assigner would read
+	 * merged partitions, let the fastest one advance its watermark, and make
+	 * the slower partitions' records late.
+	 *
+	 * A stream in a chain lists every node of the chain, itself included.
+	 */
+	private eventTimeStream(nodeId: number): DataStream<T> {
+		return this.environment.stream<T>(nodeId, [
+			...this.parallelismTargets,
+			nodeId,
+		]);
 	}
 
 	keyBy<K>(selector: (value: T) => MaybePromise<K>): KeyedStream<K, T> {
@@ -1112,7 +1116,7 @@ export class KeyedStream<K, T> {
 	}
 
 	withWatermarks(
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Keyed Watermark Generator",
 	): DataStream<T> {
 		const routed = this.transform<T>(
@@ -1128,7 +1132,7 @@ export class KeyedStream<K, T> {
 
 	assignTimestampsAndWatermarks(
 		assigner: TimestampAssigner<T>,
-		strategy: WatermarkStrategy,
+		strategy: WatermarkStrategy<T>,
 		name = "Keyed Timestamps and Watermarks",
 	): DataStream<T> {
 		return this.assignTimestamps(assigner, `${name} Timestamp Assigner`)

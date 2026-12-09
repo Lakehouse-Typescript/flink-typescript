@@ -19,10 +19,8 @@ import type {
 } from "./async-iterable.js";
 import { AsyncBroadcast } from "./async-broadcast.js";
 import { isPromiseLike } from "./types.js";
-import {
-	checkpointStateKey,
-	cloneCheckpointState,
-} from "./checkpoint-storage.js";
+import { checkpointStateKey } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	type CheckpointTriggerCoordinator,
 	checkpointTriggersFromContext,

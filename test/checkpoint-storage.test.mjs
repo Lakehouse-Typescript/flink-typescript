@@ -18,13 +18,13 @@ import { closeFileHandleQuietly } from "../dist/stream/checkpoint-file-io.js";
 import { InvalidCheckpointFileError } from "../dist/index.js";
 import {
 	checkpointStateKey,
-	cloneCheckpointState,
 	FileCheckpointStorage,
 	FileSavepointStorage,
 	MemoryCheckpointStorage,
 	mergeCheckpointStates,
 	withCheckpointState,
 } from "../dist/stream/checkpoint-storage.js";
+import { cloneCheckpointState } from "../dist/stream/checkpoint-values.js";
 
 function checkpoint(
 	jobName,

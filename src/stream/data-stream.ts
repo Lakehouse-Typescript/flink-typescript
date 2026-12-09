@@ -32,10 +32,10 @@ import {
 	isPromiseLike,
 } from "./types.js";
 import {
-	cloneCheckpointState,
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	keyedProcessTransform,
 	keyedRichOperatorTransform,

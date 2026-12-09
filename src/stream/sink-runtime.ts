@@ -1,7 +1,5 @@
-import {
-	cloneCheckpointState,
-	mergeCheckpointStates,
-} from "./checkpoint-storage.js";
+import { mergeCheckpointStates } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamSinkRegistration } from "./graph.js";
 import type {
 	SinkContext,

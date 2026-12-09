@@ -19,10 +19,10 @@ import {
 	isPromiseLike,
 } from "./types.js";
 import {
-	cloneCheckpointState,
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";

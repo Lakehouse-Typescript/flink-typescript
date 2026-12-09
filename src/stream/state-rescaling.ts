@@ -1,4 +1,4 @@
-import { cloneCheckpointState } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import { keyedValueToken, type KeyedStateSnapshot } from "./managed-state.js";
 import {
 	FLINK_KEY_GROUP_HASH_ALGORITHM,

@@ -21,7 +21,7 @@ import type {
 	StreamWatermark,
 	TimeWindow,
 } from "./types.js";
-import { cloneCheckpointState } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	isKeyedStateSnapshot,
 	KeyedStateBackend,

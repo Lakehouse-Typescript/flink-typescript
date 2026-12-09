@@ -51,6 +51,7 @@ import {
 } from "./checkpoint-locks.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import { MAX_PARALLELISM } from "./local-exchange.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamCheckpointBarrier } from "./types.js";
 
 /**
@@ -488,22 +489,6 @@ export function withCheckpointState(
 	const states = new Map(barrier.states);
 	states.set(key, cloneCheckpointState(state));
 	return { ...barrier, states };
-}
-
-export function cloneCheckpointState<T>(state: T): T {
-	return isImmutableCheckpointValue(state) ? state : structuredClone(state);
-}
-
-/**
- * Whether a value is a primitive that structuredClone returns unchanged, so
- * a copy of it needs no clone.
- */
-export function isImmutableCheckpointValue(value: unknown): boolean {
-	const type = typeof value;
-	return (
-		value === null ||
-		(type !== "object" && type !== "function" && type !== "symbol")
-	);
 }
 
 export function mergeCheckpointStates(

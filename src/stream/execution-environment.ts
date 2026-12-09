@@ -40,10 +40,10 @@ import {
 	validateCheckpointTriggerOptions,
 } from "./checkpoint-triggers.js";
 import {
-	cloneCheckpointState,
 	FileSavepointStorage,
 	MemoryCheckpointStorage,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import { StreamGraphBuilder } from "./graph.js";
 import type {
 	StreamExecutionPlan,

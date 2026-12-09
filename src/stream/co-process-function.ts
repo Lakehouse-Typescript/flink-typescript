@@ -5,9 +5,9 @@ import {
 } from "./async-iterable.js";
 import {
 	checkpointStateKey,
-	cloneCheckpointState,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	isOperatorStateSnapshot,
 	OperatorStateBackend,

@@ -102,6 +102,17 @@ export interface StreamSavepointStorage {
 export interface CheckpointOptions {
 	readonly intervalMs: number;
 	readonly storage?: StreamCheckpointStorage;
+	/**
+	 * Expire a checkpoint that has not completed this many milliseconds after
+	 * it was triggered. Defaults to 600000 (10 minutes), as in Flink.
+	 */
+	readonly checkpointTimeoutMs?: number;
+	/**
+	 * Consecutive expired checkpoints to tolerate before the job fails.
+	 * Defaults to 0, as in Flink: the first expired checkpoint fails the job,
+	 * and the restart strategy restores the latest completed checkpoint.
+	 */
+	readonly tolerableCheckpointFailures?: number;
 }
 
 const checkpointSaveQueues = new Map<string, Promise<void>>();

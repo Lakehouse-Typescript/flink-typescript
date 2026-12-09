@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CheckpointTriggerCoordinator } from "../dist/stream/checkpoint-triggers.js";
+import {
+	CheckpointExpiredError,
+	CheckpointTriggerCoordinator,
+} from "../dist/stream/checkpoint-triggers.js";
 
 test("checkpoint triggers share one ID and advance after completion", async () => {
 	const triggers = new CheckpointTriggerCoordinator(4n, 1_000);
@@ -225,4 +228,107 @@ test("checkpoint listener notifications succeed when no listeners are registered
 	await triggers.complete(1n);
 	await triggers.notifyCheckpointAborted(1n);
 	triggers.close();
+});
+
+function wait(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("checkpoint triggers fail when a checkpoint expires by default", async () => {
+	const failures = [];
+	const coordinator = new CheckpointTriggerCoordinator(0n, 60_000, undefined, {
+		checkpointTimeoutMs: 20,
+		onCheckpointFailure: (failure) => failures.push(failure),
+	});
+	const reader = coordinator.subscribe();
+	assert.equal(coordinator.requestCheckpoint(), 1n);
+	assert.equal(await reader.waitForCheckpoint(), 1n);
+	reader.markHandled(1n);
+	const completion = coordinator.waitForCompletion(1n);
+	const nextRequest = reader.waitForCheckpoint();
+	await assert.rejects(completion, CheckpointExpiredError);
+	await assert.rejects(nextRequest, /Checkpoint 1 expired .* within 20 ms/u);
+	assert.equal(failures.length, 1);
+	assert.equal(failures[0].checkpointId, 1n);
+	assert.equal(failures[0].fatal, true);
+	assert.equal(failures[0].consecutiveFailures, 1);
+	assert.equal(coordinator.failedCheckpointCount, 1);
+	assert.throws(() => coordinator.requestCheckpoint(), CheckpointExpiredError);
+});
+
+test("checkpoint triggers tolerate expired checkpoints up to the configured count", async () => {
+	const failures = [];
+	const coordinator = new CheckpointTriggerCoordinator(0n, 60_000, undefined, {
+		checkpointTimeoutMs: 20,
+		tolerableCheckpointFailures: 1,
+		onCheckpointFailure: (failure) => failures.push(failure),
+	});
+	assert.equal(coordinator.requestCheckpoint(), 1n);
+	await assert.rejects(
+		coordinator.waitForCompletion(1n),
+		CheckpointExpiredError,
+	);
+	assert.equal(failures.at(-1).fatal, false);
+	assert.equal(coordinator.consecutiveFailedCheckpoints, 1);
+	// The expired checkpoint no longer blocks the next trigger.
+	assert.equal(coordinator.requestCheckpoint(), 2n);
+	await coordinator.complete(2n);
+	assert.equal(coordinator.consecutiveFailedCheckpoints, 0);
+	assert.equal(coordinator.failedCheckpointCount, 1);
+
+	// A late completion of an expired checkpoint still records progress.
+	assert.equal(coordinator.requestCheckpoint(), 3n);
+	await wait(40);
+	assert.equal(coordinator.consecutiveFailedCheckpoints, 1);
+	await coordinator.complete(3n);
+	await coordinator.waitForCompletion(3n);
+	assert.equal(coordinator.consecutiveFailedCheckpoints, 0);
+
+	// Completing in time disarms the expiry.
+	assert.equal(coordinator.requestCheckpoint(), 4n);
+	await coordinator.complete(4n);
+	await wait(40);
+	assert.equal(coordinator.failedCheckpointCount, 2);
+	assert.equal(coordinator.requestCheckpoint(), 5n);
+	await wait(40);
+	assert.equal(coordinator.requestCheckpoint(), 6n);
+	await wait(40);
+	assert.equal(failures.at(-1).fatal, true);
+	assert.equal(coordinator.isOpen(), false);
+});
+
+test("checkpoint trigger expiry validates options and reports handler failures", async () => {
+	for (const options of [
+		{ checkpointTimeoutMs: 0 },
+		{ checkpointTimeoutMs: 1.5 },
+		{ checkpointTimeoutMs: 2_147_483_648 },
+		{ tolerableCheckpointFailures: -1 },
+		{ tolerableCheckpointFailures: 0.5 },
+	]) {
+		assert.throws(
+			() => new CheckpointTriggerCoordinator(0n, 1_000, undefined, options),
+			RangeError,
+		);
+	}
+	const coordinator = new CheckpointTriggerCoordinator(0n, 60_000, undefined, {
+		checkpointTimeoutMs: 10,
+		tolerableCheckpointFailures: 5,
+		onCheckpointFailure() {
+			throw new Error("metric failed");
+		},
+	});
+	coordinator.requestCheckpoint();
+	await assert.rejects(
+		coordinator.waitForCompletion(1n),
+		/expired and its failure handler failed/u,
+	);
+	assert.equal(coordinator.isOpen(), false);
+
+	const closed = new CheckpointTriggerCoordinator(0n, 60_000, undefined, {
+		checkpointTimeoutMs: 10,
+	});
+	closed.requestCheckpoint();
+	closed.close();
+	await wait(30);
+	assert.equal(closed.failedCheckpointCount, 0);
 });

@@ -39,8 +39,10 @@ interface PendingCheckpoint {
 
 export class CheckpointCoordinator {
 	private readonly activeSinks: Set<number>;
+	private readonly committingSinks: ReadonlySet<number>;
 	private readonly pending = new Map<bigint, PendingCheckpoint>();
 	private readonly abortedCheckpointIds = new Set<bigint>();
+	private readonly discardedCheckpointIds = new Set<bigint>();
 	/** State keys of the latest completed checkpoint, in snapshot order. */
 	private latestStateKeys: ReadonlySet<string>;
 	/**
@@ -80,6 +82,11 @@ export class CheckpointCoordinator {
 			);
 		}
 		this.activeSinks = new Set(sinks.map(({ id }) => id));
+		this.committingSinks = new Set(
+			sinks.flatMap(({ id, commitCheckpoint }) =>
+				commitCheckpoint ? [id] : [],
+			),
+		);
 		this.latestStateKeys = new Set(restored?.states.keys());
 		this.restoredStates = restored?.states;
 		this.lastCompletedCheckpointId = restored?.checkpointId ?? 0n;
@@ -104,6 +111,10 @@ export class CheckpointCoordinator {
 			throw new Error(
 				`Sink ${sink.id} acknowledged a checkpoint after completion`,
 			);
+		}
+		if (this.discardedCheckpointIds.has(barrier.checkpointId)) {
+			// The checkpoint was aborted; a later checkpoint captures this progress.
+			return;
 		}
 
 		let pending = this.pending.get(barrier.checkpointId);
@@ -234,11 +245,45 @@ export class CheckpointCoordinator {
 		return states;
 	}
 
+	/**
+	 * Discards a pending checkpoint that will not complete, so the next
+	 * checkpoint can complete instead. A checkpoint is only discarded while no
+	 * snapshot write has started and no active sink stages commits; otherwise
+	 * discarding could drop staged output, so it stays pending and this
+	 * returns false.
+	 */
+	async abortCheckpoint(checkpointId: bigint): Promise<boolean> {
+		if (
+			this.failed ||
+			checkpointId <= this.lastCompletedCheckpointId ||
+			this.discardedCheckpointIds.has(checkpointId) ||
+			this.pending.get(checkpointId)?.processing ||
+			[...this.activeSinks].some((sinkId) => this.committingSinks.has(sinkId))
+		) {
+			return false;
+		}
+		const pending = this.pending.get(checkpointId);
+		this.discardedCheckpointIds.add(checkpointId);
+		this.pending.delete(checkpointId);
+		pending?.resolve();
+		for (const next of this.pending.values()) {
+			this.tryComplete(next);
+		}
+		await this.notifyCheckpointAborted(checkpointId);
+		return true;
+	}
+
+	private nextCheckpointToComplete(): bigint {
+		let checkpointId = this.lastCompletedCheckpointId + 1n;
+		while (this.discardedCheckpointIds.has(checkpointId)) checkpointId += 1n;
+		return checkpointId;
+	}
+
 	private tryComplete(pending: PendingCheckpoint): void {
 		if (
 			this.failed ||
 			pending.processing ||
-			pending.checkpointId !== this.lastCompletedCheckpointId + 1n
+			pending.checkpointId !== this.nextCheckpointToComplete()
 		) {
 			return;
 		}
@@ -424,6 +469,10 @@ export class CheckpointCoordinator {
 		this.latestStateKeys = new Set(states.keys());
 		this.restoredStates = undefined;
 		this.lastCompletedCheckpointId = checkpointId;
+		for (const discarded of this.discardedCheckpointIds) {
+			if (discarded < checkpointId)
+				this.discardedCheckpointIds.delete(discarded);
+		}
 	}
 
 	private notifyCheckpointAborted(checkpointId: bigint): Promise<void> {

@@ -12,6 +12,73 @@ export interface CheckpointLifecycleListener {
 	notifyCheckpointAborted?(checkpointId: bigint): void | PromiseLike<void>;
 }
 
+/** Matches Flink's default `execution.checkpointing.timeout` of 10 minutes. */
+export const DEFAULT_CHECKPOINT_TIMEOUT_MS = 600_000;
+/** Matches Flink's default: the first failed checkpoint fails the job. */
+export const DEFAULT_TOLERABLE_CHECKPOINT_FAILURES = 0;
+
+export interface CheckpointFailure {
+	readonly checkpointId: bigint;
+	readonly error: CheckpointExpiredError;
+	/** Failed checkpoints since the last completed checkpoint. */
+	readonly consecutiveFailures: number;
+	/** True when the failure exceeds the tolerated count and fails the job. */
+	readonly fatal: boolean;
+}
+
+export interface CheckpointTriggerOptions {
+	/** Expire a triggered checkpoint that does not complete in this time. */
+	readonly checkpointTimeoutMs?: number;
+	/** Consecutive expired checkpoints tolerated before the job fails. */
+	readonly tolerableCheckpointFailures?: number;
+	/**
+	 * Called for each expired checkpoint before the coordinator moves on, or
+	 * before it fails when the failure is fatal. Use it to record metrics and
+	 * to abort the pending checkpoint in the checkpoint coordinator.
+	 */
+	readonly onCheckpointFailure?: (failure: CheckpointFailure) => void;
+}
+
+export class CheckpointExpiredError extends Error {
+	constructor(
+		readonly checkpointId: bigint,
+		readonly timeoutMs: number,
+	) {
+		super(
+			`Checkpoint ${checkpointId} expired before completing within ${timeoutMs} ms`,
+		);
+		this.name = "CheckpointExpiredError";
+	}
+}
+
+export function validateCheckpointTriggerOptions(
+	options: Pick<
+		CheckpointTriggerOptions,
+		"checkpointTimeoutMs" | "tolerableCheckpointFailures"
+	>,
+): void {
+	const { checkpointTimeoutMs, tolerableCheckpointFailures } = options;
+	if (
+		checkpointTimeoutMs !== undefined &&
+		(!Number.isSafeInteger(checkpointTimeoutMs) ||
+			checkpointTimeoutMs < 1 ||
+			checkpointTimeoutMs > 2_147_483_647)
+	) {
+		throw new RangeError(
+			"Checkpoint checkpointTimeoutMs must be an integer from 1 to 2147483647",
+		);
+	}
+	if (
+		tolerableCheckpointFailures !== undefined &&
+		(!Number.isSafeInteger(tolerableCheckpointFailures) ||
+			tolerableCheckpointFailures < 0)
+	) {
+		throw new RangeError(
+			"Checkpoint tolerableCheckpointFailures must be a non-negative integer",
+		);
+	}
+}
+
 export class CheckpointTriggerCoordinator {
 	private readonly readers = new Set<CheckpointTriggerSubscription>();
 	private readonly checkpointListeners = new Map<
@@ -26,16 +93,42 @@ export class CheckpointTriggerCoordinator {
 	private nextCheckpointId: bigint;
 	private lastCompletedCheckpointId: bigint;
 	private timer: ReturnType<typeof setInterval> | undefined;
+	private expiryTimer: ReturnType<typeof setTimeout> | undefined;
 	private closed = false;
 	private failure: unknown;
+	private readonly checkpointTimeoutMs: number;
+	private readonly tolerableCheckpointFailures: number;
+	private readonly onCheckpointFailure:
+		| ((failure: CheckpointFailure) => void)
+		| undefined;
+	private failedCheckpoints = 0;
+	private consecutiveFailures = 0;
 
 	constructor(
 		lastCompletedCheckpointId: bigint,
 		private readonly intervalMs: number,
 		private readonly onRequest?: (checkpointId: bigint) => void,
+		options: CheckpointTriggerOptions = {},
 	) {
+		validateCheckpointTriggerOptions(options);
 		this.lastCompletedCheckpointId = lastCompletedCheckpointId;
 		this.nextCheckpointId = lastCompletedCheckpointId + 1n;
+		this.checkpointTimeoutMs =
+			options.checkpointTimeoutMs ?? DEFAULT_CHECKPOINT_TIMEOUT_MS;
+		this.tolerableCheckpointFailures =
+			options.tolerableCheckpointFailures ??
+			DEFAULT_TOLERABLE_CHECKPOINT_FAILURES;
+		this.onCheckpointFailure = options.onCheckpointFailure;
+	}
+
+	/** Checkpoints that expired since this coordinator started. */
+	get failedCheckpointCount(): number {
+		return this.failedCheckpoints;
+	}
+
+	/** Checkpoints that expired since the last completed checkpoint. */
+	get consecutiveFailedCheckpoints(): number {
+		return this.consecutiveFailures;
 	}
 
 	start(): void {
@@ -76,6 +169,7 @@ export class CheckpointTriggerCoordinator {
 		}
 		const checkpointId = this.nextCheckpointId++;
 		this.activate(checkpointId);
+		this.armExpiry(checkpointId);
 		this.onRequest?.(checkpointId);
 		return checkpointId;
 	}
@@ -121,7 +215,11 @@ export class CheckpointTriggerCoordinator {
 	async complete(checkpointId: bigint): Promise<void> {
 		if (this.activeCheckpointId === checkpointId) {
 			this.activeCheckpointId = undefined;
+			this.clearExpiry();
+		}
+		if (checkpointId > this.lastCompletedCheckpointId) {
 			this.lastCompletedCheckpointId = checkpointId;
+			this.consecutiveFailures = 0;
 		}
 		const waiters = this.completionWaiters.get(checkpointId);
 		this.completionWaiters.delete(checkpointId);
@@ -219,6 +317,62 @@ export class CheckpointTriggerCoordinator {
 			clearInterval(this.timer);
 			this.timer = undefined;
 		}
+		this.clearExpiry();
+	}
+
+	private armExpiry(checkpointId: bigint): void {
+		this.clearExpiry();
+		this.expiryTimer = setTimeout(
+			() => this.expire(checkpointId),
+			this.checkpointTimeoutMs,
+		);
+		// An expiry timer alone must not keep a finished process alive.
+		this.expiryTimer.unref?.();
+	}
+
+	private clearExpiry(): void {
+		if (this.expiryTimer !== undefined) {
+			clearTimeout(this.expiryTimer);
+			this.expiryTimer = undefined;
+		}
+	}
+
+	private expire(checkpointId: bigint): void {
+		this.expiryTimer = undefined;
+		if (this.closed || this.activeCheckpointId !== checkpointId) return;
+		this.failedCheckpoints += 1;
+		this.consecutiveFailures += 1;
+		const error = new CheckpointExpiredError(
+			checkpointId,
+			this.checkpointTimeoutMs,
+		);
+		const fatal = this.consecutiveFailures > this.tolerableCheckpointFailures;
+		try {
+			this.onCheckpointFailure?.({
+				checkpointId,
+				error,
+				consecutiveFailures: this.consecutiveFailures,
+				fatal,
+			});
+		} catch (listenerError) {
+			this.fail(
+				new AggregateError(
+					[error, listenerError],
+					`Checkpoint ${checkpointId} expired and its failure handler failed`,
+				),
+			);
+			return;
+		}
+		if (fatal) {
+			this.fail(error);
+			return;
+		}
+		// Let the next trigger start a new checkpoint. Anyone waiting for the
+		// expired checkpoint learns that it will not complete.
+		this.activeCheckpointId = undefined;
+		const waiters = this.completionWaiters.get(checkpointId);
+		this.completionWaiters.delete(checkpointId);
+		for (const waiter of waiters ?? []) waiter.reject(error);
 	}
 
 	private activate(checkpointId: bigint): void {

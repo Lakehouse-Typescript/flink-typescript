@@ -601,3 +601,99 @@ test("checkpoint coordinator carries restored state and reports missing stored s
 		/cannot carry state operator:2 forward/u,
 	);
 });
+
+test("checkpoint coordinator discards an aborted checkpoint so the next one completes", async () => {
+	const storage = recordingStorage();
+	const aborted = [];
+	const first = sink(1, "sink:first");
+	const second = sink(2, "sink:second");
+	const coordinator = new CheckpointCoordinator(
+		"aborted-checkpoint",
+		"graph-v1",
+		storage,
+		[first, second],
+		undefined,
+		undefined,
+		undefined,
+		(checkpointId) => aborted.push(checkpointId),
+	);
+	// Only one sink receives checkpoint 1 before it expires.
+	const blocked = coordinator.acknowledge(
+		first,
+		barrier(1, new Map([["operator:1", 1]])),
+		undefined,
+		context(),
+	);
+	assert.equal(await coordinator.abortCheckpoint(1n), true);
+	await blocked;
+	assert.equal(await coordinator.abortCheckpoint(1n), false);
+	assert.deepEqual(aborted, [1n]);
+	// A late acknowledgement of the aborted checkpoint is ignored.
+	await coordinator.acknowledge(second, barrier(1), undefined, context());
+	await Promise.all([
+		coordinator.acknowledge(
+			first,
+			barrier(2, new Map([["operator:1", 2]])),
+			undefined,
+			context(),
+		),
+		coordinator.acknowledge(second, barrier(2), undefined, context()),
+	]);
+	assert.deepEqual(storage.saves, ["2/0"]);
+	assert.equal(await coordinator.abortCheckpoint(2n), false);
+	// Checkpoint 4 completes after checkpoint 3 was aborted before any ack.
+	assert.equal(await coordinator.abortCheckpoint(3n), true);
+	await Promise.all([
+		coordinator.acknowledge(first, barrier(4), undefined, context()),
+		coordinator.acknowledge(second, barrier(4), undefined, context()),
+	]);
+	assert.deepEqual(storage.saves, ["2/0", "4/0"]);
+	// Checkpoint 6 is fully acknowledged but waits for checkpoint 5, which
+	// one sink skipped; aborting 5 completes 6.
+	const partial = coordinator.acknowledge(first, barrier(5), 5, context());
+	const later = Promise.all([
+		coordinator.acknowledge(first, barrier(6), 6, context()),
+		coordinator.acknowledge(second, barrier(6), 6, context()),
+	]);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(storage.saves, ["2/0", "4/0"]);
+	assert.equal(await coordinator.abortCheckpoint(5n), true);
+	await Promise.all([partial, later]);
+	assert.deepEqual(storage.saves, ["2/0", "4/0", "6/0"]);
+	await coordinator.fail(new Error("stopped"));
+	assert.equal(await coordinator.abortCheckpoint(7n), false);
+});
+
+test("checkpoint coordinator keeps an expired checkpoint that may hold staged output", async () => {
+	const storage = recordingStorage();
+	const plain = sink(1, "sink:plain");
+	const committing = sink(2, "sink:committing", async () => undefined);
+	const coordinator = new CheckpointCoordinator(
+		"staged-output",
+		"graph-v1",
+		storage,
+		[plain, committing],
+	);
+	const first = coordinator.acknowledge(plain, barrier(1), 1, context());
+	// Discarding could drop output that the committing sink stages for it.
+	assert.equal(await coordinator.abortCheckpoint(1n), false);
+	await Promise.all([
+		first,
+		coordinator.acknowledge(committing, barrier(1), "txn", context()),
+	]);
+	assert.deepEqual(storage.saves, ["1/1", "1/0"]);
+
+	const slowSave = deferred();
+	const slow = new CheckpointCoordinator(
+		"slow-save",
+		"graph-v1",
+		{ load: async () => undefined, save: () => slowSave.promise },
+		[plain],
+	);
+	const writing = slow.acknowledge(plain, barrier(1), 1, context());
+	await new Promise((resolve) => setImmediate(resolve));
+	// A checkpoint whose snapshot write started completes or fails on its own.
+	assert.equal(await slow.abortCheckpoint(1n), false);
+	slowSave.resolve();
+	await writing;
+});

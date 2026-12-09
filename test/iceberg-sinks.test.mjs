@@ -2963,3 +2963,42 @@ test("append sinks forward values and reject graph checkpointing before any appe
 	assert.equal(localCalls.length, beforeLocal);
 	assert.equal(restCalls.length, beforeRest);
 });
+
+test("an uncheckpointed rerun with the same IDs fails instead of skipping batches", async () => {
+	const table = createLocalTable();
+	const options = { jobId: "rerun", sinkId: "sink", checkpointEveryRecords: 2 };
+	const ids = (values) => records(values.map((id) => ({ id })));
+
+	assert.deepEqual(
+		await icebergCheckpointedAppendSink(table, options).write(
+			ids([1, 2, 3, 4]),
+			sinkContext({ executionId: "first" }),
+		),
+		{ jobId: "rerun", sinkId: "sink", checkpointId: 2n, recordsCommitted: 4n },
+	);
+	const snapshotsAfterFirstRun = table.metadata.snapshots.length;
+
+	// The second run numbers its batches from 1 again. Before, its first
+	// batch looked already committed by the stored progress and was skipped.
+	await assert.rejects(
+		icebergCheckpointedAppendSink(table, options).write(
+			ids([5, 6, 7, 8, 9, 10]),
+			sinkContext({ executionId: "second" }),
+		),
+		/already has progress for job rerun and sink sink at checkpoint 2.*use a new sinkId/su,
+	);
+	assert.equal(table.metadata.snapshots.length, snapshotsAfterFirstRun);
+
+	assert.deepEqual(
+		await icebergCheckpointedAppendSink(table, {
+			...options,
+			sinkId: "other-sink",
+		}).write(ids([5, 6, 7]), sinkContext({ executionId: "third" })),
+		{
+			jobId: "rerun",
+			sinkId: "other-sink",
+			checkpointId: 2n,
+			recordsCommitted: 3n,
+		},
+	);
+});

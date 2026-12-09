@@ -650,10 +650,16 @@ async function commitAppendBatch<
 				context,
 				attempt === 0,
 			);
-			const recovered = checkpointAlreadyCommitted(current, previous, next);
-			if (recovered) {
-				committed = recovered;
+			// Only a retry can find its own batch committed: the earlier attempt
+			// committed and only its response was lost. Progress found on a
+			// first attempt belongs to someone else, such as an earlier run with
+			// the same IDs, and must not be read as this batch.
+			if (attempt > 0 && sameSinkCheckpoint(current, next)) {
+				committed = current!;
 				return;
+			}
+			if (!sameSinkCheckpoint(current, previous)) {
+				throw uncheckpointedProgressError(current, previous, next);
 			}
 			await transaction.append(
 				rows,
@@ -662,6 +668,36 @@ async function commitAppendBatch<
 		}, context.signal),
 	);
 	return committed;
+}
+
+function sameSinkCheckpoint(
+	left: IcebergSinkCheckpoint | undefined,
+	right: IcebergSinkCheckpoint | undefined,
+): boolean {
+	return left === undefined || right === undefined
+		? left === right
+		: left.checkpointId === right.checkpointId &&
+				left.recordsCommitted === right.recordsCommitted;
+}
+
+function uncheckpointedProgressError(
+	current: IcebergSinkCheckpoint | undefined,
+	previous: IcebergSinkCheckpoint | undefined,
+	next: IcebergSinkCheckpoint,
+): Error {
+	if (previous) {
+		return new Error(
+			`Iceberg table checkpoint for job ${next.jobId} and sink ${next.sinkId} ` +
+				"changed while this batch was being written",
+		);
+	}
+	return new Error(
+		`Iceberg table already has progress for job ${next.jobId} and sink ` +
+			`${next.sinkId} at checkpoint ${current?.checkpointId}. A run without ` +
+			"graph checkpointing starts from the beginning, so it cannot continue " +
+			"that progress: use a new sinkId, or enable checkpointing and restore " +
+			"the job's checkpoint",
+	);
 }
 
 interface CheckpointedSinkSettings<T extends object>

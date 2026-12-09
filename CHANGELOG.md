@@ -110,6 +110,11 @@
   only at the end are documented, with the timeout settings they need.
 - A fresh-start Iceberg sink recovers its first checkpoint after old
   snapshots expire, as long as the staged snapshots' parents remain.
+- A checkpointed Iceberg sink run without graph checkpointing no longer
+  skips rows when the table already has progress for its job and sink ID,
+  as a rerun with the same IDs does. Before, it treated its first batches
+  as already committed, dropped them, and reported success. The run now
+  fails before writing and says to use a new `sinkId`.
 - Keyed `connect().keyBy().process()` jobs with checkpointing no longer fail
   with a duplicate barrier when a source finishes during a checkpoint.
 - Each source emits one barrier per checkpoint, and aborted checkpoints

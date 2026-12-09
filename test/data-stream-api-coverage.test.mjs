@@ -2381,6 +2381,60 @@ test("keyed timestamp wrappers and count windows preserve every control element"
 	);
 });
 
+test("keyed map and filter take synchronous and asynchronous callbacks", async () => {
+	const h = harness();
+	const keyed = h.input.keyBy((row) => row.key);
+	const controls = [
+		{ kind: "watermark", timestamp: 12 },
+		{ kind: "checkpoint", checkpointId: 3n, states: new Map() },
+	];
+	const run = () =>
+		collect(
+			h.registrations.at(-1).transform(
+				[
+					...records([
+						{ key: "a", value: 1 },
+						{ key: "b", value: 2 },
+					]),
+					...controls,
+				],
+				context(),
+			),
+		);
+	const mapped = [
+		{ value: 10, timestamp: 0 },
+		{ value: 20, timestamp: 1 },
+		...controls,
+	];
+	keyed.map((row) => row.value * 10);
+	assert.deepEqual(await run(), mapped);
+	keyed.map(async (row) => row.value * 10);
+	assert.deepEqual(await run(), mapped);
+	keyed.map((row) => ({
+		// biome-ignore lint/suspicious/noThenProperty: a mapper may return any thenable.
+		then: (resolve) => resolve(row.value * 10),
+	}));
+	assert.deepEqual(await run(), mapped);
+
+	const filtered = [
+		{ value: { key: "b", value: 2 }, timestamp: 1 },
+		...controls,
+	];
+	keyed.filter((row) => row.value > 1);
+	assert.deepEqual(await run(), filtered);
+	keyed.filter(async (row) => row.value > 1);
+	assert.deepEqual(await run(), filtered);
+
+	keyed.map(() => {
+		throw new Error("keyed map failed");
+	});
+	await assert.rejects(run(), /keyed map failed/u);
+	keyed.filter(async () => {
+		throw new Error("keyed filter failed");
+	});
+	await assert.rejects(run(), /keyed filter failed/u);
+});
+
 test("keyed stream wrappers forward controls and expose their delegated APIs", async () => {
 	const h = harness();
 	const keyed = h.input.keyBy((value) => value.key);

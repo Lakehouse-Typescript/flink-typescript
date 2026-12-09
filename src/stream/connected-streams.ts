@@ -47,13 +47,25 @@ function connectedInputDistributions<IN1, IN2>(
 	] as const;
 }
 
+/**
+ * Two streams connected by `DataStream.connect()`, for one operator with a
+ * callback per input. Each input keeps the partitioning it was given. The
+ * operator runs at parallelism 1 until `setParallelism()` is called on the
+ * stream it returns.
+ */
 export class ConnectedStreams<IN1, IN2> {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
+		/** The stream whose records go to the first callback. */
 		readonly firstStream: DataStream<IN1>,
+		/** The stream whose records go to the second callback. */
 		readonly secondStream: DataStream<IN2>,
 	) {}
 
+	/**
+	 * Partitions both inputs by key, so that records of either input with the
+	 * same key reach the same subtask and can share keyed state.
+	 */
 	keyBy<K>(
 		firstKeySelector: (value: IN1) => MaybePromise<K>,
 		secondKeySelector: (value: IN2) => MaybePromise<K>,
@@ -66,6 +78,12 @@ export class ConnectedStreams<IN1, IN2> {
 		);
 	}
 
+	/**
+	 * Maps the first input's records with `map1()` and the second's with
+	 * `map2()`, keeping each record's timestamp. Pass a factory to give each
+	 * subtask its own function; a single one works only at parallelism 1, and
+	 * execution fails otherwise. The default operator name is `"Co-Map"`.
+	 */
 	map<OUT>(
 		mapper: CoMapFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -106,6 +124,11 @@ export class ConnectedStreams<IN1, IN2> {
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
 
+	/**
+	 * Like `map()`, with `flatMap1()` and `flatMap2()` emitting any number of
+	 * records through a collector. The default operator name is
+	 * `"Co-Flat Map"`.
+	 */
 	flatMap<OUT>(
 		mapper: CoFlatMapFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -146,6 +169,13 @@ export class ConnectedStreams<IN1, IN2> {
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
 
+	/**
+	 * Runs a `CoProcessFunction`, with operator state, timers, and side
+	 * outputs. Its state and timers are saved with checkpoints. Pass a factory
+	 * to give each subtask its own function; a single one works only at
+	 * parallelism 1, and execution fails otherwise. The default operator name
+	 * is `"Co-Process Function"`.
+	 */
 	process<OUT>(
 		processor: CoProcessFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -203,12 +233,21 @@ function keyedConnectedInputDistributions<K, IN1, IN2>(
 	] as const;
 }
 
+/**
+ * Two connected streams partitioned by key, so that records of either input
+ * with the same key reach the same subtask. The operator runs at parallelism
+ * 1 until `setParallelism()` is called on the stream it returns.
+ */
 export class KeyedConnectedStreams<K, IN1, IN2> {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
+		/** The stream whose records go to the first callback. */
 		readonly firstStream: DataStream<IN1>,
+		/** The stream whose records go to the second callback. */
 		readonly secondStream: DataStream<IN2>,
+		/** Selects the key of a record of the first stream. */
 		readonly firstKeySelector: (value: IN1) => MaybePromise<K>,
+		/** Selects the key of a record of the second stream. */
 		readonly secondKeySelector: (value: IN2) => MaybePromise<K>,
 	) {
 		if (firstStream.environment !== secondStream.environment) {
@@ -218,6 +257,10 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 		}
 	}
 
+	/**
+	 * Like `ConnectedStreams.map()`, with both inputs partitioned by key. The
+	 * default operator name is `"Co-Map"`.
+	 */
 	map<OUT>(
 		mapper: CoMapFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -258,6 +301,10 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
 
+	/**
+	 * Like `ConnectedStreams.flatMap()`, with both inputs partitioned by key.
+	 * The default operator name is `"Co-Flat Map"`.
+	 */
 	flatMap<OUT>(
 		mapper: CoFlatMapFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -298,6 +345,14 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
 
+	/**
+	 * Runs a `KeyedCoProcessFunction`, whose two callbacks share keyed state
+	 * and timers for the current key. State and timers are saved with
+	 * checkpoints and move with their keys on rescale. Pass a factory to give
+	 * each subtask its own function; a single one works only at parallelism
+	 * 1, and execution fails otherwise. The default operator name is
+	 * `"Keyed Co-Process Function"`.
+	 */
 	process<OUT>(
 		processor: KeyedCoProcessFunction<K, IN1, IN2, OUT>,
 		name?: string,
@@ -367,13 +422,30 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 	}
 }
 
+/**
+ * A stream connected to a broadcast stream by `DataStream.connect()`. The
+ * regular stream keeps its partitioning, and every subtask of the operator
+ * receives every broadcast record. The operator runs at parallelism 1 until
+ * `setParallelism()` is called on the stream it returns.
+ */
 export class BroadcastConnectedStreams<IN1, IN2> {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
+		/** The stream whose records go to `processElement()`. */
 		readonly regularStream: DataStream<IN1>,
+		/** The stream whose records go to `processBroadcastElement()`. */
 		readonly broadcastStream: BroadcastStream<IN2>,
 	) {}
 
+	/**
+	 * Runs a `BroadcastProcessFunction`. Broadcast records can update the
+	 * broadcast state named by the broadcast stream's descriptors, which
+	 * regular records can only read. Checkpoints save the broadcast state, and
+	 * each subtask restores all of it. Pass a factory to give each subtask its
+	 * own function; a single one works only at parallelism 1, and execution
+	 * fails otherwise. The default operator name is
+	 * `"Broadcast Process Function"`.
+	 */
 	process<OUT>(
 		processor: BroadcastProcessFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -432,13 +504,22 @@ export class BroadcastConnectedStreams<IN1, IN2> {
 	}
 }
 
+/**
+ * A keyed stream connected to a broadcast stream by `KeyedStream.connect()`.
+ * The keyed records are partitioned by key, and every subtask of the
+ * operator receives every broadcast record. The operator runs at the keyed
+ * stream's parallelism.
+ */
 export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 	private readonly parallelism: number;
 
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
+		/** The stream that was keyed; its records go to `processElement()`. */
 		readonly keyedStream: DataStream<IN1>,
+		/** The stream whose records go to `processBroadcastElement()`. */
 		readonly broadcastStream: BroadcastStream<IN2>,
+		/** Selects the key of a record of `keyedStream`. */
 		readonly keySelector: (value: IN1) => MaybePromise<K>,
 		parallelism = 1,
 	) {
@@ -450,6 +531,18 @@ export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 		this.parallelism = validateParallelism(parallelism);
 	}
 
+	/**
+	 * Runs a `KeyedBroadcastProcessFunction`. Keyed records get keyed state
+	 * and timers for their key and can only read broadcast state; broadcast
+	 * records can update broadcast state and reach the keyed state of every
+	 * key with `applyToKeyedState()`. Checkpoints save both; keyed state and
+	 * timers move with their keys on rescale, and each subtask restores all
+	 * of the broadcast state. The default operator name is
+	 * `"Keyed Broadcast Process Function"`.
+	 *
+	 * @throws Error if a single function, not a factory, is given while the
+	 * keyed stream's parallelism is above 1.
+	 */
 	process<OUT>(
 		processor: KeyedBroadcastProcessFunction<K, IN1, IN2, OUT>,
 		name?: string,

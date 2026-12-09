@@ -278,6 +278,40 @@ test("mergeStreamElements rejects invalid, regressing, and misaligned checkpoint
 		),
 		/conflicting state for shared/u,
 	);
+	await assert.rejects(
+		collect(
+			mergeStreamElements([
+				asAsyncIterable([barrier(1, new Map([["shared", { offset: 1 }]]))]),
+				asAsyncIterable([barrier(1, new Map([["shared", { offset: 2 }]]))]),
+			]),
+		),
+		/conflicting state for shared/u,
+	);
+});
+
+test("mergeStreamElements merges equal states that arrive as separate clones", async () => {
+	// Worker processes deliver structured clones, so the same upstream state
+	// reaches each union input as a distinct but equal object.
+	const sourceState = {
+		splits: [{ id: "0", offset: 7n }],
+		seen: new Map([["a", new Set([1, 2])]]),
+	};
+	const output = await collect(
+		mergeStreamElements([
+			asAsyncIterable([
+				barrier(1, new Map([["source:1:0", structuredClone(sourceState)]])),
+			]),
+			asAsyncIterable([
+				barrier(1, new Map([["source:1:0", structuredClone(sourceState)]])),
+			]),
+		]),
+	);
+	const checkpoints = output.filter(isStreamCheckpointBarrier);
+	assert.equal(checkpoints.length, 1);
+	assert.deepEqual(
+		checkpoints[0]?.states,
+		new Map([["source:1:0", sourceState]]),
+	);
 });
 
 test("mergeStreamElements treats completed inputs as aligned and closes after early return", async () => {

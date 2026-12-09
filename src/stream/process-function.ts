@@ -19,8 +19,9 @@ import type { RichFunction } from "./rich-functions.js";
 import {
 	closeUserFunction,
 	createOperatorRuntimeContext,
+	rejectSharedParallelInstance,
 } from "./rich-functions.js";
-import type { StreamCollector } from "./keyed-process-function.js";
+import { collector, type StreamCollector } from "./keyed-process-function.js";
 
 export interface ProcessFunctionTimerService {
 	currentProcessingTime(): number;
@@ -66,15 +67,7 @@ export function processFunctionTransform<IN, OUT>(
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (input, context) {
 		context.signal.throwIfAborted();
-		if (
-			usesSharedInstance &&
-			context.subtaskIndex !== undefined &&
-			context.operatorParallelism !== 1
-		) {
-			throw new Error(
-				"Parallel process functions must be created by a factory",
-			);
-		}
+		rejectSharedParallelInstance(context, usesSharedInstance, "process");
 
 		const operatorId = getOperatorId();
 		const stateKey = checkpointStateKey(
@@ -141,13 +134,7 @@ export function processFunctionTransform<IN, OUT>(
 							});
 						},
 					},
-					{
-						collect: (value, timestamp = element.timestamp) =>
-							emitted.push({
-								value,
-								timestamp,
-							}),
-					},
+					collector(emitted, element.timestamp),
 				);
 				yield* emitted;
 			}

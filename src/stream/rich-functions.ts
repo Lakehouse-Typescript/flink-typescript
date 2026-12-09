@@ -264,6 +264,27 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 }
 
 /**
+ * Throws when parallel subtasks would share one user function instance,
+ * which happens when a parallel operator gets an instance instead of a
+ * factory.
+ */
+export function rejectSharedParallelInstance(
+	context: SourceContext,
+	usesSharedInstance: boolean,
+	functionKind: string,
+): void {
+	if (
+		usesSharedInstance &&
+		context.subtaskIndex !== undefined &&
+		context.operatorParallelism !== 1
+	) {
+		throw new Error(
+			`Parallel ${functionKind} functions must be created by a factory`,
+		);
+	}
+}
+
+/**
  * Closes a user function. When the operator is already failing, for example
  * because open() threw, that failure stays the reported error even if close()
  * throws too.

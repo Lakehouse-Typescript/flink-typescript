@@ -24,13 +24,16 @@ import type {
 	MapStateDescriptor,
 	ReadOnlyBroadcastState,
 } from "./managed-state.js";
-import {
-	FLINK_KEY_GROUP_HASH_ALGORITHM,
-	readRoutedKey,
-} from "./local-exchange.js";
+import { FLINK_KEY_GROUP_HASH_ALGORITHM } from "./local-exchange.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
+import {
+	tagInput,
+	twoInputs,
+	type TaggedInput as TaggedTwoInput,
+} from "./co-process-function.js";
+import { rejectSharedParallelInstance } from "./rich-functions.js";
 import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
-import { isStreamControlElement, OutputTag } from "./types.js";
+import { OutputTag } from "./types.js";
 
 export interface KeyedBroadcastProcessReadOnlyContext<K> {
 	timestamp(): number | undefined;
@@ -84,12 +87,9 @@ export interface KeyedBroadcastProcessFunction<K, IN1, IN2, OUT> {
 	close?(): MaybePromise<void>;
 }
 
-interface TaggedInput<IN1, IN2> {
-	readonly side: "keyed" | "broadcast";
-	readonly value: IN1 | IN2;
-	readonly routedKeyFound: boolean;
-	readonly routedKey?: unknown;
-}
+type InputSide = "keyed" | "broadcast";
+
+type TaggedInput<IN1, IN2> = TaggedTwoInput<IN1, IN2, InputSide>;
 
 export function keyedBroadcastProcessTransform<K, IN1, IN2, OUT>(
 	createFunction: () => KeyedBroadcastProcessFunction<K, IN1, IN2, OUT>,
@@ -103,20 +103,12 @@ export function keyedBroadcastProcessTransform<K, IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (
-			usesSharedInstance &&
-			context.subtaskIndex !== undefined &&
-			context.operatorParallelism !== 1
-		) {
-			throw new Error(
-				"Parallel keyed broadcast process functions must be created by a factory",
-			);
-		}
-		const keyedInput = inputs[0];
-		const broadcastInput = inputs[1];
-		if (!keyedInput || !broadcastInput) {
-			throw new Error(`Operator ${operatorName} requires two input streams`);
-		}
+		rejectSharedParallelInstance(
+			context,
+			usesSharedInstance,
+			"keyed broadcast process",
+		);
+		const [keyedInput, broadcastInput] = twoInputs(inputs, operatorName);
 
 		const operator = createFunction();
 		let keyedStateBackend: KeyedStateBackend<K> | undefined;
@@ -193,8 +185,8 @@ export function keyedBroadcastProcessTransform<K, IN1, IN2, OUT>(
 			return keySelector(value.value as IN1);
 		};
 		const taggedInputs = mergeStreamElements<TaggedInput<IN1, IN2>>([
-			tagInput<IN1, IN2>(keyedInput, "keyed"),
-			tagInput<IN1, IN2>(broadcastInput, "broadcast"),
+			tagInput<IN1, IN2, InputSide>(keyedInput, "keyed"),
+			tagInput<IN1, IN2, InputSide>(broadcastInput, "broadcast"),
 		]);
 		yield* keyedProcessTransform(
 			selector,
@@ -230,28 +222,6 @@ export function rescaleKeyedBroadcastProcessState<K>(
 		oldKeyGroupHashAlgorithm,
 		newKeyGroupHashAlgorithm,
 	);
-}
-
-async function* tagInput<IN1, IN2>(
-	input: AsyncIterable<StreamElement<unknown>>,
-	side: TaggedInput<IN1, IN2>["side"],
-): AsyncGenerator<StreamElement<TaggedInput<IN1, IN2>>, void, unknown> {
-	for await (const element of input) {
-		if (isStreamControlElement(element)) {
-			yield element;
-		} else {
-			const routed = readRoutedKey<unknown, unknown>(element);
-			yield {
-				...element,
-				value: {
-					side,
-					value: element.value as IN1 | IN2,
-					routedKeyFound: routed.found,
-					...(routed.found && { routedKey: routed.key }),
-				},
-			};
-		}
-	}
 }
 
 function createReadOnlyContext<K>(

@@ -237,3 +237,50 @@ test("count-window checkpoints keep the last window values in order", async () =
 	);
 	assert.deepEqual(records(restored), [33]);
 });
+test("tumbling count windows emit every full window over many records", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy((value) => value % 3)
+			.countWindow(1_000)
+			.aggregate({
+				createAccumulator: () => 0,
+				add: (value, total) => total + value,
+				getResult: (total) => total,
+				merge: (left, right) => left + right,
+			}),
+	);
+	const count = 30_000;
+	const output = await collect(
+		registration.transform(
+			(async function* () {
+				for (let value = 0; value < count; value += 1) {
+					yield { value, timestamp: value };
+				}
+				yield barrier(1n);
+			})(),
+			context(),
+		),
+	);
+	const expected = [];
+	const sums = [0, 0, 0];
+	const seen = [0, 0, 0];
+	for (let value = 0; value < count; value += 1) {
+		const key = value % 3;
+		sums[key] += value;
+		seen[key] += 1;
+		if (seen[key] % 1_000 === 0) {
+			expected.push(sums[key]);
+			sums[key] = 0;
+		}
+	}
+	assert.deepEqual(records(output), expected);
+	assert.deepEqual(
+		[...savedStates(output)[0].values()].map((state) => state.values),
+		[0, 1, 2].map((key) =>
+			Array.from(
+				{ length: 1_000 },
+				(_, index) => count - 3_000 + key + index * 3,
+			),
+		),
+	);
+});

@@ -31,7 +31,6 @@ import { keyedValueToken } from "./managed-state.js";
 import type { StateValueStorage } from "./managed-state.js";
 import {
 	FLINK_KEY_GROUP_HASH_ALGORITHM,
-	readRoutedKey,
 	readRoutedKeyOr,
 	validateParallelism,
 } from "./local-exchange.js";
@@ -113,6 +112,122 @@ function smallIntegerKey(key: unknown): number | undefined {
 		: undefined;
 }
 
+/**
+ * Latest values of one key's count window. `head` marks the oldest value still
+ * inside the window so appending is O(1) instead of Array#shift's O(size).
+ */
+class CountWindowBuffer<K, T> {
+	head = 0;
+
+	constructor(
+		readonly key: K,
+		public count: bigint,
+		public nextWindowEnd: bigint,
+		readonly values: T[],
+	) {}
+
+	/** Appends a value and keeps at most the latest `size` values. */
+	push(value: T, size: number): void {
+		this.values.push(value);
+		if (this.values.length - this.head <= size) return;
+		this.head += 1;
+		// Compact once the dead prefix is a full window long, so each value is
+		// moved at most once.
+		if (this.head >= size) this.compact();
+	}
+
+	checkpoint(): CountWindowAccumulator<K, T> {
+		this.compact();
+		return {
+			key: this.key,
+			count: this.count,
+			nextWindowEnd: this.nextWindowEnd,
+			values: this.values,
+		};
+	}
+
+	private compact(): void {
+		if (this.head === 0) return;
+		this.values.copyWithin(0, this.head);
+		this.values.length -= this.head;
+		this.head = 0;
+	}
+}
+
+function restoreCountWindows<K, T>(
+	restored: unknown,
+): Map<string, CountWindowBuffer<K, T>> {
+	const state = new Map<string, CountWindowBuffer<K, T>>();
+	if (restored === undefined) return state;
+	if (!(restored instanceof Map)) {
+		throw new Error("Count window checkpoint state must be a map");
+	}
+	const saved = cloneCheckpointState(
+		restored as Map<string, CountWindowAccumulator<K, T>>,
+	);
+	for (const [token, window] of saved) {
+		state.set(
+			token,
+			new CountWindowBuffer(
+				window.key,
+				window.count,
+				window.nextWindowEnd,
+				window.values,
+			),
+		);
+	}
+	return state;
+}
+
+async function* runCountWindowTask<K, T, OUT>(
+	input: AsyncIterable<StreamElement<T>>,
+	restored: unknown,
+	stateKey: string,
+	selector: (value: T) => MaybePromise<K>,
+	size: number,
+	slide: number,
+	evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
+): AsyncGenerator<StreamElement<OUT>> {
+	const state = restoreCountWindows<K, T>(restored);
+	const slideCount = BigInt(slide);
+	for await (const element of input) {
+		if (isStreamCheckpointBarrier(element)) {
+			const checkpoint = new Map<string, CountWindowAccumulator<K, T>>();
+			for (const [token, window] of state) {
+				checkpoint.set(token, window.checkpoint());
+			}
+			// withCheckpointState clones the live values synchronously.
+			yield withCheckpointState(element, stateKey, checkpoint);
+			continue;
+		}
+		if (isStreamControlElement(element)) {
+			yield element;
+			continue;
+		}
+		const selected = readRoutedKeyOr(element, selector);
+		const key = (isPromiseLike(selected) ? await selected : selected) as K;
+		const token = keyedValueToken(key);
+		let window = state.get(token);
+		if (!window) {
+			window = new CountWindowBuffer<K, T>(
+				cloneCheckpointState(key),
+				0n,
+				slideCount,
+				[],
+			);
+			state.set(token, window);
+		}
+		window.count += 1n;
+		window.nextWindowEnd = ((window.count - 1n) / slideCount + 1n) * slideCount;
+		window.push(element.value, size);
+		if (window.count === window.nextWindowEnd) {
+			const value = await evaluate(window.values, window.head);
+			window.nextWindowEnd += slideCount;
+			yield recordElement({ ...element, value });
+		}
+	}
+}
+
 export class CountWindowedStream<K, T> {
 	constructor(
 		private readonly input: DataStream<T>,
@@ -134,10 +249,10 @@ export class CountWindowedStream<K, T> {
 		reducer: (previous: T, current: T) => MaybePromise<T>,
 		name = "Keyed Count Window Reduce",
 	): DataStream<T> {
-		return this.runWindow(name, async (values) => {
-			let result = values[0] as T;
-			for (const value of values.slice(1)) {
-				result = await reducer(result, value);
+		return this.runWindow(name, async (values, start) => {
+			let result = values[start] as T;
+			for (let index = start + 1; index < values.length; index += 1) {
+				result = await reducer(result, values[index] as T);
 			}
 			return result;
 		});
@@ -147,10 +262,13 @@ export class CountWindowedStream<K, T> {
 		aggregateFunction: AggregateFunction<T, ACC, OUT>,
 		name = "Keyed Count Window Aggregate",
 	): DataStream<OUT> {
-		return this.runWindow(name, async (values) => {
+		return this.runWindow(name, async (values, start) => {
 			let accumulator = await aggregateFunction.createAccumulator();
-			for (const value of values) {
-				accumulator = await aggregateFunction.add(value, accumulator);
+			for (let index = start; index < values.length; index += 1) {
+				accumulator = await aggregateFunction.add(
+					values[index] as T,
+					accumulator,
+				);
 			}
 			return await aggregateFunction.getResult(accumulator);
 		});
@@ -158,12 +276,9 @@ export class CountWindowedStream<K, T> {
 
 	private runWindow<OUT>(
 		name: string,
-		evaluate: (values: readonly T[]) => MaybePromise<OUT>,
+		evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
 	): DataStream<OUT> {
-		const selector = this.selector;
-		const parallelism = this.parallelism;
-		const size = this.size;
-		const slide = this.slide;
+		const { selector, parallelism, size, slide } = this;
 		let nodeId = 0;
 		nodeId = this.input.environment.addTransform<T, OUT>(
 			this.input.nodeId,
@@ -175,67 +290,22 @@ export class CountWindowedStream<K, T> {
 					nodeId,
 					parallelism,
 					selector,
-					(taskInput, subtaskIndex) =>
-						(async function* () {
-							const stateKey = checkpointStateKey(
-								"operator",
-								nodeId,
-								subtaskIndex,
-							);
-							const restored = context.restoredState.get(stateKey);
-							if (restored !== undefined && !(restored instanceof Map)) {
-								throw new Error("Count window checkpoint state must be a map");
-							}
-							const state =
-								restored === undefined
-									? new Map<string, CountWindowAccumulator<K, T>>()
-									: new Map(
-											cloneCheckpointState(
-												restored as Map<string, CountWindowAccumulator<K, T>>,
-											),
-										);
-							const slideCount = BigInt(slide);
-
-							for await (const element of taskInput) {
-								if (isStreamCheckpointBarrier(element)) {
-									yield withCheckpointState(element, stateKey, state);
-									continue;
-								}
-								if (isStreamControlElement(element)) {
-									yield element;
-									continue;
-								}
-
-								const routed = readRoutedKey<T, K>(element);
-								const selected = routed.found
-									? (routed.key as K)
-									: selector(element.value);
-								const key = isPromiseLike(selected) ? await selected : selected;
-								const token = keyedValueToken(key);
-								let accumulator = state.get(token);
-								if (!accumulator) {
-									accumulator = {
-										key: cloneCheckpointState(key),
-										count: 0n,
-										nextWindowEnd: slideCount,
-										values: [],
-									};
-									state.set(token, accumulator);
-								}
-								accumulator.count += 1n;
-								accumulator.nextWindowEnd =
-									((accumulator.count - 1n) / slideCount + 1n) * slideCount;
-								accumulator.values.push(element.value);
-								if (accumulator.values.length > size) {
-									accumulator.values.shift();
-								}
-								if (accumulator.count === accumulator.nextWindowEnd) {
-									const value = await evaluate(accumulator.values);
-									accumulator.nextWindowEnd += slideCount;
-									yield recordElement({ ...element, value });
-								}
-							}
-						})(),
+					(taskInput, subtaskIndex) => {
+						const stateKey = checkpointStateKey(
+							"operator",
+							nodeId,
+							subtaskIndex,
+						);
+						return runCountWindowTask(
+							taskInput,
+							context.restoredState.get(stateKey),
+							stateKey,
+							selector,
+							size,
+							slide,
+							evaluate,
+						);
+					},
 				),
 			parallelism,
 			false,

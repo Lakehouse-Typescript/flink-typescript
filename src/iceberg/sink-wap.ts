@@ -152,6 +152,7 @@ export async function commitWapAppend(
 		previous,
 		context,
 		true,
+		[staged],
 	);
 	const recovered = checkpointAlreadyCommitted(current, previous, next, {
 		metadata,
@@ -192,6 +193,7 @@ export async function commitWapAppend(
 						previous,
 						context,
 						false,
+						[staged],
 					),
 					previous,
 					next,
@@ -212,7 +214,9 @@ export async function commitWapAppend(
 
 	const published = await loadMetadata();
 	const committed = checkpointAlreadyCommitted(
-		readSinkCheckpointForCommit(published, settings, previous, context, false),
+		readSinkCheckpointForCommit(published, settings, previous, context, false, [
+			staged,
+		]),
 		previous,
 		next,
 		{
@@ -273,6 +277,7 @@ export async function commitWapAppendGroup(
 		previous,
 		context,
 		true,
+		staged,
 	);
 	const recovered = checkpointAlreadyCommitted(current, previous, next, {
 		metadata,
@@ -314,6 +319,7 @@ export async function commitWapAppendGroup(
 						previous,
 						context,
 						false,
+						staged,
 					),
 					previous,
 					next,
@@ -334,7 +340,14 @@ export async function commitWapAppendGroup(
 
 	const published = await loadMetadata();
 	const committed = checkpointAlreadyCommitted(
-		readSinkCheckpointForCommit(published, settings, previous, context, false),
+		readSinkCheckpointForCommit(
+			published,
+			settings,
+			previous,
+			context,
+			false,
+			staged,
+		),
 		previous,
 		next,
 		{
@@ -415,12 +428,20 @@ function icebergSnapshotId(value: bigint | number | string): bigint {
 	return id;
 }
 
+/**
+ * Read the sink progress that a commit builds on. Expired ancestry fails the
+ * read, with two exceptions: the first commit attempt outside recovery, when
+ * the sink has progress or may start fresh; and `staged` writers of a fresh
+ * sink's first checkpoint whose staging point is still retained (see
+ * `freshStartHistoryCoversStaging`).
+ */
 export function readSinkCheckpointForCommit(
 	metadata: IcebergCheckpointMetadata,
 	settings: CheckpointedAppendSettings,
 	previous: IcebergSinkCheckpoint | undefined,
 	context: SinkContext,
 	allowIncompleteHistory: boolean,
+	staged?: readonly StagedIcebergAppend[],
 ): IcebergSinkCheckpoint | undefined {
 	try {
 		return readIcebergSinkCheckpoint(
@@ -433,6 +454,14 @@ export function readSinkCheckpointForCommit(
 	} catch (error) {
 		if (!(error instanceof IncompleteIcebergSinkCheckpointHistoryError)) {
 			throw error;
+		}
+		if (
+			staged &&
+			freshStartHistoryCoversStaging(metadata, staged, previous, settings)
+		) {
+			// No sink progress is retained, and none of this checkpoint's
+			// writers was published after its staging point.
+			return undefined;
 		}
 		if (context.hasPendingCheckpointCommit || !allowIncompleteHistory) {
 			throw error;
@@ -509,18 +538,32 @@ function assertPublishedWapWriterSet(
 			snapshot,
 		]),
 	);
-	const ancestry = readIcebergSinkWapAncestry(
-		metadata,
-		settings.branch,
-		settings.jobId,
-		settings.sinkId,
-		{
-			...(previous && { stopAtCheckpointId: previous.checkpointId }),
-			allowIncompleteHistory:
-				!context.hasPendingCheckpointCommit &&
+	const readAncestry = (allowIncompleteHistory: boolean) =>
+		readIcebergSinkWapAncestry(
+			metadata,
+			settings.branch,
+			settings.jobId,
+			settings.sinkId,
+			{
+				...(previous && { stopAtCheckpointId: previous.checkpointId }),
+				allowIncompleteHistory,
+			},
+		);
+	let ancestry: readonly IcebergSnapshotMetadata[];
+	try {
+		ancestry = readAncestry(
+			!context.hasPendingCheckpointCommit &&
 				settings.allowFreshStartWithIncompleteHistory,
-		},
-	);
+		);
+	} catch (error) {
+		if (
+			!(error instanceof IncompleteIcebergSinkCheckpointHistoryError) ||
+			!freshStartHistoryCoversStaging(metadata, staged, previous, settings)
+		) {
+			throw error;
+		}
+		ancestry = readAncestry(true);
+	}
 
 	for (const publishedSnapshot of ancestry) {
 		const summary = publishedSnapshot.summary;
@@ -591,6 +634,56 @@ function assertPublishedWapWriterSet(
 			throw new Error(`Iceberg has not published expected WAP writer ${wapId}`);
 		}
 	}
+}
+
+/**
+ * Whether the retained branch history is enough to tell if the first
+ * checkpoint of a fresh sink was published. A staged snapshot can only be
+ * published on top of the snapshot it was staged on, so while the branch
+ * ancestry still reaches the parent of every staged snapshot, expired history
+ * beyond it cannot hide a publication. The expired history itself holds no
+ * earlier progress for the sink: that is what
+ * `allowFreshStartWithIncompleteHistory` asserts. A recovery, or a retry
+ * after an unknown outcome, can then replay the commit or recognize it by its
+ * WAP IDs without the expired history.
+ */
+function freshStartHistoryCoversStaging(
+	metadata: IcebergCheckpointMetadata,
+	staged: readonly StagedIcebergAppend[],
+	previous: IcebergSinkCheckpoint | undefined,
+	settings: CheckpointedAppendSettings,
+): boolean {
+	if (previous || !settings.allowFreshStartWithIncompleteHistory) {
+		return false;
+	}
+	const stagingParents = new Set<string>();
+	for (const append of staged) {
+		const snapshot = metadata.snapshots?.find(
+			(candidate) =>
+				String(candidate["snapshot-id"]) === String(append.snapshotId),
+		);
+		const parent =
+			snapshot?.summary?.["wap.id"] === append.wapId
+				? snapshot["parent-snapshot-id"]
+				: undefined;
+		if (parent === undefined || parent === null) {
+			// The staged snapshot expired, or the branch was empty when it was
+			// staged; either way the retained history proves nothing.
+			return false;
+		}
+		stagingParents.add(String(parent));
+	}
+	const retained = readIcebergSinkWapAncestry(
+		metadata,
+		settings.branch,
+		settings.jobId,
+		settings.sinkId,
+		{ allowIncompleteHistory: true },
+	);
+	for (const snapshot of retained) {
+		stagingParents.delete(String(snapshot["snapshot-id"]));
+	}
+	return stagingParents.size === 0;
 }
 
 function isRetryableCommitError(error: unknown): boolean {

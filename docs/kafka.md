@@ -80,8 +80,33 @@ Commits only report progress to Kafka, for example for consumer lag
 monitoring. Recovery reads offsets from checkpoint state, so a failed commit
 never fails the checkpoint or the job. The source counts commits in the
 `commitsSucceeded` and `commitsFailed` metrics, and passes each failure to
-`onCommitError(error, { checkpointId, offsets })`. Without `onCommitError`, the
-source logs a warning with `console.warn`.
+`onCommitError(error, { checkpointId, offsets })`.
+
+Without `onCommitError`, or when it throws, the source logs only the first
+failure after a successful commit with `console.warn`, because an unreachable
+broker fails the commit of every checkpoint. When a commit succeeds again, it
+logs how many commits failed in between with `console.info`. Pass
+`onCommitError`, or alert on `commitsFailed`, to see every failure.
+
+### Consumer crashes
+
+KafkaJS `consumer.run()` resolves once the consumer has joined its group.
+KafkaJS reports a later failure, such as a fetch that fails with
+`TOPIC_AUTHORIZATION_FAILED`, only through the `consumer.crash` event. The
+source listens for that event from before `run()` until the source closes:
+
+- If KafkaJS will not restart the consumer (`restart: false`), the source
+  fails with the crash error after the records already read, and the job
+  fails or restarts according to its restart strategy.
+- If KafkaJS restarts the consumer, the source keeps running. The restarted
+  consumer rejoins from the group's committed offsets, which can trail the
+  records already read or not exist yet, so the source seeks each partition
+  it has read to the offset after its last read record.
+
+A consumer client other than KafkaJS reports crashes by implementing the
+optional `on('consumer.crash', listener)` method of `KafkaConsumerClient`,
+which returns a function that removes the listener. Without `on`, the source
+cannot observe crashes that `run()` does not report.
 
 ## Write to a topic
 

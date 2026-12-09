@@ -1930,6 +1930,204 @@ test("explicit fresh sinks can publish after ancestry has expired", async () => 
 	await writing;
 });
 
+/** A table whose only retained snapshot has an expired parent. */
+function createExpiredHistoryTable() {
+	return createLocalTable({
+		"snapshot-id": 2n,
+		"parent-snapshot-id": 1n,
+		summary: {},
+	});
+}
+
+/** The WAP IDs published on the main branch, newest first. */
+function publishedWapIds(table) {
+	const snapshots = new Map(
+		table.metadata.snapshots.map((snapshot) => [
+			BigInt(snapshot["snapshot-id"]),
+			snapshot,
+		]),
+	);
+	const published = [];
+	let current = table.metadata["current-snapshot-id"];
+	while (current !== null && current !== undefined) {
+		const snapshot = snapshots.get(BigInt(current));
+		if (!snapshot) break;
+		const wapId =
+			snapshot.summary?.["published-wap-id"] ?? snapshot.summary?.["wap.id"];
+		if (wapId) published.push(wapId);
+		current = snapshot["parent-snapshot-id"];
+	}
+	return published;
+}
+
+/** Stage checkpoint 1 of a fresh sink and return its stored committable. */
+async function stageFreshCheckpoint(table, writerParallelism) {
+	const sink = icebergCheckpointedAppendSink(table, {
+		jobId: "job",
+		sinkId: "fresh-replay",
+		writerParallelism,
+		allowFreshStartWithIncompleteHistory: true,
+	});
+	const context = sinkContext({ checkpointingEnabled: true });
+	assert.equal(await sink.restoreState(context), undefined);
+	const write = startCheckpointedSinkWrite(sink, context, [
+		{ id: 1 },
+		{ id: 2 },
+	]);
+	await write.ready;
+	const barrier = checkpointBarrier(1);
+	const committable = structuredClone(
+		await sink.prepareCheckpoint(barrier, context),
+	);
+	return { sink, context, barrier, committable, write };
+}
+
+/** Restore a new sink instance and replay the pending checkpoint 1 commit. */
+async function replayFreshCheckpoint(table, writerParallelism, staged) {
+	const sink = icebergCheckpointedAppendSink(table, {
+		jobId: "job",
+		sinkId: "fresh-replay",
+		writerParallelism,
+		allowFreshStartWithIncompleteHistory: true,
+	});
+	const context = sinkContext({
+		checkpointingEnabled: true,
+		hasPendingCheckpointCommit: true,
+		restoredCheckpointId: 1n,
+	});
+	await sink.restoreState(context);
+	return sink.commitCheckpoint(staged.barrier, staged.committable, context);
+}
+
+test("a fresh sink replays its first checkpoint after ancestry has expired", async () => {
+	for (const writerParallelism of [1, 2]) {
+		for (const publishedBeforeCrash of [false, true]) {
+			const label = `writers=${writerParallelism} published=${publishedBeforeCrash}`;
+			const table = createExpiredHistoryTable();
+			const staged = await stageFreshCheckpoint(table, writerParallelism);
+			const wapIds = staged.committable.staged.map(({ wapId }) => wapId);
+			if (publishedBeforeCrash) {
+				await staged.sink.commitCheckpoint(
+					staged.barrier,
+					staged.committable,
+					staged.context,
+				);
+				// Another writer commits on top before the job recovers.
+				await table.transaction(({ table: current }) =>
+					current.append([{ id: 99 }]),
+				);
+			}
+			staged.write.release.resolve();
+			await staged.write.writing;
+
+			const committed = await replayFreshCheckpoint(
+				table,
+				writerParallelism,
+				staged,
+			);
+
+			assert.equal(committed.checkpointId, 1n, label);
+			assert.equal(committed.recordsCommitted, 2n, label);
+			assert.deepEqual(
+				publishedWapIds(table).sort(),
+				[...wapIds].sort(),
+				`${label}: each writer is published exactly once`,
+			);
+		}
+	}
+});
+
+test("a fresh sink retries a conflicting first publication after ancestry has expired", async () => {
+	const table = createExpiredHistoryTable();
+	const transaction = table.transaction.bind(table);
+	let transactions = 0;
+	table.transaction = async (work, options) => {
+		transactions += 1;
+		// Transactions 1 and 2 stage the two writers; 3 publishes them.
+		if (transactions === 3) {
+			throw Object.assign(new Error("concurrent commit"), {
+				code: "COMMIT_CONFLICT",
+			});
+		}
+		return transaction(work, options);
+	};
+	const staged = await stageFreshCheckpoint(table, 2);
+
+	const committed = await staged.sink.commitCheckpoint(
+		staged.barrier,
+		staged.committable,
+		staged.context,
+	);
+
+	assert.equal(transactions, 4);
+	assert.equal(committed.recordsCommitted, 2n);
+	assert.deepEqual(
+		publishedWapIds(table).sort(),
+		staged.committable.staged.map(({ wapId }) => wapId).sort(),
+	);
+	staged.write.release.resolve();
+	await staged.write.writing;
+});
+
+test("a fresh sink does not replay its first checkpoint when expiry hides where it was staged", async () => {
+	const expire = (table, snapshotId) => {
+		const index = table.metadata.snapshots.findIndex(
+			(snapshot) => BigInt(snapshot["snapshot-id"]) === BigInt(snapshotId),
+		);
+		assert.notEqual(index, -1);
+		table.metadata.snapshots.splice(index, 1);
+	};
+	const appendOther = (table, id) =>
+		table.transaction(({ table: current }) => current.append([{ id }]));
+	// Each scenario hides whether a writer was published before the crash.
+	const scenarios = [
+		{
+			name: "the snapshot the batch was staged on expired",
+			createTable: createExpiredHistoryTable,
+			async expireAfterStaging(table) {
+				await appendOther(table, 99);
+				expire(table, 2n);
+			},
+		},
+		{
+			name: "the staged snapshot expired",
+			createTable: createExpiredHistoryTable,
+			async expireAfterStaging(table, staged) {
+				expire(table, staged.committable.staged[0].snapshotId);
+			},
+		},
+		{
+			name: "the batch was staged on an empty branch",
+			createTable: () => createLocalTable(),
+			async expireAfterStaging(table) {
+				await appendOther(table, 98);
+				const [first] = table.metadata.snapshots.filter(
+					(snapshot) => !snapshot.summary["wap.id"],
+				);
+				await appendOther(table, 99);
+				expire(table, first["snapshot-id"]);
+			},
+		},
+	];
+	for (const scenario of scenarios) {
+		for (const writerParallelism of [1, 2]) {
+			const label = `${scenario.name}, writers=${writerParallelism}`;
+			const table = scenario.createTable();
+			const staged = await stageFreshCheckpoint(table, writerParallelism);
+			staged.write.release.resolve();
+			await staged.write.writing;
+			await scenario.expireAfterStaging(table, staged);
+
+			await assert.rejects(
+				replayFreshCheckpoint(table, writerParallelism, staged),
+				IncompleteIcebergSinkCheckpointHistoryError,
+				label,
+			);
+			assert.deepEqual(publishedWapIds(table), [], label);
+		}
+	}
+});
+
 test("REST checkpointed sink stages and transactionally publishes checkpointed rows", async () => {
 	const catalog = createRestCatalog();
 	const sink = restIcebergCheckpointedAppendSink(catalog, "db.events", {

@@ -7,7 +7,11 @@ import {
 	readStreamIteratorNext,
 } from "./async-iterable.js";
 import type { StreamFastNextIterator } from "./async-iterable.js";
-import { isStreamCheckpointBarrier, isPromiseLike } from "./types.js";
+import {
+	isStreamCheckpointBarrier,
+	isStreamWatermark,
+	isPromiseLike,
+} from "./types.js";
 import type {
 	MaybePromise,
 	OutputTag,
@@ -520,23 +524,21 @@ export class WindowDeadlineQueue {
 	}
 }
 
+/**
+ * Fires and cleans up the windows whose deadlines are at or before `time`
+ * (the event-time watermark, or the processing time of a timer tick). The
+ * caller forwards any watermark itself; `functionWatermark` is the event-time
+ * watermark that window functions observe through their context.
+ */
 export function advanceWindowWatermark<K, ACC, OUT>(
 	state: Map<string, KeyedWindowState<K, ACC>>,
 	deadlines: WindowDeadlineQueue,
 	runtime: WindowRuntime<K, ACC, OUT>,
-	element: StreamWatermark,
-	currentWatermark: number,
+	time: number,
+	functionWatermark: number,
 	latenessMs: number,
 	hasSeenWatermark: boolean,
-):
-	| {
-			readonly hasSeenWatermark: true;
-			readonly outputs: StreamElement<OUT>[];
-	  }
-	| PromiseLike<{
-			readonly hasSeenWatermark: true;
-			readonly outputs: StreamElement<OUT>[];
-	  }> {
+): MaybePromise<StreamElement<OUT>[]> {
 	const ready: Array<{
 		readonly key: K | undefined;
 		readonly window: TimeWindow;
@@ -552,7 +554,7 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 				const window = { start, end: activeWindow.end };
 				if (
 					!activeWindow.fired &&
-					windowMaxTimestamp(activeWindow.end) <= currentWatermark
+					windowMaxTimestamp(activeWindow.end) <= time
 				) {
 					ready.push({
 						key: activeWindows.key,
@@ -561,9 +563,7 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 					});
 					activeWindow.fired = true;
 				}
-				if (
-					windowCleanupTime(activeWindow.end, latenessMs) <= currentWatermark
-				) {
+				if (windowCleanupTime(activeWindow.end, latenessMs) <= time) {
 					cleanup.push({ key: activeWindows.key, window });
 					activeWindows.windows.delete(start);
 				} else {
@@ -581,7 +581,7 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 	} else {
 		while (true) {
 			const deadline = deadlines.peek();
-			if (!deadline || deadline.timestamp > currentWatermark) break;
+			if (!deadline || deadline.timestamp > time) break;
 			deadlines.pop();
 			const activeWindows = state.get(deadline.token);
 			const activeWindow = activeWindows?.windows.get(deadline.start);
@@ -616,18 +616,13 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 			}
 		}
 	}
-	if (ready.length === 0 && cleanup.length === 0) {
-		return { hasSeenWatermark: true, outputs: [element] };
-	}
+	if (ready.length === 0 && cleanup.length === 0) return [];
 	ready.sort(
 		(left, right) =>
 			left.window.end - right.window.end ||
 			left.window.start - right.window.start,
 	);
-	const fireAndClear = async (): Promise<{
-		hasSeenWatermark: true;
-		outputs: StreamElement<OUT>[];
-	}> => {
+	const fireAndClear = async (): Promise<StreamElement<OUT>[]> => {
 		const outputs: StreamElement<OUT>[] = [];
 		for (const item of ready) {
 			outputs.push(
@@ -635,22 +630,21 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 					item.key,
 					item.window,
 					item.value,
-					currentWatermark,
+					functionWatermark,
 				)),
 			);
 		}
 		for (const item of cleanup) {
 			outputs.push(
-				...(await runtime.clear(item.key, item.window, currentWatermark)),
+				...(await runtime.clear(item.key, item.window, functionWatermark)),
 			);
 		}
-		outputs.push(element);
-		return { hasSeenWatermark: true, outputs };
+		return outputs;
 	};
 	return fireAndClear();
 }
 
-const processingTimeWindowWatermarks = new WeakSet<object>();
+const processingTimeTicks = new WeakSet<object>();
 
 /**
  * Marks a prefetched promise as handled. The consumer may be busy in user code
@@ -661,6 +655,14 @@ function observeRejection<T>(promise: Promise<T>): Promise<T> {
 	return promise;
 }
 
+/**
+ * Interleaves the window input with processing-time timer ticks. A tick is a
+ * watermark-shaped marker (see isProcessingTimeTick) that drives window firing
+ * and is never forwarded. Upstream event-time watermarks pass through, except
+ * the end-of-input +Infinity watermark, which is held back and emitted only
+ * after every pending processing-time window has fired so that those results
+ * are not late downstream.
+ */
 export async function* processingTimeWindowInput<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	signal: AbortSignal,
@@ -683,19 +685,13 @@ export async function* processingTimeWindowInput<T>(
 	let nextInput = readInput();
 	let nextTimer: Promise<{ readonly kind: "timer" }> | undefined;
 	let inputCompleted = false;
-	let finalWatermarkEmitted = false;
 	let terminalCheckpoint: StreamElement<T> | undefined;
 
 	try {
 		while (true) {
 			signal.throwIfAborted();
 			if (inputCompleted && !hasPendingDeadline()) {
-				if (!finalWatermarkEmitted) {
-					const watermark = watermarkElement(Number.POSITIVE_INFINITY);
-					processingTimeWindowWatermarks.add(watermark);
-					finalWatermarkEmitted = true;
-					yield watermark;
-				}
+				yield watermarkElement(Number.POSITIVE_INFINITY);
 				if (terminalCheckpoint) {
 					const completion = await nextInput;
 					if (completion && !completion.result.done) {
@@ -717,9 +713,9 @@ export async function* processingTimeWindowInput<T>(
 				: await Promise.race([nextInput, nextTimer]);
 			if (next.kind === "timer") {
 				nextTimer = undefined;
-				const watermark = watermarkElement(Date.now() - 1);
-				processingTimeWindowWatermarks.add(watermark);
-				yield watermark;
+				const tick = watermarkElement(Date.now() - 1);
+				processingTimeTicks.add(tick);
+				yield tick;
 				continue;
 			}
 			if (next.result.done) {
@@ -736,6 +732,12 @@ export async function* processingTimeWindowInput<T>(
 				inputCompleted = true;
 				continue;
 			}
+			if (
+				isStreamWatermark(next.result.value) &&
+				next.result.value.timestamp === Number.POSITIVE_INFINITY
+			) {
+				continue;
+			}
 			yield next.result.value;
 		}
 	} finally {
@@ -746,10 +748,8 @@ export async function* processingTimeWindowInput<T>(
 	}
 }
 
-export function isProcessingTimeWindowWatermark(
-	element: StreamWatermark,
-): boolean {
-	return processingTimeWindowWatermarks.has(element);
+export function isProcessingTimeTick(element: StreamWatermark): boolean {
+	return processingTimeTicks.has(element);
 }
 
 export function scheduleWindowDeadlines(

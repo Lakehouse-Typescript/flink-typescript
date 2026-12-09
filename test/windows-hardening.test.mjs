@@ -274,3 +274,95 @@ for (const [name, build] of [
 		}
 	});
 }
+
+const watermarks = (output) =>
+	output
+		.filter((element) => element.kind === "watermark")
+		.map((element) => element.timestamp);
+
+test("processing-time windows forward upstream watermarks instead of wall-clock ones", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy((value) => value.key)
+			.windowTumblingProcessingTime(5)
+			.reduce((left, right) => ({
+				key: left.key,
+				total: left.total + right.total,
+			})),
+	);
+	const output = await collect(
+		registration.transform(
+			(async function* () {
+				yield { value: { key: "a", total: 1 }, timestamp: undefined };
+				yield { kind: "watermark", timestamp: 5 };
+				yield { kind: "watermark", timestamp: 3 };
+				await sleep(40);
+				yield { kind: "watermark", timestamp: 7 };
+			})(),
+			context(),
+		),
+	);
+	assert.deepEqual(watermarks(output), [5, 7, Number.POSITIVE_INFINITY]);
+	const resultIndex = output.findIndex((element) => !("kind" in element));
+	assert.deepEqual(output[resultIndex].value, { key: "a", total: 1 });
+	assert.equal(output[resultIndex - 1].timestamp, 5);
+	assert.equal(output[resultIndex + 1].timestamp, 7);
+});
+
+test("processing-time windows hold the end-of-input watermark until pending windows fire", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy((value) => value.key)
+			.windowSessionProcessingTime(5)
+			.reduce((left, right) => ({
+				key: left.key,
+				total: left.total + right.total,
+			})),
+	);
+	const output = await collect(
+		registration.transform(
+			elements([
+				{ value: { key: "a", total: 1 }, timestamp: undefined },
+				{ value: { key: "a", total: 2 }, timestamp: undefined },
+				{ kind: "watermark", timestamp: Number.POSITIVE_INFINITY },
+			]),
+			context(),
+		),
+	);
+	assert.deepEqual(
+		output.map((element) => element.kind ?? "record"),
+		["record", "watermark"],
+	);
+	assert.deepEqual(output[0].value, { key: "a", total: 3 });
+	assert.deepEqual(watermarks(output), [Number.POSITIVE_INFINITY]);
+});
+
+test("processing-time window functions observe the upstream event-time watermark", async () => {
+	const observed = [];
+	const registration = harness((stream) =>
+		stream
+			.keyBy((value) => value.key)
+			.windowTumblingProcessingTime(5)
+			.process({
+				process(_key, context, values, output) {
+					observed.push(context.currentWatermark());
+					output.collect([...values].length);
+				},
+			}),
+	);
+	const output = await collect(
+		registration.transform(
+			elements([
+				{ kind: "watermark", timestamp: 42 },
+				{ value: { key: "a" }, timestamp: undefined },
+			]),
+			context(),
+		),
+	);
+	assert.deepEqual(observed, [42]);
+	assert.deepEqual(
+		records(output).map(({ value }) => value),
+		[1],
+	);
+	assert.deepEqual(watermarks(output), [42, Number.POSITIVE_INFINITY]);
+});

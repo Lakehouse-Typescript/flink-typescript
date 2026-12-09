@@ -50,7 +50,7 @@ import {
 	createWindowValueRuntime,
 	eventTimeWindowInput,
 	fixedWindowsFor,
-	isProcessingTimeWindowWatermark,
+	isProcessingTimeTick,
 	mergeWindowElementBuffers,
 	processingTimeWindowInput,
 	recordElement,
@@ -640,6 +640,13 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 								timeDomain === "processing-time"
 									? Number.NEGATIVE_INFINITY
 									: (restored?.currentWatermark ?? Number.NEGATIVE_INFINITY);
+							// Event-time watermark seen by window functions. For processing-time
+							// windows it is the upstream watermark forwarded downstream; the
+							// firing clock above is driven by processing-time timer ticks.
+							let eventTimeWatermark =
+								timeDomain === "processing-time"
+									? Number.NEGATIVE_INFINITY
+									: currentWatermark;
 							let hasSeenWatermark =
 								timeDomain === "processing-time" ||
 								currentWatermark !== Number.NEGATIVE_INFINITY ||
@@ -820,7 +827,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 										yield withCheckpointState(element, stateKey, {
 											version: 2,
 											windows: cloneWindows(state),
-											currentWatermark,
+											currentWatermark: eventTimeWatermark,
 											...(runtimeSnapshot && {
 												globalState: runtimeSnapshot.globalState,
 												windowState: runtimeSnapshot.windowState,
@@ -833,10 +840,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 										continue;
 									}
 									if (!knownRecord && isStreamWatermark(element)) {
-										if (
+										const isTick =
 											timeDomain === "processing-time" &&
-											!isProcessingTimeWindowWatermark(element)
-										) {
+											isProcessingTimeTick(element);
+										if (timeDomain === "processing-time" && !isTick) {
+											// Like Flink's WindowOperator, forward upstream watermarks.
+											if (element.timestamp > eventTimeWatermark) {
+												eventTimeWatermark = element.timestamp;
+												yield element;
+											}
 											continue;
 										}
 										if (element.timestamp <= currentWatermark) {
@@ -845,6 +857,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 										const previousGlobalStateSize =
 											assigner.kind === "global" ? state.size : 0;
 										currentWatermark = element.timestamp;
+										if (!isTick) eventTimeWatermark = currentWatermark;
 										if (assigner.kind === "global") {
 											hasSeenWatermark = true;
 										}
@@ -852,22 +865,23 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 											state,
 											deadlines,
 											runtime,
-											element,
 											currentWatermark,
+											eventTimeWatermark,
 											latenessMs,
 											hasSeenWatermark,
 										);
-										const result = isPromiseLike(transition)
+										const outputs = isPromiseLike(transition)
 											? await transition
 											: transition;
-										hasSeenWatermark = result.hasSeenWatermark;
+										hasSeenWatermark = true;
 										if (
 											assigner.kind === "global" &&
 											state.size !== previousGlobalStateSize
 										) {
 											rebuildGlobalAccumulatorCache();
 										}
-										for (const output of result.outputs) yield output;
+										for (const output of outputs) yield output;
+										if (!isTick) yield element;
 										timerScheduler?.update();
 										continue;
 									}
@@ -990,7 +1004,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 													keyedWindows.key,
 													{ start, end },
 													value,
-													currentWatermark,
+													eventTimeWatermark,
 												)) {
 													yield output;
 												}
@@ -1039,7 +1053,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 													...(await runtime.clear(
 														keyedWindows.key,
 														{ start, end: window.end },
-														currentWatermark,
+														eventTimeWatermark,
 													)),
 												);
 												keyedWindows.windows.delete(start);
@@ -1214,7 +1228,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 											item.key,
 											item.window,
 											item.value,
-											currentWatermark,
+											eventTimeWatermark,
 										);
 									}
 									timerScheduler?.update();

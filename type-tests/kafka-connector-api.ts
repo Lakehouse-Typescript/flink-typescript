@@ -26,7 +26,7 @@ kafkaSource({
 	},
 });
 
-// Consumers other than KafkaJS can report crashes through `on`.
+// Consumers other than KafkaJS can report crashes and rebalances through `on`.
 const customConsumer: KafkaConsumerClient = {
 	connect() {},
 	subscribe() {},
@@ -36,8 +36,13 @@ const customConsumer: KafkaConsumerClient = {
 	stop() {},
 	disconnect() {},
 	on(eventName, listener) {
-		const name: "consumer.crash" = eventName;
-		listener({ payload: { error: new Error(name), restart: false } });
+		if (eventName === "consumer.crash") {
+			listener({ payload: { error: new Error(eventName), restart: false } });
+		} else {
+			const name: "consumer.group_join" = eventName;
+			listener({ payload: {} });
+			void name;
+		}
 		return () => {};
 	},
 };

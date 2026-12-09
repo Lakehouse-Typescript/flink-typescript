@@ -225,7 +225,7 @@ test("Kafka source forwards deserialization and consumer-run failures", async ()
  * the consumer joins, and later crashes only reach `consumer.crash` listeners.
  */
 class CrashReportingConsumer extends FakeConsumer {
-	crashListeners = new Set();
+	listeners = new Map();
 	subscribedEvents = [];
 
 	run(options) {
@@ -235,13 +235,29 @@ class CrashReportingConsumer extends FakeConsumer {
 
 	on(eventName, listener) {
 		this.subscribedEvents.push(eventName);
-		this.crashListeners.add(listener);
-		return () => this.crashListeners.delete(listener);
+		const listeners = this.listeners.get(eventName) ?? new Set();
+		this.listeners.set(eventName, listeners);
+		listeners.add(listener);
+		return () => listeners.delete(listener);
+	}
+
+	/** Listeners of every event that are still subscribed. */
+	get listenerCount() {
+		let count = 0;
+		for (const listeners of this.listeners.values()) count += listeners.size;
+		return count;
 	}
 
 	crash(error, restart) {
-		for (const listener of this.crashListeners) {
+		for (const listener of this.listeners.get("consumer.crash") ?? []) {
 			listener({ payload: { error, groupId: "group", restart } });
+		}
+	}
+
+	/** Reports that the consumer joined its group again after a rebalance. */
+	rejoin() {
+		for (const listener of this.listeners.get("consumer.group_join") ?? []) {
+			listener({ payload: { groupId: "group", memberId: "member" } });
 		}
 	}
 }
@@ -258,7 +274,10 @@ test("Kafka source keeps reading across a consumer crash that KafkaJS restarts",
 	});
 	await source.restoreState(undefined, context);
 	const input = await source.openWithCheckpoints(context);
-	assert.deepEqual(consumer.subscribedEvents, ["consumer.crash"]);
+	assert.deepEqual(consumer.subscribedEvents, [
+		"consumer.crash",
+		"consumer.group_join",
+	]);
 	const iterator = input[Symbol.asyncIterator]();
 	await consumer.emit([kafkaMessage(4, "before-crash")]);
 	assert.equal((await iterator.next()).value?.value, "before-crash");
@@ -275,7 +294,82 @@ test("Kafka source keeps reading across a consumer crash that KafkaJS restarts",
 
 	await iterator.return();
 	await source.close(context);
-	assert.equal(consumer.crashListeners.size, 0);
+	assert.equal(consumer.listenerCount, 0);
+});
+
+/**
+ * Delivers a batch of one partition, like KafkaJS `eachBatch`. Returns the
+ * offsets the source resolved.
+ */
+async function emitPartition(consumer, partition, messages, overrides = {}) {
+	const resolved = [];
+	await consumer.runOptions.eachBatch({
+		batch: { topic: "events", partition, messages },
+		resolveOffset(offset) {
+			resolved.push(offset);
+		},
+		async heartbeat() {},
+		isRunning: () => true,
+		isStale: () => false,
+		...overrides,
+	});
+	return resolved;
+}
+
+test("Kafka source seeks back after a rebalance before its first offset commit", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new CrashReportingConsumer();
+	const context = sourceContext("kafka-source-rebalance");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	await emitPartition(consumer, 2, [kafkaMessage(4, "four")]);
+	assert.equal((await iterator.next()).value?.value, "four");
+	// A batch of partition 3 arrives just as a rebalance starts, so the
+	// source queues none of its records.
+	assert.deepEqual(
+		await emitPartition(consumer, 3, [kafkaMessage(20, "twenty")], {
+			isStale: () => true,
+		}),
+		[],
+	);
+
+	// No checkpoint completed, so the group has no committed offsets. After
+	// the rebalance KafkaJS starts each partition at the latest offset
+	// (`fromBeginning: false`), past records the source has not read.
+	consumer.rejoin();
+	assert.deepEqual(
+		await emitPartition(consumer, 2, [kafkaMessage(9, "nine")]),
+		[],
+	);
+	assert.deepEqual(
+		await emitPartition(consumer, 3, [kafkaMessage(25, "twenty-five")]),
+		[],
+	);
+	assert.deepEqual(consumer.seeks, [
+		{ topic: "events", partition: 2, offset: "5" },
+		{ topic: "events", partition: 3, offset: "20" },
+	]);
+	const resolved = emitPartition(consumer, 2, [
+		kafkaMessage(5, "five"),
+		kafkaMessage(6, "six"),
+	]);
+	assert.equal((await iterator.next()).value?.value, "five");
+	assert.equal((await iterator.next()).value?.value, "six");
+	assert.deepEqual(await resolved, ["5", "6"]);
+	const fromStart = emitPartition(consumer, 3, [kafkaMessage(20, "twenty")]);
+	assert.equal((await iterator.next()).value?.value, "twenty");
+	assert.deepEqual(await fromStart, ["20"]);
+
+	await iterator.return();
+	await source.close(context);
+	assert.equal(consumer.listenerCount, 0);
 });
 
 test("Kafka source fails with a consumer crash that KafkaJS will not restart", {
@@ -300,7 +394,7 @@ test("Kafka source fails with a consumer crash that KafkaJS will not restart", {
 	// A crash after the source failed or closed is ignored.
 	consumer.crash(new Error("later crash"), false);
 	await source.close(context);
-	assert.equal(consumer.crashListeners.size, 0);
+	assert.equal(consumer.listenerCount, 0);
 	assert.equal(consumer.stopped, 1);
 	assert.equal(consumer.disconnected, 1);
 });
@@ -345,7 +439,7 @@ test("Kafka source jobs fail when the consumer crashes after run() resolved", {
 		clearTimeout(gaveUp);
 	}
 	assert.deepEqual(seen, ["only"]);
-	assert.equal(consumer.crashListeners.size, 0);
+	assert.equal(consumer.listenerCount, 0);
 });
 
 test("Kafka source jobs cancel while the consumer is idle", {

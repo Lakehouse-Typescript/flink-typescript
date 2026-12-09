@@ -1,3 +1,4 @@
+import type { Counter } from "./metrics.js";
 import type {
 	CheckpointableStreamSource,
 	MaybePromise,
@@ -75,6 +76,12 @@ export type KafkaConsumerFactory = (
 	context: SourceContext,
 ) => MaybePromise<KafkaConsumerClient>;
 
+/** A completed checkpoint's offsets whose commit to Kafka failed. */
+export interface KafkaOffsetCommitFailure {
+	readonly checkpointId: bigint;
+	readonly offsets: readonly KafkaOffset[];
+}
+
 export interface KafkaSourceOptions<T> {
 	readonly createConsumer: KafkaConsumerFactory;
 	readonly topics: readonly string[];
@@ -83,6 +90,16 @@ export interface KafkaSourceOptions<T> {
 	readonly partitionsConsumedConcurrently?: number;
 	readonly deserialize: (record: KafkaSourceRecord) => MaybePromise<T>;
 	readonly name?: string;
+	/**
+	 * Observe a failed offset commit. Commits only report progress to the
+	 * consumer group; recovery reads offsets from checkpoint state, so a failed
+	 * commit never fails the checkpoint or the job. Without this callback the
+	 * source logs a warning.
+	 */
+	readonly onCommitError?: (
+		error: unknown,
+		failure: KafkaOffsetCommitFailure,
+	) => void;
 }
 
 interface KafkaSourceState {
@@ -105,7 +122,15 @@ interface KafkaSourceRuntime<T> {
 	readonly emittedOffsets: Map<string, KafkaOffset>;
 	readonly queuedOffsets: Map<string, KafkaOffset>;
 	readonly checkpointStates: Map<bigint, KafkaSourceState>;
-	lastCommittedCheckpointId: bigint;
+	readonly commitsSucceeded: Counter | undefined;
+	readonly commitsFailed: Counter | undefined;
+	lastCompletedCheckpointId: bigint;
+	/** Newest completed checkpoint whose offsets still need a commit. */
+	pendingCommit: KafkaOffsetCommitFailure | undefined;
+	/** Whether `commitLoop` is still committing pending checkpoints. */
+	committing: boolean;
+	/** The most recent background commit loop; it never rejects. */
+	commitLoop: Promise<void> | undefined;
 	runPromise?: Promise<void>;
 	stopped: boolean;
 }
@@ -167,7 +192,12 @@ export function kafkaSource<T>(
 				emittedOffsets: new Map(initialOffsets),
 				queuedOffsets: new Map(initialOffsets),
 				checkpointStates: new Map(),
-				lastCommittedCheckpointId: context.restoredCheckpointId ?? -1n,
+				commitsSucceeded: context.metricGroup?.counter("commitsSucceeded"),
+				commitsFailed: context.metricGroup?.counter("commitsFailed"),
+				lastCompletedCheckpointId: context.restoredCheckpointId ?? -1n,
+				pendingCommit: undefined,
+				committing: false,
+				commitLoop: undefined,
 				stopped: false,
 			};
 			runtimes.set(context.executionId, runtime);
@@ -298,17 +328,21 @@ export function kafkaSource<T>(
 			}
 			return state;
 		},
-		async notifyCheckpointComplete(checkpointId, context) {
+		notifyCheckpointComplete(checkpointId, context) {
 			const runtime = findRuntime(runtimes, context);
-			if (!runtime || checkpointId <= runtime.lastCommittedCheckpointId) return;
+			if (!runtime || checkpointId <= runtime.lastCompletedCheckpointId) return;
 			const state = runtime.checkpointStates.get(checkpointId);
 			if (!state) return;
-			if (state.offsets.length > 0) {
-				await runtime.consumer.commitOffsets([...state.offsets]);
-			}
-			runtime.lastCommittedCheckpointId = checkpointId;
+			runtime.lastCompletedCheckpointId = checkpointId;
 			for (const savedId of runtime.checkpointStates.keys()) {
 				if (savedId <= checkpointId) runtime.checkpointStates.delete(savedId);
+			}
+			if (state.offsets.length > 0) {
+				scheduleOffsetCommit(
+					runtime,
+					{ checkpointId, offsets: [...state.offsets] },
+					options.onCommitError,
+				);
 			}
 		},
 		notifyCheckpointAborted(checkpointId, context) {
@@ -321,6 +355,8 @@ export function kafkaSource<T>(
 			restoredStates.delete(context.executionId);
 			runtime.stopped = true;
 			runtime.queue.close();
+			// Let the newest checkpoint's offsets reach Kafka before stopping.
+			await runtime.commitLoop;
 			await stopKafkaConsumer(runtime);
 		},
 	};
@@ -539,6 +575,64 @@ function findRuntime<T>(
 		throw new Error("Kafka checkpoint callback requires its source context");
 	}
 	return undefined;
+}
+
+/**
+ * Commit checkpointed offsets in the background. Commits run one at a time in
+ * checkpoint order; while one is in flight only the newest pending checkpoint
+ * is kept, because its offsets supersede every earlier checkpoint's.
+ */
+function scheduleOffsetCommit<T>(
+	runtime: KafkaSourceRuntime<T>,
+	commit: KafkaOffsetCommitFailure,
+	onCommitError: KafkaSourceOptions<T>["onCommitError"],
+): void {
+	runtime.pendingCommit = commit;
+	if (runtime.committing) return;
+	runtime.committing = true;
+	runtime.commitLoop = drainOffsetCommits(runtime, onCommitError);
+}
+
+async function drainOffsetCommits<T>(
+	runtime: KafkaSourceRuntime<T>,
+	onCommitError: KafkaSourceOptions<T>["onCommitError"],
+): Promise<void> {
+	try {
+		while (runtime.pendingCommit) {
+			const commit = runtime.pendingCommit;
+			runtime.pendingCommit = undefined;
+			try {
+				await runtime.consumer.commitOffsets(commit.offsets);
+				runtime.commitsSucceeded?.inc();
+			} catch (error) {
+				runtime.commitsFailed?.inc();
+				reportOffsetCommitFailure(error, commit, onCommitError);
+			}
+		}
+	} finally {
+		// No await separates the empty-queue check from this reset, so a commit
+		// scheduled after the loop ends always starts a new loop.
+		runtime.committing = false;
+	}
+}
+
+function reportOffsetCommitFailure(
+	error: unknown,
+	failure: KafkaOffsetCommitFailure,
+	onCommitError: KafkaSourceOptions<unknown>["onCommitError"],
+): void {
+	if (onCommitError) {
+		try {
+			onCommitError(error, failure);
+			return;
+		} catch (callbackError) {
+			console.warn("Kafka offset commit error handler failed:", callbackError);
+		}
+	}
+	console.warn(
+		`Kafka offset commit for checkpoint ${failure.checkpointId} failed:`,
+		error,
+	);
 }
 
 async function stopKafkaConsumer<T>(

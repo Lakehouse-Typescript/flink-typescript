@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { StreamExecutionEnvironment } from "../dist/index.js";
 import { kafkaSink, kafkaSource } from "../dist/stream/kafka-connector.js";
+import { MetricRegistry } from "../dist/stream/metrics.js";
 
 function sourceContext(executionId, overrides = {}) {
 	return {
@@ -217,6 +218,203 @@ test("Kafka source forwards deserialization and consumer-run failures", async ()
 	failedConsumer.rejectRun(runFailure);
 	await assert.rejects(failedIterator.next(), (error) => error === runFailure);
 	await failedSource.close(failedContext);
+});
+
+test("Kafka offset commit failures do not fail checkpoints or the job", {
+	timeout: 10_000,
+}, async () => {
+	const failure = Object.assign(new Error("The group is rebalancing"), {
+		type: "REBALANCE_IN_PROGRESS",
+	});
+	const stop = new AbortController();
+	const reported = [];
+	const seen = [];
+	class FlakyCommitConsumer extends FakeConsumer {
+		commitCalls = 0;
+
+		run(options) {
+			const running = super.run(options);
+			void (async () => {
+				for (let offset = 0; offset < 200 && !stop.signal.aborted; offset++) {
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					await this.emit([kafkaMessage(offset, `v${offset}`)]);
+				}
+			})().catch(() => {});
+			return running;
+		}
+
+		async commitOffsets(offsets) {
+			this.commitCalls += 1;
+			if (this.commitCalls === 1) throw failure;
+			this.commits.push(offsets);
+			if (this.commits.length === 2) stop.abort(new Error("stop job"));
+		}
+	}
+	const consumer = new FlakyCommitConsumer();
+	const env = new StreamExecutionEnvironment().enableCheckpointing(20);
+	env
+		.fromSource(
+			kafkaSource({
+				createConsumer: () => consumer,
+				topics: ["events"],
+				deserialize: ({ message }) => message.value.toString(),
+				onCommitError: (error, details) => reported.push({ error, details }),
+			}),
+		)
+		.forEach((value) => seen.push(value));
+
+	await assert.rejects(
+		env.execute("kafka-commit-failure", { signal: stop.signal }),
+		/stop job/u,
+	);
+	assert.equal(reported.length, 1);
+	assert.equal(reported[0].error, failure);
+	assert.equal(typeof reported[0].details.checkpointId, "bigint");
+	assert.equal(reported[0].details.offsets[0].topic, "events");
+	assert.ok(consumer.commits.length >= 2);
+	assert.ok(seen.length > 0);
+});
+
+test("Kafka source commits offsets in the background and keeps only the newest pending checkpoint", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new FakeConsumer();
+	const pendingCommits = [];
+	consumer.commitOffsets = (offsets) => {
+		consumer.commits.push(offsets);
+		return new Promise((resolve, reject) => {
+			pendingCommits.push({ resolve, reject });
+		});
+	};
+	const registry = new MetricRegistry();
+	const context = sourceContext("kafka-background-commit", {
+		metricGroup: registry.rootGroup.addGroup("kafka"),
+	});
+	const reported = [];
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+		onCommitError: (error, details) => reported.push({ error, details }),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	const offsetAfter = async (offset) => {
+		const batch = consumer.emit([kafkaMessage(offset, `v${offset}`)]);
+		await iterator.next();
+		await batch;
+	};
+
+	await offsetAfter(1);
+	source.snapshotState(context, 1n);
+	await offsetAfter(2);
+	source.snapshotState(context, 2n);
+	await offsetAfter(3);
+	source.snapshotState(context, 3n);
+	await offsetAfter(4);
+	source.snapshotState(context, 4n);
+
+	// The broker never answers the first commit, yet completion returns.
+	await source.notifyCheckpointComplete(1n, context);
+	await source.notifyCheckpointComplete(2n, context);
+	await source.notifyCheckpointComplete(3n, context);
+	assert.deepEqual(
+		consumer.commits.map(([offset]) => offset.offset),
+		["2"],
+	);
+
+	const commitFailure = new Error("commit timed out");
+	pendingCommits[0].reject(commitFailure);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(reported, [
+		{
+			error: commitFailure,
+			details: {
+				checkpointId: 1n,
+				offsets: [{ topic: "events", partition: 2, offset: "2" }],
+			},
+		},
+	]);
+	// Checkpoint 2 was superseded while checkpoint 1 was in flight.
+	assert.deepEqual(
+		consumer.commits.map(([offset]) => offset.offset),
+		["2", "4"],
+	);
+
+	await source.notifyCheckpointComplete(4n, context);
+	const closing = source.close(context);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(consumer.stopped, 0, "close waits for the in-flight commit");
+	pendingCommits[1].resolve();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(
+		consumer.commits.map(([offset]) => offset.offset),
+		["2", "4", "5"],
+	);
+	pendingCommits[2].resolve();
+	await closing;
+	assert.equal(consumer.stopped, 1);
+	const metrics = Object.assign(
+		{},
+		...registry.snapshot().map((group) => group.metrics),
+	);
+	assert.deepEqual(metrics.commitsSucceeded, { type: "counter", value: 2 });
+	assert.deepEqual(metrics.commitsFailed, { type: "counter", value: 1 });
+});
+
+test("Kafka offset commit failures fall back to warnings", {
+	timeout: 10_000,
+}, async () => {
+	const warnings = [];
+	const originalWarn = console.warn;
+	console.warn = (...args) => warnings.push(args);
+	try {
+		for (const onCommitError of [
+			undefined,
+			() => {
+				throw new Error("handler failed");
+			},
+		]) {
+			const consumer = new FakeConsumer();
+			consumer.commitOffsets = () => {
+				throw new Error("broker unavailable");
+			};
+			const context = sourceContext("kafka-commit-warning");
+			const source = kafkaSource({
+				createConsumer: () => consumer,
+				topics: ["events"],
+				deserialize: ({ message }) => message.value.toString(),
+				...(onCommitError && { onCommitError }),
+			});
+			await source.restoreState(undefined, context);
+			const input = await source.openWithCheckpoints(context);
+			const iterator = input[Symbol.asyncIterator]();
+			const batch = consumer.emit([kafkaMessage(7, "row")]);
+			await iterator.next();
+			await batch;
+			source.snapshotState(context, 1n);
+			await source.notifyCheckpointComplete(1n, context);
+			// A synchronous failure must not block later commits.
+			source.snapshotState(context, 2n);
+			await source.notifyCheckpointComplete(2n, context);
+			await iterator.return();
+			await source.close(context);
+		}
+	} finally {
+		console.warn = originalWarn;
+	}
+	assert.deepEqual(
+		warnings.map(([message]) => String(message)),
+		[
+			"Kafka offset commit for checkpoint 1 failed:",
+			"Kafka offset commit for checkpoint 2 failed:",
+			"Kafka offset commit error handler failed:",
+			"Kafka offset commit for checkpoint 1 failed:",
+			"Kafka offset commit error handler failed:",
+			"Kafka offset commit for checkpoint 2 failed:",
+		],
+	);
 });
 
 test("Kafka sink batches messages and flushes before checkpoint acknowledgement", async () => {

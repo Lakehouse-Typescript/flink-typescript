@@ -6,6 +6,7 @@ import {
 	keyPartitionForToken,
 	MAX_PARALLELISM,
 	partitionStream,
+	readRoutedKey,
 	validateKeyGroupParallelism,
 	validateMaxParallelism,
 	workerBroadcast,
@@ -14,6 +15,7 @@ import {
 	workerSubtaskIndices,
 } from "../dist/stream/local-exchange.js";
 import { mergeStreamElements } from "../dist/stream/async-iterable.js";
+import { withRoutedKey } from "../dist/stream/routed-key.js";
 
 class AsyncQueue {
 	values = [];
@@ -220,6 +222,40 @@ test("worker keyed shuffle routes records by key across assigned workers", async
 	);
 	assert.equal(result.memory.exchanges.length, 2);
 	await Promise.all(result.memory.exchanges);
+});
+
+test("a worker keyed shuffle at parallelism 1 replaces routed keys of an earlier shuffle", async () => {
+	const memory = new MemoryWorkerExchange();
+	const taskSchedule = schedule(9, 1);
+	const signal = new AbortController().signal;
+	// Records that a keyed filter passed on with the key of its own shuffle.
+	const staleInputs = [
+		[withRoutedKey(row({ id: "o1", customer: "c1" }), "o1")],
+		[withRoutedKey(row({ id: "o2", customer: "c1" }), "o2")],
+	];
+	const outputs = staleInputs.map((records, workerIndex) =>
+		workerKeyedShuffle(
+			(async function* () {
+				yield* records;
+			})(),
+			1,
+			(value) => value.customer,
+			signal,
+			runtime(workerIndex, memory, taskSchedule),
+			"stale-keys",
+			9,
+		),
+	);
+	const records = (
+		await Promise.all(
+			outputs.map((streams) => Promise.all(streams.map(collect))),
+		)
+	).flat(2);
+	assert.deepEqual(records.map(({ value }) => value.id).sort(), ["o1", "o2"]);
+	for (const record of records) {
+		assert.deepEqual(readRoutedKey(record), { found: true, key: "c1" });
+	}
+	await Promise.all(memory.exchanges);
 });
 
 test("worker broadcast and partition shuffles distribute controls and records", async () => {

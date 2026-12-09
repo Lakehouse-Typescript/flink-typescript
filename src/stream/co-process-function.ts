@@ -243,7 +243,8 @@ export interface TaggedInput<IN1, IN2, S extends string = "first" | "second"> {
 	readonly side: S;
 	readonly value: IN1 | IN2;
 	readonly routedKeyFound: boolean;
-	readonly routedKey?: unknown;
+	/** The routed key, or undefined when none was found. */
+	readonly routedKey: unknown;
 }
 
 /** Returns the two inputs of a two-input operator. */
@@ -800,13 +801,14 @@ export async function* tagInput<
 			yield element;
 		} else {
 			const routed = readRoutedKey<unknown, unknown>(element);
+			// One object shape whether or not the key was found.
 			yield {
 				...element,
 				value: {
 					side,
 					value: element.value as IN1 | IN2,
 					routedKeyFound: routed.found,
-					...(routed.found && { routedKey: routed.key }),
+					routedKey: routed.key,
 				},
 			};
 		}

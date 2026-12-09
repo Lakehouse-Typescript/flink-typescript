@@ -254,6 +254,137 @@ test("SQL compares bigint columns with integer literals", async () => {
 	);
 });
 
+/** Runs each query over `rows` in one job and returns the ids each kept. */
+async function sqlIds(rows, queries) {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView("T", environment.fromElements(...rows));
+	for (const where of queries) {
+		tableEnvironment
+			.sqlQuery(`SELECT id FROM T WHERE ${where}`)
+			.toDataStream()
+			.sinkTo(collectSink());
+	}
+	const result = await environment.execute("sql-ids");
+	return Object.fromEntries(
+		queries.map((where, index) => [
+			where,
+			result.sinks[index].value.map(({ value }) => value.id),
+		]),
+	);
+}
+
+test("SQL compares -0 equal to 0 and NaN as IEEE 754 does with every operator", async () => {
+	const rows = [
+		{ id: 1, a: Number.NaN },
+		{ id: 2, a: 5 },
+		{ id: 3, a: -0 },
+		{ id: 4, a: 0 },
+		{ id: 5, a: 7.5 },
+		{ id: 6, a: 5n },
+	];
+	assert.deepEqual(
+		await sqlIds(rows, [
+			"a = 5",
+			"a >= 5 AND a <= 5",
+			"a = 0.0",
+			"a = 0",
+			"a = -0.0",
+			"a >= 0.0 AND a <= 0.0",
+			"a <> 0.0",
+			"a != 0",
+			"a < 5",
+			"a > 5",
+			"a = a",
+			"a <> a",
+			"NOT a >= 0",
+		]),
+		{
+			"a = 5": [2, 6],
+			"a >= 5 AND a <= 5": [2, 6],
+			"a = 0.0": [3, 4],
+			"a = 0": [3, 4],
+			"a = -0.0": [3, 4],
+			"a >= 0.0 AND a <= 0.0": [3, 4],
+			"a <> 0.0": [1, 2, 5, 6],
+			"a != 0": [1, 2, 5, 6],
+			"a < 5": [3, 4],
+			"a > 5": [5],
+			"a = a": [2, 3, 4, 5, 6],
+			"a <> a": [1],
+			// NaN >= 0 is false, not unknown, so NOT keeps the row.
+			"NOT a >= 0": [1],
+		},
+	);
+});
+
+test("SQL compares strings and booleans with every operator", async () => {
+	const rows = [
+		{ id: 1, s: "apple", flag: false },
+		{ id: 2, s: "banana", flag: true },
+		{ id: 3, s: "Banana", flag: true },
+	];
+	assert.deepEqual(
+		await sqlIds(rows, [
+			"s = 'banana'",
+			"s <> 'banana'",
+			"s < 'b'",
+			"s >= 'banana'",
+			"flag = TRUE",
+			"flag <> TRUE",
+			"flag > FALSE",
+			"flag <= FALSE",
+		]),
+		{
+			"s = 'banana'": [2],
+			"s <> 'banana'": [1, 3],
+			// Code-unit order puts upper case before lower case.
+			"s < 'b'": [1, 3],
+			"s >= 'banana'": [2],
+			"flag = TRUE": [2, 3],
+			"flag <> TRUE": [1],
+			"flag > FALSE": [2, 3],
+			"flag <= FALSE": [1],
+		},
+	);
+});
+
+test("SQL fails the job when a comparison mixes types, whatever the operator", async () => {
+	const rows = [
+		{ id: 1, s: "5", n: 5, flag: true, when: new Date(5) },
+		{ id: 2, s: "6", n: 6, flag: false, when: new Date(6) },
+	];
+	for (const where of [
+		"s = 5",
+		"s <> 5",
+		"s != 5",
+		"s > 4",
+		"n = '5'",
+		"n <= '5'",
+		"flag = 1",
+		"flag < 1",
+		"when = when",
+		"when > when",
+	]) {
+		await assert.rejects(
+			sqlIds(rows, [where]),
+			(error) =>
+				error instanceof TableQueryError &&
+				/same scalar type \(number, string, or boolean\)/u.test(error.message),
+			where,
+		);
+	}
+	// NULL, or a missing column, makes a comparison unknown, whatever the
+	// type on the other side.
+	assert.deepEqual(
+		await sqlIds(
+			[{ id: 1, s: null }, { id: 2 }],
+			["s = 5", "s <> 'x' OR s IS NULL"],
+		),
+		{ "s = 5": [], "s <> 'x' OR s IS NULL": [1, 2] },
+	);
+});
+
 test("SQL treats properties missing from a row as NULL", async () => {
 	const environment = new StreamExecutionEnvironment();
 	const tableEnvironment = TableEnvironment.create(environment);

@@ -75,252 +75,323 @@ export function createSinkRegistration<T, TResult>(
 	const singleSink = factory
 		? undefined
 		: (sinkOrFactory as StreamSink<T, TResult>);
-	const sinkName = name;
-	const stateKey = sinkOrFactory.stateKey ?? name;
-	const parallelismSetting = { value: 1 };
-	const writerGroups = new Map<string, WriterGroup<T, TResult>>();
-	const groupKey = (context: SinkContext) => context.executionId;
-	const groupFor = (context: SinkContext): WriterGroup<T, TResult> => {
-		const group = writerGroups.get(groupKey(context));
-		if (!group) {
-			throw new Error(`Sink ${sinkName} has no initialized writer group`);
-		}
-		return group;
+	const sink: SinkRegistrationRuntime<T, TResult> = {
+		id,
+		sinkName: name,
+		stateKey: sinkOrFactory.stateKey ?? name,
+		parallelism: { value: 1 },
+		writerGroups: new Map(),
 	};
-
-	const registration: StreamSinkRegistration = {
+	const registration: Omit<StreamSinkRegistration, "write"> = {
 		id,
 		nodeId,
-		name: sinkName,
-		stateKey,
+		name: sink.sinkName,
+		stateKey: sink.stateKey,
 		get parallelism() {
-			return parallelismSetting.value;
+			return sink.parallelism.value;
 		},
 		supportsParallelism: factory !== undefined,
 		...(inputPartitioner && { inputPartitioner }),
 		...(inputPartitioner && { inputPartitioning: inputPartitioner.kind }),
-		...(factory && {
-			mergeCheckpointState: mergeParallelSinkCheckpointStates,
-		}),
 		setParallelism(parallelism) {
 			if (!factory && parallelism !== 1) {
 				throw new Error(
-					`Sink ${sinkName} requires a writer factory for parallelism above one`,
+					`Sink ${sink.sinkName} requires a writer factory for parallelism above one`,
 				);
 			}
-			parallelismSetting.value = parallelism;
+			sink.parallelism.value = parallelism;
 		},
-		initialize: async (context) => {
-			if (!factory) return;
-			const saved = readParallelSinkState(
-				context.restoredState.get(stateKey),
-				parallelismSetting.value,
-			);
-			if (saved.parallelism !== parallelismSetting.value) {
-				throw new Error(
-					`Sink ${sinkName} state uses parallelism ${saved.parallelism}; ` +
-						`this graph uses ${parallelismSetting.value}`,
-				);
-			}
-			const writerSubtaskIndices = workerSubtaskIndices(
-				context.workerRuntime,
-				"sink",
-				id,
-				parallelismSetting.value,
-			);
-			const contexts = writerSubtaskIndices.map((writerIndex) =>
-				writerContext(
-					context,
-					sinkName,
-					stateKey,
-					writerIndex,
-					saved.writers.get(writerIndex),
-				),
-			);
-			const writers: StreamSink<T, TResult>[] = [];
-			try {
-				for (const writerContext of contexts) {
-					const writer = await factory.createWriter(writerContext);
-					if (!writer || typeof writer.write !== "function") {
-						throw new TypeError(`Sink ${sinkName} created an invalid writer`);
-					}
-					writers.push(writer);
-				}
-			} catch (error) {
-				await closeWriters(writers, contexts.slice(0, writers.length));
-				throw error;
-			}
-			writerGroups.set(groupKey(context), {
-				parallelism: parallelismSetting.value,
-				writerSubtaskIndices,
-				writers,
-				contexts,
-			});
-		},
+	};
+	// Assign rather than spread so the `parallelism` getter stays live.
+	return Object.assign(
+		registration,
+		factory
+			? parallelSinkCallbacks(sink, factory)
+			: singleSinkCallbacks(singleSink!),
+	);
+}
+
+interface SinkRegistrationRuntime<T, TResult> {
+	readonly id: number;
+	readonly sinkName: string;
+	readonly stateKey: string;
+	readonly parallelism: { value: number };
+	/** Writer groups of the running executions, by execution ID. */
+	readonly writerGroups: Map<string, WriterGroup<T, TResult>>;
+}
+
+type SinkRegistrationCallbacks = Pick<StreamSinkRegistration, "write"> &
+	Partial<
+		Pick<
+			StreamSinkRegistration,
+			| "initialize"
+			| "open"
+			| "restoreState"
+			| "rescaleState"
+			| "mergeCheckpointState"
+			| "commitCheckpoint"
+			| "close"
+			| "writeParallel"
+		>
+	>;
+
+function singleSinkCallbacks<T, TResult>(
+	sink: StreamSink<T, TResult>,
+): SinkRegistrationCallbacks {
+	return {
+		initialize: async () => {},
 		open: async (context) => {
-			const group = factory
-				? groupFor(context)
-				: {
-						parallelism: 1,
-						writerSubtaskIndices: [0],
-						writers: [singleSink!],
-						contexts: [context],
-					};
+			await sink.open?.(context);
+		},
+		...(sink.restoreState && {
+			restoreState: async (context: SinkContext) => sink.restoreState!(context),
+		}),
+		...(sink.commitCheckpoint && {
+			commitCheckpoint: async (
+				barrier: StreamCheckpointBarrier,
+				committable: unknown,
+				context: SinkContext,
+			) => sink.commitCheckpoint!(barrier, committable, context),
+		}),
+		close: async (context) => {
+			await sink.close?.(context);
+		},
+		write: (elements, context) =>
+			writeSingleSink(
+				sink,
+				elements as AsyncIterable<StreamElement<T>>,
+				context,
+			),
+	};
+}
+
+function writeSingleSink<T, TResult>(
+	sink: StreamSink<T, TResult>,
+	elements: AsyncIterable<StreamElement<T>>,
+	context: SinkContext,
+): Promise<TResult> {
+	return sink.write(
+		recordsWithMetrics(
+			elements,
+			createOperatorInputMetrics(context.getMetricGroup()),
+			async (barrier) => {
+				const committable = await sink.prepareCheckpoint?.(barrier, context);
+				if (!context.acknowledgeCheckpoint) {
+					throw new Error("Checkpoint barrier received without a coordinator");
+				}
+				await context.acknowledgeCheckpoint(barrier, committable);
+			},
+		),
+		context,
+	);
+}
+
+function parallelSinkCallbacks<T, TResult>(
+	sink: SinkRegistrationRuntime<T, TResult>,
+	factory: StreamSinkFactory<T, TResult>,
+): SinkRegistrationCallbacks {
+	const write = (
+		inputs: readonly AsyncIterable<StreamElement<T>>[],
+		context: SinkContext,
+	) =>
+		writeParallelSink(
+			writerGroupFor(sink, context),
+			inputs,
+			context,
+			sink.stateKey,
+			sink.sinkName,
+		);
+	return {
+		mergeCheckpointState: mergeParallelSinkCheckpointStates,
+		initialize: (context) => initializeWriterGroup(sink, factory, context),
+		open: async (context) => {
+			const group = writerGroupFor(sink, context);
 			for (const [index, writer] of group.writers.entries()) {
-				const writerContext = group.contexts[index]!;
-				await writer.open?.(writerContext);
+				await writer.open?.(group.contexts[index]!);
 			}
 		},
-		...(factory || singleSink?.restoreState
-			? {
-					restoreState: async (context: SinkContext) => {
-						if (!factory) return singleSink?.restoreState?.(context);
-						const group = groupFor(context);
-						const states = new Map(
-							readParallelSinkState(
-								context.restoredState.get(stateKey),
-								parallelismSetting.value,
-							).writers,
-						);
-						for (const [writerIndex, writer] of group.writers.entries()) {
-							const writerSubtaskIndex =
-								group.writerSubtaskIndices[writerIndex]!;
-							const writerContext = group.contexts[writerIndex]!;
-							const restored = await writer.restoreState?.(
-								withPendingCheckpointCommit(context, writerContext),
-							);
-							if (restored !== undefined) {
-								states.set(writerSubtaskIndex, cloneCheckpointState(restored));
-							}
-							updateWriterContextState(
-								writerContext,
-								stateKey,
-								states.get(writerSubtaskIndex),
-							);
-						}
-						return encodeParallelSinkState(parallelismSetting.value, states);
-					},
-				}
-			: {}),
-		...(factory?.rescaleState && {
-			rescaleState: async (
+		restoreState: (context) => restoreParallelSinkState(sink, context),
+		...(factory.rescaleState && {
+			rescaleState: (
 				oldParallelism: number,
 				newParallelism: number,
 				state: unknown,
 				context: SinkContext,
-			) => {
-				const saved = readParallelSinkState(state, oldParallelism);
-				const states =
-					saved.writers.size === 0
-						? new Map<number, unknown>()
-						: await factory.rescaleState!(
-								saved.parallelism,
-								newParallelism,
-								saved.writers,
-								context,
-							);
-				validateWriterStates(states, newParallelism, sinkName);
-				return encodeParallelSinkState(newParallelism, states);
-			},
+			) =>
+				rescaleParallelSinkState(
+					sink.sinkName,
+					factory,
+					oldParallelism,
+					newParallelism,
+					state,
+					context,
+				),
 		}),
-		...(factory || singleSink?.commitCheckpoint
-			? {
-					commitCheckpoint: async (
-						barrier: StreamCheckpointBarrier,
-						committable: unknown,
-						context: SinkContext,
-					) => {
-						if (!factory) {
-							return singleSink?.commitCheckpoint?.(
-								barrier,
-								committable,
-								context,
-							);
-						}
-						const group = groupFor(context);
-						const committables = readWriterCommittables(
-							committable,
-							parallelismSetting.value,
-							sinkName,
-						);
-						const states = new Map<number, unknown>();
-						for (const [writerIndex, writer] of group.writers.entries()) {
-							const writerSubtaskIndex =
-								group.writerSubtaskIndices[writerIndex]!;
-							if (!committables.has(writerSubtaskIndex)) {
-								throw new Error(
-									`Sink ${sinkName} is missing writer ${writerSubtaskIndex} committable`,
-								);
-							}
-							const writerContext = group.contexts[writerIndex]!;
-							const nextState = await writer.commitCheckpoint?.(
-								barrier,
-								committables.get(writerSubtaskIndex),
-								withPendingCheckpointCommit(context, writerContext),
-							);
-							const state =
-								nextState === undefined
-									? writerContext.restoredState.get(stateKey)
-									: nextState;
-							if (state !== undefined) {
-								states.set(writerSubtaskIndex, cloneCheckpointState(state));
-								updateWriterContextState(writerContext, stateKey, state);
-							}
-						}
-						return encodeParallelSinkState(parallelismSetting.value, states);
-					},
-				}
-			: {}),
+		commitCheckpoint: (barrier, committable, context) =>
+			commitParallelSinkCheckpoint(sink, barrier, committable, context),
 		close: async (context) => {
-			if (!factory) {
-				await singleSink?.close?.(context);
-				return;
-			}
-			const group = writerGroups.get(groupKey(context));
+			const group = sink.writerGroups.get(context.executionId);
 			if (!group) return;
-			writerGroups.delete(groupKey(context));
+			sink.writerGroups.delete(context.executionId);
 			await closeWriters(group.writers, group.contexts);
 		},
 		write: (elements, context) =>
-			factory
-				? writeParallelSink(
-						groupFor(context),
-						[elements as AsyncIterable<StreamElement<T>>],
-						context,
-						stateKey,
-						sinkName,
-					)
-				: singleSink!.write(
-						recordsWithMetrics(
-							elements as AsyncIterable<StreamElement<T>>,
-							createOperatorInputMetrics(context.getMetricGroup()),
-							async (barrier) => {
-								const committable = await singleSink!.prepareCheckpoint?.(
-									barrier,
-									context,
-								);
-								if (!context.acknowledgeCheckpoint) {
-									throw new Error(
-										"Checkpoint barrier received without a coordinator",
-									);
-								}
-								await context.acknowledgeCheckpoint(barrier, committable);
-							},
-						),
-						context,
-					),
-		...(factory && {
-			writeParallel: (inputs, context) =>
-				writeParallelSink(
-					groupFor(context),
-					inputs as readonly AsyncIterable<StreamElement<T>>[],
-					context,
-					stateKey,
-					sinkName,
-				),
-		}),
+			write([elements as AsyncIterable<StreamElement<T>>], context),
+		writeParallel: (inputs, context) =>
+			write(inputs as readonly AsyncIterable<StreamElement<T>>[], context),
 	};
-	return registration;
+}
+
+function writerGroupFor<T, TResult>(
+	sink: SinkRegistrationRuntime<T, TResult>,
+	context: SinkContext,
+): WriterGroup<T, TResult> {
+	const group = sink.writerGroups.get(context.executionId);
+	if (!group) {
+		throw new Error(`Sink ${sink.sinkName} has no initialized writer group`);
+	}
+	return group;
+}
+
+async function initializeWriterGroup<T, TResult>(
+	sink: SinkRegistrationRuntime<T, TResult>,
+	factory: StreamSinkFactory<T, TResult>,
+	context: SinkContext,
+): Promise<void> {
+	const parallelism = sink.parallelism.value;
+	const saved = readParallelSinkState(
+		context.restoredState.get(sink.stateKey),
+		parallelism,
+	);
+	if (saved.parallelism !== parallelism) {
+		throw new Error(
+			`Sink ${sink.sinkName} state uses parallelism ${saved.parallelism}; ` +
+				`this graph uses ${parallelism}`,
+		);
+	}
+	const writerSubtaskIndices = workerSubtaskIndices(
+		context.workerRuntime,
+		"sink",
+		sink.id,
+		parallelism,
+	);
+	const contexts = writerSubtaskIndices.map((writerIndex) =>
+		writerContext(
+			context,
+			sink.sinkName,
+			sink.stateKey,
+			writerIndex,
+			saved.writers.get(writerIndex),
+		),
+	);
+	const writers: StreamSink<T, TResult>[] = [];
+	try {
+		for (const writerContext of contexts) {
+			const writer = await factory.createWriter(writerContext);
+			if (!writer || typeof writer.write !== "function") {
+				throw new TypeError(`Sink ${sink.sinkName} created an invalid writer`);
+			}
+			writers.push(writer);
+		}
+	} catch (error) {
+		await closeWriters(writers, contexts.slice(0, writers.length));
+		throw error;
+	}
+	sink.writerGroups.set(context.executionId, {
+		parallelism,
+		writerSubtaskIndices,
+		writers,
+		contexts,
+	});
+}
+
+async function restoreParallelSinkState<T, TResult>(
+	sink: SinkRegistrationRuntime<T, TResult>,
+	context: SinkContext,
+): Promise<unknown> {
+	const group = writerGroupFor(sink, context);
+	const states = new Map(
+		readParallelSinkState(
+			context.restoredState.get(sink.stateKey),
+			sink.parallelism.value,
+		).writers,
+	);
+	for (const [writerIndex, writer] of group.writers.entries()) {
+		const writerSubtaskIndex = group.writerSubtaskIndices[writerIndex]!;
+		const writerContext = group.contexts[writerIndex]!;
+		const restored = await writer.restoreState?.(
+			withPendingCheckpointCommit(context, writerContext),
+		);
+		if (restored !== undefined) {
+			states.set(writerSubtaskIndex, cloneCheckpointState(restored));
+		}
+		updateWriterContextState(
+			writerContext,
+			sink.stateKey,
+			states.get(writerSubtaskIndex),
+		);
+	}
+	return encodeParallelSinkState(sink.parallelism.value, states);
+}
+
+async function rescaleParallelSinkState<T, TResult>(
+	sinkName: string,
+	factory: StreamSinkFactory<T, TResult>,
+	oldParallelism: number,
+	newParallelism: number,
+	state: unknown,
+	context: SinkContext,
+): Promise<unknown> {
+	const saved = readParallelSinkState(state, oldParallelism);
+	const states =
+		saved.writers.size === 0
+			? new Map<number, unknown>()
+			: await factory.rescaleState!(
+					saved.parallelism,
+					newParallelism,
+					saved.writers,
+					context,
+				);
+	validateWriterStates(states, newParallelism, sinkName);
+	return encodeParallelSinkState(newParallelism, states);
+}
+
+async function commitParallelSinkCheckpoint<T, TResult>(
+	sink: SinkRegistrationRuntime<T, TResult>,
+	barrier: StreamCheckpointBarrier,
+	committable: unknown,
+	context: SinkContext,
+): Promise<unknown> {
+	const group = writerGroupFor(sink, context);
+	const committables = readWriterCommittables(
+		committable,
+		sink.parallelism.value,
+		sink.sinkName,
+	);
+	const states = new Map<number, unknown>();
+	for (const [writerIndex, writer] of group.writers.entries()) {
+		const writerSubtaskIndex = group.writerSubtaskIndices[writerIndex]!;
+		if (!committables.has(writerSubtaskIndex)) {
+			throw new Error(
+				`Sink ${sink.sinkName} is missing writer ${writerSubtaskIndex} committable`,
+			);
+		}
+		const writerContext = group.contexts[writerIndex]!;
+		const nextState = await writer.commitCheckpoint?.(
+			barrier,
+			committables.get(writerSubtaskIndex),
+			withPendingCheckpointCommit(context, writerContext),
+		);
+		const state =
+			nextState === undefined
+				? writerContext.restoredState.get(sink.stateKey)
+				: nextState;
+		if (state !== undefined) {
+			states.set(writerSubtaskIndex, cloneCheckpointState(state));
+			updateWriterContextState(writerContext, sink.stateKey, state);
+		}
+	}
+	return encodeParallelSinkState(sink.parallelism.value, states);
 }
 
 async function writeParallelSink<T, TResult>(

@@ -1,5 +1,11 @@
-import { withAbort } from "./async-iterable.js";
+import {
+	awaitWithAbort,
+	closeAsyncIteratorWithoutWaiting,
+	isAbortSafeForRead,
+} from "./async-iterable.js";
 import { copyProducerSubtask } from "./producer-subtask.js";
+import type { MaybePromise } from "./types.js";
+import { isPromiseLike } from "./types.js";
 
 interface QueueReader<T> {
 	resolve(result: IteratorResult<T>): void;
@@ -154,8 +160,17 @@ export class AsyncBroadcast<T> {
 	private async produce(): Promise<void> {
 		let failure: unknown;
 		let failed = false;
+		const iterator = this.input[Symbol.asyncIterator]();
+		const abortSafe = isAbortSafeForRead(this.input);
+		let completed = false;
 		try {
-			for await (const value of withAbort(this.input, this.signal)) {
+			while (true) {
+				const result = await readWithAbort(iterator, this.signal, abortSafe);
+				if (result.done) {
+					completed = true;
+					break;
+				}
+				const value = result.value;
 				await Promise.all(
 					this.queues.map((queue) => queue.push(cloneStreamElement(value))),
 				);
@@ -163,6 +178,7 @@ export class AsyncBroadcast<T> {
 		} catch (error) {
 			failed = true;
 			failure = error;
+			if (!completed) closeAsyncIteratorWithoutWaiting(iterator);
 		} finally {
 			for (const queue of this.queues) {
 				queue.close(failure, false, failed);
@@ -173,6 +189,26 @@ export class AsyncBroadcast<T> {
 			throw failure;
 		}
 	}
+}
+
+/**
+ * Reads the next input value, or stops early when the signal aborts. Unlike
+ * `withAbort`, it observes a read that aborted the signal while it started.
+ */
+export async function readWithAbort<T>(
+	iterator: AsyncIterator<T>,
+	signal: AbortSignal,
+	abortSafe: boolean,
+): Promise<IteratorResult<T>> {
+	signal.throwIfAborted();
+	const next: MaybePromise<IteratorResult<T>> = iterator.next();
+	if (abortSafe || !isPromiseLike(next)) return next;
+	if (signal.aborted) {
+		// The read aborted the signal itself, so nothing else awaits it.
+		Promise.resolve(next).catch(() => {});
+		throw signal.reason;
+	}
+	return awaitWithAbort(next, signal);
 }
 
 function cloneStreamElement<T>(element: T): T {

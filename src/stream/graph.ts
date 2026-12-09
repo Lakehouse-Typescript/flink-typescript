@@ -1208,6 +1208,11 @@ async function nextSourceValue<T>(
 ): Promise<IteratorResult<T>> {
 	signal.throwIfAborted();
 	const next = readNext();
+	if (signal.aborted) {
+		// The read itself aborted the job, so no abort event will follow.
+		observeRejection(next);
+		throw signal.reason;
+	}
 	let onAbort!: () => void;
 	const aborted = new Promise<never>((_resolve, reject) => {
 		onAbort = () => reject(signal.reason);
@@ -1466,6 +1471,8 @@ class UncheckpointedSourceIterator<T> {
 		} catch (error) {
 			this.opening = this.failOpen(error);
 		}
+		// A fast read can start the open and return before anyone awaits it.
+		if (this.opening) observeRejection(this.opening);
 		return this.opening;
 	}
 
@@ -1495,7 +1502,10 @@ class UncheckpointedSourceIterator<T> {
 		const closing = this.read.checkpointable?.close?.(this.read.context);
 		this.closed = true;
 		if (!isPromiseLike(closing)) return STREAM_FAST_NEXT_DONE;
-		this.fastClose = Promise.resolve(closing).then(() => undefined);
+		// The close can fail before the reader asks for the end of the input.
+		this.fastClose = observeRejection(
+			Promise.resolve(closing).then(() => undefined),
+		);
 		return undefined;
 	}
 
@@ -2109,10 +2119,13 @@ class ParallelSourceReader<T> {
 			this.initializeReaders(sources, readSignal);
 			return;
 		}
-		this.initialization = Promise.resolve(sources).then((resolved) => {
-			this.initializeReaders(resolved, readSignal);
-			this.initialization = undefined;
-		});
+		// A fast read can start initialization and return before anyone awaits it.
+		this.initialization = observeRejection(
+			Promise.resolve(sources).then((resolved) => {
+				this.initializeReaders(resolved, readSignal);
+				this.initialization = undefined;
+			}),
+		);
 		return this.initialization;
 	}
 

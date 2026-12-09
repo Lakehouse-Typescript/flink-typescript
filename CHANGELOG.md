@@ -145,6 +145,9 @@
 
 ### Fixed
 
+- The published declarations give streams, joins, sinks, running jobs, and
+  running worker groups a `protected` constructor, so `new DataStream()`
+  no longer compiles and then fails at run time.
 - `FileCheckpointStorage` and `FileSavepointStorage` create missing
   directories with mode `0700`, and the `.previous` backup is written to a
   new file and renamed into place, so a link at its path is replaced

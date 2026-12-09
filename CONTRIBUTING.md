@@ -64,7 +64,12 @@ The package has three entry points, matching the `exports` in
 - **API layer.** What jobs are written against.
   - `execution-environment.ts`: `StreamExecutionEnvironment`, `execute()`,
     `submit()`, and savepoints.
-  - `data-stream.ts`: `DataStream` and `KeyedStream` operators.
+  - `data-stream.ts`: `DataStream` and its operators.
+  - `keyed-stream.ts`: `KeyedStream`; its rolling aggregations (`reduce()`,
+    `sum()`, `min()`, and the others) are in `keyed-aggregations.ts`.
+  - `stream-operators.ts`: the per-record code of the one-input operators
+    (map, filter, flatMap, timestamps, side outputs, rich functions), which
+    `DataStream` and `KeyedStream` register as graph nodes.
   - `windowed-stream.ts`, `connected-streams.ts`, `window-join.ts`,
     `interval-join.ts`, `cep.ts`, `async-io.ts`, `table-api.ts`, and
     `table-sql.ts`: windows, two-input streams, joins, CEP, async I/O,
@@ -118,11 +123,14 @@ useful before adding to one.
 
 ## Add an operator
 
-1. Add the method to `DataStream` or `KeyedStream` in `data-stream.ts`, or to
-   the stream class it belongs to. Document it with TSDoc: what it returns,
-   its default operator name, and what it throws.
+1. Add the method to `DataStream` in `data-stream.ts`, `KeyedStream` in
+   `keyed-stream.ts`, or the stream class it belongs to. Document it with
+   TSDoc: what it returns, its default operator name, and what it throws.
+   Put per-record code in `stream-operators.ts`, as `mapOperator()` is, so
+   the stream class only wires the node.
 2. Register the node with `this.environment.addTransform(inputId, name,
-   transform, options)`. `transform` turns the input `AsyncIterable` of
+   transform, options)`; on a `KeyedStream`, use `addKeyedOperator()`, which
+   keeps the key partitioning. `transform` turns the input `AsyncIterable` of
    stream elements into the output one. Pass control elements (watermarks,
    checkpoint barriers, watermark status, and side outputs) through unless
    the operator handles them.
@@ -133,7 +141,9 @@ useful before adding to one.
    changes. A stateless one-input operator can also give `processElement`,
    and `processElementInPlace` with `processElementInPlaceSync`, so a chain
    of such operators at parallelism 1 is fused into one stream. `map()` and
-   `mapSync()` show the pattern.
+   `mapSync()` show the pattern. Each form must give the same output; add
+   the operator to `test/record-operator-forms.test.mjs`, which runs every
+   form on the same input.
 4. For a stateful operator, attach its state to each checkpoint barrier
    with `withCheckpointState()` under
    `checkpointStateKey("operator", nodeId, subtaskIndex)`, and read it back
@@ -143,7 +153,10 @@ useful before adding to one.
    so later builds must keep restoring it.
 5. Export public types from `src/index.ts`, add API type tests in
    `type-tests/`, and document the operator in the matching guide in
-   `docs/`.
+   `docs/`. A new stream class that only the API creates should mark its
+   constructor `@internal`: `npm run build` then declares it `protected`
+   in `dist/` ([`scripts/seal-internal-constructors.mjs`](scripts/seal-internal-constructors.mjs)),
+   so `new` does not compile for users.
 
 ## Add a connector
 

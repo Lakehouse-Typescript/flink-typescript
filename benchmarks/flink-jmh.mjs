@@ -42,6 +42,7 @@ const workloads = [
 	["sessionWindow", inputRecords],
 	["tupleKeyBy", tupleRecords],
 	["arrayKeyBy", arrayRecords],
+	["checkpointedSource", inputRecords],
 ].filter(([name]) => name.toLowerCase().includes(filter));
 
 if (workloads.length === 0) {
@@ -123,6 +124,14 @@ function buildWorkload(environment, name, recordCount) {
 			.reduce(sumRecords, "Keyed Reduce");
 	}
 
+	if (name === "checkpointedSource") {
+		return environment
+			.enableCheckpointing(5)
+			.fromSource(checkpointedRangeSource(recordCount), "Checkpointed Source")
+			.mapSync((record) => ({ key: record.key, value: record.value + 1 }))
+			.filter((record) => record.value % 2 === 0);
+	}
+
 	if (name === "tupleKeyBy") {
 		return environment
 			.fromSource(
@@ -177,6 +186,31 @@ function buildWorkload(environment, name, recordCount) {
 			.reduceSync(sumRecords, "Session Window");
 	}
 	throw new Error(`Unknown Flink JMH workload ${name}`);
+}
+
+// A synchronous source whose checkpoint state is its read position.
+function checkpointedRangeSource(recordCount) {
+	let position = 0;
+	return {
+		supportsRestore: true,
+		open() {
+			const iterator = {
+				next() {
+					if (position >= recordCount) return { value: undefined, done: true };
+					const index = position;
+					position += 1;
+					return { value: { key: index % 1_000, value: index }, done: false };
+				},
+			};
+			return { [Symbol.iterator]: () => iterator };
+		},
+		snapshotState() {
+			return { position };
+		},
+		restoreState(state) {
+			position = state?.position ?? 0;
+		},
+	};
 }
 
 function generatedParallelSource(recordCount, createValue, keyCount, keyShape) {
@@ -455,6 +489,15 @@ function expectedSummary(name, count, sourceParallelism) {
 			windowStartSum: 0,
 			windowEndSum: 0,
 		};
+	}
+	if (name === "checkpointedSource") {
+		const summary = emptySummary();
+		for (let index = 1; index < count; index += 2) {
+			summary.outputRecords += 1;
+			summary.keySum += index % 1_000;
+			summary.valueSum += index + 1;
+		}
+		return summary;
 	}
 	if (name === "globalWindow") {
 		return { ...emptySummary(), inputRecords: count };

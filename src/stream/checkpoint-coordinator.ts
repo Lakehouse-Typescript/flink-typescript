@@ -33,6 +33,7 @@ interface PendingCheckpoint {
 	readonly resolve: () => void;
 	readonly reject: (error: unknown) => void;
 	processing: boolean;
+	preparedSnapshotWriteStarted: boolean;
 	finalSnapshotWriteStarted: boolean;
 }
 
@@ -132,19 +133,23 @@ export class CheckpointCoordinator {
 		}
 		this.failed = true;
 		this.failure = error;
-		const finalSnapshotWrites = new Set(
-			[...this.pending].flatMap(([checkpointId, pending]) =>
-				pending.finalSnapshotWriteStarted ? [checkpointId] : [],
-			),
-		);
-		const checkpointIds = new Set<bigint>(
-			activeCheckpointId === undefined ||
-				finalSnapshotWrites.has(activeCheckpointId)
-				? []
-				: [activeCheckpointId],
-		);
+		const activePending =
+			activeCheckpointId === undefined
+				? undefined
+				: this.pending.get(activeCheckpointId);
+		const checkpointIds = new Set<bigint>();
+		if (
+			activeCheckpointId !== undefined &&
+			!activePending?.preparedSnapshotWriteStarted &&
+			!activePending?.finalSnapshotWriteStarted
+		) {
+			checkpointIds.add(activeCheckpointId);
+		}
 		for (const [checkpointId, pending] of this.pending) {
-			if (pending.finalSnapshotWriteStarted) {
+			if (
+				pending.preparedSnapshotWriteStarted ||
+				pending.finalSnapshotWriteStarted
+			) {
 				pending.reject(error);
 				continue;
 			}
@@ -270,6 +275,7 @@ export class CheckpointCoordinator {
 					workerGroupWorkerCount: this.workerGroupWorkerCount,
 				}),
 			};
+			pending.preparedSnapshotWriteStarted = true;
 			await this.storage.save(prepared);
 			this.throwIfFailed();
 
@@ -311,7 +317,7 @@ export class CheckpointCoordinator {
 			}
 		} catch (error) {
 			this.pending.delete(pending.checkpointId);
-			if (!checkpointCommitted) {
+			if (!checkpointCommitted && !pending.preparedSnapshotWriteStarted) {
 				try {
 					await this.notifyCheckpointAborted(pending.checkpointId);
 				} catch (abortError) {
@@ -385,6 +391,7 @@ function createPendingCheckpoint(checkpointId: bigint): PendingCheckpoint {
 		resolve,
 		reject,
 		processing: false,
+		preparedSnapshotWriteStarted: false,
 		finalSnapshotWriteStarted: false,
 	};
 }

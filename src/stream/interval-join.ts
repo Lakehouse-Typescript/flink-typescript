@@ -5,7 +5,11 @@ import type {
 	KeyedCoProcessOnTimerContext,
 } from "./co-process-function.js";
 import type { StreamCollector } from "./keyed-process-function.js";
-import { MapStateDescriptor } from "./managed-state.js";
+import {
+	appendMapListValue,
+	keyedValueToken,
+	MapStateDescriptor,
+} from "./managed-state.js";
 import type { KeyedStateContext, MapState } from "./managed-state.js";
 import type { MaybePromise, OutputTag } from "./types.js";
 
@@ -90,6 +94,7 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 		const isFactory = typeof joinFunctionOrFactory === "function";
 
 		const createOperator = (): KeyedCoProcessFunction<K, IN1, IN2, OUT> => {
+			const timestampIndexes = new Map<string, IntervalJoinTimestampIndexes>();
 			const joinFunction = isFactory
 				? (joinFunctionOrFactory as () => ProcessJoinFunction<IN1, IN2, OUT>)()
 				: (joinFunctionOrFactory as ProcessJoinFunction<IN1, IN2, OUT>);
@@ -122,8 +127,8 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 					output: (tag, value) => context.output(tag, value, outputTimestamp),
 				};
 				const pairOutput: StreamCollector<OUT> = {
-					collect(value) {
-						output.collect(value, outputTimestamp);
+					collect(value, timestamp = outputTimestamp) {
+						output.collect(value, timestamp);
 					},
 				};
 				await joinFunction.processElement(left, right, joinContext, pairOutput);
@@ -139,11 +144,18 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 					const timestamp = requireTimestamp(context.timestamp());
 					if (isLate(timestamp, context.currentWatermark())) return;
 					const { leftBuffer, rightBuffer } = requireBuffers();
+					const indexes = intervalJoinTimestampIndexes(
+						timestampIndexes,
+						context.getCurrentKey(),
+						leftBuffer,
+						rightBuffer,
+					);
 					appendBuffer(leftBuffer, timestamp, left);
+					indexes.left.add(timestamp);
 					const lower = addTimestamp(timestamp, lowerBound);
 					const upper = addTimestamp(timestamp, upperBound);
-					for (const [rightTimestamp, rightValues] of rightBuffer.entries()) {
-						if (rightTimestamp < lower || rightTimestamp > upper) continue;
+					for (const rightTimestamp of indexes.right.inRange(lower, upper)) {
+						const rightValues = rightBuffer.get(rightTimestamp) ?? [];
 						for (const right of rightValues) {
 							await emitPair(
 								left,
@@ -163,11 +175,18 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 					const timestamp = requireTimestamp(context.timestamp());
 					if (isLate(timestamp, context.currentWatermark())) return;
 					const { leftBuffer, rightBuffer } = requireBuffers();
+					const indexes = intervalJoinTimestampIndexes(
+						timestampIndexes,
+						context.getCurrentKey(),
+						leftBuffer,
+						rightBuffer,
+					);
 					appendBuffer(rightBuffer, timestamp, right);
+					indexes.right.add(timestamp);
 					const lower = addTimestamp(timestamp, -upperBound);
 					const upper = addTimestamp(timestamp, -lowerBound);
-					for (const [leftTimestamp, leftValues] of leftBuffer.entries()) {
-						if (leftTimestamp < lower || leftTimestamp > upper) continue;
+					for (const leftTimestamp of indexes.left.inRange(lower, upper)) {
+						const leftValues = leftBuffer.get(leftTimestamp) ?? [];
 						for (const left of leftValues) {
 							await emitPair(
 								left,
@@ -185,15 +204,20 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 				},
 				onTimer: async (
 					timestamp: number,
-					_context: KeyedCoProcessOnTimerContext<K>,
+					context: KeyedCoProcessOnTimerContext<K>,
 				) => {
 					const { leftBuffer, rightBuffer } = requireBuffers();
-					leftBuffer.remove(
-						upperBound > 0 ? addTimestamp(timestamp, -upperBound) : timestamp,
+					const leftTimestamp =
+						upperBound > 0 ? addTimestamp(timestamp, -upperBound) : timestamp;
+					const rightTimestamp =
+						lowerBound < 0 ? addTimestamp(timestamp, lowerBound) : timestamp;
+					leftBuffer.remove(leftTimestamp);
+					rightBuffer.remove(rightTimestamp);
+					const indexes = timestampIndexes.get(
+						keyedValueToken(context.getCurrentKey()),
 					);
-					rightBuffer.remove(
-						lowerBound < 0 ? addTimestamp(timestamp, lowerBound) : timestamp,
-					);
+					indexes?.left.remove(leftTimestamp);
+					indexes?.right.remove(rightTimestamp);
 				},
 				close: () => joinFunction.close?.(),
 			};
@@ -205,12 +229,106 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 	}
 }
 
+interface IntervalJoinTimestampIndexes {
+	readonly left: SortedTimestampIndex;
+	readonly right: SortedTimestampIndex;
+}
+
+class SortedTimestampIndex {
+	private timestamps: number[];
+	private readonly active: Set<number>;
+	private inactiveCount = 0;
+
+	constructor(timestamps: Iterable<number>) {
+		this.timestamps = [...new Set(timestamps)].sort(
+			(left, right) => left - right,
+		);
+		this.active = new Set(this.timestamps);
+	}
+
+	add(timestamp: number): void {
+		if (this.active.has(timestamp)) return;
+		const index = this.lowerBound(timestamp);
+		if (this.timestamps[index] === timestamp) {
+			this.inactiveCount -= 1;
+		} else {
+			this.timestamps.splice(index, 0, timestamp);
+		}
+		this.active.add(timestamp);
+	}
+
+	remove(timestamp: number): void {
+		if (!this.active.delete(timestamp)) return;
+		this.inactiveCount += 1;
+		if (
+			this.inactiveCount >= 128 &&
+			this.inactiveCount * 2 >= this.timestamps.length
+		) {
+			this.timestamps = this.timestamps.filter((value) =>
+				this.active.has(value),
+			);
+			this.inactiveCount = 0;
+		}
+	}
+
+	inRange(lower: number, upper: number): readonly number[] {
+		const matches: number[] = [];
+		for (
+			let index = this.lowerBound(lower);
+			index < this.timestamps.length;
+			index += 1
+		) {
+			const timestamp = this.timestamps[index]!;
+			if (timestamp > upper) break;
+			if (this.active.has(timestamp)) matches.push(timestamp);
+		}
+		return matches;
+	}
+
+	private lowerBound(timestamp: number): number {
+		let low = 0;
+		let high = this.timestamps.length;
+		while (low < high) {
+			const middle = low + Math.floor((high - low) / 2);
+			if (this.timestamps[middle]! < timestamp) low = middle + 1;
+			else high = middle;
+		}
+		return low;
+	}
+}
+
+function intervalJoinTimestampIndexes<K>(
+	cache: Map<string, IntervalJoinTimestampIndexes>,
+	key: K,
+	leftBuffer: MapState<number, unknown[]>,
+	rightBuffer: MapState<number, unknown[]>,
+): IntervalJoinTimestampIndexes {
+	const token = keyedValueToken(key);
+	const cached = cache.get(token);
+	if (cached) {
+		cache.delete(token);
+		cache.set(token, cached);
+		return cached;
+	}
+	const indexes = {
+		left: new SortedTimestampIndex(leftBuffer.keys()),
+		right: new SortedTimestampIndex(rightBuffer.keys()),
+	};
+	cache.set(token, indexes);
+	while (cache.size > 8) {
+		const oldestToken = cache.keys().next().value;
+		if (oldestToken === undefined) break;
+		cache.delete(oldestToken);
+	}
+	return indexes;
+}
+
 function appendBuffer<T>(
 	buffer: MapState<number, T[]>,
 	timestamp: number,
 	value: T,
 ): void {
-	buffer.put(timestamp, [...(buffer.get(timestamp) ?? []), value]);
+	appendMapListValue(buffer, timestamp, value);
 }
 
 function cleanupDeadline(

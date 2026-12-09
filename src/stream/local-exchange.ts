@@ -1,6 +1,7 @@
 import {
 	asMaybeAsyncIterator,
 	awaitWithAbort,
+	closeAsyncIteratorWithoutWaiting,
 	isAbortSafeForRead,
 	markAbortSafe,
 	STREAM_FAST_NEXT,
@@ -16,12 +17,15 @@ import {
 import type { StreamFastNextIterator } from "./async-iterable.js";
 import { AsyncBroadcast } from "./async-broadcast.js";
 import { keyedValueToken } from "./managed-state.js";
+import { producerSubtaskOf, setProducerSubtask } from "./producer-subtask.js";
+import type { ProducerSubtask } from "./producer-subtask.js";
 import { MAX_WORKER_EXCHANGE_BATCH_SIZE } from "./worker-exchange.js";
 import type { MaybePromise, StreamElement, StreamRecord } from "./types.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
 import { isStreamControlElement, isPromiseLike } from "./types.js";
 
 const exchangeQueueCapacity = 256;
+const workerExchangeBatchFlushIntervalMs = 10;
 const routedKey = Symbol("routed-stream-key");
 const missingRoutedKey = { found: false, key: undefined } as const;
 export const MAX_PARALLELISM = 32_768;
@@ -56,17 +60,9 @@ export type StreamEdgePartitioner =
 			) => MaybePromise<number>;
 	  };
 
-interface ProducerSubtask {
-	readonly operatorId: number;
-	readonly subtaskIndex: number;
-	readonly parallelism: number;
-}
-
 interface RoutedStreamRecord<T, K> extends StreamRecord<T> {
 	readonly [routedKey]?: K;
 }
-
-const producerSubtasks = new WeakMap<object, ProducerSubtask>();
 
 export function withProducerSubtask<T>(
 	input: AsyncIterable<StreamElement<T>>,
@@ -86,8 +82,9 @@ export function withProducerSubtask<T>(
 	const producer = { operatorId, subtaskIndex, parallelism };
 	return transformAsyncIterable(input, (element) => {
 		if (isStreamRecord(element)) {
-			const tagged = producerSubtasks.has(element) ? { ...element } : element;
-			producerSubtasks.set(tagged, producer);
+			const tagged =
+				producerSubtaskOf(element) === undefined ? element : { ...element };
+			setProducerSubtask(tagged, producer);
 			return tagged;
 		}
 		return element;
@@ -219,7 +216,7 @@ function producerSubtaskFor<T>(
 	element: StreamRecord<T>,
 	fallbackParallelism: number,
 ): ProducerSubtask {
-	const producer = producerSubtasks.get(element);
+	const producer = producerSubtaskOf(element);
 	if (producer && producer.parallelism === fallbackParallelism) return producer;
 	return {
 		operatorId: -1,
@@ -382,10 +379,24 @@ export function keyedShuffle<T, K>(
 	keySelector: (value: T) => MaybePromise<K>,
 	signal: AbortSignal,
 	maxParallelism = parallelism,
+	tagSingleSubtaskRecords = false,
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateKeyGroupParallelism(parallelism, maxParallelism);
 	if (parallelism === 1) {
-		return [input];
+		if (!tagSingleSubtaskRecords) return [input];
+		return [
+			(async function* () {
+				for await (const element of withAbort(input, signal)) {
+					if (isStreamControlElement(element)) {
+						yield element;
+						continue;
+					}
+					const selected = keySelector(element.value);
+					const key = isPromiseLike(selected) ? await selected : selected;
+					yield withRoutedKey(element, key);
+				}
+			})(),
+		];
 	}
 	const partitionKey = createKeyPartitioner(parallelism, maxParallelism);
 
@@ -609,11 +620,15 @@ function workerDistributeStreams<T>(
 				)
 			: emptyStream<T>(),
 	);
+	const producerController = new AbortController();
+	const abortProducer = () => producerController.abort(signal.reason);
+	if (signal.aborted) abortProducer();
+	else signal.addEventListener("abort", abortProducer, { once: true });
 	const producer = (async () => {
 		let failure: unknown;
 		let failed = false;
 		try {
-			const results = await Promise.allSettled(
+			await Promise.all(
 				partitionedInputs.map(async (partition, subtaskIndex) => {
 					const target = targetTasks[subtaskIndex]!;
 					let batch: StreamElement<T>[] = [];
@@ -629,45 +644,90 @@ function workerDistributeStreams<T>(
 							elements,
 						);
 					};
-					for await (const element of withAbort(partition, signal)) {
-						signal.throwIfAborted();
-						if (isStreamControlElement(element)) {
-							await flushBatch();
-							await workerRuntime.exchange.send(
-								exchangeId,
-								0,
-								target.workerIndex,
-								target.subtaskIndex,
-								element,
-							);
-						} else {
-							batch.push(element);
-							if (batch.length === MAX_WORKER_EXCHANGE_BATCH_SIZE) {
-								await flushBatch();
+					const inputIterator = withAbort(partition, producerController.signal)[
+						Symbol.asyncIterator
+					]();
+					let inputCompleted = false;
+					let nextInput = readWorkerExchangeInput(inputIterator);
+					try {
+						while (true) {
+							producerController.signal.throwIfAborted();
+							let event: WorkerExchangeInputEvent<T> | { kind: "flush" };
+							if (batch.length === 0) {
+								event = await nextInput;
+							} else {
+								let timer: ReturnType<typeof setTimeout> | undefined;
+								const flushTimeout = new Promise<{ kind: "flush" }>(
+									(resolve) => {
+										timer = setTimeout(
+											() => resolve({ kind: "flush" }),
+											workerExchangeBatchFlushIntervalMs,
+										);
+									},
+								);
+								event = await Promise.race([nextInput, flushTimeout]);
+								if (timer !== undefined) clearTimeout(timer);
 							}
+							if (event.kind === "flush") {
+								await flushBatch();
+								continue;
+							}
+							if (event.kind === "error") throw event.error;
+							if (event.result.done) {
+								inputCompleted = true;
+								break;
+							}
+							nextInput = readWorkerExchangeInput(inputIterator);
+							const element = event.result.value;
+							producerController.signal.throwIfAborted();
+							if (isStreamControlElement(element)) {
+								await flushBatch();
+								await workerRuntime.exchange.send(
+									exchangeId,
+									0,
+									target.workerIndex,
+									target.subtaskIndex,
+									element,
+								);
+							} else {
+								batch.push(element);
+								if (batch.length === MAX_WORKER_EXCHANGE_BATCH_SIZE) {
+									await flushBatch();
+								}
+							}
+						}
+					} finally {
+						if (!inputCompleted) {
+							closeAsyncIteratorWithoutWaiting(inputIterator);
 						}
 					}
 					await flushBatch();
 				}),
 			);
-			const rejected = results.find(
-				(result): result is PromiseRejectedResult =>
-					result.status === "rejected",
-			);
-			if (rejected) throw rejected.reason;
 		} catch (error) {
 			failed = true;
 			failure = error;
+			producerController.abort(error);
 		} finally {
+			signal.removeEventListener("abort", abortProducer);
 			await Promise.allSettled(
-				targetTasks.map((target) =>
-					workerRuntime.exchange.end(
-						exchangeId,
-						0,
-						target.workerIndex,
-						target.subtaskIndex,
-					),
-				),
+				targetTasks.map((target) => {
+					const end = failed
+						? workerRuntime.exchange.fail(
+								exchangeId,
+								0,
+								target.workerIndex,
+								target.subtaskIndex,
+								failure,
+							)
+						: workerRuntime.exchange.end(
+								exchangeId,
+								0,
+								target.workerIndex,
+								target.subtaskIndex,
+							);
+					return end;
+				}),
 			);
 		}
 		if (failed) throw failure;
@@ -688,6 +748,24 @@ async function* emptyStream<T>(): AsyncGenerator<
 	void,
 	unknown
 > {}
+
+type WorkerExchangeInputEvent<T> =
+	| {
+			readonly kind: "input";
+			readonly result: IteratorResult<StreamElement<T>>;
+	  }
+	| { readonly kind: "error"; readonly error: unknown };
+
+function readWorkerExchangeInput<T>(
+	iterator: AsyncIterator<StreamElement<T>>,
+): Promise<WorkerExchangeInputEvent<T>> {
+	return Promise.resolve()
+		.then(() => iterator.next())
+		.then(
+			(result) => ({ kind: "input" as const, result }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
+}
 
 export function roundRobinShuffle<T>(
 	input: AsyncIterable<StreamElement<T>>,

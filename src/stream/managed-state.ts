@@ -1,17 +1,9 @@
 import { cloneCheckpointState } from "./checkpoint-storage.js";
-import { createHash, randomUUID } from "node:crypto";
-import {
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { join, resolve } from "node:path";
-import { deserialize, serialize } from "node:v8";
 import { isDeepStrictEqual } from "node:util";
 import { MetricRegistry } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";
+export { FileSpillStateBackend } from "./file-spill-state.js";
+export type { FileSpillStateBackendOptions } from "./file-spill-state.js";
 
 const SMALL_INTEGER_KEY_TOKENS = Array.from(
 	{ length: 4_096 },
@@ -24,6 +16,34 @@ export interface StateValueStorage {
 	read(keyToken: string, stateName: string): unknown;
 	write(keyToken: string, stateName: string, value: unknown): void;
 	delete(keyToken: string, stateName: string): void;
+	readonly mapState?: {
+		read(
+			keyToken: string,
+			stateName: string,
+		): Map<string, { readonly key: unknown; readonly value: unknown }>;
+		write(
+			keyToken: string,
+			stateName: string,
+			entries: ReadonlyMap<
+				string,
+				{ readonly key: unknown; readonly value: unknown }
+			>,
+		): void;
+		get(
+			keyToken: string,
+			stateName: string,
+			mapKeyToken: string,
+		): { readonly key: unknown; readonly value: unknown } | undefined;
+		put(
+			keyToken: string,
+			stateName: string,
+			mapKeyToken: string,
+			entry: { readonly key: unknown; readonly value: unknown },
+		): void;
+		has(keyToken: string, stateName: string, mapKeyToken: string): boolean;
+		delete(keyToken: string, stateName: string, mapKeyToken: string): boolean;
+		size(keyToken: string, stateName: string): number;
+	};
 }
 
 export interface StateStorageScope {
@@ -42,124 +62,6 @@ export interface StateBackend {
 	cleanupExecution?(executionId: string, storageExecutionId?: string): void;
 }
 
-export interface FileSpillStateBackendOptions {
-	readonly directory: string;
-}
-
-export class FileSpillStateBackend implements StateBackend {
-	private readonly directory: string;
-
-	constructor(options: FileSpillStateBackendOptions) {
-		if (!options.directory.trim()) {
-			throw new TypeError("State backend directory must not be empty");
-		}
-		this.directory = resolve(options.directory);
-	}
-
-	createStateStorage(scope: StateStorageScope): StateValueStorage {
-		validateStateStorageScope(scope);
-		const executionDirectory = join(
-			this.directory,
-			stateScopeDigest(scope.storageExecutionId ?? scope.executionId),
-		);
-		const storeDirectory = join(
-			executionDirectory,
-			stateScopeDigest(
-				JSON.stringify([
-					scope.jobName,
-					scope.operatorId,
-					scope.subtaskIndex ?? null,
-					scope.workerIndex ?? null,
-					scope.storeName,
-				]),
-			),
-		);
-		rmSync(storeDirectory, { force: true, recursive: true });
-		mkdirSync(storeDirectory, { recursive: true });
-		return new FileStateValueStorage(storeDirectory);
-	}
-
-	cleanupExecution(
-		executionId: string,
-		storageExecutionId = executionId,
-	): void {
-		rmSync(join(this.directory, stateScopeDigest(storageExecutionId)), {
-			force: true,
-			recursive: true,
-		});
-	}
-}
-
-class FileStateValueStorage implements StateValueStorage {
-	constructor(private readonly directory: string) {}
-
-	read(keyToken: string, stateName: string): unknown {
-		return deserialize(readFileSync(this.pathFor(keyToken, stateName)));
-	}
-
-	write(keyToken: string, stateName: string, value: unknown): void {
-		const destination = this.pathFor(keyToken, stateName);
-		const temporaryPath = `${destination}.${randomUUID()}.tmp`;
-		try {
-			writeFileSync(temporaryPath, serialize(value), {
-				flag: "wx",
-				mode: 0o600,
-			});
-			renameSync(temporaryPath, destination);
-		} finally {
-			rmSync(temporaryPath, { force: true });
-		}
-	}
-
-	delete(keyToken: string, stateName: string): void {
-		rmSync(this.pathFor(keyToken, stateName), { force: true });
-	}
-
-	private pathFor(keyToken: string, stateName: string): string {
-		return join(
-			this.directory,
-			`${stateScopeDigest(`${keyToken}\u0000${stateName}`)}.bin`,
-		);
-	}
-}
-
-function stateScopeDigest(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
-}
-
-function validateStateStorageScope(scope: StateStorageScope): void {
-	if (
-		!scope.jobName.trim() ||
-		!scope.executionId.trim() ||
-		(!scope.storageExecutionId?.trim() &&
-			scope.storageExecutionId !== undefined) ||
-		!scope.storeName.trim()
-	) {
-		throw new TypeError("State storage scope names must not be empty");
-	}
-	if (!Number.isSafeInteger(scope.operatorId) || scope.operatorId < 0) {
-		throw new RangeError(
-			"State storage operator ID must be a non-negative integer",
-		);
-	}
-	if (
-		scope.subtaskIndex !== undefined &&
-		(!Number.isSafeInteger(scope.subtaskIndex) || scope.subtaskIndex < 0)
-	) {
-		throw new RangeError(
-			"State storage subtask index must be a non-negative integer",
-		);
-	}
-	if (
-		scope.workerIndex !== undefined &&
-		(!Number.isSafeInteger(scope.workerIndex) || scope.workerIndex < 0)
-	) {
-		throw new RangeError(
-			"State storage worker index must be a non-negative integer",
-		);
-	}
-}
-
 export class ValueStateDescriptor<T> {
 	readonly kind = "value" as const;
 
@@ -173,6 +75,7 @@ export class ValueStateDescriptor<T> {
 
 export class ListStateDescriptor<T> {
 	readonly kind = "list" as const;
+	declare readonly __stateType?: (value: T) => T;
 
 	constructor(readonly name: string) {
 		validateStateName(name);
@@ -181,6 +84,7 @@ export class ListStateDescriptor<T> {
 
 export class MapStateDescriptor<UK, UV> {
 	readonly kind = "map" as const;
+	declare readonly __stateType?: (key: UK) => UV;
 
 	constructor(readonly name: string) {
 		validateStateName(name);
@@ -209,6 +113,13 @@ export interface MapState<UK, UV> {
 	remove(key: UK): void;
 	contains(key: UK): boolean;
 	entries(): Iterable<readonly [UK, UV]>;
+	entriesWhere(
+		predicate: (key: UK, value: UV) => boolean,
+	): Iterable<readonly [UK, UV]>;
+	appendToList?(
+		key: UK,
+		value: UV extends readonly (infer Item)[] ? Item : never,
+	): void;
 	keys(): Iterable<UK>;
 	values(): Iterable<UV>;
 	isEmpty(): boolean;
@@ -314,20 +225,18 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			throw new Error("Invalid restored keyed state snapshot");
 		}
 		const cloned = cloneCheckpointState(snapshot);
-		for (const [token, entry] of cloned.entries) {
-			const values = new Map<string, unknown>();
-			for (const [name, value] of entry.values) {
-				if (this.stateValueStorage) {
-					this.stateValueStorage.write(token, name, value);
-					values.set(name, SPILLED_STATE_VALUE);
-				} else {
-					values.set(name, value);
-				}
-			}
-			this.entries.set(token, { key: entry.key, values });
-		}
 		for (const [name, kind] of cloned.descriptorKinds) {
 			this.descriptorKinds.set(name, kind);
+		}
+		for (const [token, entry] of cloned.entries) {
+			const restoredEntry: KeyedStateEntry<K> = {
+				key: entry.key,
+				values: new Map(),
+			};
+			this.entries.set(token, restoredEntry);
+			for (const [name, value] of entry.values) {
+				this.writeStateValue(token, restoredEntry, name, value);
+			}
 		}
 	}
 
@@ -355,9 +264,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			if (!source) continue;
 
 			for (const [name, storedSourceValue] of source.values) {
-				if (this.descriptorKinds.get(name) !== "list") {
-					continue;
-				}
+				const kind = this.descriptorKinds.get(name);
 				const sourceValue = this.readStateValue(
 					sourceToken,
 					name,
@@ -368,10 +275,42 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					target = { key: cloneCheckpointState(targetKey), values: new Map() };
 					this.entries.set(targetToken, target);
 				}
-				const targetValue = target.values.has(name)
+				const targetHasValue = target.values.has(name);
+				const targetValue = targetHasValue
 					? this.readStateValue(targetToken, name, target.values.get(name))
 					: undefined;
-				if (targetValue === undefined) {
+				if (kind === "value" && targetValue === undefined) {
+					this.writeStateValue(
+						targetToken,
+						target,
+						name,
+						cloneCheckpointState(sourceValue),
+					);
+					continue;
+				}
+				if (kind === "map") {
+					if (!(sourceValue instanceof Map)) {
+						throw new Error(`Keyed MapState ${name} cannot be merged`);
+					}
+					if (targetValue !== undefined && !(targetValue instanceof Map)) {
+						throw new Error(`Keyed MapState ${name} cannot be merged`);
+					}
+					const merged = new Map(
+						(targetValue as Map<unknown, unknown> | undefined) ?? [],
+					);
+					for (const [entryKey, entryValue] of sourceValue) {
+						if (!merged.has(entryKey)) {
+							merged.set(
+								cloneCheckpointState(entryKey),
+								cloneCheckpointState(entryValue),
+							);
+						}
+					}
+					this.writeStateValue(targetToken, target, name, merged);
+					continue;
+				}
+				if (kind !== "list") continue;
+				if (!targetHasValue) {
 					this.writeStateValue(
 						targetToken,
 						target,
@@ -497,6 +436,17 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		descriptor: MapStateDescriptor<UK, UV>,
 	): MapState<UK, UV> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
+		const spilledMapState = this.stateValueStorage?.mapState;
+		const spilledMapContext = (create: boolean) => {
+			const active = this.requireActiveKey();
+			const values = this.valuesForCurrentKey(create);
+			if (!values) return undefined;
+			if (!values.has(descriptor.name)) {
+				if (!create) return undefined;
+				values.set(descriptor.name, SPILLED_STATE_VALUE);
+			}
+			return active;
+		};
 		const readMap = (
 			create: boolean,
 		): Map<string, { key: UK; value: UV }> | undefined => {
@@ -526,12 +476,38 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		};
 		return {
 			get: (key) => {
+				if (spilledMapState) {
+					const active = spilledMapContext(false);
+					const stored = active
+						? spilledMapState.get(
+								active.token,
+								descriptor.name,
+								keyedValueToken(key),
+							)
+						: undefined;
+					return stored === undefined
+						? undefined
+						: cloneCheckpointState(stored.value as UV);
+				}
 				const stored = readMap(false)?.get(keyedValueToken(key));
 				return stored === undefined
 					? undefined
 					: cloneCheckpointState(stored.value);
 			},
 			put: (key, value) => {
+				if (spilledMapState) {
+					const active = spilledMapContext(true)!;
+					spilledMapState.put(
+						active.token,
+						descriptor.name,
+						keyedValueToken(key),
+						{
+							key: cloneCheckpointState(key),
+							value: cloneCheckpointState(value),
+						},
+					);
+					return;
+				}
 				const map = readMap(true)!;
 				map.set(keyedValueToken(key), {
 					key: cloneCheckpointState(key),
@@ -542,6 +518,21 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			putAll: (items) => {
 				const additions = [...items];
 				if (additions.length === 0) return;
+				if (spilledMapState) {
+					const active = spilledMapContext(true)!;
+					for (const [key, value] of additions) {
+						spilledMapState.put(
+							active.token,
+							descriptor.name,
+							keyedValueToken(key),
+							{
+								key: cloneCheckpointState(key),
+								value: cloneCheckpointState(value),
+							},
+						);
+					}
+					return;
+				}
 				const map = readMap(true)!;
 				for (const [key, value] of additions) {
 					map.set(keyedValueToken(key), {
@@ -551,7 +542,61 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				}
 				this.setCurrentStateValue(descriptor.name, map);
 			},
+			appendToList: (key, value) => {
+				if (spilledMapState) {
+					const active = spilledMapContext(true)!;
+					const token = keyedValueToken(key);
+					const stored = spilledMapState.get(
+						active.token,
+						descriptor.name,
+						token,
+					);
+					const list = stored?.value ?? [];
+					if (!Array.isArray(list)) {
+						throw new Error(
+							`MapState ${descriptor.name} list append requires array values`,
+						);
+					}
+					spilledMapState.put(active.token, descriptor.name, token, {
+						key: stored?.key ?? cloneCheckpointState(key),
+						value: [...list, cloneCheckpointState(value)],
+					});
+					return;
+				}
+				const map = readMap(true)!;
+				const token = keyedValueToken(key);
+				let stored = map.get(token);
+				if (!stored) {
+					stored = {
+						key: cloneCheckpointState(key),
+						value: [] as unknown as UV,
+					};
+					map.set(token, stored);
+				}
+				if (!Array.isArray(stored.value)) {
+					throw new Error(
+						`MapState ${descriptor.name} list append requires array values`,
+					);
+				}
+				(stored.value as unknown[]).push(cloneCheckpointState(value));
+				this.setCurrentStateValue(descriptor.name, map);
+			},
 			remove: (key) => {
+				if (spilledMapState) {
+					const active = spilledMapContext(false);
+					if (
+						active &&
+						spilledMapState.delete(
+							active.token,
+							descriptor.name,
+							keyedValueToken(key),
+						) &&
+						spilledMapState.size(active.token, descriptor.name) === 0
+					) {
+						this.clearValue(descriptor.name);
+					}
+					return;
+				}
 				const map = readMap(false);
 				map?.delete(keyedValueToken(key));
 				if (map?.size === 0) {
@@ -560,13 +605,22 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					this.setCurrentStateValue(descriptor.name, map);
 				}
 			},
-			contains: (key) => readMap(false)?.has(keyedValueToken(key)) ?? false,
-			entries: () =>
-				cloneCheckpointState(
-					[...(readMap(false)?.values() ?? [])].map(
-						({ key, value }) => [key, value] as const,
-					),
-				),
+			contains: (key) => {
+				if (spilledMapState) {
+					const active = spilledMapContext(false);
+					return active
+						? spilledMapState.has(
+								active.token,
+								descriptor.name,
+								keyedValueToken(key),
+							)
+						: false;
+				}
+				return readMap(false)?.has(keyedValueToken(key)) ?? false;
+			},
+			entries: () => this.iterateMapEntries(readMap(false)),
+			entriesWhere: (predicate) =>
+				this.iterateMapEntries(readMap(false), predicate),
 			keys: () =>
 				cloneCheckpointState(
 					[...(readMap(false)?.values() ?? [])].map(({ key }) => key),
@@ -575,8 +629,31 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				cloneCheckpointState(
 					[...(readMap(false)?.values() ?? [])].map(({ value }) => value),
 				),
-			isEmpty: () => (readMap(false)?.size ?? 0) === 0,
+			isEmpty: () => {
+				if (spilledMapState) {
+					const active = spilledMapContext(false);
+					return (
+						!active || spilledMapState.size(active.token, descriptor.name) === 0
+					);
+				}
+				return (readMap(false)?.size ?? 0) === 0;
+			},
 			clear: () => this.clearValue(descriptor.name),
+		};
+	}
+
+	private iterateMapEntries<UK, UV>(
+		stored: Map<string, { key: UK; value: UV }> | undefined,
+		predicate: (key: UK, value: UV) => boolean = () => true,
+	): Iterable<readonly [UK, UV]> {
+		return {
+			*[Symbol.iterator]() {
+				for (const entry of stored?.values() ?? []) {
+					const key = cloneCheckpointState(entry.key);
+					if (!predicate(key, entry.value)) continue;
+					yield [key, cloneCheckpointState(entry.value)] as const;
+				}
+			},
 		};
 	}
 
@@ -653,7 +730,10 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		stored: unknown,
 	): unknown {
 		return stored === SPILLED_STATE_VALUE
-			? this.stateValueStorage!.read(token, name)
+			? this.descriptorKinds.get(name) === "map" &&
+				this.stateValueStorage!.mapState
+				? this.stateValueStorage!.mapState.read(token, name)
+				: this.stateValueStorage!.read(token, name)
 			: stored;
 	}
 
@@ -664,7 +744,24 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		value: unknown,
 	): void {
 		if (this.stateValueStorage) {
-			this.stateValueStorage.write(token, name, value);
+			if (
+				this.descriptorKinds.get(name) === "map" &&
+				this.stateValueStorage.mapState
+			) {
+				if (!(value instanceof Map)) {
+					throw new Error(`Keyed MapState ${name} cannot be stored`);
+				}
+				this.stateValueStorage.mapState.write(
+					token,
+					name,
+					value as Map<
+						string,
+						{ readonly key: unknown; readonly value: unknown }
+					>,
+				);
+			} else {
+				this.stateValueStorage.write(token, name, value);
+			}
 			entry.values.set(name, SPILLED_STATE_VALUE);
 		} else {
 			entry.values.set(name, value);
@@ -696,6 +793,18 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			this.entries.delete(active.token);
 		}
 	}
+}
+
+export function appendMapListValue<K, T>(
+	state: MapState<K, T[]>,
+	key: K,
+	value: T,
+): void {
+	if (state.appendToList) {
+		state.appendToList(key, value);
+		return;
+	}
+	state.put(key, [...(state.get(key) ?? []), value]);
 }
 
 export class OperatorStateBackend implements OperatorStateContext {

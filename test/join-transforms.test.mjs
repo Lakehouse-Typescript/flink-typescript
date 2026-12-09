@@ -450,6 +450,48 @@ test("window join fires final bounded windows and supports flat pair output", as
 	);
 });
 
+test("window co-group accepts out-of-order records while their window stays open", async () => {
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.coGroup(right)
+			.where((value) => value.key)
+			.equalTo((value) => value.key)
+			.window(TumblingEventTimeWindows.of(10))
+			.apply({
+				coGroup(leftValues, rightValues, output) {
+					output.collect({ left: [...leftValues], right: [...rightValues] });
+				},
+			}),
+	);
+	const output = await collect(
+		registration.transform(
+			[
+				from([
+					{ kind: "watermark", timestamp: 3 },
+					{ value: { key: "a", side: "left" }, timestamp: 1 },
+				]),
+				from([
+					{ kind: "watermark", timestamp: 3 },
+					{ value: { key: "a", side: "right" }, timestamp: 1 },
+				]),
+			],
+			context(),
+		),
+	);
+	assert.deepEqual(
+		output.filter((element) => !("kind" in element)),
+		[
+			{
+				value: {
+					left: [{ key: "a", side: "left" }],
+					right: [{ key: "a", side: "right" }],
+				},
+				timestamp: 9,
+			},
+		],
+	);
+});
+
 test("sliding window co-group emits each overlapping window", async () => {
 	const { registration } = twoInputHarness((left, right) =>
 		left
@@ -993,7 +1035,14 @@ test("session co-group merges buffered sides across multiple existing windows", 
 		[
 			{
 				value: {
-					left: ["early-left", "bridge-left"],
+					left: ["early-left"],
+					right: [],
+				},
+				timestamp: 5,
+			},
+			{
+				value: {
+					left: ["bridge-left"],
 					right: ["late-right"],
 				},
 				timestamp: 14,
@@ -1029,6 +1078,8 @@ test("window join timer handling ignores unrelated and removed session timers", 
 					put: (key, value) => values.set(key, value),
 					remove: (key) => values.delete(key),
 					entries: () => values.entries(),
+					entriesWhere: (predicate) =>
+						[...values].filter(([key, value]) => predicate(key, value)),
 				};
 			},
 		});
@@ -1087,6 +1138,8 @@ test("window session state keeps both side buffers for each merged window", asyn
 					put: (key, value) => values.set(key, value),
 					remove: (key) => values.delete(key),
 					entries: () => values.entries(),
+					entriesWhere: (predicate) =>
+						[...values].filter(([key, value]) => predicate(key, value)),
 				};
 			},
 		});
@@ -1115,8 +1168,22 @@ test("window session state keeps both side buffers for each merged window", asyn
 			{ collect() {} },
 		);
 
-		assert.deepEqual([...timers], [14]);
+		assert.deepEqual([...timers], [5, 14]);
 		const emitted = [];
+		const output = {
+			collect(value, timestamp) {
+				emitted.push({ value, timestamp });
+			},
+		};
+		await operator.onTimer(
+			5,
+			{
+				...contextAt(5),
+				timeDomain: "event-time",
+				currentWatermark: () => Number.POSITIVE_INFINITY,
+			},
+			output,
+		);
 		await operator.onTimer(
 			14,
 			{
@@ -1124,19 +1191,19 @@ test("window session state keeps both side buffers for each merged window", asyn
 				timeDomain: "event-time",
 				currentWatermark: () => Number.POSITIVE_INFINITY,
 			},
-			{
-				collect(value, timestamp) {
-					emitted.push({ value, timestamp });
-				},
-			},
+			output,
 		);
 		assert.deepEqual(emitted, [
 			{
 				value: {
-					left: [
-						{ key: "a", side: "left", label: "early" },
-						{ key: "a", side: "left", label: "bridge" },
-					],
+					left: [{ key: "a", side: "left", label: "early" }],
+					right: [],
+				},
+				timestamp: 5,
+			},
+			{
+				value: {
+					left: [{ key: "a", side: "left", label: "bridge" }],
 					right: [{ key: "a", side: "right", label: "late" }],
 				},
 				timestamp: 14,

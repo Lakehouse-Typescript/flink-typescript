@@ -8,6 +8,7 @@ import type {
 	StreamWatermarkStatus,
 } from "./types.js";
 import { isPromiseLike } from "./types.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 export const STREAM_FAST_NEXT = Symbol("stream-fast-next");
 export const STREAM_FAST_NEXT_DONE = Symbol("stream-fast-next-done");
@@ -47,6 +48,67 @@ export interface StreamFastNextIterator<T> {
 	[STREAM_FAST_NEXT_NO_FALLBACK]?: boolean;
 	[STREAM_FAST_NEXT_RECORDS_ONLY]?: boolean;
 	[STREAM_FAST_NEXT_READERS]?: StreamFastNextReaderSet<T> | undefined;
+}
+
+// Operators close their inputs without waiting, because an upstream read can
+// stay pending until the job aborts and would otherwise block the error that
+// causes the abort. The job attempt collects these closes and waits for them
+// after it aborts, so it settles only once upstream cleanup has finished.
+const detachedCleanupScope = new AsyncLocalStorage<Set<Promise<void>>>();
+
+// A source that ignores the abort signal can leave its close queued behind a
+// read that never finishes, so the wait for cleanup is bounded.
+export const DETACHED_CLEANUP_GRACE_MS = 5_000;
+
+/** Runs a job attempt and waits for the input closes it detached. */
+export async function runWithDetachedCleanups<T>(
+	run: () => Promise<T>,
+	graceMs = DETACHED_CLEANUP_GRACE_MS,
+): Promise<T> {
+	const cleanups = new Set<Promise<void>>();
+	try {
+		return await detachedCleanupScope.run(cleanups, run);
+	} finally {
+		await drainDetachedCleanups(cleanups, graceMs);
+	}
+}
+
+async function drainDetachedCleanups(
+	cleanups: Set<Promise<void>>,
+	graceMs: number,
+): Promise<void> {
+	if (cleanups.size === 0) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<true>((resolve) => {
+		timer = setTimeout(() => resolve(true), graceMs);
+	});
+	try {
+		// A finished cleanup can detach further closes upstream.
+		while (cleanups.size > 0) {
+			const pending = [...cleanups];
+			cleanups.clear();
+			const timedOut = await Promise.race([
+				Promise.allSettled(pending).then(() => false),
+				expired,
+			]);
+			if (timedOut) return;
+		}
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function detachCleanup(cleanup: Promise<void>): void {
+	const cleanups = detachedCleanupScope.getStore();
+	if (!cleanups) return;
+	cleanups.add(cleanup);
+	void cleanup.then(() => cleanups.delete(cleanup));
+}
+
+export function closeAsyncIteratorWithoutWaiting<T>(
+	iterator: AsyncIterator<T>,
+): void {
+	detachCleanup(closeIterator(iterator));
 }
 
 export interface MaybeAsyncIterator<T> extends StreamFastNextIterator<T> {
@@ -209,7 +271,7 @@ export function transformAsyncIterable<T, U>(
 					}
 				} catch (error) {
 					completed = true;
-					void closeIterator(upstream).catch(() => {});
+					detachCleanup(closeIterator(upstream));
 					throw error;
 				}
 			};
@@ -281,7 +343,7 @@ export async function* withAbort<T>(
 		}
 	} finally {
 		if (!completed) {
-			await closeIterator(iterator);
+			detachCleanup(closeIterator(iterator));
 		}
 	}
 }
@@ -388,7 +450,7 @@ export async function* mergeAsyncIterables<T>(
 			readNext(index);
 		}
 	} finally {
-		await closeIterators(iterators);
+		closeIteratorsWithoutWaiting(iterators);
 	}
 }
 
@@ -540,7 +602,7 @@ export function mergeStreamElements<T>(
 	const close = async (): Promise<void> => {
 		if (closed) return;
 		closed = true;
-		if (iterators) await closeIterators(iterators);
+		if (iterators) closeIteratorsWithoutWaiting(iterators);
 	};
 	const waitForReady = (): Promise<void> =>
 		new Promise((resolve) => {
@@ -981,10 +1043,10 @@ async function closeIterator<T>(iterator: AsyncIterator<T>): Promise<void> {
 	}
 }
 
-async function closeIterators<T>(
+function closeIteratorsWithoutWaiting<T>(
 	iterators: readonly AsyncIterator<T>[],
-): Promise<void> {
-	await Promise.all(iterators.map((iterator) => closeIterator(iterator)));
+): void {
+	for (const iterator of iterators) detachCleanup(closeIterator(iterator));
 }
 
 function alignedCheckpoint(

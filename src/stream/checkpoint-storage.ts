@@ -1,21 +1,28 @@
-import { isDeepStrictEqual } from "node:util";
-import type { StreamCheckpointBarrier } from "./types.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	copyFile,
 	link,
 	mkdir,
 	open,
-	readFile,
 	readdir,
+	readFile,
 	rename,
 	rm,
+	stat,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { closeFileHandleQuietly } from "./checkpoint-file-io.js";
-import { MAX_PARALLELISM } from "./local-exchange.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
+import { MAX_PARALLELISM } from "./local-exchange.js";
+import type { StreamCheckpointBarrier } from "./types.js";
+
+const checkpointLockWaitTimeoutMs = 60_000;
+const checkpointManifestInspectionLimitBytes = 1_048_576n;
+const checkpointLockProcessStartTime = Math.round(
+	Date.now() - process.uptime() * 1_000,
+);
 
 export interface StreamCheckpointSnapshot {
 	readonly jobName: string;
@@ -75,8 +82,15 @@ export class MemoryCheckpointStorage implements StreamCheckpointStorage {
 	}
 }
 
+interface ValidatedCheckpointSnapshot {
+	readonly path: string;
+	readonly fingerprint: string;
+	readonly snapshot: StreamCheckpointSnapshot | undefined;
+}
+
 export class FileCheckpointStorage implements StreamCheckpointStorage {
 	private readonly directory: string;
+	private validatedSnapshot: ValidatedCheckpointSnapshot | undefined;
 
 	constructor(directory: string) {
 		if (!directory) {
@@ -87,6 +101,33 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 
 	async load(jobName: string): Promise<StreamCheckpointSnapshot | undefined> {
 		const path = this.pathFor(jobName);
+		const fingerprintBefore = await checkpointManifestFingerprint(path);
+		try {
+			const snapshot = await this.readLatest(jobName, path);
+			const fingerprintAfter = await checkpointManifestFingerprint(path);
+			if (fingerprintBefore === fingerprintAfter) {
+				this.validatedSnapshot = {
+					path,
+					fingerprint: fingerprintAfter,
+					snapshot:
+						snapshot === undefined ? undefined : cloneSnapshot(snapshot),
+				};
+			} else if (this.validatedSnapshot?.path === path) {
+				this.validatedSnapshot = undefined;
+			}
+			return snapshot;
+		} catch (error) {
+			if (this.validatedSnapshot?.path === path) {
+				this.validatedSnapshot = undefined;
+			}
+			throw error;
+		}
+	}
+
+	private async readLatest(
+		jobName: string,
+		path: string,
+	): Promise<StreamCheckpointSnapshot | undefined> {
 		const chunkDirectory = `${path}.chunks`;
 		let legacy: StreamCheckpointSnapshot | undefined;
 		let legacyError: unknown;
@@ -159,58 +200,70 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	): Promise<void> {
 		await mkdir(this.directory, { recursive: true });
 		const historyDirectory = `${path}.history`;
-		await mkdir(historyDirectory, { recursive: true });
-		const chunkDirectory = `${path}.chunks`;
-		const writerLease = await acquireCheckpointChunkWriter(chunkDirectory);
-		let latestCheckpointId: bigint;
+		const saveLease = await acquireCheckpointSaveLock(`${path}.save-lock`);
 		try {
-			assertCheckpointProgress(await this.load(snapshot.jobName), snapshot);
-			await writeCheckpointGeneration(
-				snapshot,
-				historyDirectory,
-				chunkDirectory,
-			);
+			await mkdir(historyDirectory, { recursive: true });
+			const chunkDirectory = `${path}.chunks`;
+			const writerLease = await acquireCheckpointChunkWriter(chunkDirectory);
+			try {
+				const fingerprint = await checkpointManifestFingerprint(path);
+				const cached =
+					this.validatedSnapshot?.path === path
+						? this.validatedSnapshot
+						: undefined;
+				const previous =
+					cached?.fingerprint === fingerprint
+						? cached.snapshot
+						: await this.load(snapshot.jobName);
+				assertCheckpointProgress(previous, snapshot);
+				const checkpointBytes = await serializeCheckpointEnvelope(
+					snapshot,
+					chunkDirectory,
+				);
+				const generationPath = await writeCheckpointGeneration(
+					snapshot,
+					checkpointBytes,
+					historyDirectory,
+					chunkDirectory,
+				);
 
-			const latest = await this.load(snapshot.jobName);
-			if (latest) {
-				assertCheckpointProgress(latest, snapshot);
-				latestCheckpointId = latest.checkpointId;
-			} else {
-				latestCheckpointId = snapshot.checkpointId;
+				await this.writeLatestCheckpoint(
+					snapshot,
+					generationPath,
+					path,
+					chunkDirectory,
+				);
+				await pruneCheckpointHistory(historyDirectory, snapshot.checkpointId);
+			} finally {
+				await releaseCheckpointChunkWriter(writerLease, chunkDirectory);
 			}
-
-			await this.writeLatestCheckpoint(snapshot, path, chunkDirectory);
-			await pruneCheckpointHistory(historyDirectory, latestCheckpointId);
+			await pruneCheckpointChunks(path, `${path}.chunks`);
+			this.validatedSnapshot = {
+				path,
+				fingerprint: await checkpointManifestFingerprint(path),
+				snapshot: cloneSnapshot(snapshot),
+			};
 		} finally {
-			await releaseCheckpointChunkWriter(writerLease, chunkDirectory);
+			await releaseCheckpointSaveLock(saveLease);
 		}
-		await pruneCheckpointChunks(path, chunkDirectory);
 	}
 
 	private async writeLatestCheckpoint(
 		snapshot: StreamCheckpointSnapshot,
+		generationPath: string,
 		path: string,
 		chunkDirectory: string,
 	): Promise<void> {
 		const temporaryPath = `${path}.${randomUUID()}.tmp`;
-		const handle = await open(temporaryPath, "wx", 0o600);
 		let renamed = false;
 		try {
-			await handle.writeFile(
-				await serializeCheckpointEnvelope(snapshot, chunkDirectory),
-			);
-			await handle.sync();
-			await handle.close();
+			await copyFile(generationPath, temporaryPath);
+			await syncFile(temporaryPath);
 			const backupPath = `${path}.previous`;
 			try {
 				await readCheckpointFile(path, snapshot.jobName, chunkDirectory);
 				await copyFile(path, backupPath);
-				const backup = await open(backupPath, "r");
-				try {
-					await backup.sync();
-				} finally {
-					await backup.close();
-				}
+				await syncFile(backupPath);
 			} catch (error) {
 				if (
 					!isMissingFile(error) &&
@@ -221,23 +274,74 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 			}
 			await rename(temporaryPath, path);
 			renamed = true;
-			const directory = await open(this.directory, "r");
-			try {
-				await directory.sync();
-			} finally {
-				await directory.close();
-			}
+			await syncDirectory(this.directory);
 		} finally {
-			if (!renamed) {
-				await closeFileHandleQuietly(handle);
-				await rm(temporaryPath, { force: true });
-			}
+			if (!renamed) await rm(temporaryPath, { force: true });
 		}
 	}
 
 	private pathFor(jobName: string): string {
 		return resolve(this.directory, `${encodeURIComponent(jobName)}.checkpoint`);
 	}
+}
+
+async function checkpointManifestFingerprint(path: string): Promise<string> {
+	const hash = createHash("sha256");
+	const historyDirectory = `${path}.history`;
+	const manifestPaths = [path, `${path}.previous`];
+	const chunkPaths = new Set<string>();
+	try {
+		const directoryStats = await stat(historyDirectory, { bigint: true });
+		hash.update(
+			`history:${directoryStats.dev}:${directoryStats.ino}:${directoryStats.mtimeNs}:${directoryStats.ctimeNs}`,
+		);
+		const historyFiles = (await readdir(historyDirectory))
+			.filter((filename) => /^\d+-(?:prepared|complete)\.bin$/u.test(filename))
+			.sort();
+		hash.update(historyFiles.join("\u0000"));
+		manifestPaths.push(
+			...historyFiles.map((filename) => join(historyDirectory, filename)),
+		);
+	} catch (error) {
+		if (!isMissingFile(error)) throw error;
+		hash.update("history:missing");
+	}
+
+	for (const manifestPath of manifestPaths) {
+		hash.update(manifestPath);
+		let canInspectChunkReferences = false;
+		try {
+			const fileStats = await stat(manifestPath, { bigint: true });
+			hash.update(
+				`${fileStats.dev}:${fileStats.ino}:${fileStats.size}:${fileStats.mtimeNs}:${fileStats.ctimeNs}`,
+			);
+			canInspectChunkReferences =
+				fileStats.size <= checkpointManifestInspectionLimitBytes;
+		} catch (error) {
+			if (!isMissingFile(error)) throw error;
+			hash.update("missing");
+		}
+		// Older formats can store state inline, so inspect only compact manifests.
+		if (!canInspectChunkReferences) continue;
+		const manifest = await readChunkedCheckpointManifest(manifestPath);
+		for (const digest of manifest?.stateChunks.values() ?? []) {
+			chunkPaths.add(join(`${path}.chunks`, `${digest}.bin`));
+		}
+	}
+
+	for (const chunkPath of [...chunkPaths].sort()) {
+		hash.update(chunkPath);
+		try {
+			const fileStats = await stat(chunkPath, { bigint: true });
+			hash.update(
+				`${fileStats.dev}:${fileStats.ino}:${fileStats.size}:${fileStats.mtimeNs}:${fileStats.ctimeNs}`,
+			);
+		} catch (error) {
+			if (!isMissingFile(error)) throw error;
+			hash.update("missing");
+		}
+	}
+	return hash.digest("hex");
 }
 
 type CheckpointPhase = "prepared" | "complete";
@@ -418,18 +522,17 @@ function selectCheckpointCandidate(
 
 async function writeCheckpointGeneration(
 	snapshot: StreamCheckpointSnapshot,
+	checkpointBytes: Uint8Array,
 	directory: string,
 	chunkDirectory: string,
-): Promise<void> {
+): Promise<string> {
 	const phase = checkpointPhase(snapshot);
 	const filename = `${snapshot.checkpointId}-${phase}.bin`;
 	const destination = join(directory, filename);
 	const temporaryPath = join(directory, `${filename}.${randomUUID()}.tmp`);
 	const handle = await open(temporaryPath, "wx", 0o600);
 	try {
-		await handle.writeFile(
-			await serializeCheckpointEnvelope(snapshot, chunkDirectory),
-		);
+		await handle.writeFile(checkpointBytes);
 		await handle.sync();
 		await handle.close();
 		try {
@@ -459,6 +562,7 @@ async function writeCheckpointGeneration(
 		}
 		await rm(temporaryPath, { force: true });
 		await syncDirectory(directory);
+		return destination;
 	} finally {
 		await closeFileHandleQuietly(handle);
 		await rm(temporaryPath, { force: true });
@@ -596,14 +700,46 @@ interface CheckpointChunkWriterLease {
 	readonly markerPath: string;
 }
 
+interface CheckpointSaveLease {
+	readonly lockPath: string;
+}
+
+async function acquireCheckpointSaveLock(
+	lockPath: string,
+): Promise<CheckpointSaveLease> {
+	await mkdir(dirname(lockPath), { recursive: true });
+	const waitStartedAt = Date.now();
+	while (true) {
+		await removeStaleOwnerFile(lockPath);
+		if (await createOwnerFileIfMissing(lockPath)) return { lockPath };
+		if (Date.now() - waitStartedAt >= checkpointLockWaitTimeoutMs) {
+			throw new Error(`Timed out waiting for checkpoint save lock ${lockPath}`);
+		}
+		await waitForOwnerFileRelease(lockPath);
+	}
+}
+
+async function releaseCheckpointSaveLock(
+	lease: CheckpointSaveLease,
+): Promise<void> {
+	await rm(lease.lockPath, { force: true });
+	await syncDirectory(dirname(lease.lockPath));
+}
+
 async function acquireCheckpointChunkWriter(
 	chunkDirectory: string,
 ): Promise<CheckpointChunkWriterLease> {
 	await mkdir(chunkDirectory, { recursive: true });
 	const gcLockPath = join(chunkDirectory, ".gc-lock");
+	const waitStartedAt = Date.now();
 	while (true) {
 		await removeStaleOwnerFile(gcLockPath);
 		if (await ownerFileExists(gcLockPath)) {
+			if (Date.now() - waitStartedAt >= checkpointLockWaitTimeoutMs) {
+				throw new Error(
+					`Timed out waiting for checkpoint chunk cleanup lock ${gcLockPath}`,
+				);
+			}
 			await waitForOwnerFileRelease(gcLockPath);
 			continue;
 		}
@@ -635,7 +771,12 @@ async function createOwnerFileIfMissing(path: string): Promise<boolean> {
 	const handle = await open(temporaryPath, "wx", 0o600);
 	let handleClosed = false;
 	try {
-		await handle.writeFile(String(process.pid));
+		await handle.writeFile(
+			JSON.stringify({
+				pid: process.pid,
+				processStartTime: checkpointLockProcessStartTime,
+			}),
+		);
 		await handle.sync();
 		await handle.close();
 		handleClosed = true;
@@ -671,10 +812,42 @@ async function removeStaleOwnerFile(path: string): Promise<boolean> {
 		if (isMissingFile(error)) return false;
 		throw error;
 	}
-	const pid = Number(contents);
-	if (isProcessAlive(pid)) return false;
+	const owner = readCheckpointLockOwner(contents);
+	if (
+		isProcessAlive(owner.pid) &&
+		!(
+			owner.pid === process.pid &&
+			owner.processStartTime !== undefined &&
+			owner.processStartTime !== checkpointLockProcessStartTime
+		)
+	) {
+		return false;
+	}
 	await rm(path, { force: true });
 	return true;
+}
+
+function readCheckpointLockOwner(contents: string): {
+	readonly pid: number;
+	readonly processStartTime?: number;
+} {
+	try {
+		const value: unknown = JSON.parse(contents);
+		if (value && typeof value === "object" && "pid" in value) {
+			const owner = value as { pid: unknown; processStartTime?: unknown };
+			if (typeof owner.pid === "number") {
+				return {
+					pid: owner.pid,
+					...(typeof owner.processStartTime === "number" && {
+						processStartTime: owner.processStartTime,
+					}),
+				};
+			}
+		}
+	} catch {
+		// Older checkpoint lock files contain the PID as plain text.
+	}
+	return { pid: Number(contents) };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -802,7 +975,11 @@ async function pruneCheckpointHistory(
 }
 
 async function syncDirectory(directory: string): Promise<void> {
-	const handle = await open(directory, "r");
+	await syncFile(directory);
+}
+
+async function syncFile(path: string): Promise<void> {
+	const handle = await open(path, "r");
 	try {
 		await handle.sync();
 	} finally {

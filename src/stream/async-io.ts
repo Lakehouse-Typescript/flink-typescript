@@ -2,7 +2,9 @@ import {
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { closeAsyncIteratorWithoutWaiting } from "./async-iterable.js";
 import {
+	closeUserFunction,
 	createOperatorRuntimeContext,
 	rescaleRichOperatorState,
 } from "./rich-functions.js";
@@ -106,6 +108,49 @@ type AsyncWaitInputEvent<IN> =
 	| { readonly kind: "input-error"; readonly error: unknown };
 
 type AsyncWaitEvent<IN, OUT> = AsyncWaitInputEvent<IN> | AsyncRequestEvent<OUT>;
+
+class AsyncWaitEventQueue<T> {
+	private readonly events: T[] = [];
+	private nextEventIndex = 0;
+	private waiter: ((event: T) => void) | undefined;
+
+	push(event: T): void {
+		const waiter = this.waiter;
+		if (waiter) {
+			this.waiter = undefined;
+			waiter(event);
+			return;
+		}
+		this.events.push(event);
+	}
+
+	take(signal: AbortSignal): Promise<T> {
+		signal.throwIfAborted();
+		if (this.nextEventIndex < this.events.length) {
+			const event = this.events[this.nextEventIndex++]!;
+			if (this.nextEventIndex === this.events.length) {
+				this.events.length = 0;
+				this.nextEventIndex = 0;
+			}
+			return Promise.resolve(event);
+		}
+
+		return new Promise<T>((resolve, reject) => {
+			const cleanup = () => signal.removeEventListener("abort", onAbort);
+			const deliver = (event: T) => {
+				cleanup();
+				resolve(event);
+			};
+			const onAbort = () => {
+				if (this.waiter === deliver) this.waiter = undefined;
+				cleanup();
+				reject(signal.reason ?? new Error("Stream execution aborted"));
+			};
+			this.waiter = deliver;
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+}
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
@@ -385,7 +430,11 @@ export function asyncWaitTransform<IN, OUT>(
 
 	return async function* (input, context) {
 		context.signal.throwIfAborted();
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error("Parallel async functions must be created by a factory");
 		}
 
@@ -423,13 +472,15 @@ export function asyncWaitTransform<IN, OUT>(
 		);
 		const iterator = input[Symbol.asyncIterator]();
 		const requests = new Map<number, AsyncRequestHandle<OUT>>();
-		const slots: AsyncRequestSlot<IN, OUT>[] = [];
+		const slots = new Map<number, AsyncRequestSlot<IN, OUT>>();
+		const events = new AsyncWaitEventQueue<AsyncWaitEvent<IN, OUT>>();
 		let nextInput: Promise<AsyncWaitInputEvent<IN>> | undefined;
 		let inputEnded = false;
 		let iteratorEnded = false;
 		let fence: StreamElement<IN> | undefined;
 		let nextSequence = 0;
 		let opened = false;
+		let failing = false;
 
 		const enqueueRequest = (record: StreamRecord<IN>) => {
 			const sequence = nextSequence++;
@@ -438,30 +489,29 @@ export function asyncWaitTransform<IN, OUT>(
 				record,
 				outcome: undefined,
 			};
-			slots.push(slot);
-			requests.set(
+			slots.set(sequence, slot);
+			const request = startRequest(
+				asyncFunction,
+				record.value,
 				sequence,
-				startRequest(
-					asyncFunction,
-					record.value,
-					sequence,
-					options.timeoutMs,
-					retryStrategy,
-					retryPredicate,
-				),
+				options.timeoutMs,
+				retryStrategy,
+				retryPredicate,
 			);
+			requests.set(sequence, request);
+			void request.promise.then((event) => events.push(event));
 		};
 
 		try {
-			await asyncFunction.open?.(runtimeContext);
 			opened = true;
+			await asyncFunction.open?.(runtimeContext);
 			for (const record of restoredAsyncState.pendingRecords) {
 				enqueueRequest(record);
 			}
 
 			while (true) {
 				context.signal.throwIfAborted();
-				if (fence !== undefined && slots.length === 0) {
+				if (fence !== undefined && slots.size === 0) {
 					const control = fence;
 					fence = undefined;
 					yield isStreamCheckpointBarrier(control)
@@ -478,22 +528,16 @@ export function asyncWaitTransform<IN, OUT>(
 					fence === undefined &&
 					!inputEnded &&
 					nextInput === undefined &&
-					slots.length < options.capacity
+					slots.size < options.capacity
 				) {
 					nextInput = readNext(iterator);
+					void nextInput.then((event) => events.push(event));
 				}
-				if (inputEnded && slots.length === 0) {
+				if (inputEnded && slots.size === 0) {
 					return;
 				}
 
-				const events: Promise<AsyncWaitEvent<IN, OUT>>[] = [
-					...[...requests.values()].map((request) => request.promise),
-				];
-				if (nextInput) events.push(nextInput);
-				const event = await awaitWithAbort(
-					Promise.race(events),
-					context.signal,
-				);
+				const event = await events.take(context.signal);
 
 				if (event.kind === "input-error") {
 					throw event.error;
@@ -518,7 +562,7 @@ export function asyncWaitTransform<IN, OUT>(
 							kind: "async-wait",
 							version: 1,
 							functionState: stateBackend.snapshot(),
-							pendingRecords: slots.map(({ record }) => record),
+							pendingRecords: [...slots.values()].map(({ record }) => record),
 						} satisfies AsyncWaitOperatorSnapshot<IN>);
 						continue;
 					}
@@ -533,22 +577,27 @@ export function asyncWaitTransform<IN, OUT>(
 				}
 
 				requests.delete(event.sequence);
-				const slotIndex = slots.findIndex(
-					(slot) => slot.sequence === event.sequence,
-				);
-				const slot = slots[slotIndex]!;
+				const slot = slots.get(event.sequence);
+				if (!slot) throw new Error("Async wait completed an unknown request");
 				slot.outcome = event.outcome;
 
 				if (outputMode === "ordered") {
-					while (slots[0]?.outcome !== undefined) {
-						const ready = slots.shift();
-						if (ready) yield* emitOutcome(ready);
+					while (true) {
+						const ready = slots.values().next().value as
+							| AsyncRequestSlot<IN, OUT>
+							| undefined;
+						if (ready?.outcome === undefined) break;
+						slots.delete(ready.sequence);
+						yield* emitOutcome(ready);
 					}
 				} else {
-					slots.splice(slotIndex, 1);
+					slots.delete(event.sequence);
 					yield* emitOutcome(slot);
 				}
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			const closeReason = context.signal.aborted
 				? (context.signal.reason ?? new Error("Stream execution aborted"))
@@ -556,10 +605,9 @@ export function asyncWaitTransform<IN, OUT>(
 			for (const request of requests.values()) {
 				request.cancel(closeReason);
 			}
-			try {
-				if (!iteratorEnded) await iterator.return?.();
-			} finally {
-				if (opened) await asyncFunction.close?.();
+			if (!iteratorEnded) closeAsyncIteratorWithoutWaiting(iterator);
+			if (opened) {
+				await closeUserFunction(() => asyncFunction.close?.(), failing);
 			}
 		}
 	};
@@ -804,23 +852,4 @@ function startRequest<IN, OUT>(
 			invokeAttempt();
 		},
 	};
-}
-
-function awaitWithAbort<T>(
-	promise: Promise<T>,
-	signal: AbortSignal,
-): Promise<T> {
-	signal.throwIfAborted();
-	return new Promise((resolve, reject) => {
-		const cleanup = () => signal.removeEventListener("abort", onAbort);
-		const onAbort = () => {
-			cleanup();
-			reject(signal.reason ?? new Error("Stream execution aborted"));
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then((value) => {
-			cleanup();
-			resolve(value);
-		});
-	});
 }

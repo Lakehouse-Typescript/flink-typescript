@@ -58,6 +58,8 @@ export interface RemoteWorkerGroupOptions {
 	/** TLS server settings for remote worker connections. */
 	readonly tls?: TlsOptions;
 	readonly maxFrameBytes?: number;
+	/** Maximum simultaneous worker connections awaiting registration. */
+	readonly maxUnauthenticatedConnections?: number;
 	readonly signal?: AbortSignal;
 }
 
@@ -74,6 +76,9 @@ export class RunningRemoteWorkerGroup {
 	private readonly channels = new Set<
 		WorkerSocketChannel<WorkerNetworkEnvelope>
 	>();
+	private readonly unauthenticatedChannels = new Set<
+		WorkerSocketChannel<WorkerNetworkEnvelope>
+	>();
 	private readonly workerChannels = new Map<
 		number,
 		WorkerSocketChannel<WorkerNetworkEnvelope>
@@ -88,6 +93,7 @@ export class RunningRemoteWorkerGroup {
 		endpoint: RemoteWorkerEndpoint,
 		private readonly token: string,
 		private readonly jobName: string,
+		private readonly maxUnauthenticatedConnections: number,
 		private readonly signal?: AbortSignal,
 	) {
 		this.endpoint = endpoint;
@@ -124,6 +130,12 @@ export class RunningRemoteWorkerGroup {
 			socket.destroy();
 			return;
 		}
+		if (
+			this.unauthenticatedChannels.size >= this.maxUnauthenticatedConnections
+		) {
+			socket.destroy();
+			return;
+		}
 		const channel = new WorkerSocketChannel<WorkerNetworkEnvelope>(socket, {
 			maxFrameBytes: this.endpoint.maxFrameBytes,
 			maxUnauthenticatedFrameBytes: Math.min(
@@ -139,6 +151,7 @@ export class RunningRemoteWorkerGroup {
 		}, workerRegistrationTimeoutMs);
 		registrationTimer.unref();
 		this.channels.add(channel);
+		this.unauthenticatedChannels.add(channel);
 		let workerIndex: number | undefined;
 		let workerId: string | undefined;
 		const stopMessages = channel.onMessage(async (envelope) => {
@@ -175,6 +188,7 @@ export class RunningRemoteWorkerGroup {
 					return;
 				}
 				channel.markAuthenticated();
+				this.unauthenticatedChannels.delete(channel);
 				workerIndex = expectedIndex;
 				workerId = envelope.workerId;
 				clearTimeout(registrationTimer);
@@ -204,6 +218,7 @@ export class RunningRemoteWorkerGroup {
 			clearTimeout(registrationTimer);
 			stopMessages();
 			this.channels.delete(channel);
+			this.unauthenticatedChannels.delete(channel);
 			if (workerIndex !== undefined) {
 				if (!this.coordinator.hasCompleted(workerIndex)) {
 					this.workerChannels.delete(workerIndex);
@@ -223,6 +238,7 @@ export class RunningRemoteWorkerGroup {
 		this.closed = true;
 		for (const channel of this.channels) channel.close();
 		this.channels.clear();
+		this.unauthenticatedChannels.clear();
 		this.workerChannels.clear();
 		this.abortListener &&
 			this.signal?.removeEventListener("abort", this.abortListener);
@@ -271,6 +287,16 @@ export async function startRemoteWorkerGroup(
 			"Maximum worker frame size must be a positive safe integer",
 		);
 	}
+	const maxUnauthenticatedConnections =
+		options.maxUnauthenticatedConnections ?? Math.max(16, workers.length * 2);
+	if (
+		!Number.isSafeInteger(maxUnauthenticatedConnections) ||
+		maxUnauthenticatedConnections < 1
+	) {
+		throw new RangeError(
+			"Maximum unauthenticated worker connections must be a positive safe integer",
+		);
+	}
 
 	const coordinator = new WorkerGroupCoordinator(workers, options.signal);
 	void coordinator.completion.catch(() => {});
@@ -278,7 +304,9 @@ export async function startRemoteWorkerGroup(
 	const onSocket = (socket: import("node:stream").Duplex) => {
 		const active = runningGroup;
 		if (active) active.acceptSocket(socket);
-		else pendingSockets.push(socket);
+		else if (pendingSockets.length < maxUnauthenticatedConnections)
+			pendingSockets.push(socket);
+		else socket.destroy();
 	};
 	let runningGroup: RunningRemoteWorkerGroup | undefined;
 	const server = options.tls
@@ -312,6 +340,7 @@ export async function startRemoteWorkerGroup(
 		},
 		token,
 		jobName,
+		maxUnauthenticatedConnections,
 		options.signal,
 	);
 	for (const socket of pendingSockets.splice(0))
@@ -379,6 +408,7 @@ export async function runRemoteWorkerModule(
 	});
 	void scheduleReceived.catch(() => {});
 	let scheduleSettled = false;
+	let pendingCancellation: Error | undefined;
 	let exchange: WorkerExchangeClient | undefined;
 	let checkpoints: WorkerCheckpointClient | undefined;
 	let workerRuntime: WorkerRuntimeContext | undefined;
@@ -388,6 +418,7 @@ export async function runRemoteWorkerModule(
 	>[] = [];
 	const failProtocol = (message: string) => {
 		const error = new Error(message);
+		pendingCancellation = error;
 		rejectAssignment(error);
 		rejectSchedule(error);
 		runningJob?.cancel(error);
@@ -446,6 +477,7 @@ export async function runRemoteWorkerModule(
 		}
 		if (envelope.type === "cancel") {
 			const error = new Error(envelope.reason);
+			pendingCancellation = error;
 			runningJob?.cancel(error);
 			if (!runningJob) rejectSchedule(error);
 			return;
@@ -501,6 +533,8 @@ export async function runRemoteWorkerModule(
 		workerIndex = assigned.workerIndex;
 		workerCount = assigned.workerCount;
 		exchange = new WorkerExchangeClient(workerIndex, workerCount, {
+			maxFrameBytes: endpoint.maxFrameBytes,
+			measure: (message) => serialize(message).byteLength,
 			send: (message) => channel.send(message),
 		});
 		checkpoints = new WorkerCheckpointClient(workerIndex, workerCount, {
@@ -556,6 +590,7 @@ export async function runRemoteWorkerModule(
 			}),
 		});
 		await scheduleReceived;
+		if (pendingCancellation) throw pendingCancellation;
 		runningJob = typedEnvironment.submit(assigned.jobName, { workerRuntime });
 		for (const control of queuedControls.splice(0)) {
 			void runningJob.triggerSavepoint(control.path).then(

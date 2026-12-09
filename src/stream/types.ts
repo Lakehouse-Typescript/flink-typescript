@@ -48,6 +48,8 @@ export type StreamElement<T> =
 	| StreamSideOutput;
 
 export class OutputTag<T> {
+	declare readonly __outputType?: (value: T) => T;
+
 	constructor(readonly id: string) {
 		if (id.trim().length === 0) {
 			throw new Error("OutputTag id must be non-empty");
@@ -114,6 +116,8 @@ export interface SourceContext {
 	readonly signal: AbortSignal;
 	/** Local operator or sink writer subtask index in parallel execution. */
 	readonly subtaskIndex?: number;
+	/** Parallelism of the operator that owns this context. */
+	readonly operatorParallelism?: number;
 	/** Current operator ID when a parallel source creates its reader tasks. */
 	readonly operatorId?: number;
 	/** Key-group count used by the current operator for keyed routing. */

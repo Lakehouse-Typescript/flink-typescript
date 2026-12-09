@@ -68,7 +68,7 @@ test("CEP followedByAny emits each match per key within the event-time bound", a
 		{ account: "a", id: "noise", kind: "noise", timestamp: 101 },
 		{ account: "a", id: "end-a1", kind: "end", timestamp: 105 },
 		{ account: "b", id: "end-b", kind: "end", timestamp: 107 },
-		{ account: "a", id: "end-a2", kind: "end", timestamp: 110 },
+		{ account: "a", id: "end-a2", kind: "end", timestamp: 109 },
 		{ account: "a", id: "too-late", kind: "end", timestamp: 111 },
 	];
 	const pattern = Pattern.begin("start")
@@ -89,6 +89,104 @@ test("CEP followedByAny emits each match per key within the event-time bound", a
 			["start-a", "end-a2"],
 		],
 	);
+});
+
+test("CEP patterns without within match before the watermark advances", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const matches = [];
+	let matched;
+	const firstMatch = new Promise((resolve) => {
+		matched = resolve;
+	});
+	async function* events() {
+		yield { account: "a", kind: "start", timestamp: 100 };
+		yield { account: "a", kind: "end", timestamp: 105 };
+		// Stays open like an unbounded source until the match arrives.
+		await firstMatch;
+	}
+	environment
+		.fromAsyncIterable(events())
+		.assignTimestampsAndWatermarks(
+			(event) => event.timestamp,
+			WatermarkStrategy.forGenerator(() => ({
+				onEvent() {},
+				onPeriodicEmit() {},
+			})),
+		)
+		.keyBy((event) => event.account)
+		.match(
+			Pattern.begin("start")
+				.where((event) => event.kind === "start")
+				.followedBy("end")
+				.where((event) => event.kind === "end"),
+		)
+		.select((match) => `${match.start?.[0]?.kind}-${match.end?.[0]?.kind}`)
+		.forEach((match) => {
+			matches.push(match);
+			matched();
+		});
+
+	const job = environment.submit("cep-without-watermarks");
+	const timeout = setTimeout(
+		() => job.cancel(new Error("CEP match waited for a watermark")),
+		1_000,
+	);
+	try {
+		await job.completion;
+	} finally {
+		clearTimeout(timeout);
+	}
+	assert.deepEqual(matches, ["start-end"]);
+});
+
+test("CEP within excludes events at the exact deadline", async () => {
+	const events = [
+		{ account: "a", id: "start", kind: "start", timestamp: 100 },
+		{ account: "a", id: "end", kind: "end", timestamp: 110 },
+	];
+	const pattern = Pattern.begin("start")
+		.where((event) => event.kind === "start")
+		.followedBy("end")
+		.where((event) => event.kind === "end")
+		.within(10);
+
+	assert.deepEqual(await runPattern(events, pattern), []);
+});
+
+test("CEP processes out-of-order input in event-time order", async () => {
+	const matches = [];
+	const environment = new StreamExecutionEnvironment();
+	const watermarkStrategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(event, _timestamp, output) {
+			if (event.id === "start") output.emitWatermark(200);
+		},
+		onPeriodicEmit() {},
+	}));
+	environment
+		.fromElements(
+			{ account: "a", id: "end", kind: "end", timestamp: 105 },
+			{ account: "a", id: "start", kind: "start", timestamp: 100 },
+		)
+		.assignTimestampsAndWatermarks(
+			(event) => event.timestamp,
+			watermarkStrategy,
+		)
+		.keyBy((event) => event.account)
+		.match(
+			Pattern.begin("start")
+				.where((event) => event.kind === "start")
+				.followedBy("end")
+				.where((event) => event.kind === "end")
+				.within(10),
+		)
+		.select((match) => ({
+			start: match.start?.[0]?.id,
+			end: match.end?.[0]?.id,
+		}))
+		.forEach((match) => matches.push(match));
+
+	await environment.execute("cep-event-time-order");
+	assert.deepEqual(matches, [{ start: "start", end: "end" }]);
 });
 
 test("CEP DataStream match treats input records as one key", async () => {

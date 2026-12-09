@@ -5,8 +5,9 @@ import type {
 	KeyedCoProcessOnTimerContext,
 } from "./co-process-function.js";
 import type { StreamCollector } from "./keyed-process-function.js";
-import { MapStateDescriptor } from "./managed-state.js";
+import { appendMapListValue, MapStateDescriptor } from "./managed-state.js";
 import type { KeyedStateContext, MapState } from "./managed-state.js";
+import { fixedWindowsFor, sessionsConnect } from "./window-runtime.js";
 import type { MaybePromise } from "./types.js";
 
 export interface JoinWindowAssigner {
@@ -468,11 +469,6 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 			let end = start + BigInt(assigner.sizeMs);
 			safeWindowBoundary(end, "end");
 			const currentWatermark = context.currentWatermark();
-			if (
-				assigner.timeDomain === "event-time" &&
-				safeWindowBoundary(end - 1n, "max timestamp") <= currentWatermark
-			)
-				return;
 
 			const merged = new Map<number, number>();
 			let changed = true;
@@ -481,11 +477,20 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 				for (const [
 					existingStart,
 					existingEnd,
-				] of buffers.sessionEnds.entries()) {
+				] of buffers.sessionEnds.entriesWhere(
+					(existingStart) => BigInt(existingStart) <= end,
+				)) {
 					if (merged.has(existingStart)) continue;
 					const existingStartValue = BigInt(existingStart);
 					const existingEndValue = BigInt(existingEnd);
-					if (start <= existingEndValue && existingStartValue <= end) {
+					if (
+						sessionsConnect(
+							Number(start),
+							Number(end),
+							existingStart,
+							existingEnd,
+						)
+					) {
 						merged.set(existingStart, existingEnd);
 						if (existingStartValue < start) start = existingStartValue;
 						if (existingEndValue > end) end = existingEndValue;
@@ -496,21 +501,56 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 				}
 			}
 
+			const sessionStart = safeWindowBoundary(start, "start");
+			const sessionEnd = safeWindowBoundary(end, "end");
+			const sessionMaxTimestamp = safeWindowBoundary(end - 1n, "max timestamp");
+			if (
+				assigner.timeDomain === "event-time" &&
+				sessionMaxTimestamp <= currentWatermark
+			) {
+				return;
+			}
+			if (merged.size === 0) {
+				if (side === "left") {
+					appendWindowBuffer(buffers.leftBuffer, sessionStart, value as IN1);
+				} else {
+					appendWindowBuffer(buffers.rightBuffer, sessionStart, value as IN2);
+				}
+				buffers.sessionEnds.put(sessionStart, sessionEnd);
+				registerWindowTimer(sessionEnd - 1, context);
+				return;
+			}
+
+			if (merged.size === 1) {
+				const [existingStart, existingEnd] = merged.entries().next().value!;
+				if (sessionStart === existingStart) {
+					if (side === "left") {
+						appendWindowBuffer(buffers.leftBuffer, sessionStart, value as IN1);
+					} else {
+						appendWindowBuffer(buffers.rightBuffer, sessionStart, value as IN2);
+					}
+					if (sessionEnd !== existingEnd) {
+						buffers.sessionEnds.put(sessionStart, sessionEnd);
+						deleteWindowTimer(existingEnd - 1, context.timerService());
+						registerWindowTimer(sessionEnd - 1, context);
+					}
+					return;
+				}
+			}
+
 			const leftValues: IN1[] = [];
 			const rightValues: IN2[] = [];
 			for (const [existingStart, existingEnd] of [...merged].sort(
 				([a], [b]) => a - b,
 			)) {
-				leftValues.push(...buffers.leftBuffer.get(existingStart)!);
-				rightValues.push(...buffers.rightBuffer.get(existingStart)!);
+				leftValues.push(...(buffers.leftBuffer.get(existingStart) ?? []));
+				rightValues.push(...(buffers.rightBuffer.get(existingStart) ?? []));
 				buffers.leftBuffer.remove(existingStart);
 				buffers.rightBuffer.remove(existingStart);
 				buffers.sessionEnds.remove(existingStart);
 				deleteWindowTimer(existingEnd - 1, context.timerService());
 			}
 
-			const sessionStart = safeWindowBoundary(start, "start");
-			const sessionEnd = safeWindowBoundary(end, "end");
 			if (side === "left") leftValues.push(value as IN1);
 			else rightValues.push(value as IN2);
 			buffers.leftBuffer.put(sessionStart, leftValues);
@@ -529,11 +569,6 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 					: requireProcessingTimestamp(
 							context.timerService().currentProcessingTime(),
 						);
-			if (
-				assigner.timeDomain === "event-time" &&
-				isLate(timestamp, context.currentWatermark())
-			)
-				return;
 			if (assigner.kind === "session") {
 				addSessionRecord(value, timestamp, context, side);
 				return;
@@ -581,9 +616,11 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 				const buffers = requireBuffers();
 				const session =
 					assigner.kind === "session"
-						? [...buffers.sessionEnds.entries()].find(
-								([, end]) => end - 1 === timestamp,
-							)
+						? [
+								...buffers.sessionEnds.entriesWhere(
+									(_start, end) => end - 1 === timestamp,
+								),
+							][0]
 						: undefined;
 				if (assigner.kind === "session" && !session) return;
 				const end = session
@@ -619,8 +656,8 @@ function windowTimestampedCollector<T>(
 	timestamp: number,
 ): StreamCollector<T> {
 	return {
-		collect(value) {
-			output.collect(value, timestamp);
+		collect(value, outputTimestamp = timestamp) {
+			output.collect(value, outputTimestamp);
 		},
 	};
 }
@@ -630,48 +667,18 @@ function appendWindowBuffer<T>(
 	start: number,
 	value: T,
 ): void {
-	buffer.put(start, [...(buffer.get(start) ?? []), value]);
+	appendMapListValue(buffer, start, value);
 }
 
 function windowsForTimestamp(
 	timestamp: number,
 	assigner: JoinWindowAssigner & { readonly kind: "tumbling" | "sliding" },
 ): readonly WindowInfo[] {
-	const latestStart = tumblingStart(
-		timestamp,
-		assigner.slideMs,
-		assigner.offsetMs,
-	);
-	const maximumWindows = Math.ceil(assigner.sizeMs / assigner.slideMs);
-	const windows: WindowInfo[] = [];
-	for (let index = 0; index < maximumWindows; index += 1) {
-		const startValue =
-			BigInt(latestStart) - BigInt(index) * BigInt(assigner.slideMs);
-		if (startValue < BigInt(Number.MIN_SAFE_INTEGER)) break;
-		const start = safeWindowBoundary(startValue, "start");
-		const end = safeWindowBoundary(
-			BigInt(start) + BigInt(assigner.sizeMs),
-			"end",
-		);
-		if (end <= timestamp) break;
-		if (start <= timestamp) {
-			windows.push({ start, end, maxTimestamp: end - 1 });
-		}
-	}
-	return windows;
-}
-
-function tumblingStart(
-	timestamp: number,
-	sizeMs: number,
-	offsetMs: number,
-): number {
-	const time = BigInt(timestamp);
-	const size = BigInt(sizeMs);
-	const offset = BigInt(offsetMs);
-	const unnormalized = (time - offset) % size;
-	const remainder = unnormalized < 0n ? unnormalized + size : unnormalized;
-	return safeWindowBoundary(time - remainder, "start");
+	return fixedWindowsFor(timestamp, assigner).map(({ start, end }) => ({
+		start,
+		end,
+		maxTimestamp: end - 1,
+	}));
 }
 
 function safeWindowBoundary(value: bigint, edge: string): number {
@@ -705,10 +712,6 @@ function requireProcessingTimestamp(timestamp: number): number {
 		);
 	}
 	return timestamp;
-}
-
-function isLate(timestamp: number, currentWatermark: number): boolean {
-	return timestamp < currentWatermark;
 }
 
 function validateWindow(sizeMs: number, offsetMs: number): void {

@@ -49,7 +49,18 @@ export function parallelKeyedOperator<T, U, K>(
 	const distributedRuntime =
 		workerRuntime && workerRuntime.workerCount > 1 ? workerRuntime : undefined;
 	if (parallelism === 1 && !distributedRuntime) {
-		return withProducerSubtask(run(input, undefined), operatorId, 1, 0);
+		const [subtaskInput] = keyedShuffle(
+			input,
+			parallelism,
+			selector,
+			context.signal,
+			context.maxParallelism ?? parallelism,
+			true,
+		);
+		if (!subtaskInput) {
+			throw new Error("Keyed input is missing for subtask 0");
+		}
+		return withProducerSubtask(run(subtaskInput, undefined), operatorId, 1, 0);
 	}
 	const inputs = distributedRuntime
 		? workerKeyedShuffle(

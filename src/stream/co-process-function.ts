@@ -1,4 +1,8 @@
-import { mergeStreamElements, withAbort } from "./async-iterable.js";
+import {
+	closeAsyncIteratorWithoutWaiting,
+	mergeStreamElements,
+	withAbort,
+} from "./async-iterable.js";
 import {
 	checkpointStateKey,
 	cloneCheckpointState,
@@ -12,6 +16,7 @@ import {
 import type { OperatorStateSnapshot } from "./managed-state.js";
 import type { StreamCollector } from "./keyed-process-function.js";
 import {
+	closeUserFunction,
 	createOperatorRuntimeContext,
 	type OperatorRuntimeContext,
 } from "./rich-functions.js";
@@ -131,13 +136,15 @@ interface TaggedInput<IN1, IN2> {
 	readonly routedKey?: unknown;
 }
 
-interface CoProcessInputEvent<IN1, IN2> {
-	readonly kind: "input";
-	readonly result: IteratorResult<
-		StreamElement<TaggedInput<IN1, IN2>>,
-		unknown
-	>;
-}
+type CoProcessInputEvent<IN1, IN2> =
+	| {
+			readonly kind: "input";
+			readonly result: IteratorResult<
+				StreamElement<TaggedInput<IN1, IN2>>,
+				unknown
+			>;
+	  }
+	| { readonly kind: "error"; readonly error: unknown };
 
 export function coMapTransform<IN1, IN2, OUT>(
 	createFunction: () => CoMapFunction<IN1, IN2, OUT>,
@@ -148,7 +155,11 @@ export function coMapTransform<IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error("Parallel co-map functions must be created by a factory");
 		}
 		const firstInput = inputs[0];
@@ -191,7 +202,11 @@ export function coFlatMapTransform<IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel co-flat-map functions must be created by a factory",
 			);
@@ -242,7 +257,11 @@ export function keyedCoProcessTransform<K, IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel keyed co-process functions must be created by a factory",
 			);
@@ -311,6 +330,92 @@ interface CoProcessSnapshot {
 	readonly currentWatermark: number;
 }
 
+class CoProcessTimerQueue {
+	private readonly entries: number[] = [];
+	private readonly indices = new Map<number, number>();
+
+	push(timestamp: number): void {
+		if (this.indices.has(timestamp)) return;
+		let index = this.entries.length;
+		this.entries.push(timestamp);
+		while (index > 0) {
+			const parent = Math.floor((index - 1) / 2);
+			const parentTimestamp = this.entries[parent]!;
+			if (parentTimestamp <= timestamp) break;
+			this.entries[index] = parentTimestamp;
+			this.indices.set(parentTimestamp, index);
+			index = parent;
+		}
+		this.entries[index] = timestamp;
+		this.indices.set(timestamp, index);
+	}
+
+	peek(): number | undefined {
+		return this.entries[0];
+	}
+
+	pop(): number {
+		const first = this.entries[0]!;
+		const last = this.entries.pop()!;
+		this.indices.delete(first);
+		if (this.entries.length === 0) return first;
+		this.entries[0] = last;
+		this.indices.set(last, 0);
+		this.siftDown(0);
+		return first;
+	}
+
+	remove(timestamp: number): void {
+		const index = this.indices.get(timestamp);
+		if (index === undefined) return;
+		const last = this.entries.pop()!;
+		this.indices.delete(timestamp);
+		if (index === this.entries.length) return;
+		this.entries[index] = last;
+		this.indices.set(last, index);
+		this.siftUp(index);
+		const restoredIndex = this.indices.get(last);
+		if (restoredIndex !== undefined) this.siftDown(restoredIndex);
+	}
+
+	private siftUp(start: number): void {
+		let index = start;
+		const timestamp = this.entries[index]!;
+		while (index > 0) {
+			const parent = Math.floor((index - 1) / 2);
+			const parentTimestamp = this.entries[parent]!;
+			if (parentTimestamp <= timestamp) break;
+			this.entries[index] = parentTimestamp;
+			this.indices.set(parentTimestamp, index);
+			index = parent;
+		}
+		this.entries[index] = timestamp;
+		this.indices.set(timestamp, index);
+	}
+
+	private siftDown(start: number): void {
+		let index = start;
+		const timestamp = this.entries[index]!;
+		while (true) {
+			const left = index * 2 + 1;
+			const right = left + 1;
+			if (left >= this.entries.length) break;
+			const child =
+				right < this.entries.length &&
+				this.entries[right]! < this.entries[left]!
+					? right
+					: left;
+			const childTimestamp = this.entries[child]!;
+			if (timestamp <= childTimestamp) break;
+			this.entries[index] = childTimestamp;
+			this.indices.set(childTimestamp, index);
+			index = child;
+		}
+		this.entries[index] = timestamp;
+		this.indices.set(timestamp, index);
+	}
+}
+
 export function coProcessTransform<IN1, IN2, OUT>(
 	createFunction: () => CoProcessFunction<IN1, IN2, OUT>,
 	getOperatorId: () => number,
@@ -321,7 +426,11 @@ export function coProcessTransform<IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel co-process functions must be created by a factory",
 			);
@@ -349,10 +458,19 @@ export function coProcessTransform<IN1, IN2, OUT>(
 		);
 		const eventTimeTimers = new Map(restored?.eventTimeTimers ?? []);
 		const processingTimeTimers = new Map(restored?.processingTimeTimers ?? []);
+		const eventTimeTimerQueue = new CoProcessTimerQueue();
+		const processingTimeTimerQueue = new CoProcessTimerQueue();
+		for (const timestamp of eventTimeTimers.keys()) {
+			eventTimeTimerQueue.push(timestamp);
+		}
+		for (const timestamp of processingTimeTimers.keys()) {
+			processingTimeTimerQueue.push(timestamp);
+		}
 		let currentWatermark =
 			restored?.currentWatermark ?? Number.NEGATIVE_INFINITY;
 		const operator = createFunction();
 		let opened = false;
+		let failing = false;
 		let inputCompleted = false;
 		const inputsWithSide = mergeStreamElements<TaggedInput<IN1, IN2>>([
 			tagInput<IN1, IN2>(firstInput, "first"),
@@ -362,11 +480,7 @@ export function coProcessTransform<IN1, IN2, OUT>(
 			Symbol.asyncIterator
 		]();
 		const processingTimerScheduler = new ProcessingTimeTimerScheduler(() => {
-			let nextTimestamp = Number.POSITIVE_INFINITY;
-			for (const timestamp of processingTimeTimers.keys()) {
-				nextTimestamp = Math.min(nextTimestamp, timestamp);
-			}
-			return nextTimestamp;
+			return processingTimeTimerQueue.peek() ?? Number.POSITIVE_INFINITY;
 		});
 		let nextInput: Promise<CoProcessInputEvent<IN1, IN2>> | undefined;
 		let nextProcessingTimer:
@@ -374,6 +488,7 @@ export function coProcessTransform<IN1, IN2, OUT>(
 			| undefined;
 
 		try {
+			opened = true;
 			await operator.open?.(
 				createOperatorRuntimeContext(
 					context,
@@ -382,7 +497,6 @@ export function coProcessTransform<IN1, IN2, OUT>(
 					stateBackend,
 				),
 			);
-			opened = true;
 			nextInput = readCoProcessInput(inputIterator);
 
 			while (!inputCompleted) {
@@ -400,12 +514,15 @@ export function coProcessTransform<IN1, IN2, OUT>(
 						"processing-time",
 						operator,
 						eventTimeTimers,
+						eventTimeTimerQueue,
 						processingTimeTimers,
+						processingTimeTimerQueue,
 						() => currentWatermark,
 						processingTimerScheduler,
 					);
 					continue;
 				}
+				if (next.kind === "error") throw next.error;
 				if (next.result.done) {
 					inputCompleted = true;
 					break;
@@ -413,6 +530,21 @@ export function coProcessTransform<IN1, IN2, OUT>(
 				nextInput = readCoProcessInput(inputIterator);
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
+					if (element.isTerminal) {
+						currentWatermark = Number.POSITIVE_INFINITY;
+						yield* fireDueTimers(
+							currentWatermark,
+							"event-time",
+							operator,
+							eventTimeTimers,
+							eventTimeTimerQueue,
+							processingTimeTimers,
+							processingTimeTimerQueue,
+							() => currentWatermark,
+							processingTimerScheduler,
+						);
+						yield { kind: "watermark", timestamp: currentWatermark };
+					}
 					yield withCheckpointState(element, stateKey, {
 						version: 1,
 						state: stateBackend.snapshot(),
@@ -436,7 +568,9 @@ export function coProcessTransform<IN1, IN2, OUT>(
 						"event-time",
 						operator,
 						eventTimeTimers,
+						eventTimeTimerQueue,
 						processingTimeTimers,
+						processingTimeTimerQueue,
 						() => currentWatermark,
 						processingTimerScheduler,
 					);
@@ -455,7 +589,9 @@ export function coProcessTransform<IN1, IN2, OUT>(
 					record.timestamp,
 					currentWatermark,
 					eventTimeTimers,
+					eventTimeTimerQueue,
 					processingTimeTimers,
+					processingTimeTimerQueue,
 					processingTimerScheduler,
 					emitted,
 				);
@@ -478,7 +614,9 @@ export function coProcessTransform<IN1, IN2, OUT>(
 					"event-time",
 					operator,
 					eventTimeTimers,
+					eventTimeTimerQueue,
 					processingTimeTimers,
+					processingTimeTimerQueue,
 					() => currentWatermark,
 					processingTimerScheduler,
 				);
@@ -491,24 +629,24 @@ export function coProcessTransform<IN1, IN2, OUT>(
 					"event-time",
 					operator,
 					eventTimeTimers,
+					eventTimeTimerQueue,
 					processingTimeTimers,
+					processingTimeTimerQueue,
 					() => currentWatermark,
 					processingTimerScheduler,
 				);
 				yield { kind: "watermark", timestamp: currentWatermark };
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			processingTimerScheduler.close();
 			if (!inputCompleted) {
-				if (nextInput) void nextInput.catch(() => {});
-				try {
-					await inputIterator.return?.();
-				} catch {
-					// Preserve the original process or checkpoint failure.
-				}
+				closeAsyncIteratorWithoutWaiting(inputIterator);
 			}
 			if (opened) {
-				await operator.close?.();
+				await closeUserFunction(() => operator.close?.(), failing);
 			}
 		}
 	};
@@ -646,17 +784,21 @@ function keyedCoProcessOnTimerContext<K>(
 function readCoProcessInput<IN1, IN2>(
 	iterator: AsyncIterator<StreamElement<TaggedInput<IN1, IN2>>>,
 ): Promise<CoProcessInputEvent<IN1, IN2>> {
-	return Promise.resolve(iterator.next()).then((result) => ({
-		kind: "input",
-		result,
-	}));
+	return Promise.resolve()
+		.then(() => iterator.next())
+		.then(
+			(result) => ({ kind: "input" as const, result }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
 }
 
 function createContext<OUT>(
 	timestamp: number | undefined,
 	currentWatermark: number,
 	eventTimeTimers: Map<number, number>,
+	eventTimeTimerQueue: CoProcessTimerQueue,
 	processingTimeTimers: Map<number, number>,
+	processingTimeTimerQueue: CoProcessTimerQueue,
 	scheduler: ProcessingTimeTimerScheduler,
 	emitted: StreamElement<OUT>[],
 ): CoProcessContext {
@@ -666,7 +808,9 @@ function createContext<OUT>(
 		timerService: () =>
 			createTimerService(
 				eventTimeTimers,
+				eventTimeTimerQueue,
 				processingTimeTimers,
+				processingTimeTimerQueue,
 				currentWatermark,
 				scheduler,
 			),
@@ -683,7 +827,9 @@ function createContext<OUT>(
 
 function createTimerService(
 	eventTimeTimers: Map<number, number>,
+	eventTimeTimerQueue: CoProcessTimerQueue,
 	processingTimeTimers: Map<number, number>,
+	processingTimeTimerQueue: CoProcessTimerQueue,
 	currentWatermark: number,
 	scheduler: ProcessingTimeTimerScheduler,
 ): CoProcessTimerService {
@@ -692,22 +838,31 @@ function createTimerService(
 		currentWatermark: () => currentWatermark,
 		registerEventTimeTimer(timestamp) {
 			validateTimerTimestamp(timestamp);
-			if (!eventTimeTimers.has(timestamp)) eventTimeTimers.set(timestamp, 1);
+			if (!eventTimeTimers.has(timestamp)) {
+				eventTimeTimers.set(timestamp, 1);
+				eventTimeTimerQueue.push(timestamp);
+			}
 		},
 		deleteEventTimeTimer(timestamp) {
 			validateTimerTimestamp(timestamp);
-			eventTimeTimers.delete(timestamp);
+			if (eventTimeTimers.delete(timestamp)) {
+				eventTimeTimerQueue.remove(timestamp);
+			}
 		},
 		registerProcessingTimeTimer(timestamp) {
 			validateTimerTimestamp(timestamp);
 			if (!processingTimeTimers.has(timestamp)) {
 				processingTimeTimers.set(timestamp, 1);
+				processingTimeTimerQueue.push(timestamp);
 				scheduler.update();
 			}
 		},
 		deleteProcessingTimeTimer(timestamp) {
 			validateTimerTimestamp(timestamp);
-			if (processingTimeTimers.delete(timestamp)) scheduler.update();
+			if (processingTimeTimers.delete(timestamp)) {
+				processingTimeTimerQueue.remove(timestamp);
+				scheduler.update();
+			}
 		},
 	};
 }
@@ -717,28 +872,32 @@ async function* fireDueTimers<IN1, IN2, OUT>(
 	timeDomain: "event-time" | "processing-time",
 	operator: CoProcessFunction<IN1, IN2, OUT>,
 	eventTimeTimers: Map<number, number>,
+	eventTimeTimerQueue: CoProcessTimerQueue,
 	processingTimeTimers: Map<number, number>,
+	processingTimeTimerQueue: CoProcessTimerQueue,
 	getCurrentWatermark: () => number,
 	scheduler: ProcessingTimeTimerScheduler,
 ): AsyncGenerator<StreamElement<OUT>, void, unknown> {
 	const timers =
 		timeDomain === "event-time" ? eventTimeTimers : processingTimeTimers;
+	const timerQueue =
+		timeDomain === "event-time"
+			? eventTimeTimerQueue
+			: processingTimeTimerQueue;
 	const fired = new Set<number>();
 	while (true) {
-		let timestamp = Number.POSITIVE_INFINITY;
-		for (const candidate of timers.keys()) {
-			if (candidate <= time && candidate < timestamp) timestamp = candidate;
-		}
-		if (timestamp === Number.POSITIVE_INFINITY) return;
+		const timestamp = timerQueue.peek();
+		if (timestamp === undefined || timestamp > time) return;
 		if (fired.has(timestamp)) {
 			throw new Error(
 				`Co-process function re-registered ${timeDomain} timer ${timestamp} while it was firing`,
 			);
 		}
 		fired.add(timestamp);
+		timerQueue.pop();
 		const count = timers.get(timestamp)!;
 		timers.delete(timestamp);
-		scheduler.update();
+		if (timeDomain === "processing-time") scheduler.update();
 		for (let index = 0; index < count; index += 1) {
 			const emitted: StreamElement<OUT>[] = [];
 			const context: CoProcessOnTimerContext = {
@@ -748,7 +907,9 @@ async function* fireDueTimers<IN1, IN2, OUT>(
 				timerService: () =>
 					createTimerService(
 						eventTimeTimers,
+						eventTimeTimerQueue,
 						processingTimeTimers,
+						processingTimeTimerQueue,
 						getCurrentWatermark(),
 						scheduler,
 					),

@@ -241,6 +241,19 @@ function continuousAppendSource<T, TScanOptions extends object>(
 					context.signal.throwIfAborted();
 					const view = await loadView(context.signal);
 					context.signal.throwIfAborted();
+					if (
+						settings.startingStrategy === "earliest" &&
+						state!.snapshotId === null &&
+						state!.inclusiveFrom === null
+					) {
+						const earliest = earliestRetainedSnapshotId(
+							view.metadata,
+							settings.branch,
+						);
+						if (earliest !== undefined) {
+							state = { ...state!, inclusiveFrom: earliest };
+						}
+					}
 					const pending = snapshotsAfter(
 						view.metadata,
 						state!,
@@ -300,11 +313,12 @@ function initialContinuousAppendState(
 		return state;
 	}
 	if (strategy === "earliest") {
+		const earliest = earliestRetainedSnapshotId(metadata, settings.branch);
 		return {
 			version: 1,
 			branch: settings.branch,
 			snapshotId: null,
-			inclusiveFrom: null,
+			inclusiveFrom: earliest ?? null,
 		};
 	}
 
@@ -320,6 +334,50 @@ function initialContinuousAppendState(
 	};
 	snapshotsAfter(metadata, state, settings.branch);
 	return state;
+}
+
+function earliestRetainedSnapshotId(
+	metadata: IcebergSourceMetadata,
+	branch: string,
+): bigint | undefined {
+	const head = icebergBranchHead(metadata, branch);
+	if (head === undefined) return undefined;
+	const snapshots = new Map<bigint, bigint | undefined>();
+	for (const snapshot of metadata.snapshots ?? []) {
+		const id = parseIcebergSourceSnapshotId(
+			snapshot["snapshot-id"],
+			"snapshot ID",
+		);
+		if (snapshots.has(id)) {
+			throw new Error(`Iceberg metadata contains duplicate snapshot ID ${id}`);
+		}
+		const parent = snapshot["parent-snapshot-id"];
+		snapshots.set(
+			id,
+			parent === undefined || parent === null
+				? undefined
+				: parseIcebergSourceSnapshotId(parent, "parent snapshot ID"),
+		);
+	}
+
+	const visited = new Set<bigint>();
+	let current = head;
+	while (true) {
+		if (visited.has(current)) {
+			throw new Error(
+				`Iceberg snapshot ancestry contains a cycle at ${current}`,
+			);
+		}
+		visited.add(current);
+		const parent = snapshots.get(current);
+		if (parent === undefined && !snapshots.has(current)) {
+			throw new Error(
+				`Iceberg branch ${branch} references missing snapshot ${current}`,
+			);
+		}
+		if (parent === undefined || !snapshots.has(parent)) return current;
+		current = parent;
+	}
 }
 
 interface IcebergSourceSnapshotWithId {
@@ -665,7 +723,6 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 		async createSubtaskSources(parallelism, context, restoredSubtaskStates) {
 			validateParallelism(parallelism);
 			const workerRuntime = context.workerRuntime;
-			const workerCount = workerRuntime?.workerCount ?? 1;
 			const workerIndex = workerRuntime?.workerIndex ?? 0;
 			const globalParallelism = parallelism;
 			const restoredStates = restoredSubtaskStates.map((state) =>

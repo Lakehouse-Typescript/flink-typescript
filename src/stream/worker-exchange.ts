@@ -16,7 +16,8 @@ type ExchangePayload =
 			readonly kind: "batch";
 			readonly elements: readonly StreamElement<unknown>[];
 	  }
-	| { readonly kind: "end" };
+	| { readonly kind: "end" }
+	| { readonly kind: "failure"; readonly message: string };
 
 export type WorkerExchangeMessage =
 	| {
@@ -99,6 +100,8 @@ export type WorkerExchangeMessage =
 
 export interface WorkerExchangeTransport {
 	send(message: WorkerExchangeMessage): Promise<void>;
+	readonly maxFrameBytes?: number;
+	measure?(message: WorkerExchangeMessage): number;
 }
 
 export type WorkerSourceSplitAction =
@@ -813,15 +816,12 @@ export class WorkerExchangeClient {
 				new Error("Cannot publish after ending an exchange input"),
 			);
 		}
-		return this.publish(
+		return this.publishBatchWithinFrame(
 			exchangeId,
 			sourceSubtask,
 			targetWorker,
 			targetSubtask,
-			{
-				kind: "batch",
-				elements: elements as readonly StreamElement<unknown>[],
-			},
+			elements as readonly StreamElement<unknown>[],
 		);
 	}
 
@@ -870,6 +870,35 @@ export class WorkerExchangeClient {
 			targetSubtask,
 			{
 				kind: "end",
+			},
+		);
+	}
+
+	fail(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		error: unknown,
+	): Promise<void> {
+		const outputKey = outputChannelKey(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+		);
+		if (this.endedOutputs.has(outputKey)) {
+			return Promise.reject(new Error("Exchange input has already ended"));
+		}
+		this.endedOutputs.add(outputKey);
+		return this.publish(
+			exchangeId,
+			sourceSubtask,
+			targetWorker,
+			targetSubtask,
+			{
+				kind: "failure",
+				message: describeExchangeError(error),
 			},
 		);
 	}
@@ -1103,6 +1132,76 @@ export class WorkerExchangeClient {
 		});
 	}
 
+	private async publishBatchWithinFrame<T>(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		elements: readonly StreamElement<T>[],
+	): Promise<void> {
+		const { maxFrameBytes, measure } = this.transport;
+		if (
+			targetWorker !== this.workerIndex &&
+			maxFrameBytes !== undefined &&
+			measure !== undefined
+		) {
+			const message: WorkerExchangeMessage = {
+				type: "exchange-publish",
+				deliveryId: Number.MAX_SAFE_INTEGER,
+				sourceWorker: this.workerIndex,
+				sourceSubtask,
+				targetWorker,
+				exchangeId,
+				targetSubtask,
+				payload: {
+					kind: "batch",
+					elements: elements as readonly StreamElement<unknown>[],
+				},
+			};
+			if (measure(message) > maxFrameBytes) {
+				if (elements.length === 1) {
+					const elementMessage: WorkerExchangeMessage = {
+						...message,
+						payload: { kind: "element", element: elements[0]! },
+					};
+					if (measure(elementMessage) <= maxFrameBytes) {
+						await this.publish(
+							exchangeId,
+							sourceSubtask,
+							targetWorker,
+							targetSubtask,
+							elementMessage.payload,
+						);
+						return;
+					}
+					throw new RangeError(
+						`Worker exchange record exceeds the ${maxFrameBytes}-byte frame limit`,
+					);
+				}
+				const midpoint = Math.floor(elements.length / 2);
+				await this.publishBatchWithinFrame(
+					exchangeId,
+					sourceSubtask,
+					targetWorker,
+					targetSubtask,
+					elements.slice(0, midpoint),
+				);
+				await this.publishBatchWithinFrame(
+					exchangeId,
+					sourceSubtask,
+					targetWorker,
+					targetSubtask,
+					elements.slice(midpoint),
+				);
+				return;
+			}
+		}
+		await this.publish(exchangeId, sourceSubtask, targetWorker, targetSubtask, {
+			kind: "batch",
+			elements: elements as readonly StreamElement<unknown>[],
+		});
+	}
+
 	private async *readProducerChannel<T>(
 		queue: DeliveryQueue,
 		sourceWorker: number,
@@ -1110,6 +1209,12 @@ export class WorkerExchangeClient {
 		while (!this.closed) {
 			const delivery = await queue.next();
 			if (!delivery) return;
+			if (delivery.payload.kind === "failure") {
+				await this.acknowledge(delivery.deliveryId, sourceWorker);
+				const failure = new Error(delivery.payload.message);
+				queue.close(failure, true);
+				throw failure;
+			}
 			if (delivery.payload.kind === "end") {
 				await this.acknowledge(delivery.deliveryId, sourceWorker);
 				queue.close();

@@ -80,7 +80,10 @@ test("count windows checkpoint, restore, rescale, and emit sliding reductions", 
 	);
 	assert.deepEqual(
 		first.filter((element) => !("kind" in element)),
-		[],
+		[
+			{ value: 2, timestamp: 1 },
+			{ value: 6, timestamp: 2 },
+		],
 	);
 
 	const checkpoint = first.find((element) => element.kind === "checkpoint");

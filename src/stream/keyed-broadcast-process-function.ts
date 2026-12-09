@@ -21,7 +21,6 @@ import type {
 	KeyedStateContext,
 	KeyedStateFunction,
 	ManagedStateDescriptor,
-	MapState,
 	MapStateDescriptor,
 	ReadOnlyBroadcastState,
 } from "./managed-state.js";
@@ -104,7 +103,11 @@ export function keyedBroadcastProcessTransform<K, IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel keyed broadcast process functions must be created by a factory",
 			);
@@ -324,7 +327,7 @@ function getBroadcastState<K, V>(
 }
 
 function readOnlyMapState<K, V>(
-	state: MapState<K, V>,
+	state: ReadOnlyBroadcastState<K, V>,
 ): ReadOnlyBroadcastState<K, V> {
 	return {
 		get: (key) => state.get(key),

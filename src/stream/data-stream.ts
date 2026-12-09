@@ -542,6 +542,12 @@ export class DataStream<T> {
 					context,
 				),
 			this.inputPartitioner,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			"emit",
 		);
 		return this.environment.stream<OUT>(nodeId);
 	}
@@ -806,6 +812,12 @@ export class DataStream<T> {
 			false,
 			undefined,
 			this.inputPartitioner,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			"accept",
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -1583,6 +1595,11 @@ export class KeyedStream<K, T> {
 				),
 			this.input.inputPartitioner,
 			true,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			"emit",
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<O>(nodeId);

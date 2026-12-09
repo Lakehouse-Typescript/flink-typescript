@@ -146,49 +146,63 @@ export function toParallelCheckpointableSource<
 				},
 			});
 
-			for (const subtaskIndex of localSubtasks) {
-				const readerContextForSubtask = readerContext(subtaskIndex);
-				const reader = await source.createReader(readerContextForSubtask);
-				await reader.restoreState(
-					(readSplitSourceCheckpoint(restoredStates[subtaskIndex], subtaskIndex)
-						?.readerState as readonly SplitT[] | undefined) ?? [],
-					readerContextForSubtask,
-				);
-				readers.set(subtaskIndex, {
-					reader,
-					context: readerContextForSubtask,
-					...(context.sourceReaderControl && {
-						unregisterControl: context.sourceReaderControl.registerReader(
-							sourceId,
+			try {
+				for (const subtaskIndex of localSubtasks) {
+					const readerContextForSubtask = readerContext(subtaskIndex);
+					const reader = await source.createReader(readerContextForSubtask);
+					const target: {
+						readonly reader: StreamSourceReader<T, SplitT, SourceEventT>;
+						readonly context: SourceReaderContext<SourceEventT>;
+						unregisterRemoteHandler?: () => void;
+						unregisterControl?: () => void;
+					} = { reader, context: readerContextForSubtask };
+					readers.set(subtaskIndex, target);
+					await reader.restoreState(
+						(readSplitSourceCheckpoint(
+							restoredStates[subtaskIndex],
 							subtaskIndex,
-							async (splitsToPause, splitsToResume) => {
-								if (!reader.pauseOrResumeSplits) {
-									throw new Error(
-										"Source reader must implement pauseOrResumeSplits for split watermark alignment",
+						)?.readerState as readonly SplitT[] | undefined) ?? [],
+						readerContextForSubtask,
+					);
+					if (context.sourceReaderControl) {
+						target.unregisterControl =
+							context.sourceReaderControl.registerReader(
+								sourceId,
+								subtaskIndex,
+								async (splitsToPause, splitsToResume) => {
+									if (!reader.pauseOrResumeSplits) {
+										throw new Error(
+											"Source reader must implement pauseOrResumeSplits for split watermark alignment",
+										);
+									}
+									await reader.pauseOrResumeSplits(
+										splitsToPause,
+										splitsToResume,
 									);
-								}
-								await reader.pauseOrResumeSplits(splitsToPause, splitsToResume);
-							},
-						),
-					}),
-					...(runtime &&
-						runtime.workerCount > 1 &&
-						runtime.workerIndex !== 0 && {
-							unregisterRemoteHandler: runtime.exchange.registerSourceReader(
+								},
+							);
+					}
+					if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
+						target.unregisterRemoteHandler =
+							runtime.exchange.registerSourceReader(
 								sourceId,
 								subtaskIndex,
 								async (action) => applySplitAction(reader, action),
-							),
-						}),
-				});
-				if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
-					await runtime.exchange.registerSourceReaderAtEnumerator(
-						sourceId,
-						subtaskIndex,
-						runtime.workerId,
-						context.signal,
-					);
+							);
+						await runtime.exchange.registerSourceReaderAtEnumerator(
+							sourceId,
+							subtaskIndex,
+							runtime.workerId,
+							context.signal,
+						);
+					}
 				}
+			} catch (error) {
+				await closeReaders(readers.values());
+				await Promise.resolve()
+					.then(() => enumerator?.close?.(context))
+					.catch(() => {});
+				throw error;
 			}
 
 			let unregisterEnumerator: (() => void) | undefined;

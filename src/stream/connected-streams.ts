@@ -170,6 +170,7 @@ export class ConnectedStreams<IN1, IN2> {
 			1,
 			rescaleCoProcessState,
 			connectedInputDistributions(this.firstStream, this.secondStream),
+			"emit",
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -347,6 +348,7 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 				this.firstKeySelector,
 				this.secondKeySelector,
 			),
+			"emit",
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -409,6 +411,7 @@ export class BroadcastConnectedStreams<IN1, IN2> {
 				},
 				{ kind: "broadcast" },
 			],
+			"emit",
 		);
 		return this.regularStream.environment.stream<OUT>(nodeId);
 	}
@@ -509,6 +512,7 @@ export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 				},
 				{ kind: "broadcast" },
 			],
+			"emit",
 		);
 		return this.keyedStream.environment.stream<OUT>(nodeId);
 	}

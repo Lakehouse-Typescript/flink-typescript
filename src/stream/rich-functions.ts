@@ -163,7 +163,9 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 		);
 		const operator = createFunction();
 		let opened = false;
+		let failing = false;
 		try {
+			opened = true;
 			await operator.open?.(
 				createOperatorRuntimeContext(
 					context,
@@ -172,8 +174,6 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 					stateBackend,
 				),
 			);
-			opened = true;
-
 			for await (const element of input) {
 				context.signal.throwIfAborted();
 				if ("kind" in element && element.kind === "checkpoint") {
@@ -188,10 +188,29 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 					yield output;
 				}
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			if (opened) {
-				await operator.close?.();
+				await closeUserFunction(() => operator.close?.(), failing);
 			}
 		}
 	};
+}
+
+/**
+ * Closes a user function. When the operator is already failing, for example
+ * because open() threw, that failure stays the reported error even if close()
+ * throws too.
+ */
+export async function closeUserFunction(
+	close: () => unknown,
+	failing: boolean,
+): Promise<void> {
+	try {
+		await close();
+	} catch (error) {
+		if (!failing) throw error;
+	}
 }

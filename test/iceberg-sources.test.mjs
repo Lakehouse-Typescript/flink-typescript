@@ -389,6 +389,7 @@ test("continuous Iceberg sources scan bounded snapshot batches and checkpoint th
 			projection: ["id"],
 			branch: "main",
 			toSnapshot: 1n,
+			fromSnapshotInclusive: 1n,
 			signal: controller.signal,
 		},
 		{
@@ -465,6 +466,7 @@ test("REST continuous source loads all snapshots and scans the selected branch",
 			projection: ["id"],
 			branch: "archive",
 			toSnapshot: 2n,
+			fromSnapshotInclusive: 1n,
 			signal: context.signal,
 		},
 	]);
@@ -653,7 +655,7 @@ test("continuous source strategies choose inclusive, exclusive, latest, and earl
 	for (const [strategy, expected] of [
 		["latest", { snapshotId: null, inclusiveFrom: 2n }],
 		["latest-exclusive", { snapshotId: 2n, inclusiveFrom: null }],
-		["earliest", { snapshotId: null, inclusiveFrom: null }],
+		["earliest", { snapshotId: null, inclusiveFrom: 1n }],
 		[
 			{ snapshotId: 1n, inclusive: true },
 			{ snapshotId: null, inclusiveFrom: 1n },
@@ -836,14 +838,6 @@ test("continuous sources validate settings, checkpoint positions, and snapshot a
 		[{ "current-snapshot-id": 3n }, "earliest", /missing snapshot 3/u],
 		[
 			{
-				"current-snapshot-id": 3n,
-				snapshots: [snapshot(3, 2n)],
-			},
-			"earliest",
-			/missing snapshot 2/u,
-		],
-		[
-			{
 				"current-snapshot-id": 1n,
 				snapshots: [snapshot(1, 2n), snapshot(2, 1n)],
 			},
@@ -880,6 +874,27 @@ test("continuous sources validate settings, checkpoint positions, and snapshot a
 			error,
 		);
 	}
+	const retainedSnapshotSource = icebergTableContinuousAppendSource(
+		tableFor({
+			"current-snapshot-id": 3n,
+			snapshots: [snapshot(3, 2n)],
+		}),
+		{ startingStrategy: "earliest" },
+	);
+	const retainedSnapshotIterator = retainedSnapshotSource
+		.openWithCheckpoints(sourceContext())
+		[Symbol.asyncIterator]();
+	assert.deepEqual(await retainedSnapshotIterator.next(), {
+		value: { kind: "checkpoint" },
+		done: false,
+	});
+	assert.deepEqual(retainedSnapshotSource.snapshotState(), {
+		version: 1,
+		branch: "main",
+		snapshotId: null,
+		inclusiveFrom: 3n,
+	});
+	await retainedSnapshotIterator.return();
 });
 
 test("parallel task scans enforce row limits across readers and preserve snapshot identity", async () => {

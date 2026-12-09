@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { deserialize, serialize } from "node:v8";
 import test from "node:test";
 import {
 	FileSpillStateBackend,
@@ -166,5 +167,114 @@ test("process-window managed state uses the configured spill backend", async () 
 			[1],
 		);
 		assert.deepEqual(await filesUnder(directory), []);
+	});
+});
+
+test("file spill value and map storage preserve entries and metadata", async () => {
+	await withTempDirectory(async (directory) => {
+		const backend = new FileSpillStateBackend({ directory });
+		const storage = backend.createStateStorage({
+			jobName: "direct-spill",
+			executionId: "direct-spill-1",
+			operatorId: 1,
+			storeName: "state",
+		});
+		const map = storage.mapState;
+		assert.ok(map);
+
+		storage.write("user", "count", 4);
+		assert.equal(storage.read("user", "count"), 4);
+		storage.delete("user", "count");
+		assert.throws(() => storage.read("user", "count"), /ENOENT/u);
+
+		assert.equal(map.size("user", "labels"), 0);
+		assert.deepEqual([...map.read("user", "labels")], []);
+		map.put("user", "labels", "first", { key: "first", value: "A" });
+		map.put("user", "labels", "second", { key: "second", value: "B" });
+		assert.equal(map.size("user", "labels"), 2);
+		assert.equal(map.has("user", "labels", "second"), true);
+		assert.deepEqual(map.get("user", "labels", "first"), {
+			key: "first",
+			value: "A",
+		});
+		map.put("user", "labels", "first", { key: "first", value: "updated" });
+		assert.equal(map.size("user", "labels"), 2);
+		assert.deepEqual(
+			[...map.read("user", "labels")],
+			[
+				["first", { key: "first", value: "updated" }],
+				["second", { key: "second", value: "B" }],
+			],
+		);
+		assert.equal(map.delete("user", "labels", "missing"), false);
+		assert.equal(map.delete("user", "labels", "first"), true);
+		assert.equal(map.size("user", "labels"), 1);
+		map.write(
+			"user",
+			"labels",
+			new Map([["only", { key: "only", value: "C" }]]),
+		);
+		assert.deepEqual(
+			[...map.read("user", "labels")],
+			[["only", { key: "only", value: "C" }]],
+		);
+		map.write("user", "labels", new Map());
+		assert.equal(map.size("user", "labels"), 0);
+	});
+});
+
+test("file spill map metadata is rebuilt and malformed entries are rejected", async () => {
+	await withTempDirectory(async (directory) => {
+		const backend = new FileSpillStateBackend({ directory });
+		const storage = backend.createStateStorage({
+			jobName: "spill-map-recovery",
+			executionId: "spill-map-recovery-1",
+			operatorId: 1,
+			storeName: "state",
+		});
+		const map = storage.mapState;
+		assert.ok(map);
+		map.write(
+			"user",
+			"recoverable",
+			new Map([
+				["first", { key: "first", value: 1 }],
+				["second", { key: "second", value: 2 }],
+			]),
+		);
+		const files = await filesUnder(directory);
+		const countPath = files.find((path) => basename(path) === "_count");
+		assert.ok(countPath);
+		await rm(countPath);
+		assert.equal(map.size("user", "recoverable"), 2);
+		assert.deepEqual(
+			[...map.read("user", "recoverable").keys()],
+			["first", "second"],
+		);
+
+		await writeFile(countPath, "{");
+		assert.throws(
+			() => map.size("user", "recoverable"),
+			/File spill MapState metadata is invalid/u,
+		);
+
+		map.write(
+			"user",
+			"invalid-token",
+			new Map([["wanted", { key: "wanted", value: 3 }]]),
+		);
+		const entryPath = (await filesUnder(directory)).find(
+			(path) => path.endsWith(".bin") && path.includes(".map/"),
+		);
+		assert.ok(entryPath);
+		const saved = deserialize(await readFile(entryPath));
+		await writeFile(
+			entryPath,
+			serialize({ ...saved, mapKeyToken: "different-token" }),
+		);
+		assert.throws(
+			() => map.read("user", "invalid-token"),
+			/invalid key token/u,
+		);
 	});
 });

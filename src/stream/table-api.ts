@@ -149,6 +149,9 @@ function projectColumns(
 	assertTableRow(row);
 	const projected: Record<string, unknown> = {};
 	for (const { column, alias } of projections) {
+		if (!Object.prototype.hasOwnProperty.call(row, column)) {
+			throw new TableQueryError(`Unknown column ${column}`);
+		}
 		Object.defineProperty(projected, alias, {
 			configurable: true,
 			enumerable: true,

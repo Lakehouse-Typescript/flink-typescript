@@ -376,6 +376,7 @@ test("remote groups cover TLS setup, post-bind abort, and closed socket cleanup"
 		},
 		"token",
 		"direct-group",
+		16,
 		preAborted.signal,
 	);
 	await assert.rejects(

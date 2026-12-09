@@ -70,15 +70,23 @@ Durations are in milliseconds.
 | Sliding, for intervals that start every `slide` | `windowSliding(size, slide)` | `windowSlidingProcessingTime(size, slide)` |
 | Session, for bursts of activity separated by a gap | `windowSession(gap)` | `windowSessionProcessingTime(gap)` |
 
-Time windows work on keyed and global streams. Session gaps can be fixed
-or selected per event. Processing-time windows use the runtime clock. If
-a bounded job has open processing-time windows, it waits for them to fire.
+Time windows work on keyed streams, and session gaps can be fixed or
+selected per event. Processing-time windows use the runtime clock. If a
+bounded job has open processing-time windows, it waits for them to fire.
 Checkpoint restore rebuilds pending window deadlines.
+
+`windowGlobal()` puts an unkeyed stream into one global window. On a keyed
+stream it creates one global window per key. The global window uses the
+`NeverTrigger` default, so it accumulates state through the job without an
+automatic emission point. Choose tumbling, sliding, or session windows for
+results emitted at time boundaries.
 
 For a count window, use `keyBy(...).countWindow(size, slide?)`. The slide
 defaults to the size. A smaller slide creates overlapping windows.
-Count-window reductions and aggregates are checkpointed by key and can
-move between subtasks on savepoint restore.
+Results fire after each slide's worth of records, beginning at the first
+slide. Sliding count windows can therefore emit partial windows until they
+reach `size`. Count-window reductions and aggregates are checkpointed by key
+and can move between subtasks on savepoint restore.
 
 ## Handle late records
 

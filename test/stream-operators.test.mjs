@@ -105,7 +105,35 @@ test("rich map, flat map, and filter operators open, process, close, and retain 
 	assert.ok(output.id > 0);
 });
 
-test("rich operators close after record failures and do not close after open failures", async () => {
+test("open failures stay the reported error when close also fails", async () => {
+	const openFailure = new Error("database unreachable");
+	const closeFailure = new Error("close after failed open");
+	const failingLifecycle = () => ({
+		open() {
+			throw openFailure;
+		},
+		close() {
+			throw closeFailure;
+		},
+	});
+
+	const rich = new StreamExecutionEnvironment();
+	rich
+		.fromElements(1)
+		.mapRich(() => ({ ...failingLifecycle(), map: (value) => value }))
+		.sinkTo(collectSink());
+	await assert.rejects(rich.execute(), (error) => error === openFailure);
+
+	const keyed = new StreamExecutionEnvironment();
+	keyed
+		.fromElements(1)
+		.keyBy((value) => value)
+		.process({ ...failingLifecycle(), processElement() {} })
+		.sinkTo(collectSink());
+	await assert.rejects(keyed.execute(), (error) => error === openFailure);
+});
+
+test("rich operators close after record failures and partial open failures", async () => {
 	const failure = new Error("map failed");
 	let closes = 0;
 	const environment = new StreamExecutionEnvironment();
@@ -140,7 +168,7 @@ test("rich operators close after record failures and do not close after open fai
 		}))
 		.sinkTo(collectSink());
 	await assert.rejects(second.execute(), (error) => error === openFailure);
-	assert.equal(closes, 1);
+	assert.equal(closes, 2);
 });
 
 test("rich operator transforms checkpoint managed state and forward controls", async () => {
@@ -348,6 +376,25 @@ test("tumbling, sliding, keyed, and session windows reduce on event-time boundar
 			?.map(({ value }) => value.value)
 			.sort((a, b) => a - b),
 		[5, 5, 7],
+	);
+});
+
+test("sliding windows exclude windows that end before the record", async () => {
+	const environment = new StreamExecutionEnvironment();
+	environment
+		.fromElements({ time: 11, value: 1 })
+		.assignTimestamps(({ time }) => time)
+		.withWatermarks(WatermarkStrategy.forMonotonousTimestamps())
+		.windowSliding(10, 4)
+		.reduce((left, right) => left + right)
+		.sinkTo(collectSink());
+
+	const result = await environment.execute("sliding-window-boundaries");
+	assert.deepEqual(
+		result.sinks[0]?.value
+			.map(({ timestamp }) => timestamp)
+			.sort((a, b) => a - b),
+		[13, 17],
 	);
 });
 

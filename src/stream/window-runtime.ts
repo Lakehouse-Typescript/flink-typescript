@@ -352,15 +352,17 @@ interface WindowDeadline {
 
 export class WindowDeadlineQueue {
 	private readonly entries: WindowDeadline[] = [];
-	private readonly indices = new Map<string, number>();
+	private readonly indices = new Map<
+		string,
+		Map<number, Map<number, Partial<Record<WindowDeadline["kind"], number>>>>
+	>();
 	private sequence = 0;
 
 	push(entry: Omit<WindowDeadline, "sequence">): void {
 		const scheduled = { ...entry, sequence: this.sequence++ };
-		const key = windowDeadlineKey(scheduled);
 		let index = this.entries.length;
 		this.entries.push(scheduled);
-		this.indices.set(key, index);
+		this.setIndex(scheduled, index);
 		while (index > 0) {
 			const parent = Math.floor((index - 1) / 2);
 			const parentEntry = this.entries[parent];
@@ -368,11 +370,11 @@ export class WindowDeadlineQueue {
 				break;
 			}
 			this.entries[index] = parentEntry!;
-			this.indices.set(windowDeadlineKey(parentEntry!), index);
+			this.setIndex(parentEntry!, index);
 			index = parent;
 		}
 		this.entries[index] = scheduled;
-		this.indices.set(key, index);
+		this.setIndex(scheduled, index);
 	}
 
 	peek(): WindowDeadline | undefined {
@@ -382,7 +384,7 @@ export class WindowDeadlineQueue {
 	pop(): WindowDeadline {
 		const first = this.entries[0]!;
 		const last = this.entries.pop()!;
-		this.indices.delete(windowDeadlineKey(first));
+		this.deleteIndex(first);
 		if (this.entries.length === 0) {
 			return first;
 		}
@@ -404,31 +406,33 @@ export class WindowDeadlineQueue {
 				break;
 			}
 			this.entries[index] = child;
-			this.indices.set(windowDeadlineKey(child), index);
+			this.setIndex(child, index);
 			index = childIndex;
 		}
 		this.entries[index] = last;
-		this.indices.set(windowDeadlineKey(last), index);
+		this.setIndex(last, index);
 		return first;
 	}
 
 	removeWindow(token: string, start: number, end: number): void {
-		this.removeKey(windowDeadlineKey({ kind: "fire", token, start, end }));
-		this.removeKey(windowDeadlineKey({ kind: "cleanup", token, start, end }));
+		this.removeEntry({ kind: "fire", token, start, end });
+		this.removeEntry({ kind: "cleanup", token, start, end });
 	}
 
-	private removeKey(key: string): void {
-		const index = this.indices.get(key);
+	private removeEntry(
+		entry: Pick<WindowDeadline, "kind" | "token" | "start" | "end">,
+	): void {
+		const index = this.indexOf(entry);
 		if (index === undefined) {
 			return;
 		}
 		const last = this.entries.pop()!;
-		this.indices.delete(key);
+		this.deleteIndex(entry);
 		if (index === this.entries.length) {
 			return;
 		}
 		this.entries[index] = last;
-		this.indices.set(windowDeadlineKey(last), index);
+		this.setIndex(last, index);
 		this.restoreHeap(index);
 	}
 
@@ -442,11 +446,11 @@ export class WindowDeadlineQueue {
 				break;
 			}
 			this.entries[index] = parentEntry;
-			this.indices.set(windowDeadlineKey(parentEntry), index);
+			this.setIndex(parentEntry, index);
 			index = parent;
 		}
 		this.entries[index] = entry;
-		this.indices.set(windowDeadlineKey(entry), index);
+		this.setIndex(entry, index);
 		while (true) {
 			const leftIndex = index * 2 + 1;
 			const rightIndex = leftIndex + 1;
@@ -465,11 +469,54 @@ export class WindowDeadlineQueue {
 				break;
 			}
 			this.entries[index] = child;
-			this.indices.set(windowDeadlineKey(child), index);
+			this.setIndex(child, index);
 			this.entries[childIndex] = current;
-			this.indices.set(windowDeadlineKey(current), childIndex);
+			this.setIndex(current, childIndex);
 			index = childIndex;
 		}
+	}
+
+	private indexOf(
+		entry: Pick<WindowDeadline, "kind" | "token" | "start" | "end">,
+	): number | undefined {
+		return this.indices.get(entry.token)?.get(entry.start)?.get(entry.end)?.[
+			entry.kind
+		];
+	}
+
+	private setIndex(
+		entry: Pick<WindowDeadline, "kind" | "token" | "start" | "end">,
+		index: number,
+	): void {
+		let starts = this.indices.get(entry.token);
+		if (!starts) {
+			starts = new Map();
+			this.indices.set(entry.token, starts);
+		}
+		let ends = starts.get(entry.start);
+		if (!ends) {
+			ends = new Map();
+			starts.set(entry.start, ends);
+		}
+		let kinds = ends.get(entry.end);
+		if (!kinds) {
+			kinds = {};
+			ends.set(entry.end, kinds);
+		}
+		kinds[entry.kind] = index;
+	}
+
+	private deleteIndex(
+		entry: Pick<WindowDeadline, "kind" | "token" | "start" | "end">,
+	): void {
+		const starts = this.indices.get(entry.token);
+		const ends = starts?.get(entry.start);
+		const kinds = ends?.get(entry.end);
+		if (!starts || !ends || !kinds) return;
+		delete kinds[entry.kind];
+		if (Object.keys(kinds).length === 0) ends.delete(entry.end);
+		if (ends.size === 0) starts.delete(entry.start);
+		if (starts.size === 0) this.indices.delete(entry.token);
 	}
 }
 
@@ -694,12 +741,6 @@ export function isProcessingTimeWindowWatermark(
 	return processingTimeWindowWatermarks.has(element);
 }
 
-function windowDeadlineKey(
-	entry: Pick<WindowDeadline, "kind" | "token" | "start" | "end">,
-): string {
-	return JSON.stringify([entry.kind, entry.token, entry.start, entry.end]);
-}
-
 export function scheduleWindowDeadlines(
 	queue: WindowDeadlineQueue,
 	token: string,
@@ -858,9 +899,11 @@ export function fixedWindowsFor(
 		const numericStart = latestStart - offset;
 		if (Number.isSafeInteger(offset) && Number.isSafeInteger(numericStart)) {
 			if (numericStart < Number.MIN_SAFE_INTEGER) break;
+			const end = checkedWindowEnd(numericStart, assigner.sizeMs);
+			if (end <= timestamp) break;
 			windows.push({
 				start: numericStart,
-				end: checkedWindowEnd(numericStart, assigner.sizeMs),
+				end,
 			});
 			continue;
 		}
@@ -1025,19 +1068,19 @@ export function createProcessWindowRuntime<K, IN, ACC, OUT>(
 
 	return {
 		open: async () => {
-			await processor.open?.(globalBackend);
 			opened = true;
+			await processor.open?.(globalBackend);
 		},
 		fire: async (key, window, value, currentWatermark) => {
 			const emitted: StreamElement<OUT>[] = [];
 			const inputElements = await elements(value);
 			await withContext(key, window, currentWatermark, emitted, (context) =>
 				processor.process(key as K, context, inputElements, {
-					collect: (item) =>
+					collect: (item, timestamp = window.end - 1) =>
 						emitted.push(
 							recordElement({
 								value: item,
-								timestamp: window.end - 1,
+								timestamp,
 							}),
 						),
 				}),

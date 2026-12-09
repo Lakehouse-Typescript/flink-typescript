@@ -151,8 +151,8 @@ test("file spill storage keeps managed state on disk and restores snapshots", as
 		keyed.mergeKeys("target", ["source"]);
 		keyed.setCurrentKey("target");
 		assert.deepEqual(items.get(), ["target", "first", "second"]);
-		assert.equal(total.value(), 0);
-		assert.equal(metadata.get("region"), undefined);
+		assert.equal(total.value(), 4);
+		assert.equal(metadata.get("region"), "west");
 
 		const snapshot = keyed.snapshot();
 		const restored = new KeyedStateBackend(

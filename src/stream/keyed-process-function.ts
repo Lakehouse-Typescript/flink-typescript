@@ -1,9 +1,13 @@
-import { withAbort } from "./async-iterable.js";
+import {
+	closeAsyncIteratorWithoutWaiting,
+	withAbort,
+} from "./async-iterable.js";
 import {
 	cloneCheckpointState,
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { closeUserFunction } from "./rich-functions.js";
 import {
 	isKeyedStateSnapshot,
 	KeyedStateBackend,
@@ -256,39 +260,34 @@ export function keyedProcessTransform<K, I, O>(
 		const timers = cloneTimers(snapshot?.timers);
 		const processingTimers = cloneTimers(snapshot?.processingTimers);
 		const timerQueue = new EventTimeTimerQueue();
+		const processingTimerQueue = new EventTimeTimerQueue();
 		for (const [token, bucket] of timers) {
 			for (const timestamp of bucket.timestamps) {
 				timerQueue.push({ token, timestamp });
 			}
 		}
+		for (const [token, bucket] of processingTimers) {
+			for (const timestamp of bucket.timestamps) {
+				processingTimerQueue.push({ token, timestamp });
+			}
+		}
 		let currentWatermark =
 			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
 		const processingTimerScheduler = new ProcessingTimeTimerScheduler(() => {
-			let nextTimestamp = Number.POSITIVE_INFINITY;
-			for (const bucket of processingTimers.values()) {
-				for (const timestamp of bucket.timestamps) {
-					nextTimestamp = Math.min(nextTimestamp, timestamp);
-				}
-			}
-			return nextTimestamp;
+			return processingTimerQueue.peek()?.timestamp ?? Number.POSITIVE_INFINITY;
 		});
 		const inputIterator = withAbort(input, context.signal)[
 			Symbol.asyncIterator
 		]();
-		type InputEvent = {
-			readonly kind: "input";
-			readonly result: IteratorResult<StreamElement<I>>;
-		};
-		let nextInput: Promise<InputEvent> = Promise.resolve(
-			inputIterator.next(),
-		).then((result) => ({ kind: "input" as const, result }));
+		let nextInput = readKeyedProcessInput(inputIterator);
 		let nextProcessingTimer: Promise<{ readonly kind: "timer" }> | undefined;
 		let inputCompleted = false;
 		let opened = false;
+		let failing = false;
 
 		try {
-			await processor.open?.(stateBackend);
 			opened = true;
+			await processor.open?.(stateBackend);
 
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
@@ -307,22 +306,37 @@ export function keyedProcessTransform<K, I, O>(
 						stateBackend,
 						timers,
 						timerQueue,
+						processingTimerQueue,
 						processingTimers,
 						processingTimerScheduler,
 						() => currentWatermark,
 					);
 					continue;
 				}
+				if (next.kind === "error") throw next.error;
 				if (next.result.done) {
 					inputCompleted = true;
 					break;
 				}
-				nextInput = Promise.resolve(inputIterator.next()).then((result) => ({
-					kind: "input" as const,
-					result,
-				}));
+				nextInput = readKeyedProcessInput(inputIterator);
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
+					if (element.isTerminal) {
+						currentWatermark = Number.POSITIVE_INFINITY;
+						yield* fireDueTimers(
+							currentWatermark,
+							"event-time",
+							processor,
+							stateBackend,
+							timers,
+							timerQueue,
+							processingTimerQueue,
+							processingTimers,
+							processingTimerScheduler,
+							() => currentWatermark,
+						);
+						yield { kind: "watermark", timestamp: currentWatermark };
+					}
 					yield withCheckpointState(element, stateKey, {
 						version: 1,
 						state: stateBackend.snapshot(),
@@ -353,6 +367,7 @@ export function keyedProcessTransform<K, I, O>(
 						stateBackend,
 						timers,
 						timerQueue,
+						processingTimerQueue,
 						processingTimers,
 						processingTimerScheduler,
 						() => currentWatermark,
@@ -375,6 +390,7 @@ export function keyedProcessTransform<K, I, O>(
 					key,
 					timers,
 					timerQueue,
+					processingTimerQueue,
 					processingTimers,
 					processingTimerScheduler,
 					() => currentWatermark,
@@ -413,6 +429,7 @@ export function keyedProcessTransform<K, I, O>(
 					stateBackend,
 					timers,
 					timerQueue,
+					processingTimerQueue,
 					processingTimers,
 					processingTimerScheduler,
 					() => currentWatermark,
@@ -427,27 +444,45 @@ export function keyedProcessTransform<K, I, O>(
 					stateBackend,
 					timers,
 					timerQueue,
+					processingTimerQueue,
 					processingTimers,
 					processingTimerScheduler,
 					() => currentWatermark,
 				);
 				yield { kind: "watermark", timestamp: currentWatermark };
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			processingTimerScheduler.close();
 			stateBackend.clearCurrentKey();
 			if (!inputCompleted) {
-				try {
-					await inputIterator.return?.();
-				} catch {
-					// Preserve the original process or checkpoint failure.
-				}
+				closeAsyncIteratorWithoutWaiting(inputIterator);
 			}
 			if (opened) {
-				await processor.close?.();
+				await closeUserFunction(() => processor.close?.(), failing);
 			}
 		}
 	};
+}
+
+type KeyedProcessInputEvent<I> =
+	| {
+			readonly kind: "input";
+			readonly result: IteratorResult<StreamElement<I>>;
+	  }
+	| { readonly kind: "error"; readonly error: unknown };
+
+function readKeyedProcessInput<I>(
+	iterator: AsyncIterator<StreamElement<I>>,
+): Promise<KeyedProcessInputEvent<I>> {
+	return Promise.resolve()
+		.then(() => iterator.next())
+		.then(
+			(result) => ({ kind: "input" as const, result }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
 }
 
 export function rescaleKeyedProcessState<K>(
@@ -680,6 +715,7 @@ function createTimerService<K>(
 	key: K,
 	timers: Map<string, TimerBucket<K>>,
 	timerQueue: EventTimeTimerQueue,
+	processingTimerQueue: EventTimeTimerQueue,
 	processingTimers: Map<string, TimerBucket<K>>,
 	processingTimerScheduler: ProcessingTimeTimerScheduler,
 	getCurrentWatermark: () => number,
@@ -719,6 +755,7 @@ function createTimerService<K>(
 			}
 			if (!bucket.timestamps.has(timestamp)) {
 				bucket.timestamps.add(timestamp);
+				processingTimerQueue.push({ token, timestamp });
 				processingTimerScheduler.update();
 			}
 		},
@@ -727,6 +764,7 @@ function createTimerService<K>(
 			const bucket = processingTimers.get(token);
 			if (bucket?.timestamps.delete(timestamp)) {
 				if (bucket.timestamps.size === 0) processingTimers.delete(token);
+				processingTimerQueue.remove(token, timestamp);
 				processingTimerScheduler.update();
 			}
 		},
@@ -740,6 +778,7 @@ async function* fireDueTimers<K, I, O>(
 	stateBackend: KeyedStateBackend<K>,
 	timers: Map<string, TimerBucket<K>>,
 	timerQueue: EventTimeTimerQueue,
+	processingTimerQueue: EventTimeTimerQueue,
 	processingTimers: Map<string, TimerBucket<K>>,
 	processingTimerScheduler: ProcessingTimeTimerScheduler,
 	getCurrentWatermark: () => number,
@@ -760,19 +799,9 @@ async function* fireDueTimers<K, I, O>(
 				timestamp: candidate.timestamp,
 			};
 		} else {
-			let candidate: ScheduledTimer | undefined;
-			for (const [token, bucket] of processingTimers) {
-				for (const timestamp of bucket.timestamps) {
-					const timer = { token, timestamp };
-					if (
-						timestamp <= time &&
-						(!candidate || compareTimers(timer, candidate) < 0)
-					) {
-						candidate = timer;
-					}
-				}
-			}
-			if (!candidate) return;
+			const candidate = processingTimerQueue.peek();
+			if (!candidate || candidate.timestamp > time) return;
+			processingTimerQueue.pop();
 			const bucket = processingTimers.get(candidate.token);
 			if (!bucket?.timestamps.has(candidate.timestamp)) continue;
 			next = {
@@ -805,6 +834,7 @@ async function* fireDueTimers<K, I, O>(
 			next.key,
 			timers,
 			timerQueue,
+			processingTimerQueue,
 			processingTimers,
 			processingTimerScheduler,
 			getCurrentWatermark,

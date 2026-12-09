@@ -580,7 +580,7 @@ test("keyed process fires equal-time timers in stable key order", async () => {
 	assert.deepEqual(fired, ["alpha", "zeta"]);
 });
 
-test("keyed process closes after record failures and skips close after open failures", async () => {
+test("keyed process closes after record failures and partial open failures", async () => {
 	const lifecycle = [];
 	const recordFailure = keyedProcessTransform(
 		({ key }) => key,
@@ -629,7 +629,7 @@ test("keyed process closes after record failures and skips close after open fail
 		collect(openFailure((async function* () {})(), transformContext())),
 		/open failed/u,
 	);
-	assert.deepEqual(lifecycle, ["open"]);
+	assert.deepEqual(lifecycle, ["open", "close"]);
 });
 
 test("keyed process keeps timer order after deleting pending timers", async () => {

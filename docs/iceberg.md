@@ -121,7 +121,7 @@ where the job begins the first time it runs.
 | --- | --- |
 | `'latest'` (default) | Include the current branch head. |
 | `'latest-exclusive'` | Start after the current branch head. |
-| `'earliest'` | Start from the earliest snapshot in the branch history. |
+| `'earliest'` | Start from the oldest snapshot available on the branch. |
 | `{ snapshotId, inclusive }` | Start after the given snapshot by default. Set `inclusive: true` to include it. |
 
 The defaults are branch `main`, a one-second poll interval, and up to
@@ -172,6 +172,11 @@ try {
 Give each checkpointed sink a stable `jobId` and `sinkId`. Reuse
 both IDs and the branch on recovery. The default branch is `main`.
 
+- Set `checkpointEveryRecords` to cap the rows held in memory for a
+  checkpoint batch. Larger batches spill to a temporary directory and
+  are removed after staging.
+- Set `temporaryDirectory` to choose the spill location. It defaults to
+  the operating system's temporary directory.
 - Set `writerParallelism` to stage a checkpoint batch with more than
   one Iceberg writer. The table's partition spec controls row routing.
 - Set the table property `write.target-file-size-bytes` to target a

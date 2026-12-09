@@ -7,11 +7,11 @@ import {
 	OperatorStateBackend,
 	type BroadcastState,
 	type MapStateDescriptor,
-	type MapState,
 	type ReadOnlyBroadcastState,
 } from "./managed-state.js";
 import type { StreamCollector } from "./keyed-process-function.js";
 import {
+	closeUserFunction,
 	createOperatorRuntimeContext,
 	type OperatorRuntimeContext,
 } from "./rich-functions.js";
@@ -66,7 +66,11 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel broadcast process functions must be created by a factory",
 			);
@@ -93,12 +97,14 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 		);
 		const operator = createFunction();
 		let opened = false;
+		let failing = false;
 		const inputsWithSide = mergeStreamElements<TaggedInput<IN1, IN2>>([
 			tagInput<IN1, IN2>(regularInput, "regular"),
 			tagInput<IN1, IN2>(broadcastInput, "broadcast"),
 		]);
 
 		try {
+			opened = true;
 			await operator.open?.(
 				createOperatorRuntimeContext(
 					context,
@@ -107,8 +113,6 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 					stateBackend,
 				),
 			);
-			opened = true;
-
 			for await (const element of inputsWithSide) {
 				context.signal.throwIfAborted();
 				if (isStreamCheckpointBarrier(element)) {
@@ -121,10 +125,10 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 				}
 
 				const record = element as StreamRecord<TaggedInput<IN1, IN2>>;
-				const output: OUT[] = [];
+				const output: StreamElement<OUT>[] = [];
 				const collector: StreamCollector<OUT> = {
-					collect(value) {
-						output.push(value);
+					collect(value, timestamp = record.timestamp) {
+						output.push({ value, timestamp });
 					},
 				};
 				if (record.value.side === "regular") {
@@ -148,13 +152,14 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 						collector,
 					);
 				}
-				for (const value of output) {
-					yield { value, timestamp: record.timestamp };
-				}
+				yield* output;
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			if (opened) {
-				await operator.close?.();
+				await closeUserFunction(() => operator.close?.(), failing);
 			}
 		}
 	};
@@ -218,7 +223,7 @@ function getBroadcastState<K, V>(
 }
 
 function readOnlyMapState<K, V>(
-	state: MapState<K, V>,
+	state: ReadOnlyBroadcastState<K, V>,
 ): ReadOnlyBroadcastState<K, V> {
 	return {
 		get: (key) => state.get(key),

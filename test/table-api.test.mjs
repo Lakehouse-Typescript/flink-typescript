@@ -199,6 +199,80 @@ test("SQL comparisons support scalar ordering and reject incompatible values", a
 	);
 });
 
+test("SQL compares fractional columns with integer literals", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"orders",
+		environment.fromElements({ amount: 12.5 }, { amount: 8 }, { amount: 10 }),
+	);
+	tableEnvironment
+		.sqlQuery("SELECT amount FROM orders WHERE amount > 10")
+		.toDataStream()
+		.sinkTo(collectSink());
+	tableEnvironment
+		.sqlQuery("SELECT amount FROM orders WHERE amount <= 10")
+		.toDataStream()
+		.sinkTo(collectSink());
+	tableEnvironment
+		.sqlQuery("SELECT amount FROM orders WHERE amount = 10")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	const result = await environment.execute("sql-fractional-comparisons");
+	assert.deepEqual(
+		result.sinks.map((sink) => sink.value.map(({ value }) => value)),
+		[[{ amount: 12.5 }], [{ amount: 8 }, { amount: 10 }], [{ amount: 10 }]],
+	);
+});
+
+test("SQL compares bigint columns with integer literals", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"bigints",
+		environment.fromElements({ id: 4n }, { id: 5n }, { id: 6n }),
+	);
+	tableEnvironment
+		.sqlQuery("SELECT id FROM bigints WHERE id = 5")
+		.toDataStream()
+		.sinkTo(collectSink());
+	tableEnvironment
+		.sqlQuery("SELECT id FROM bigints WHERE id <> 5")
+		.toDataStream()
+		.sinkTo(collectSink());
+	tableEnvironment
+		.sqlQuery("SELECT id FROM bigints WHERE id > 5")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	const result = await environment.execute("sql-bigint-comparisons");
+	assert.deepEqual(
+		result.sinks.map((sink) => sink.value.map(({ value }) => value)),
+		[[{ id: 5n }], [{ id: 4n }, { id: 6n }], [{ id: 6n }]],
+	);
+});
+
+test("SQL projection rejects unknown columns when the query executes", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"events",
+		environment.fromElements({ id: 1 }),
+	);
+	tableEnvironment
+		.sqlQuery("SELECT missing FROM events")
+		.toDataStream()
+		.sinkTo(collectSink());
+
+	await assert.rejects(
+		environment.execute("sql-unknown-projection"),
+		(error) =>
+			error instanceof TableQueryError &&
+			/Unknown column missing/u.test(error.message),
+	);
+});
+
 test("SQL select-star preserves original records and temporary views accept Tables", async () => {
 	const environment = new StreamExecutionEnvironment();
 	const tableEnvironment = TableEnvironment.create(environment);

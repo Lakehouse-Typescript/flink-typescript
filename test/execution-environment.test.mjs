@@ -13,6 +13,10 @@ import {
 	WatermarkStrategy,
 } from "../dist/index.js";
 import { UnsupportedOperatorStateRedistributionError } from "../dist/stream/managed-state.js";
+import {
+	closeAsyncIteratorWithoutWaiting,
+	runWithDetachedCleanups,
+} from "../dist/stream/async-iterable.js";
 
 function deferred() {
 	let resolve;
@@ -361,10 +365,234 @@ test("partitioned sink edges validate custom routing and keep every record", asy
 	assert.deepEqual(partitionCounts, [1, 1]);
 });
 
+test("re-keying after a keyed filter applies the new key selector", async () => {
+	const environment = new StreamExecutionEnvironment();
+	environment
+		.fromElements(
+			{ oldKey: "first", country: "US", amount: 2 },
+			{ oldKey: "second", country: "US", amount: 3 },
+		)
+		.keyBy((value) => value.oldKey)
+		.setParallelism(2)
+		.filter(() => true)
+		.keyBy((value) => value.country)
+		.reduce((left, right) => ({
+			...right,
+			amount: left.amount + right.amount,
+		}))
+		.sinkTo(collectSink());
+
+	const result = await environment.execute("rekey-after-filter");
+	assert.deepEqual(
+		result.sinks[0]?.value.map(({ value }) => value.amount),
+		[2, 5],
+	);
+});
+
+test("mapping a union does not mutate another branch", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const source = environment.fromElements(1, 2, 3);
+	source
+		.union(source)
+		.map((value) => value * 10)
+		.sinkTo(collectSink("mapped"));
+	source.sinkTo(collectSink("original"));
+
+	const result = await environment.execute("branch-isolation");
+	const mapped = result.sinks.find(({ name }) => name === "mapped");
+	const original = result.sinks.find(({ name }) => name === "original");
+	assert.deepEqual(
+		mapped?.value.map(({ value }) => value).sort((left, right) => left - right),
+		[10, 10, 20, 20, 30, 30],
+	);
+	assert.deepEqual(
+		original?.value.map(({ value }) => value),
+		[1, 2, 3],
+	);
+});
+
+test("forward edges keep producer subtasks when a stream has several consumers", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const counts = { first: [0, 0, 0, 0], second: [0, 0, 0, 0] };
+	const parent = environment
+		.fromElements(...Array.from({ length: 40 }, (_, index) => index))
+		.map((value) => value)
+		.setParallelism(4);
+	for (const branch of ["first", "second"]) {
+		parent
+			.mapRich(() => {
+				let subtaskIndex = 0;
+				return {
+					open(context) {
+						subtaskIndex = context.subtaskIndex ?? 0;
+					},
+					map(value) {
+						counts[branch][subtaskIndex] += 1;
+						return value;
+					},
+				};
+			})
+			.setParallelism(4)
+			.sinkTo(collectSink());
+	}
+
+	await environment.execute("forward-fan-out");
+	assert.deepEqual(counts, {
+		first: [10, 10, 10, 10],
+		second: [10, 10, 10, 10],
+	});
+});
+
+test("failed jobs settle after upstream source cleanup finishes", async () => {
+	let sourceClosed = false;
+	async function* values() {
+		try {
+			for (let value = 0; ; value += 1) {
+				yield { key: value % 2, value };
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+		} finally {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			sourceClosed = true;
+		}
+	}
+	const failure = new Error("keyed process failed");
+	const environment = new StreamExecutionEnvironment();
+	environment
+		.fromAsyncIterable(values())
+		.keyBy((record) => record.key)
+		.process({
+			processElement(record, _context, output) {
+				if (record.value === 3) throw failure;
+				output.collect(record.value);
+			},
+		})
+		.sinkTo(collectSink());
+
+	await assert.rejects(
+		environment.execute("cleanup-before-settle"),
+		(error) => error === failure,
+	);
+	assert.equal(sourceClosed, true);
+});
+
+test("the wait for detached upstream cleanup is bounded", async () => {
+	const failure = new Error("operator failed");
+	let finished = false;
+	const started = Date.now();
+	await assert.rejects(
+		runWithDetachedCleanups(async () => {
+			const stuck = (async function* () {
+				// A read that ignores cancellation never lets return() run.
+				await new Promise(() => {});
+				yield 1;
+			})();
+			void stuck.next();
+			closeAsyncIteratorWithoutWaiting(stuck);
+			const slow = (async function* () {
+				try {
+					yield 1;
+				} finally {
+					await new Promise((resolve) => setTimeout(resolve, 20));
+					finished = true;
+				}
+			})();
+			await slow.next();
+			closeAsyncIteratorWithoutWaiting(slow);
+			throw failure;
+		}, 200),
+		(error) => error === failure,
+	);
+	assert.equal(finished, true);
+	assert.ok(Date.now() - started < 2_000);
+});
+
+test("keyed process failures cancel idle reads and preserve upstream read errors", async () => {
+	const processFailure = new Error("keyed callback failed");
+	const idleSource = {
+		[Symbol.asyncIterator]() {
+			let emitted = false;
+			return {
+				next() {
+					if (!emitted) {
+						emitted = true;
+						return Promise.resolve({
+							value: { key: "a" },
+							done: false,
+						});
+					}
+					return new Promise(() => {});
+				},
+				return() {
+					return Promise.resolve({ value: undefined, done: true });
+				},
+			};
+		},
+	};
+	const idleEnvironment = new StreamExecutionEnvironment();
+	idleEnvironment
+		.fromAsyncIterable(idleSource)
+		.keyBy((value) => value.key)
+		.process({
+			processElement() {
+				throw processFailure;
+			},
+		})
+		.sinkTo(collectSink());
+	const idleJob = idleEnvironment.submit("keyed-process-idle-failure");
+	const timeout = setTimeout(
+		() => idleJob.cancel(new Error("idle-source failure timed out")),
+		500,
+	);
+	try {
+		await assert.rejects(
+			idleJob.completion,
+			(error) => error === processFailure,
+		);
+	} finally {
+		clearTimeout(timeout);
+	}
+
+	const upstreamFailure = new Error("upstream read failed");
+	const failingSource = {
+		[Symbol.asyncIterator]() {
+			let reads = 0;
+			return {
+				next() {
+					if (reads++ === 0) {
+						return Promise.resolve({
+							value: { key: "a" },
+							done: false,
+						});
+					}
+					return Promise.reject(upstreamFailure);
+				},
+				return() {
+					return Promise.resolve({ value: undefined, done: true });
+				},
+			};
+		},
+	};
+	const errorEnvironment = new StreamExecutionEnvironment();
+	errorEnvironment
+		.fromAsyncIterable(failingSource)
+		.keyBy((value) => value.key)
+		.process({
+			async processElement() {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			},
+		})
+		.sinkTo(collectSink());
+	await assert.rejects(
+		errorEnvironment.execute("keyed-upstream-read-error"),
+		(error) => error === upstreamFailure,
+	);
+});
+
 test("checkpointable bounded sources round trip their source position", async () => {
 	const storage = new MemoryCheckpointStorage();
 	const environment = new StreamExecutionEnvironment();
-	environment.enableCheckpointing(10, { storage });
+	environment.setCheckpointStorage(storage).enableCheckpointing(10);
 	environment
 		.fromCheckpointableSource(checkpointableValues([1, 2, 3]))
 		.map((value) => value * 10)

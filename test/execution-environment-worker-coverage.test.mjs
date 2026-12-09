@@ -14,6 +14,8 @@ class AsyncQueue {
 	values = [];
 	readers = [];
 	closed = false;
+	failed = false;
+	failure;
 
 	[Symbol.asyncIterator]() {
 		return this;
@@ -26,18 +28,30 @@ class AsyncQueue {
 		else this.values.push(value);
 	}
 
-	end() {
+	end(error) {
 		if (this.closed) return;
 		this.closed = true;
-		for (const reader of this.readers.splice(0))
-			reader.resolve({ value: undefined, done: true });
+		this.failed = error !== undefined;
+		this.failure = error;
+		for (const reader of this.readers.splice(0)) {
+			if (this.failed) {
+				reader.reject(error);
+			} else {
+				reader.resolve({ value: undefined, done: true });
+			}
+		}
 	}
 
 	next() {
 		if (this.values.length)
 			return Promise.resolve({ value: this.values.shift(), done: false });
-		if (this.closed) return Promise.resolve({ value: undefined, done: true });
-		return new Promise((resolve) => this.readers.push({ resolve }));
+		if (this.closed)
+			return this.failed
+				? Promise.reject(this.failure)
+				: Promise.resolve({ value: undefined, done: true });
+		return new Promise((resolve, reject) =>
+			this.readers.push({ resolve, reject }),
+		);
 	}
 }
 
@@ -153,6 +167,17 @@ function workerRuntime(workerIndex, network, taskSchedule, workerCount = 2) {
 				network
 					.channel(exchangeId, workerIndex, targetWorker, targetSubtask)
 					.end();
+			},
+			async fail(
+				exchangeId,
+				_sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				error,
+			) {
+				network
+					.channel(exchangeId, workerIndex, targetWorker, targetSubtask)
+					.end(error);
 			},
 			trackExchange(promise) {
 				network.producers.push(promise);
@@ -1156,7 +1181,7 @@ test("distributed checkpoint trigger failures cancel the running source", async 
 		environment.execute("distributed-trigger-notification-failure", {
 			workerRuntime: runtime,
 		}),
-		/Checkpoint trigger reader is closed/u,
+		(error) => error === triggerFailure,
 	);
 	assert.equal(triggerCalls, 1);
 });

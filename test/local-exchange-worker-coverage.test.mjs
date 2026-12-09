@@ -130,6 +130,17 @@ function runtime(workerIndex, memory, taskSchedule, workerCount = 2) {
 					.channel(exchangeId, workerIndex, targetWorker, targetSubtask)
 					.end();
 			},
+			async fail(
+				exchangeId,
+				_sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				error,
+			) {
+				memory
+					.channel(exchangeId, workerIndex, targetWorker, targetSubtask)
+					.end(error);
+			},
 			trackExchange(promise) {
 				memory.exchanges.push(promise);
 			},

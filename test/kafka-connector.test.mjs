@@ -30,8 +30,9 @@ class FakeConsumer {
 
 	run(options) {
 		this.runOptions = options;
-		return new Promise((resolve) => {
+		return new Promise((resolve, reject) => {
 			this.resolveRun = resolve;
+			this.rejectRun = reject;
 		});
 	}
 
@@ -180,6 +181,42 @@ test("Kafka source restores offsets and skips records already in a checkpoint", 
 
 	await iterator.return();
 	await source.close(context);
+});
+
+test("Kafka source forwards deserialization and consumer-run failures", async () => {
+	const decodeFailure = new Error("Kafka record could not be decoded");
+	const consumer = new FakeConsumer();
+	const context = sourceContext("kafka-source-decode-failure");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize() {
+			throw decodeFailure;
+		},
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	const batch = consumer.emit([kafkaMessage(1, "bad")]);
+	await assert.rejects(iterator.next(), (error) => error === decodeFailure);
+	await assert.rejects(batch, (error) => error === decodeFailure);
+	await source.close(context);
+	assert.equal(consumer.disconnected, 1);
+
+	const runFailure = new Error("Kafka consumer run failed");
+	const failedConsumer = new FakeConsumer();
+	const failedContext = sourceContext("kafka-source-run-failure");
+	const failedSource = kafkaSource({
+		createConsumer: () => failedConsumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await failedSource.restoreState(undefined, failedContext);
+	const failedInput = await failedSource.openWithCheckpoints(failedContext);
+	const failedIterator = failedInput[Symbol.asyncIterator]();
+	failedConsumer.rejectRun(runFailure);
+	await assert.rejects(failedIterator.next(), (error) => error === runFailure);
+	await failedSource.close(failedContext);
 });
 
 test("Kafka sink batches messages and flushes before checkpoint acknowledgement", async () => {

@@ -1,6 +1,10 @@
 import { ValueStateDescriptor } from "./managed-state.js";
 import type { ValueState } from "./managed-state.js";
-import type { KeyedProcessFunction } from "./keyed-process-function.js";
+import type {
+	KeyedProcessContext,
+	KeyedProcessFunction,
+	StreamCollector,
+} from "./keyed-process-function.js";
 import type { MaybePromise } from "./types.js";
 import type { DataStream } from "./data-stream.js";
 
@@ -122,6 +126,20 @@ interface PartialPatternMatch<T> {
 	readonly expiresAt: number | undefined;
 }
 
+interface PendingPatternEvent<T> {
+	readonly timestamp: number;
+	readonly sequence: bigint;
+	readonly value: T;
+}
+
+interface PatternProcessState<T> {
+	readonly kind: "cep";
+	readonly version: 1;
+	readonly partialMatches: readonly PartialPatternMatch<T>[];
+	readonly pendingEvents: readonly PendingPatternEvent<T>[];
+	readonly nextSequence: bigint;
+}
+
 /** Select one output for every completed event pattern. */
 export class PatternStream<T> {
 	constructor(private readonly matches: DataStream<PatternMatch<T>>) {}
@@ -138,10 +156,10 @@ export class PatternStream<T> {
 export function createPatternProcessFunction<K, T>(
 	definition: PatternDefinition<T>,
 ): KeyedProcessFunction<K, T, PatternMatch<T>> {
-	const stateDescriptor = new ValueStateDescriptor<
-		readonly PartialPatternMatch<T>[]
-	>(definition.stateName);
-	let partialMatches: ValueState<readonly PartialPatternMatch<T>[]> | undefined;
+	const stateDescriptor = new ValueStateDescriptor<PatternProcessState<T>>(
+		definition.stateName,
+	);
+	let patternState: ValueState<PatternProcessState<T>> | undefined;
 
 	const emitOrContinue = (
 		partial: PartialPatternMatch<T>,
@@ -169,110 +187,218 @@ export function createPatternProcessFunction<K, T>(
 		}
 		return true;
 	};
+	const processRecord = async (
+		value: T,
+		timestamp: number | undefined,
+		saved: readonly PartialPatternMatch<T>[],
+		context: KeyedProcessContext<K>,
+		output: StreamCollector<PatternMatch<T>>,
+	): Promise<readonly PartialPatternMatch<T>[]> => {
+		const eventTime = timestamp ?? context.currentWatermark;
+		const active = saved.filter(
+			(partial) =>
+				partial.expiresAt === undefined || partial.expiresAt > eventTime,
+		);
+		const next: PartialPatternMatch<T>[] = [];
+
+		for (const partial of active) {
+			const nextIndex = partial.nextStage;
+			const stage = definition.stages[nextIndex];
+			if (!stage)
+				throw new Error("CEP state refers to an unknown pattern stage");
+			if (
+				partial.expiresAt !== undefined &&
+				timestamp !== undefined &&
+				timestamp > partial.expiresAt
+			) {
+				continue;
+			}
+			if (
+				partial.startedAt !== undefined &&
+				timestamp !== undefined &&
+				timestamp < partial.startedAt
+			) {
+				if (stage.contiguity !== "next") next.push(partial);
+				continue;
+			}
+			if (!(await accepts(stage, value, partial.events))) {
+				if (stage.contiguity !== "next") next.push(partial);
+				continue;
+			}
+
+			const extended = emitOrContinue(partial, nextIndex, value);
+			if (extended.nextStage === definition.stages.length) {
+				output.collect(extended.events, timestamp);
+			} else {
+				next.push(extended);
+			}
+			if (stage.contiguity === "followedByAny") next.push(partial);
+		}
+
+		const firstStage = definition.stages[0]!;
+		if (await accepts(firstStage, value, emptyPatternMatch<T>())) {
+			const startedAt = timestamp;
+			const expiresAt =
+				definition.withinMs === undefined || startedAt === undefined
+					? undefined
+					: patternExpiry(startedAt, definition.withinMs);
+			const first = emitOrContinue(
+				{
+					nextStage: 0,
+					events: emptyPatternMatch<T>(),
+					startedAt,
+					expiresAt,
+				},
+				0,
+				value,
+			);
+			if (first.nextStage === definition.stages.length) {
+				output.collect(first.events, timestamp);
+			} else if (expiresAt === undefined || expiresAt > eventTime) {
+				next.push(first);
+				if (expiresAt !== undefined) {
+					context.timerService().registerEventTimeTimer(expiresAt);
+				}
+			}
+		}
+
+		return next;
+	};
 
 	return {
 		open(runtimeContext) {
-			partialMatches = runtimeContext.getState(stateDescriptor);
+			patternState = runtimeContext.getState(stateDescriptor);
 		},
 		async processElement(value, context, output) {
-			const state = requirePatternState(partialMatches);
+			const state = requirePatternState(patternState);
 			const timestamp = context.timestamp;
+			const saved = readPatternState<T>(state.value());
 			if (definition.withinMs !== undefined) {
-				if (timestamp === undefined || !Number.isSafeInteger(timestamp)) {
+				// Bounded patterns run in event time: buffer each record until the
+				// watermark passes it, then match in timestamp order.
+				if (timestamp === undefined) {
 					throw new Error(
 						"Event-time CEP patterns require timestamped records",
 					);
 				}
+				if (!Number.isSafeInteger(timestamp)) {
+					throw new Error(
+						"Event-time CEP patterns require safe integer timestamps",
+					);
+				}
+				if (timestamp <= context.currentWatermark) return;
+				state.update({
+					...saved,
+					pendingEvents: [
+						...saved.pendingEvents,
+						{ timestamp, sequence: saved.nextSequence, value },
+					],
+					nextSequence: saved.nextSequence + 1n,
+				});
+				context.timerService().registerEventTimeTimer(timestamp);
+				return;
 			}
-			const watermark = context.currentWatermark;
-			const saved = state.value() ?? [];
-			const active = saved.filter(
-				(partial) =>
-					partial.expiresAt === undefined || partial.expiresAt > watermark,
+			// Unbounded patterns match records as they arrive, so they do not
+			// depend on watermarks.
+			const next = await processRecord(
+				value,
+				timestamp,
+				saved.partialMatches,
+				context,
+				output,
 			);
-			const next: PartialPatternMatch<T>[] = [];
-
-			for (const partial of active) {
-				const nextIndex = partial.nextStage;
-				const stage = definition.stages[nextIndex];
-				if (!stage)
-					throw new Error("CEP state refers to an unknown pattern stage");
-				if (
-					partial.expiresAt !== undefined &&
-					timestamp !== undefined &&
-					timestamp >= partial.expiresAt
-				) {
-					continue;
-				}
-				if (
-					partial.startedAt !== undefined &&
-					timestamp !== undefined &&
-					timestamp < partial.startedAt
-				) {
-					if (stage.contiguity !== "next") next.push(partial);
-					continue;
-				}
-				if (!(await accepts(stage, value, partial.events))) {
-					if (stage.contiguity !== "next") next.push(partial);
-					continue;
-				}
-
-				const extended = emitOrContinue(partial, nextIndex, value);
-				if (extended.nextStage === definition.stages.length) {
-					output.collect(extended.events, timestamp);
-				} else {
-					next.push(extended);
-				}
-				if (stage.contiguity === "followedByAny") next.push(partial);
-			}
-
-			const firstStage = definition.stages[0]!;
-			if (await accepts(firstStage, value, emptyPatternMatch<T>())) {
-				const startedAt = timestamp;
-				const expiresAt =
-					definition.withinMs === undefined || startedAt === undefined
-						? undefined
-						: patternExpiry(startedAt, definition.withinMs);
-				const first = emitOrContinue(
-					{
-						nextStage: 0,
-						events: emptyPatternMatch<T>(),
-						startedAt,
-						expiresAt,
-					},
-					0,
-					value,
-				);
-				if (first.nextStage === definition.stages.length) {
-					output.collect(first.events, timestamp);
-				} else if (expiresAt === undefined || expiresAt > watermark) {
-					next.push(first);
-					if (expiresAt !== undefined) {
-						context.timerService().registerEventTimeTimer(expiresAt);
-					}
-				}
-			}
-
-			if (next.length === 0) state.clear();
-			else state.update(next);
+			if (next.length === 0 && saved.pendingEvents.length === 0) state.clear();
+			else state.update({ ...saved, partialMatches: next });
 		},
-		onTimer(timestamp, context) {
+		async onTimer(timestamp, context, output) {
 			if (context.timeDomain !== "event-time") return;
-			const state = requirePatternState(partialMatches);
-			const saved = state.value() ?? [];
-			const remaining = saved.filter(
+			const state = requirePatternState(patternState);
+			const saved = readPatternState<T>(state.value());
+			const due = saved.pendingEvents
+				.filter((event) => event.timestamp <= timestamp)
+				.sort(comparePatternEvents);
+			let partialMatches = saved.partialMatches;
+			for (const event of due) {
+				partialMatches = await processRecord(
+					event.value,
+					event.timestamp,
+					partialMatches,
+					context,
+					output,
+				);
+			}
+			const remainingMatches = partialMatches.filter(
 				(partial) =>
 					partial.expiresAt === undefined || partial.expiresAt > timestamp,
 			);
-			if (remaining.length === 0) state.clear();
-			else state.update(remaining);
+			const pendingEvents = saved.pendingEvents.filter(
+				(event) => event.timestamp > timestamp,
+			);
+			if (remainingMatches.length === 0 && pendingEvents.length === 0) {
+				state.clear();
+			} else {
+				state.update({
+					...saved,
+					partialMatches: remainingMatches,
+					pendingEvents,
+				});
+			}
 		},
 	};
 }
 
+function readPatternState<T>(value: unknown): PatternProcessState<T> {
+	if (value === undefined || value === null) {
+		return {
+			kind: "cep",
+			version: 1,
+			partialMatches: [],
+			pendingEvents: [],
+			nextSequence: 0n,
+		};
+	}
+	if (Array.isArray(value)) {
+		return {
+			kind: "cep",
+			version: 1,
+			partialMatches: value as readonly PartialPatternMatch<T>[],
+			pendingEvents: [],
+			nextSequence: 0n,
+		};
+	}
+	if (!value || typeof value !== "object" || !("kind" in value)) {
+		throw new Error("Invalid CEP checkpoint state");
+	}
+	const state = value as Partial<PatternProcessState<T>>;
+	if (
+		state.kind !== "cep" ||
+		state.version !== 1 ||
+		!Array.isArray(state.partialMatches) ||
+		!Array.isArray(state.pendingEvents) ||
+		typeof state.nextSequence !== "bigint" ||
+		state.nextSequence < 0n
+	) {
+		throw new Error("Invalid CEP checkpoint state");
+	}
+	return state as PatternProcessState<T>;
+}
+
+function comparePatternEvents<T>(
+	left: PendingPatternEvent<T>,
+	right: PendingPatternEvent<T>,
+): number {
+	if (left.timestamp < right.timestamp) return -1;
+	if (left.timestamp > right.timestamp) return 1;
+	return left.sequence < right.sequence
+		? -1
+		: left.sequence > right.sequence
+			? 1
+			: 0;
+}
+
 function requirePatternState<T>(
-	state: ValueState<readonly PartialPatternMatch<T>[]> | undefined,
-): ValueState<readonly PartialPatternMatch<T>[]> {
+	state: ValueState<PatternProcessState<T>> | undefined,
+): ValueState<PatternProcessState<T>> {
 	if (!state) throw new Error("CEP state is not initialized");
 	return state;
 }
@@ -282,7 +408,7 @@ function emptyPatternMatch<T>(): PatternMatch<T> {
 }
 
 function patternExpiry(startedAt: number, withinMs: number): number {
-	const expiry = startedAt + withinMs + 1;
+	const expiry = startedAt + withinMs;
 	if (!Number.isSafeInteger(expiry)) {
 		throw new RangeError(
 			"Pattern within interval exceeds the event-time range",

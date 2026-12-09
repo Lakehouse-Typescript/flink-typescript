@@ -35,14 +35,17 @@ purchases
   .sinkTo(collectSink());
 
 const result = await env.execute('table-projection');
-console.log(result.sinks[0].value.map((record) => record.value));
+const projectedRecords = result.sinks[0]?.value as readonly {
+  value: { customer: string; total: number };
+  timestamp?: number;
+}[];
+console.log(projectedRecords.map((record) => record.value));
 ```
 
 ```text
 [
   { customer: 'a', total: 12 },
-  { customer: 'b', total: 20 },
-  { customer: 'a', total: 0 }
+  { customer: 'b', total: 20 }
 ]
 ```
 
@@ -79,7 +82,11 @@ tables.sqlQuery(`
 `).toDataStream().sinkTo(collectSink());
 
 const result = await env.execute('sql-orders');
-console.log(result.sinks[0].value.map((record) => record.value));
+const orderRecords = result.sinks[0]?.value as readonly {
+  value: { customer: string; amount: number };
+  timestamp?: number;
+}[];
+console.log(orderRecords.map((record) => record.value));
 ```
 
 ```text

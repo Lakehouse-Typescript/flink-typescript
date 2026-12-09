@@ -16,7 +16,10 @@ import {
 	isStreamWatermarkStatus,
 } from "./types.js";
 import type { RichFunction } from "./rich-functions.js";
-import { createOperatorRuntimeContext } from "./rich-functions.js";
+import {
+	closeUserFunction,
+	createOperatorRuntimeContext,
+} from "./rich-functions.js";
 import type { StreamCollector } from "./keyed-process-function.js";
 
 export interface ProcessFunctionTimerService {
@@ -63,7 +66,11 @@ export function processFunctionTransform<IN, OUT>(
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (input, context) {
 		context.signal.throwIfAborted();
-		if (context.subtaskIndex !== undefined && usesSharedInstance) {
+		if (
+			usesSharedInstance &&
+			context.subtaskIndex !== undefined &&
+			context.operatorParallelism !== 1
+		) {
 			throw new Error(
 				"Parallel process functions must be created by a factory",
 			);
@@ -92,10 +99,11 @@ export function processFunctionTransform<IN, OUT>(
 		);
 		let currentWatermark = Number.NEGATIVE_INFINITY;
 		let opened = false;
+		let failing = false;
 
 		try {
-			await operator.open?.(runtimeContext);
 			opened = true;
+			await operator.open?.(runtimeContext);
 
 			for await (const element of input) {
 				context.signal.throwIfAborted();
@@ -134,18 +142,21 @@ export function processFunctionTransform<IN, OUT>(
 						},
 					},
 					{
-						collect: (value) =>
+						collect: (value, timestamp = element.timestamp) =>
 							emitted.push({
 								value,
-								timestamp: element.timestamp,
+								timestamp,
 							}),
 					},
 				);
 				yield* emitted;
 			}
+		} catch (error) {
+			failing = true;
+			throw error;
 		} finally {
 			if (opened) {
-				await operator.close?.();
+				await closeUserFunction(() => operator.close?.(), failing);
 			}
 		}
 	};

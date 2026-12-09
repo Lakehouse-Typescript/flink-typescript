@@ -78,7 +78,9 @@ process.on("message", (message: unknown) => {
 	if (isWorkerCheckpointMessage(message)) {
 		void checkpoints.handleMessage(message).catch((error) => {
 			runningJob?.cancel(error);
-			void sendMessage({ type: "failed", error: describeError(error) });
+			void sendMessage({ type: "failed", error: describeError(error) }).catch(
+				() => {},
+			);
 		});
 		return;
 	}
@@ -93,7 +95,7 @@ process.on("message", (message: unknown) => {
 				error: describeError(
 					new Error("Worker received its task schedule twice"),
 				),
-			});
+			}).catch(() => {});
 			return;
 		}
 		taskSchedule = message.schedule;
@@ -188,27 +190,48 @@ function handleControl(message: WorkerControlMessage): void {
 		job.cancel(new Error(message.reason));
 		return;
 	}
-	void job.triggerSavepoint(message.path).then(
-		(path) =>
-			sendMessage({
-				type: "savepoint-completed",
-				requestId: message.requestId,
-				path,
-			}),
-		(error) =>
-			sendMessage({
-				type: "savepoint-failed",
-				requestId: message.requestId,
-				error: describeError(error),
-			}),
-	);
+	void job
+		.triggerSavepoint(message.path)
+		.then(
+			(path) =>
+				sendMessage({
+					type: "savepoint-completed",
+					requestId: message.requestId,
+					path,
+				}),
+			(error) =>
+				sendMessage({
+					type: "savepoint-failed",
+					requestId: message.requestId,
+					error: describeError(error),
+				}),
+		)
+		.catch(() => {});
 }
 
 function sendMessage(message: unknown): Promise<void> {
 	if (!process.connected || !process.send) return Promise.resolve();
 	return new Promise<void>((resolve, reject) => {
-		process.send!(message, (error) => (error ? reject(error) : resolve()));
+		const settle = (error?: Error | null) => {
+			if (!error || !process.connected || isClosedIpcError(error)) resolve();
+			else reject(error);
+		};
+		try {
+			process.send!(message, settle);
+		} catch (error) {
+			if (!process.connected || isClosedIpcError(error)) resolve();
+			else reject(error);
+		}
 	});
+}
+
+function isClosedIpcError(error: unknown): boolean {
+	if (!error || typeof error !== "object" || !("code" in error)) return false;
+	return (
+		error.code === "EPIPE" ||
+		error.code === "ERR_IPC_CHANNEL_CLOSED" ||
+		error.code === "ERR_IPC_DISCONNECTED"
+	);
 }
 
 function describeError(error: unknown): WorkerError {

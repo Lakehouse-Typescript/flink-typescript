@@ -13,18 +13,28 @@ import {
 } from 'flink-typescript';
 
 const env = new StreamExecutionEnvironment();
-const events = env.fromElements(
+
+type PurchaseEvent = {
+  accountId: string;
+  kind: 'purchase' | 'view';
+  amount: number;
+  timestamp: number;
+};
+
+const events = env.fromElements<PurchaseEvent>(
   { accountId: 'a', kind: 'purchase', amount: 12, timestamp: 1_000 },
   { accountId: 'a', kind: 'view', amount: 0, timestamp: 2_000 },
   { accountId: 'a', kind: 'purchase', amount: 90, timestamp: 3_000 },
 );
 
-const purchasePattern = Pattern.begin('first')
+const purchasePattern = Pattern.begin<PurchaseEvent>('first')
   .where((event) => event.kind === 'purchase')
   .followedBy('large')
-  .where((event, match) =>
-    event.kind === 'purchase' && event.amount > match.first?.[0]?.amount
-  )
+  .where((event, match) => {
+    const firstAmount = match.first?.[0]?.amount;
+    return firstAmount !== undefined && event.kind === 'purchase' &&
+      event.amount > firstAmount;
+  })
   .within(5_000);
 
 events.assignTimestampsAndWatermarks(
@@ -46,7 +56,15 @@ await env.execute('larger-purchase-alerts');
 nonmatching records and selects the first later record that matches.
 `followedByAny()` emits a result for each later record that matches. Use
 `within(milliseconds)` to bound a sequence by the event timestamps; the input
-needs assigned timestamps for bounded patterns.
+needs assigned timestamps for bounded patterns. The upper bound is exclusive:
+the final event timestamp must be earlier than the first event timestamp plus
+the configured duration.
+
+Bounded patterns run in event time. Each record waits until the watermark
+passes its timestamp, and then records are matched in timestamp order, so the
+input also needs a watermark strategy. Records at or behind the current
+watermark are dropped. Patterns without `within()` match records as they
+arrive and do not wait for watermarks.
 
 Pattern partial matches use keyed managed state and event-time timers, so they
 are included in job checkpoints and savepoints. Each match is a read-only

@@ -25,6 +25,7 @@ import {
 	CheckpointTriggerCoordinator,
 	checkpointTriggersFromContext,
 } from "./checkpoint-triggers.js";
+import type { CheckpointTriggerReader } from "./checkpoint-triggers.js";
 import type {
 	CheckpointableStreamSource,
 	MaybePromise,
@@ -92,6 +93,8 @@ export type StreamInputPartitioning =
 	| "broadcast"
 	| "keyed";
 
+export type StreamSideOutputMode = "drop" | "emit" | "accept";
+
 export interface StreamNode {
 	readonly id: number;
 	readonly name: string;
@@ -121,6 +124,7 @@ export interface StreamNode {
 		context: SourceContext,
 	) => MaybePromise<void>;
 	readonly processElementInPlaceSync?: boolean;
+	readonly sideOutputMode?: StreamSideOutputMode;
 	readonly create: StreamNodeFactory;
 }
 
@@ -257,7 +261,13 @@ export class StreamGraphBuilder {
 			}),
 			parents: [],
 			create: (_inputs, context) => {
-				const operatorContext = withOperatorMetricGroup(context, id, name);
+				const operatorContext = withOperatorMetricGroup(
+					context,
+					id,
+					name,
+					undefined,
+					nodeParallelism.value,
+				);
 				const localSubtasks = workerSubtaskIndices(
 					operatorContext.workerRuntime,
 					"operator",
@@ -341,6 +351,7 @@ export class StreamGraphBuilder {
 			context: SourceContext,
 		) => MaybePromise<void>,
 		processElementInPlaceSync = false,
+		sideOutputMode: StreamSideOutputMode = "drop",
 	): number {
 		validateParallelism(parallelism);
 		const id = this.nextNodeId++;
@@ -392,12 +403,14 @@ export class StreamGraphBuilder {
 				processElementInPlaceSync && {
 					processElementInPlaceSync: true,
 				}),
+			sideOutputMode,
 			create: (inputs, context) => {
 				const operatorContext = withOperatorMetricGroup(
 					context,
 					id,
 					name,
 					nodeParallelism.maxParallelism,
+					nodeParallelism.value,
 				);
 				const input = inputs[0];
 				if (!input) {
@@ -407,6 +420,10 @@ export class StreamGraphBuilder {
 				const parentParallelism = this.nodes.find(
 					(candidate) => candidate.id === inputId,
 				)!.parallelism;
+				const defaultPartitioner =
+					parentParallelism === nodeParallelism.value
+						? ({ kind: "forward" } as const)
+						: ({ kind: "rebalance" } as const);
 				const workerRuntime = operatorContext.workerRuntime;
 				const distributed = (workerRuntime?.workerCount ?? 1) > 1;
 				const localSubtasks = workerSubtaskIndices(
@@ -417,9 +434,7 @@ export class StreamGraphBuilder {
 				);
 				if (!parallelizable || nodeParallelism.value === 1) {
 					if (distributed) {
-						const partitioner = inputPartitioner ?? {
-							kind: "rebalance" as const,
-						};
+						const partitioner = inputPartitioner ?? defaultPartitioner;
 						typedInput = mergeStreamElements(
 							workerPartition(
 								typedInput,
@@ -472,10 +487,11 @@ export class StreamGraphBuilder {
 						? withProducerSubtask(output, id, 1, 0)
 						: output;
 				}
+				const partitioner = inputPartitioner ?? defaultPartitioner;
 				const subtaskInputs = distributed
 					? workerPartition(
 							typedInput,
-							inputPartitioner ?? { kind: "rebalance" },
+							partitioner,
 							parentParallelism,
 							nodeParallelism.value,
 							operatorContext.signal,
@@ -484,19 +500,13 @@ export class StreamGraphBuilder {
 							"operator",
 							id,
 						)
-					: inputPartitioner
-						? partitionStream(
-								typedInput,
-								inputPartitioner,
-								parentParallelism,
-								nodeParallelism.value,
-								operatorContext.signal,
-							)
-						: roundRobinShuffle(
-								typedInput,
-								nodeParallelism.value,
-								operatorContext.signal,
-							);
+					: partitionStream(
+							typedInput,
+							partitioner,
+							parentParallelism,
+							nodeParallelism.value,
+							operatorContext.signal,
+						);
 				return mergeStreamElements(
 					localSubtasks.map((subtaskIndex) => {
 						const subtaskInput = subtaskInputs[subtaskIndex]!;
@@ -548,6 +558,7 @@ export class StreamGraphBuilder {
 			StreamInputDistribution,
 			StreamInputDistribution,
 		] = [{ kind: "partition" }, { kind: "broadcast" }],
+		sideOutputMode: StreamSideOutputMode = "drop",
 	): number {
 		validateParallelism(parallelism);
 		const id = this.nextNodeId++;
@@ -596,6 +607,7 @@ export class StreamGraphBuilder {
 						: distribution.partitioner?.kind,
 			),
 			...(rescaleState && { rescaleState }),
+			sideOutputMode,
 			parents: [...inputIds],
 			create: (inputs, context) => {
 				const operatorContext = withOperatorMetricGroup(
@@ -603,6 +615,7 @@ export class StreamGraphBuilder {
 					id,
 					name,
 					nodeParallelism.maxParallelism,
+					nodeParallelism.value,
 				);
 				const firstInput = inputs[0] as
 					| AsyncIterable<StreamElement<T1>>
@@ -875,7 +888,13 @@ export class StreamGraphBuilder {
 			parallelizable: false,
 			parents: [...inputIds],
 			create: (inputs, context) => {
-				const operatorContext = withOperatorMetricGroup(context, id, name);
+				const operatorContext = withOperatorMetricGroup(
+					context,
+					id,
+					name,
+					undefined,
+					1,
+				);
 				const localSubtasks = workerSubtaskIndices(
 					operatorContext.workerRuntime,
 					"operator",
@@ -1195,7 +1214,7 @@ export class StreamGraphBuilder {
 					try {
 						if (context.signal.aborted) throw context.signal.reason;
 						const result = await nextSourceValue(
-							Promise.resolve(iterator!.next()),
+							() => Promise.resolve(iterator!.next()),
 							context.signal,
 						);
 						if (context.signal.aborted) throw context.signal.reason;
@@ -1420,11 +1439,10 @@ export class StreamGraphBuilder {
 			let pendingCheckpointId: bigint | undefined;
 			let next = observeRejection(
 				nextSourceValue(
-					Promise.resolve().then(() => iterator.next()),
+					() => Promise.resolve().then(() => iterator.next()),
 					context.signal,
 				),
 			);
-			let requestPromise = triggerReader?.waitForCheckpoint();
 			const captureCheckpointRequest = () => {
 				if (pendingCheckpointId !== undefined) {
 					return;
@@ -1432,22 +1450,17 @@ export class StreamGraphBuilder {
 				const requested = triggerReader?.pendingCheckpointId;
 				if (requested !== undefined) {
 					pendingCheckpointId = requested;
-					requestPromise = undefined;
 				}
 			};
 			const emitBarrier = (
 				checkpointId: bigint,
 				state: unknown,
-				waitForNext = true,
 				isTerminal = false,
 			) => {
 				if (triggerReader?.pendingCheckpointId === checkpointId) {
 					triggerReader.markHandled(checkpointId);
 				}
 				pendingCheckpointId = undefined;
-				requestPromise = waitForNext
-					? triggerReader?.waitForCheckpoint()
-					: undefined;
 				return {
 					kind: "checkpoint" as const,
 					checkpointId,
@@ -1458,22 +1471,13 @@ export class StreamGraphBuilder {
 			try {
 				while (true) {
 					context.signal.throwIfAborted();
-					const event = requestPromise
-						? await Promise.race([
-								next.then((result) => ({ kind: "source" as const, result })),
-								requestPromise.then((checkpointId) => ({
-									kind: "checkpoint-request" as const,
-									checkpointId,
-								})),
-							])
-						: {
-								kind: "source" as const,
-								result: await next,
-							};
+					const event =
+						pendingCheckpointId === undefined && triggerReader
+							? await raceSourceWithCheckpoint(next, triggerReader)
+							: { kind: "source" as const, result: await next };
 					context.signal.throwIfAborted();
 					if (event.kind === "checkpoint-request") {
 						pendingCheckpointId = event.checkpointId;
-						requestPromise = undefined;
 						if (checkpointable.checkpointMode === "request") {
 							safeState = cloneCheckpointState(
 								await checkpointable.snapshotState(context, event.checkpointId),
@@ -1601,7 +1605,7 @@ export class StreamGraphBuilder {
 					captureCheckpointRequest();
 					next = observeRejection(
 						nextSourceValue(
-							Promise.resolve().then(() => iterator.next()),
+							() => Promise.resolve().then(() => iterator.next()),
 							context.signal,
 						),
 					);
@@ -1616,7 +1620,7 @@ export class StreamGraphBuilder {
 						context,
 						checkpointId,
 					);
-					yield recordOutput(emitBarrier(checkpointId, state, false, true));
+					yield recordOutput(emitBarrier(checkpointId, state, true));
 				}
 			} finally {
 				triggerReader?.close();
@@ -1712,10 +1716,9 @@ export class StreamGraphBuilder {
 				throw error;
 			}
 		}
-		let requestPromise = triggerReader?.waitForCheckpoint();
 		let next = observeRejection(
 			nextSourceValue(
-				Promise.resolve().then(() => iterator.next()),
+				() => Promise.resolve().then(() => iterator.next()),
 				context.signal,
 			),
 		);
@@ -1726,22 +1729,17 @@ export class StreamGraphBuilder {
 			const requested = triggerReader?.pendingCheckpointId;
 			if (requested !== undefined) {
 				pendingCheckpointId = requested;
-				requestPromise = undefined;
 			}
 		};
 		const emitBarrier = (
 			checkpointId: bigint,
 			state: unknown,
-			waitForNext = true,
 			isTerminal = false,
 		) => {
 			if (triggerReader?.pendingCheckpointId === checkpointId) {
 				triggerReader.markHandled(checkpointId);
 			}
 			pendingCheckpointId = undefined;
-			requestPromise = waitForNext
-				? triggerReader?.waitForCheckpoint()
-				: undefined;
 			return {
 				kind: "checkpoint" as const,
 				checkpointId,
@@ -1752,21 +1750,12 @@ export class StreamGraphBuilder {
 		try {
 			while (true) {
 				context.signal.throwIfAborted();
-				const event = requestPromise
-					? await Promise.race([
-							next.then((result) => ({ kind: "source" as const, result })),
-							requestPromise.then((checkpointId) => ({
-								kind: "checkpoint-request" as const,
-								checkpointId,
-							})),
-						])
-					: {
-							kind: "source" as const,
-							result: await next,
-						};
+				const event =
+					pendingCheckpointId === undefined && triggerReader
+						? await raceSourceWithCheckpoint(next, triggerReader)
+						: { kind: "source" as const, result: await next };
 				if (event.kind === "checkpoint-request") {
 					pendingCheckpointId = event.checkpointId;
-					requestPromise = undefined;
 					if (checkpointable?.checkpointMode !== "end") {
 						yield recordOutput(emitBarrier(event.checkpointId, lastSafeState));
 					}
@@ -1797,7 +1786,7 @@ export class StreamGraphBuilder {
 				}
 				next = observeRejection(
 					nextSourceValue(
-						Promise.resolve().then(() => iterator.next()),
+						() => Promise.resolve().then(() => iterator.next()),
 						context.signal,
 					),
 				);
@@ -1809,7 +1798,7 @@ export class StreamGraphBuilder {
 					triggerCoordinator!,
 				);
 				const state = await checkpointable.snapshotState(context, checkpointId);
-				yield recordOutput(emitBarrier(checkpointId, state, false, true));
+				yield recordOutput(emitBarrier(checkpointId, state, true));
 			}
 		} finally {
 			triggerReader?.close();
@@ -1961,12 +1950,16 @@ export class StreamGraphBuilder {
 							| Promise<IteratorResult<StreamElement<T>>> => {
 							if (hasPrefetchedErrors[index]) {
 								hasPrefetchedErrors[index] = 0;
-								throw prefetchedErrors[index];
+								const error = prefetchedErrors[index];
+								prefetchedErrors[index] = undefined;
+								throw error;
 							}
 							if (hasPrefetchedElements[index]) {
 								hasPrefetchedElements[index] = 0;
+								const element = prefetchedElements[index]!;
+								prefetchedElements[index] = undefined;
 								return {
-									value: prefetchedElements[index]!,
+									value: element,
 									done: false,
 								};
 							}
@@ -2304,10 +2297,12 @@ function withOperatorMetricGroup(
 	operatorId: number,
 	operatorName: string,
 	maxParallelism?: number,
+	operatorParallelism?: number,
 ): SourceContext {
 	return {
 		...context,
 		...(maxParallelism !== undefined && { maxParallelism }),
+		...(operatorParallelism !== undefined && { operatorParallelism }),
 		metricGroup: operatorMetricGroup(
 			context.metricGroup,
 			operatorId,
@@ -2369,11 +2364,35 @@ function finalCheckpointId(
 	);
 }
 
+async function raceSourceWithCheckpoint<T>(
+	source: Promise<IteratorResult<T>>,
+	triggerReader: CheckpointTriggerReader,
+): Promise<
+	| { readonly kind: "source"; readonly result: IteratorResult<T> }
+	| { readonly kind: "checkpoint-request"; readonly checkpointId: bigint }
+> {
+	const waitController = new AbortController();
+	try {
+		return await Promise.race([
+			source.then((result) => ({ kind: "source" as const, result })),
+			triggerReader
+				.waitForCheckpoint(waitController.signal)
+				.then((checkpointId) => ({
+					kind: "checkpoint-request" as const,
+					checkpointId,
+				})),
+		]);
+	} finally {
+		waitController.abort(new Error("Source read completed before checkpoint"));
+	}
+}
+
 async function nextSourceValue<T>(
-	next: Promise<IteratorResult<T>>,
+	readNext: () => Promise<IteratorResult<T>>,
 	signal: AbortSignal,
 ): Promise<IteratorResult<T>> {
 	signal.throwIfAborted();
+	const next = readNext();
 	let onAbort!: () => void;
 	const aborted = new Promise<never>((_resolve, reject) => {
 		onAbort = () => reject(signal.reason);

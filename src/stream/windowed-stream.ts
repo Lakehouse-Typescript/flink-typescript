@@ -25,6 +25,7 @@ import {
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";
 import {
@@ -178,7 +179,6 @@ export class CountWindowedStream<K, T> {
 												restored as Map<string, CountWindowAccumulator<K, T>>,
 											),
 										);
-							const sizeCount = BigInt(size);
 							const slideCount = BigInt(slide);
 
 							for await (const element of taskInput) {
@@ -206,12 +206,14 @@ export class CountWindowedStream<K, T> {
 									accumulator = {
 										key: cloneCheckpointState(key),
 										count: 0n,
-										nextWindowEnd: sizeCount,
+										nextWindowEnd: slideCount,
 										values: [],
 									};
 									state.set(token, accumulator);
 								}
 								accumulator.count += 1n;
+								accumulator.nextWindowEnd =
+									((accumulator.count - 1n) / slideCount + 1n) * slideCount;
 								accumulator.values.push(element.value);
 								if (accumulator.values.length > size) {
 									accumulator.values.shift();
@@ -563,6 +565,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		synchronousCallbacks = false,
 	): DataStream<OUT> {
 		const selector = this.selector;
+		const keySelector: (value: T) => MaybePromise<K> =
+			selector ?? (() => undefined as K);
 		const assigner = this.assigner;
 		const latenessMs = this.latenessMs;
 		const lateOutputTag = this.lateOutputTag;
@@ -571,11 +575,6 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		const selectorIsSynchronous =
 			this.selector === undefined || this.selectorIsSynchronous;
 		let nodeId = 0;
-		const createRuntimeForNode = (
-			restored: WindowFunctionState<K> | undefined,
-			metricGroup: MetricGroup,
-			context: SourceContext,
-		) => createRuntime(restored, metricGroup, context, nodeId);
 		nodeId = this.input.environment.addTransform<T, OUT>(
 			this.input.nodeId,
 			operatorName,
@@ -585,7 +584,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					context,
 					nodeId,
 					parallelism,
-					selector!,
+					keySelector,
 					(taskInput, subtaskIndex, metrics) =>
 						(async function* () {
 							const stateKey = checkpointStateKey(
@@ -674,12 +673,13 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 										})
 									: undefined;
 							let opened = false;
+							let failing = false;
 							let operatorIterator: AsyncIterator<StreamElement<T>> | undefined;
 							let fastNextRecordsOnly = false;
 							let operatorInputDone = false;
 							try {
-								await runtime.open();
 								opened = true;
+								await runtime.open();
 								const operatorInput = timerScheduler
 									? processingTimeWindowInput(
 											taskInput,
@@ -1238,11 +1238,14 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 									}
 									timerScheduler?.update();
 								}
+							} catch (error) {
+								failing = true;
+								throw error;
 							} finally {
 								if (!operatorInputDone) await operatorIterator?.return?.();
 								timerScheduler?.close();
 								if (opened) {
-									await runtime.close();
+									await closeUserFunction(() => runtime.close(), failing);
 								}
 							}
 						})(),
@@ -1273,6 +1276,11 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			this.input.inputPartitioner,
 			true,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			"emit",
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<OUT>(nodeId);

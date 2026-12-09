@@ -1,4 +1,3 @@
-import type { Buffer } from "node:buffer";
 import type {
 	CheckpointableStreamSource,
 	MaybePromise,
@@ -8,12 +7,12 @@ import type {
 	StreamSinkFactory,
 } from "./types.js";
 
-export type KafkaByteValue = string | Buffer | null;
+export type KafkaByteValue = string | Uint8Array | null;
 export type KafkaHeaderValue =
 	| string
-	| Buffer
+	| Uint8Array
 	| null
-	| readonly (string | Buffer | null)[]
+	| readonly (string | Uint8Array | null)[]
 	| undefined;
 
 export interface KafkaMessage {
@@ -152,6 +151,9 @@ export function kafkaSource<T>(
 			}
 			const consumer = await options.createConsumer(context);
 			const restored = restoredStates.get(context.executionId);
+			const isRestoring =
+				restored !== undefined || context.restoredCheckpointId !== undefined;
+			const fromBeginning = isRestoring ? true : options.fromBeginning;
 			const restoredOffsets = restored?.offsets ?? [];
 			const initialOffsets = new Map(
 				restoredOffsets.map((offset) => [offsetKey(offset), offset]),
@@ -176,8 +178,8 @@ export function kafkaSource<T>(
 				for (const topic of options.topics) {
 					await consumer.subscribe({
 						topic,
-						...(options.fromBeginning !== undefined && {
-							fromBeginning: options.fromBeginning,
+						...(fromBeginning !== undefined && {
+							fromBeginning,
 						}),
 					});
 				}
@@ -189,59 +191,72 @@ export function kafkaSource<T>(
 							options.partitionsConsumedConcurrently,
 					}),
 					eachBatch: async (payload) => {
-						const { batch } = payload;
-						const batchKey = offsetKey({
-							topic: batch.topic,
-							partition: batch.partition,
-						});
-						const restoreOffset = runtime.restoreOffsets.get(batchKey);
-						if (
-							restoreOffset &&
-							!runtime.restoreSeekedPartitions.has(batchKey)
-						) {
-							await consumer.seek(restoreOffset);
-							runtime.restoreSeekedPartitions.add(batchKey);
-							return;
-						}
-						for (const message of batch.messages) {
-							if (!payload.isRunning() || payload.isStale()) break;
-							const currentOffset: KafkaOffset = {
+						try {
+							const { batch } = payload;
+							const batchKey = offsetKey({
 								topic: batch.topic,
 								partition: batch.partition,
-								offset: message.offset,
-							};
-							const key = offsetKey(currentOffset);
-							const previous = runtime.queuedOffsets.get(key);
-							if (
-								previous &&
-								compareOffsets(currentOffset.offset, previous.offset) < 0
-							) {
-								payload.resolveOffset(message.offset);
-								continue;
-							}
-
-							const nextOffset: KafkaOffset = {
-								topic: batch.topic,
-								partition: batch.partition,
-								offset: incrementOffset(message.offset),
-							};
-							const value = await options.deserialize({
-								topic: batch.topic,
-								partition: batch.partition,
-								message,
 							});
-							const timestamp = parseKafkaTimestamp(message.timestamp);
-							runtime.queuedOffsets.set(key, nextOffset);
-							await runtime.queue.push(
-								{
-									value,
-									offset: nextOffset,
-									...(timestamp !== undefined && { timestamp }),
-								},
-								payload.heartbeat,
-							);
-							payload.resolveOffset(message.offset);
-							await payload.heartbeat();
+							const restoreOffset = runtime.restoreOffsets.get(batchKey);
+							if (
+								restoreOffset &&
+								!runtime.restoreSeekedPartitions.has(batchKey)
+							) {
+								await consumer.seek(restoreOffset);
+								runtime.restoreSeekedPartitions.add(batchKey);
+								return;
+							}
+							for (const message of batch.messages) {
+								if (!payload.isRunning() || payload.isStale()) break;
+								const currentOffset: KafkaOffset = {
+									topic: batch.topic,
+									partition: batch.partition,
+									offset: message.offset,
+								};
+								const key = offsetKey(currentOffset);
+								const previous = runtime.queuedOffsets.get(key);
+								if (
+									previous &&
+									compareOffsets(currentOffset.offset, previous.offset) < 0
+								) {
+									payload.resolveOffset(message.offset);
+									continue;
+								}
+
+								const nextOffset: KafkaOffset = {
+									topic: batch.topic,
+									partition: batch.partition,
+									offset: incrementOffset(message.offset),
+								};
+								const value = await options.deserialize({
+									topic: batch.topic,
+									partition: batch.partition,
+									message,
+								});
+								const timestamp = parseKafkaTimestamp(message.timestamp);
+								await runtime.queue.push(
+									{
+										value,
+										offset: nextOffset,
+										...(timestamp !== undefined && { timestamp }),
+									},
+									payload.heartbeat,
+									isKafkaRebalanceError,
+								);
+								runtime.queuedOffsets.set(key, nextOffset);
+								payload.resolveOffset(message.offset);
+								await payload.heartbeat();
+							}
+						} catch (error) {
+							if (isKafkaRebalanceError(error)) return;
+							if (!runtime.stopped) {
+								runtime.stopped = true;
+								runtime.queue.fail(error);
+								void Promise.resolve()
+									.then(() => consumer.stop())
+									.catch(() => {});
+							}
+							throw error;
 						}
 					},
 				});
@@ -555,7 +570,11 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 
 	constructor(private readonly capacity: number) {}
 
-	async push(value: T, heartbeat?: () => Promise<void>): Promise<void> {
+	async push(
+		value: T,
+		heartbeat?: () => Promise<void>,
+		isRecoverableHeartbeatError?: (error: unknown) => boolean,
+	): Promise<void> {
 		if (this.closed)
 			throw this.failure ?? new Error("Kafka source queue is closed");
 		const reader = this.readers.shift();
@@ -570,18 +589,28 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 
 		let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
 		let active = true;
+		let waitingProducer: QueueProducer<T> | undefined;
 		const heartbeatAgain = async () => {
 			if (!active || !heartbeat) return;
 			try {
 				await heartbeat();
 			} catch (error) {
+				if (waitingProducer && isRecoverableHeartbeatError?.(error)) {
+					const index = this.producers.indexOf(waitingProducer);
+					if (index !== -1) {
+						this.producers.splice(index, 1);
+						waitingProducer.reject(error);
+					}
+					return;
+				}
 				this.fail(error);
 				return;
 			}
 			if (active) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
 		};
 		const pending = new Promise<void>((resolve, reject) => {
-			this.producers.push({ value, resolve, reject });
+			waitingProducer = { value, resolve, reject };
+			this.producers.push(waitingProducer);
 		});
 		if (heartbeat) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
 		try {
@@ -655,4 +684,13 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 			else reader.resolve({ value: undefined, done: true });
 		}
 	}
+}
+
+function isKafkaRebalanceError(error: unknown): boolean {
+	if (!error || typeof error !== "object" || !("type" in error)) return false;
+	return (
+		error.type === "REBALANCE_IN_PROGRESS" ||
+		error.type === "NOT_COORDINATOR_FOR_GROUP" ||
+		error.type === "ILLEGAL_GENERATION"
+	);
 }

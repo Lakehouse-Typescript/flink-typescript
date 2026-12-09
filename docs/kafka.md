@@ -42,7 +42,9 @@ Source state records the next offset for each topic partition. When a
 checkpoint completes, the source commits the offsets captured by that
 checkpoint to Kafka. On recovery, records before the saved offsets are skipped
 after the consumer seeks each assigned partition to its saved position. The
-source uses bounded buffering, controlled with `maxBufferedRecords`. Set
+source uses bounded buffering, controlled with `maxBufferedRecords`. During
+recovery, the source uses KafkaJS's `fromBeginning` reset policy for partitions
+without saved positions, so newly assigned partitions join the restored job. Set
 `partitionsConsumedConcurrently` to configure KafkaJS partition read
 concurrency within this single source reader.
 

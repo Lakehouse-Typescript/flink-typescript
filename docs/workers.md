@@ -197,7 +197,9 @@ const group = await startRemoteWorkerGroup(
 
 The relay's `group.endpoint` contains its address and registration
 token. Pass it as JSON through your deployment's secret configuration
-and supply each worker's configured ID. After starting the worker
+and supply each worker's configured ID. The relay limits simultaneous
+connections awaiting registration to `max(16, 2 × worker count)` by default;
+set `maxUnauthenticatedConnections` to choose another positive limit. After starting the worker
 processes, await `group.completion` on the coordinator.
 
 ```ts

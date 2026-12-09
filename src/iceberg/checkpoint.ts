@@ -10,11 +10,13 @@ export const FLINK_CHECKPOINT_SUMMARY = {
 const LEGACY_FLINK_WAP_PREFIX = "flink-typescript:v1:";
 const FLINK_WAP_V2_PREFIX = "flink-typescript:v2:";
 const FLINK_WAP_V3_PREFIX = "flink-typescript:v3:";
+const FLINK_WAP_V4_PREFIX = "flink-typescript:v4:";
 const FLINK_WAP_MARKER = /^flink-typescript:v\d+:/u;
 
 export interface IcebergSinkWapEvidence {
 	readonly batchHash: string;
 	readonly rowCount: number;
+	readonly formatVersion?: 3 | 4;
 }
 
 export interface IcebergSnapshotMetadata {
@@ -90,14 +92,21 @@ export function icebergSinkWapId(
 		evidence !== undefined &&
 		(!/^[0-9a-f]{64}$/u.test(evidence.batchHash) ||
 			!Number.isSafeInteger(evidence.rowCount) ||
-			evidence.rowCount < 1)
+			evidence.rowCount < 1 ||
+			(evidence.formatVersion !== undefined &&
+				evidence.formatVersion !== 3 &&
+				evidence.formatVersion !== 4))
 	) {
 		throw new TypeError(
 			"Iceberg sink WAP evidence requires a SHA-256 hash and positive row count",
 		);
 	}
 	const prefix =
-		evidence === undefined ? FLINK_WAP_V2_PREFIX : FLINK_WAP_V3_PREFIX;
+		evidence === undefined
+			? FLINK_WAP_V2_PREFIX
+			: evidence.formatVersion === 4
+				? FLINK_WAP_V4_PREFIX
+				: FLINK_WAP_V3_PREFIX;
 	return (
 		prefix +
 		[
@@ -351,20 +360,23 @@ function checkpointFromWapId(
 }
 
 function parseIcebergWapId(value: string): ParsedIcebergWapId | undefined {
-	const prefix = value.startsWith(FLINK_WAP_V3_PREFIX)
-		? FLINK_WAP_V3_PREFIX
-		: value.startsWith(FLINK_WAP_V2_PREFIX)
-			? FLINK_WAP_V2_PREFIX
-			: value.startsWith(LEGACY_FLINK_WAP_PREFIX)
-				? LEGACY_FLINK_WAP_PREFIX
-				: undefined;
+	const prefix = value.startsWith(FLINK_WAP_V4_PREFIX)
+		? FLINK_WAP_V4_PREFIX
+		: value.startsWith(FLINK_WAP_V3_PREFIX)
+			? FLINK_WAP_V3_PREFIX
+			: value.startsWith(FLINK_WAP_V2_PREFIX)
+				? FLINK_WAP_V2_PREFIX
+				: value.startsWith(LEGACY_FLINK_WAP_PREFIX)
+					? LEGACY_FLINK_WAP_PREFIX
+					: undefined;
 	if (!prefix) {
 		return undefined;
 	}
 	const parts = value.slice(prefix.length).split(":");
-	const isV3 = prefix === FLINK_WAP_V3_PREFIX;
+	const hasBatchEvidence =
+		prefix === FLINK_WAP_V3_PREFIX || prefix === FLINK_WAP_V4_PREFIX;
 	if (
-		isV3
+		hasBatchEvidence
 			? parts.length !== 7 && parts.length !== 8
 			: parts.length !== 5 && parts.length !== 6
 	) {
@@ -380,7 +392,7 @@ function parseIcebergWapId(value: string): ParsedIcebergWapId | undefined {
 		jobId = decodeURIComponent(parts[0]!);
 		sinkId = decodeURIComponent(parts[1]!);
 		branch = decodeURIComponent(parts[2]!);
-		if (isV3) {
+		if (hasBatchEvidence) {
 			batchHash = parts[5];
 			const rawRowCount = parts[6];
 			if (!batchHash || !/^[0-9a-f]{64}$/u.test(batchHash)) {
@@ -394,8 +406,11 @@ function parseIcebergWapId(value: string): ParsedIcebergWapId | undefined {
 				throw new Error("unsafe row count");
 			}
 		}
-		const writerIndex = isV3 ? 7 : 5;
-		if ((isV3 && parts.length === 8) || (!isV3 && parts.length === 6)) {
+		const writerIndex = hasBatchEvidence ? 7 : 5;
+		if (
+			(hasBatchEvidence && parts.length === 8) ||
+			(!hasBatchEvidence && parts.length === 6)
+		) {
 			writerId = decodeURIComponent(parts[writerIndex] ?? "");
 			if (!writerId) {
 				throw new Error("empty writer ID");

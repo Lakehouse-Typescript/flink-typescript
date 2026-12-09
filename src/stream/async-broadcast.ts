@@ -1,4 +1,5 @@
 import { withAbort } from "./async-iterable.js";
+import { copyProducerSubtask } from "./producer-subtask.js";
 
 interface QueueReader<T> {
 	resolve(result: IteratorResult<T>): void;
@@ -155,7 +156,9 @@ export class AsyncBroadcast<T> {
 		let failed = false;
 		try {
 			for await (const value of withAbort(this.input, this.signal)) {
-				await Promise.all(this.queues.map((queue) => queue.push(value)));
+				await Promise.all(
+					this.queues.map((queue) => queue.push(cloneStreamElement(value))),
+				);
 			}
 		} catch (error) {
 			failed = true;
@@ -170,4 +173,17 @@ export class AsyncBroadcast<T> {
 			throw failure;
 		}
 	}
+}
+
+function cloneStreamElement<T>(element: T): T {
+	if (element === null || typeof element !== "object" || "kind" in element) {
+		return element;
+	}
+	const clone = Object.create(
+		Object.getPrototypeOf(element),
+		Object.getOwnPropertyDescriptors(element),
+	) as T & object;
+	// Forward partitioning routes by the producer subtask, so the copy keeps it.
+	copyProducerSubtask(element, clone);
+	return clone;
 }

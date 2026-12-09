@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
 	FLINK_CHECKPOINT_SUMMARY,
@@ -297,6 +300,54 @@ test("checkpointed sink stages each writer and publishes the batch after the bar
 		checkpointId: 1n,
 		recordsCommitted: 4n,
 	});
+});
+
+test("checkpointed sink spills rows past its memory limit and cleans up files", async () => {
+	const temporaryRoot = await mkdtemp(
+		join(tmpdir(), "iceberg-sink-spill-test-"),
+	);
+	const temporaryDirectory = join(temporaryRoot, "batches");
+	const table = createLocalTable();
+	const sink = icebergCheckpointedAppendSink(table, {
+		jobId: "spill-job",
+		sinkId: "spill-sink",
+		checkpointEveryRecords: 1,
+		temporaryDirectory,
+	});
+	const context = sinkContext({ checkpointingEnabled: true });
+	await sink.restoreState(context);
+	const ready = deferred();
+	const release = deferred();
+	const writing = sink.write(
+		(async function* () {
+			yield { value: { id: 1 }, timestamp: 1 };
+			yield { value: { id: 2 }, timestamp: 2 };
+			ready.resolve();
+			await release.promise;
+		})(),
+		context,
+	);
+
+	try {
+		await ready.promise;
+		assert.equal((await readdir(temporaryDirectory)).length, 1);
+		const barrier = checkpointBarrier(1);
+		const committable = await sink.prepareCheckpoint(barrier, context);
+		assert.equal(committable.staged.length, 1);
+		assert.equal(committable.staged[0]?.rowCount, 2);
+		assert.equal((await readdir(temporaryDirectory)).length, 0);
+		const committed = await sink.commitCheckpoint(
+			barrier,
+			committable,
+			context,
+		);
+		assert.equal(committed.recordsCommitted, 2n);
+		assert.equal(table.metadata.snapshots[0]?.summary?.["added-records"], "2");
+	} finally {
+		release.resolve();
+		await writing;
+		await rm(temporaryRoot, { recursive: true, force: true });
+	}
 });
 
 test("grouped publication stops after configured retryable conflicts", async () => {

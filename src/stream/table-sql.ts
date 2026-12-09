@@ -162,17 +162,19 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 			return () => token.value;
 		}
 		if (token.kind === "number") {
-			return () => Number(token.value);
+			return /^[-+]?\d+$/u.test(token.value)
+				? () => BigInt(token.value)
+				: () => Number(token.value);
 		}
 		if (token.kind === "quoted-identifier") {
-			return (row) => row[token.value];
+			return (row) => readColumn(row, token);
 		}
 		if (token.kind === "identifier") {
 			const keyword = token.value.toUpperCase();
 			if (keyword === "NULL") return () => null;
 			if (keyword === "TRUE") return () => true;
 			if (keyword === "FALSE") return () => false;
-			return (row) => row[token.value];
+			return (row) => readColumn(row, token);
 		}
 		return fail("Expected a column or literal");
 	}
@@ -254,16 +256,17 @@ function compareValues(
 	right: SqlValue,
 ): SqlBoolean {
 	if (left == null || right == null) return null;
+	[left, right] = normalizeNumericPair(left, right);
 	if (operator === "=" || operator === "!=" || operator === "<>") {
 		const equal = Object.is(left, right);
 		return operator === "=" ? equal : !equal;
 	}
 	let comparison: number;
-	if (typeof left === "number" && typeof right === "number") {
+	if (isSqlNumber(left) && isSqlNumber(right)) {
+		// JavaScript orders mixed number and bigint operands exactly, so a
+		// fractional column value can be compared with an integer literal.
 		comparison = left < right ? -1 : left > right ? 1 : 0;
 	} else if (typeof left === "string" && typeof right === "string") {
-		comparison = left < right ? -1 : left > right ? 1 : 0;
-	} else if (typeof left === "bigint" && typeof right === "bigint") {
 		comparison = left < right ? -1 : left > right ? 1 : 0;
 	} else {
 		throw new TableQueryError(
@@ -282,4 +285,39 @@ function compareValues(
 		default:
 			throw new TableQueryError(`Unsupported comparison operator ${operator}`);
 	}
+}
+
+function isSqlNumber(value: SqlValue): value is number | bigint {
+	return typeof value === "number" || typeof value === "bigint";
+}
+
+function normalizeNumericPair(
+	left: SqlValue,
+	right: SqlValue,
+): [SqlValue, SqlValue] {
+	if (
+		typeof left === "bigint" &&
+		typeof right === "number" &&
+		Number.isInteger(right)
+	) {
+		return [left, BigInt(right)];
+	}
+	if (
+		typeof left === "number" &&
+		typeof right === "bigint" &&
+		Number.isInteger(left)
+	) {
+		return [BigInt(left), right];
+	}
+	return [left, right];
+}
+
+function readColumn(
+	row: Readonly<Record<string, unknown>>,
+	token: SqlToken,
+): SqlValue {
+	if (!Object.prototype.hasOwnProperty.call(row, token.value)) {
+		throw new TableQueryError(`Unknown column ${token.value}`, token.position);
+	}
+	return row[token.value];
 }

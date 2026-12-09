@@ -2,7 +2,7 @@ export const checkpointTriggerContext = Symbol("checkpointTriggerContext");
 
 export interface CheckpointTriggerReader {
 	readonly pendingCheckpointId: bigint | undefined;
-	waitForCheckpoint(): Promise<bigint>;
+	waitForCheckpoint(signal?: AbortSignal): Promise<bigint>;
 	markHandled(checkpointId: bigint): void;
 	close(error?: unknown): void;
 }
@@ -249,12 +249,11 @@ export class CheckpointTriggerCoordinator {
 
 class CheckpointTriggerSubscription implements CheckpointTriggerReader {
 	private lastHandledId: bigint;
-	private waiter:
-		| {
-				resolve: (checkpointId: bigint) => void;
-				reject: (error: unknown) => void;
-		  }
-		| undefined;
+	private readonly waiters = new Set<{
+		resolve: (checkpointId: bigint) => void;
+		reject: (error: unknown) => void;
+		cleanup: () => void;
+	}>();
 	private closed = false;
 
 	constructor(
@@ -271,17 +270,51 @@ class CheckpointTriggerSubscription implements CheckpointTriggerReader {
 			: undefined;
 	}
 
-	waitForCheckpoint(): Promise<bigint> {
+	waitForCheckpoint(signal?: AbortSignal): Promise<bigint> {
 		if (this.closed) {
-			return Promise.reject(new Error("Checkpoint trigger reader is closed"));
+			return observeRejection(
+				Promise.reject(new Error("Checkpoint trigger reader is closed")),
+			);
+		}
+		if (signal?.aborted) {
+			return observeRejection(
+				Promise.reject(signal.reason ?? new Error("Checkpoint wait aborted")),
+			);
 		}
 		const pending = this.pendingCheckpointId;
 		if (pending !== undefined) {
 			return Promise.resolve(pending);
 		}
-		return new Promise((resolve, reject) => {
-			this.waiter = { resolve, reject };
-		});
+		return observeRejection(
+			new Promise((resolve, reject) => {
+				let waiter: {
+					resolve: (checkpointId: bigint) => void;
+					reject: (error: unknown) => void;
+					cleanup: () => void;
+				};
+				const onAbort = () => {
+					this.waiters.delete(waiter);
+					waiter.cleanup();
+					reject(signal?.reason ?? new Error("Checkpoint wait aborted"));
+				};
+				waiter = {
+					resolve: (checkpointId) => {
+						this.waiters.delete(waiter);
+						waiter.cleanup();
+						resolve(checkpointId);
+					},
+					reject: (error) => {
+						this.waiters.delete(waiter);
+						waiter.cleanup();
+						reject(error);
+					},
+					cleanup: () => signal?.removeEventListener("abort", onAbort),
+				};
+				this.waiters.add(waiter);
+				signal?.addEventListener("abort", onAbort, { once: true });
+				if (signal?.aborted) onAbort();
+			}),
+		);
 	}
 
 	markHandled(checkpointId: bigint): void {
@@ -295,12 +328,10 @@ class CheckpointTriggerSubscription implements CheckpointTriggerReader {
 
 	notify(): void {
 		const pending = this.pendingCheckpointId;
-		const waiter = this.waiter;
-		if (pending === undefined || !waiter) {
+		if (pending === undefined || this.waiters.size === 0) {
 			return;
 		}
-		this.waiter = undefined;
-		waiter.resolve(pending);
+		for (const waiter of this.waiters) waiter.resolve(pending);
 	}
 
 	close(error: unknown): void {
@@ -309,10 +340,13 @@ class CheckpointTriggerSubscription implements CheckpointTriggerReader {
 		}
 		this.closed = true;
 		this.coordinator.remove(this);
-		const waiter = this.waiter;
-		this.waiter = undefined;
-		waiter?.reject(error);
+		for (const waiter of this.waiters) waiter.reject(error);
 	}
+}
+
+function observeRejection<T>(promise: Promise<T>): Promise<T> {
+	void promise.catch(() => {});
+	return promise;
 }
 
 export function checkpointTriggersFromContext(

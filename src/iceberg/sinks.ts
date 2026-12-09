@@ -1,5 +1,12 @@
 import type { SinkContext, StreamRecord, StreamSink } from "../stream/types.js";
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, mkdir, open, rm } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { deserialize, serialize } from "node:v8";
 import {
 	FLINK_CHECKPOINT_SUMMARY,
 	IncompleteIcebergSinkCheckpointHistoryError,
@@ -101,7 +108,10 @@ export interface IcebergCheckpointedAppendOptions<
 	readonly jobId: string;
 	readonly sinkId: string;
 	readonly branch?: string;
+	/** Memory batch size before spill; also controls non-checkpoint append batches. */
 	readonly checkpointEveryRecords?: number;
+	/** Directory used to spill large checkpoint batches; defaults to the OS temp directory. */
+	readonly temporaryDirectory?: string;
 	/** Number of concurrent local Iceberg writers for each checkpoint batch. */
 	readonly writerParallelism?: number;
 	readonly retries?: number;
@@ -188,10 +198,13 @@ export function icebergCheckpointedAppendSink<
 				},
 			);
 		},
-		stageBatch: async (rows, next, context) => {
-			const writers = checkpointWriterBatches(rows, settings.writerParallelism);
+		stageBatch: async (batch, next, context) => {
+			const writers = checkpointWriterBatches(
+				batch,
+				settings.writerParallelism,
+			);
 			return Promise.all(
-				writers.map(({ writerId, rows: batch }) =>
+				writers.map((writerBatch) =>
 					stageWapAppend(
 						async () => (await table.refresh()).metadata,
 						async (wapId, batchHash) => {
@@ -199,7 +212,7 @@ export function icebergCheckpointedAppendSink<
 							await fresh.transaction(
 								async (transaction) => {
 									await transaction.table.append(
-										batch,
+										writerBatch.rows(),
 										appendOptions(
 											options,
 											settings.branch,
@@ -212,11 +225,13 @@ export function icebergCheckpointedAppendSink<
 								{ signal: context.signal },
 							);
 						},
-						batch,
+						writerBatch.rows,
+						writerBatch.rowCount,
+						writerBatch.hashFormatVersion,
 						next,
 						settings,
 						context,
-						writerId,
+						writerBatch.writerId,
 					),
 				),
 			);
@@ -434,10 +449,13 @@ export function restIcebergCheckpointedAppendSink<
 				},
 			);
 		},
-		stageBatch: async (rows, next, context) => {
-			const writers = checkpointWriterBatches(rows, settings.writerParallelism);
+		stageBatch: async (batch, next, context) => {
+			const writers = checkpointWriterBatches(
+				batch,
+				settings.writerParallelism,
+			);
 			return Promise.all(
-				writers.map(({ writerId, rows: batch }) =>
+				writers.map((writerBatch) =>
 					stageWapAppend(
 						async () =>
 							(
@@ -451,7 +469,7 @@ export function restIcebergCheckpointedAppendSink<
 								identifier,
 								async (transaction) => {
 									await transaction.append(
-										batch,
+										writerBatch.rows(),
 										appendOptions(
 											options,
 											settings.branch,
@@ -464,11 +482,13 @@ export function restIcebergCheckpointedAppendSink<
 								{ signal: context.signal, retries: 0 },
 							);
 						},
-						batch,
+						writerBatch.rows,
+						writerBatch.rowCount,
+						writerBatch.hashFormatVersion,
 						next,
 						settings,
 						context,
-						writerId,
+						writerBatch.writerId,
 					),
 				),
 			);
@@ -618,6 +638,7 @@ interface CheckpointedSinkSettings<T extends object> {
 	readonly sinkId: string;
 	readonly branch: string;
 	readonly checkpointEveryRecords: number;
+	readonly temporaryDirectory: string;
 	readonly writerParallelism: number;
 	readonly retries: number;
 	readonly allowFreshStartWithIncompleteHistory: boolean;
@@ -626,7 +647,7 @@ interface CheckpointedSinkSettings<T extends object> {
 		context: SinkContext,
 	) => Promise<IcebergSinkCheckpoint | undefined>;
 	readonly stageBatch: (
-		rows: readonly T[],
+		batch: CheckpointBatch<T>,
 		next: IcebergSinkCheckpoint,
 		context: SinkContext,
 	) => Promise<readonly StagedIcebergAppend[]>;
@@ -644,11 +665,174 @@ interface CheckpointedSinkSettings<T extends object> {
 	) => Promise<IcebergSinkCheckpoint>;
 }
 
+interface InMemoryCheckpointBatch<T extends object> {
+	readonly kind: "memory";
+	readonly rows: readonly T[];
+	readonly recordCount: number;
+}
+
+interface SpilledCheckpointBatch {
+	readonly kind: "spilled";
+	readonly writers: readonly {
+		readonly bucket: number;
+		readonly path: string;
+		readonly rowCount: number;
+	}[];
+	readonly recordCount: number;
+}
+
+type CheckpointBatch<T extends object> =
+	| InMemoryCheckpointBatch<T>
+	| SpilledCheckpointBatch;
+
+interface CheckpointWriterBatch<T extends object> {
+	readonly writerId?: string;
+	readonly rows: () => AppendRows<T>;
+	readonly rowCount: number;
+	readonly hashFormatVersion: 3 | 4;
+}
+
 interface StagedIcebergAppend {
 	readonly snapshotId: bigint;
 	readonly wapId: string;
 	readonly batchHash: string;
 	readonly rowCount: number;
+}
+
+interface SpilledWriterFile {
+	readonly path: string;
+	handle: FileHandle | undefined;
+	rowCount: number;
+}
+
+class CheckpointBatchBuffer<T extends object> {
+	private rows: T[] = [];
+	private directory: string | undefined;
+	private readonly writers = new Map<number, SpilledWriterFile>();
+	private rowCount = 0;
+	private taken = false;
+
+	constructor(
+		private readonly maxInMemoryRecords: number,
+		private readonly writerParallelism: number,
+		private readonly temporaryDirectory: string,
+	) {}
+
+	get size(): number {
+		return this.rowCount;
+	}
+
+	async append(row: T): Promise<void> {
+		if (this.taken) {
+			throw new Error("Iceberg checkpoint batch has already been prepared");
+		}
+		if (!Number.isSafeInteger(this.rowCount + 1)) {
+			throw new RangeError("Iceberg checkpoint batch is too large");
+		}
+		if (!this.directory && this.rows.length < this.maxInMemoryRecords) {
+			this.rows.push(row);
+			this.rowCount += 1;
+			return;
+		}
+		if (!this.directory) await this.startSpilling();
+		await this.writeSpilledRow(row);
+		this.rowCount += 1;
+	}
+
+	async take(): Promise<CheckpointBatch<T>> {
+		if (this.taken) {
+			throw new Error("Iceberg checkpoint batch has already been prepared");
+		}
+		this.taken = true;
+		if (!this.directory) {
+			const rows = this.rows;
+			this.rows = [];
+			return { kind: "memory", rows, recordCount: this.rowCount };
+		}
+		await this.closeWriterFiles();
+		const spilledRowCount = [...this.writers.values()].reduce(
+			(total, writer) => total + writer.rowCount,
+			0,
+		);
+		if (spilledRowCount !== this.rowCount) {
+			throw new Error(
+				"Iceberg checkpoint spill row count does not match input",
+			);
+		}
+		return {
+			kind: "spilled",
+			writers: [...this.writers.entries()].map(([bucket, writer]) => ({
+				bucket,
+				path: writer.path,
+				rowCount: writer.rowCount,
+			})),
+			recordCount: this.rowCount,
+		};
+	}
+
+	async dispose(): Promise<void> {
+		try {
+			await this.closeWriterFiles();
+		} finally {
+			this.rows = [];
+			if (this.directory) {
+				const directory = this.directory;
+				this.directory = undefined;
+				await rm(directory, { force: true, recursive: true });
+			}
+		}
+	}
+
+	private async startSpilling(): Promise<void> {
+		await mkdir(this.temporaryDirectory, { recursive: true });
+		this.directory = await mkdtemp(
+			join(this.temporaryDirectory, "flink-iceberg-sink-"),
+		);
+		const rows = this.rows;
+		this.rows = [];
+		for (const row of rows) await this.writeSpilledRow(row);
+	}
+
+	private async writeSpilledRow(row: T): Promise<void> {
+		const bucket = writerBucketFor(row, this.writerParallelism);
+		let writer = this.writers.get(bucket);
+		if (!writer) {
+			const path = join(this.directory!, `writer-${bucket}.bin`);
+			writer = {
+				path,
+				handle: await open(path, "ax", 0o600),
+				rowCount: 0,
+			};
+			this.writers.set(bucket, writer);
+		}
+		const payload = serialize(row);
+		if (payload.byteLength > 0xffff_ffff) {
+			throw new RangeError(
+				"Iceberg checkpoint row exceeds the spill format limit",
+			);
+		}
+		const frame = Buffer.allocUnsafe(payload.byteLength + 4);
+		frame.writeUInt32BE(payload.byteLength, 0);
+		frame.set(payload, 4);
+		await writer.handle!.writeFile(frame);
+		writer.rowCount += 1;
+	}
+
+	private async closeWriterFiles(): Promise<void> {
+		let firstError: unknown;
+		for (const writer of this.writers.values()) {
+			const handle = writer.handle;
+			writer.handle = undefined;
+			if (handle) {
+				try {
+					await handle.close();
+				} catch (error) {
+					firstError ??= error;
+				}
+			}
+		}
+		if (firstError !== undefined) throw firstError;
+	}
 }
 
 type CheckpointedAppendSettings = Pick<
@@ -658,13 +842,14 @@ type CheckpointedAppendSettings = Pick<
 	| "branch"
 	| "retries"
 	| "writerParallelism"
+	| "temporaryDirectory"
 	| "allowFreshStartWithIncompleteHistory"
 >;
 
 function createCheckpointedSink<T extends object>(
 	settings: Omit<CheckpointedSinkSettings<T>, "stageBatch" | "commitBatch"> & {
 		readonly stageBatch: (
-			rows: readonly T[],
+			batch: CheckpointBatch<T>,
 			next: IcebergSinkCheckpoint,
 			context: SinkContext,
 		) => Promise<readonly StagedIcebergAppend[]>;
@@ -679,7 +864,7 @@ function createCheckpointedSink<T extends object>(
 	const activeExecutions = new WeakMap<
 		SinkContext,
 		{
-			batch: T[];
+			batch: CheckpointBatchBuffer<T>;
 			checkpoint: IcebergSinkCheckpoint | undefined;
 		}
 	>();
@@ -749,25 +934,36 @@ function createCheckpointedSink<T extends object>(
 			if (!active) {
 				throw new Error("Iceberg sink checkpoint arrived before sink startup");
 			}
-			const rows = active.batch.splice(0);
-			const next =
-				rows.length === 0
-					? undefined
-					: checkpointAtBarrier(
-							settings.jobId,
-							settings.sinkId,
-							barrier.checkpointId,
-							active.checkpoint,
-							rows.length,
-						);
-			const staged = next
-				? await settings.stageBatch(rows, next, context)
-				: undefined;
-			return {
-				staged,
-				previous: active.checkpoint,
-				next,
-			};
+			const pendingBatch = active.batch;
+			active.batch = new CheckpointBatchBuffer(
+				settings.checkpointEveryRecords,
+				settings.writerParallelism,
+				settings.temporaryDirectory,
+			);
+			let batch: CheckpointBatch<T> | undefined;
+			try {
+				batch = await pendingBatch.take();
+				const next =
+					batch.recordCount === 0
+						? undefined
+						: checkpointAtBarrier(
+								settings.jobId,
+								settings.sinkId,
+								barrier.checkpointId,
+								active.checkpoint,
+								batch.recordCount,
+							);
+				const staged = next
+					? await settings.stageBatch(batch, next, context)
+					: undefined;
+				return {
+					staged,
+					previous: active.checkpoint,
+					next,
+				};
+			} finally {
+				await pendingBatch.dispose();
+			}
 		},
 		async commitCheckpoint(barrier, committable, context) {
 			const prepared = checkpointCommittable(committable);
@@ -808,23 +1004,34 @@ function createCheckpointedSink<T extends object>(
 				);
 			}
 			if (context.checkpointingEnabled) {
-				const active = { batch: [] as T[], checkpoint: previous };
-				activeExecutions.set(context, active);
-				for await (const record of records) {
-					context.signal.throwIfAborted();
-					active.batch.push(record.value);
-				}
-				if (active.batch.length > 0) {
-					throw new Error(
-						"Iceberg sink finished with rows outside a checkpoint",
-					);
-				}
-				return {
-					jobId: settings.jobId,
-					sinkId: settings.sinkId,
-					checkpointId: active.checkpoint?.checkpointId,
-					recordsCommitted: active.checkpoint?.recordsCommitted ?? 0n,
+				const active = {
+					batch: new CheckpointBatchBuffer<T>(
+						settings.checkpointEveryRecords,
+						settings.writerParallelism,
+						settings.temporaryDirectory,
+					),
+					checkpoint: previous,
 				};
+				activeExecutions.set(context, active);
+				try {
+					for await (const record of records) {
+						context.signal.throwIfAborted();
+						await active.batch.append(record.value);
+					}
+					if (active.batch.size > 0) {
+						throw new Error(
+							"Iceberg sink finished with rows outside a checkpoint",
+						);
+					}
+					return {
+						jobId: settings.jobId,
+						sinkId: settings.sinkId,
+						checkpointId: active.checkpoint?.checkpointId,
+						recordsCommitted: active.checkpoint?.recordsCommitted ?? 0n,
+					};
+				} finally {
+					await active.batch.dispose();
+				}
 			}
 
 			const batch: T[] = [];
@@ -974,6 +1181,10 @@ function checkpointSettings<
 	if (!Number.isSafeInteger(writerParallelism) || writerParallelism < 1) {
 		throw new RangeError("writerParallelism must be a positive safe integer");
 	}
+	const temporaryDirectory = options.temporaryDirectory ?? tmpdir();
+	if (typeof temporaryDirectory !== "string" || !temporaryDirectory.trim()) {
+		throw new TypeError("Iceberg temporary directory must not be empty");
+	}
 	const allowFreshStartWithIncompleteHistory =
 		options.allowFreshStartWithIncompleteHistory ?? false;
 	if (typeof allowFreshStartWithIncompleteHistory !== "boolean") {
@@ -986,20 +1197,37 @@ function checkpointSettings<
 		sinkId: options.sinkId,
 		branch,
 		checkpointEveryRecords,
+		temporaryDirectory: resolve(temporaryDirectory),
 		writerParallelism,
 		retries,
 		allowFreshStartWithIncompleteHistory,
 	};
 }
 
-function checkpointWriterBatches<T>(
-	rows: readonly T[],
+function checkpointWriterBatches<T extends object>(
+	batch: CheckpointBatch<T>,
 	writerParallelism: number,
-): readonly { readonly writerId?: string; readonly rows: readonly T[] }[] {
-	if (writerParallelism === 1) {
-		return [{ rows }];
+): readonly CheckpointWriterBatch<T>[] {
+	if (batch.kind === "spilled") {
+		return batch.writers.map((writer) => ({
+			...(writerParallelism > 1 && {
+				writerId: `writers-${writerParallelism}-${writer.bucket}`,
+			}),
+			rows: () => readSpilledRows<T>(writer.path),
+			rowCount: writer.rowCount,
+			hashFormatVersion: 4,
+		}));
 	}
-	const orderedRows = rows
+	if (writerParallelism === 1) {
+		return [
+			{
+				rows: () => batch.rows,
+				rowCount: batch.rows.length,
+				hashFormatVersion: 3,
+			},
+		];
+	}
+	const orderedRows = batch.rows
 		.map((row) => ({ row, key: stableSerialize(row) }))
 		.sort((left, right) => compareStrings(left.key, right.key))
 		.map(({ row }) => row);
@@ -1008,10 +1236,47 @@ function checkpointWriterBatches<T>(
 	for (const [index, row] of orderedRows.entries()) {
 		batches[index % writerCount]?.push(row);
 	}
-	return batches.map((batch, index) => ({
+	return batches.map((rows, index) => ({
 		writerId: `writers-${writerParallelism}-${index}`,
-		rows: batch,
+		rows: () => rows,
+		rowCount: rows.length,
+		hashFormatVersion: 3,
 	}));
+}
+
+function writerBucketFor(row: object, writerParallelism: number): number {
+	if (writerParallelism === 1) return 0;
+	const digest = createHash("sha256").update(stableSerialize(row)).digest();
+	return digest.readUInt32BE(0) % writerParallelism;
+}
+
+async function* readSpilledRows<T>(
+	path: string,
+): AsyncGenerator<T, void, unknown> {
+	const stream = createReadStream(path);
+	let pending = Buffer.alloc(0);
+	try {
+		for await (const chunk of stream) {
+			pending =
+				pending.length === 0
+					? Buffer.from(chunk)
+					: Buffer.concat([pending, chunk]);
+			let offset = 0;
+			while (pending.length - offset >= 4) {
+				const rowLength = pending.readUInt32BE(offset);
+				const frameEnd = offset + 4 + rowLength;
+				if (frameEnd > pending.length) break;
+				yield deserialize(pending.subarray(offset + 4, frameEnd)) as T;
+				offset = frameEnd;
+			}
+			pending = Buffer.from(pending.subarray(offset));
+		}
+		if (pending.length > 0) {
+			throw new Error("Iceberg checkpoint spill ended with an incomplete row");
+		}
+	} finally {
+		stream.destroy();
+	}
 }
 
 function appendOptions<TWriteOptions extends IcebergCheckpointAppendControls>(
@@ -1044,16 +1309,25 @@ function appendOptions<TWriteOptions extends IcebergCheckpointAppendControls>(
 async function stageWapAppend<T extends object>(
 	loadMetadata: () => Promise<IcebergCheckpointMetadata>,
 	write: (wapId: string, batchHash: string) => Promise<void>,
-	rows: readonly T[],
+	rows: () => AppendRows<T>,
+	rowCount: number,
+	hashFormatVersion: 3 | 4,
 	next: IcebergSinkCheckpoint,
 	settings: CheckpointedAppendSettings,
 	context: SinkContext,
 	writerId?: string,
 ): Promise<StagedIcebergAppend> {
-	const batchHash = hashBatch(rows);
+	const evidence = await hashBatch(rows(), hashFormatVersion, context.signal);
+	if (evidence.rowCount !== rowCount) {
+		throw new Error(
+			"Iceberg checkpoint spill row count changed before staging",
+		);
+	}
+	const batchHash = evidence.hash;
 	const wapId = icebergSinkWapId(next, settings.branch, writerId, {
 		batchHash,
-		rowCount: rows.length,
+		rowCount,
+		formatVersion: hashFormatVersion,
 	});
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= settings.retries; attempt += 1) {
@@ -1066,7 +1340,7 @@ async function stageWapAppend<T extends object>(
 				wapId,
 				batchHash,
 				next,
-				rows.length,
+				rowCount,
 			);
 		}
 
@@ -1081,7 +1355,7 @@ async function stageWapAppend<T extends object>(
 				wapId,
 				batchHash,
 				next,
-				rows.length,
+				rowCount,
 			);
 		} catch (error) {
 			const recovered = await loadMetadata().then(
@@ -1094,7 +1368,7 @@ async function stageWapAppend<T extends object>(
 					wapId,
 					batchHash,
 					next,
-					rows.length,
+					rowCount,
 				);
 			}
 			if (!isRetryableCommitError(error)) {
@@ -1388,17 +1662,48 @@ function icebergSnapshotId(value: bigint | number | string): bigint {
 	return id;
 }
 
-function hashBatch<T extends object>(rows: readonly T[]): string {
-	const rowHashes = rows
-		.map((row) =>
-			createHash("sha256").update(stableSerialize(row)).digest("hex"),
-		)
-		.sort(compareStrings);
-	const hash = createHash("sha256");
-	for (const rowHash of rowHashes) {
-		hash.update(rowHash).update("\n");
+async function hashBatch<T extends object>(
+	rows: AppendRows<T>,
+	formatVersion: 3 | 4,
+	signal: AbortSignal,
+): Promise<{ readonly hash: string; readonly rowCount: number }> {
+	if (formatVersion === 3) {
+		const rowHashes: string[] = [];
+		for await (const row of rows) {
+			signal.throwIfAborted();
+			rowHashes.push(
+				createHash("sha256").update(stableSerialize(row)).digest("hex"),
+			);
+		}
+		rowHashes.sort(compareStrings);
+		const hash = createHash("sha256");
+		for (const rowHash of rowHashes) hash.update(rowHash).update("\n");
+		return { hash: hash.digest("hex"), rowCount: rowHashes.length };
 	}
-	return hash.digest("hex");
+
+	const modulus = 1n << 256n;
+	const mask = modulus - 1n;
+	let sum = 0n;
+	let xor = 0n;
+	let count = 0n;
+	for await (const row of rows) {
+		signal.throwIfAborted();
+		const rowHash = BigInt(
+			`0x${createHash("sha256").update(stableSerialize(row)).digest("hex")}`,
+		);
+		sum = (sum + rowHash) & mask;
+		xor ^= rowHash;
+		count += 1n;
+	}
+	if (count === 0n) {
+		throw new Error("Iceberg checkpoint batches must contain at least one row");
+	}
+	const hash = createHash("sha256")
+		.update(
+			`v4:${count}:${sum.toString(16).padStart(64, "0")}:${xor.toString(16).padStart(64, "0")}`,
+		)
+		.digest("hex");
+	return { hash, rowCount: Number(count) };
 }
 
 function stableSerialize(

@@ -51,10 +51,14 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
+    "@types/node": ">=22",
     "iceberg-typescript": ">=0.1.2",
     "kafkajs": ">=2.2.4"
   },
   "peerDependenciesMeta": {
+    "@types/node": {
+      "optional": true
+    },
     "iceberg-typescript": {
       "optional": true
     },

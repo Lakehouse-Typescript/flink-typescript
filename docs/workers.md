@@ -12,6 +12,7 @@ On this page
 - [Run a local worker group](#run-a-local-worker-group)
 - [Connect workers on separate hosts](#connect-workers-on-separate-hosts)
 - [Authenticate each worker](#authenticate-each-worker)
+- [Share checkpoint storage between hosts](#share-checkpoint-storage-between-hosts)
 
 | Where to run | API |
 | --- | --- |
@@ -381,3 +382,28 @@ match certificates to worker IDs; the tokens tie each connection to
 one worker. A worker without a certificate fails its TLS handshake. A
 worker whose certificate the relay does not accept sees the connection
 close and tries again until `connectTimeoutMs`.
+
+## Share checkpoint storage between hosts
+
+`FileCheckpointStorage` lets one process at a time save a job's
+checkpoints, through a `<job>.checkpoint.save-lock` file next to them,
+where `<job>` is the URL-encoded job name.
+The lock records the process ID and the host name of the machine that
+holds it. A save that finds the lock taken waits up to 60 seconds for
+it. A lock left by a process on the same host that has exited is
+removed right away.
+
+On storage that several hosts mount, such as NFS, a process cannot see
+whether a process on another host still runs, so it never removes a
+lock written on another host. If a process stops in the middle of a
+save, for example because its host fails, its lock stays until you
+remove it or a process on that host takes it over. A save that times out names the process and host that hold
+the lock: check that the process has stopped, then delete the lock
+file. The same holds for the files in the `<job>.checkpoint.chunks`
+directory: a save waits for another host's `.gc-lock`, and cleanup of
+unused chunks is skipped while another host's `.writer-*.lock` marker
+remains.
+
+Give every host that shares the storage its own host name. A lock
+written by an older version, which recorded no host name, is judged as
+if it came from the same host.

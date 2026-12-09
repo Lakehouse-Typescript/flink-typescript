@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
 	createOwnerFileIfMissing,
 	ownerFileExists,
+	parseProcessOwner,
 	releaseOwnerFile,
 	removeStaleOwnerFile,
 } from "./process-owner.js";
@@ -26,7 +27,10 @@ export async function acquireCheckpointSaveLock(
 		const contents = await createOwnerFileIfMissing(lockPath);
 		if (contents !== undefined) return { path: lockPath, contents };
 		if (Date.now() - waitStartedAt >= checkpointLockWaitTimeoutMs) {
-			throw new Error(`Timed out waiting for checkpoint save lock ${lockPath}`);
+			throw new Error(
+				`Timed out waiting for checkpoint save lock ${lockPath}` +
+					(await describeLockHolder(lockPath)),
+			);
 		}
 		await waitForOwnerFileRelease(lockPath);
 	}
@@ -51,7 +55,8 @@ export async function acquireCheckpointChunkWriter(
 		if (await ownerFileExists(gcLockPath)) {
 			if (Date.now() - waitStartedAt >= checkpointLockWaitTimeoutMs) {
 				throw new Error(
-					`Timed out waiting for checkpoint chunk cleanup lock ${gcLockPath}`,
+					`Timed out waiting for checkpoint chunk cleanup lock ${gcLockPath}` +
+						(await describeLockHolder(gcLockPath)),
 				);
 			}
 			await waitForOwnerFileRelease(gcLockPath);
@@ -95,6 +100,24 @@ export async function tryAcquireChunkCleanupLock(
 	if (!hasActiveWriter) return lease;
 	await releaseCheckpointLease(lease);
 	return undefined;
+}
+
+/**
+ * Names the process holding a lock. A lock from another host is never
+ * removed automatically, so the message says how to clear it.
+ */
+async function describeLockHolder(path: string): Promise<string> {
+	let contents: string;
+	try {
+		contents = await readFile(path, "utf8");
+	} catch {
+		return "";
+	}
+	const { pid, host } = parseProcessOwner(contents);
+	return (
+		`, held by process ${pid}${host === undefined ? "" : ` on host ${host}`}; ` +
+		"if that process has stopped, delete the lock file"
+	);
 }
 
 async function waitForOwnerFileRelease(path: string): Promise<void> {

@@ -319,14 +319,16 @@ export class StreamGraphBuilder {
 	addSource<T>(name: string, source: StreamSource<T>): number {
 		const id = this.nextNodeId++;
 		const splitSource = isSplitStreamSource<T>(source);
-		const parallelSource =
-			splitSource || isParallelCheckpointableStreamSource(source);
-		const parallelCheckpointableSource = splitSource
+		const parallelCheckpointableSource:
+			| ParallelCheckpointableStreamSource<T>
+			| undefined = splitSource
 			? toParallelCheckpointableSource(source)
-			: (source as ParallelCheckpointableStreamSource<T>);
-		const rescaleSubtaskStates = parallelSource
-			? parallelCheckpointableSource.rescaleSubtaskStates
-			: undefined;
+			: isParallelCheckpointableStreamSource(source)
+				? source
+				: undefined;
+		const parallelSource = parallelCheckpointableSource !== undefined;
+		const rescaleSubtaskStates =
+			parallelCheckpointableSource?.rescaleSubtaskStates;
 		const nodeParallelism = {
 			value: 1,
 			maxParallelism: defaultMaxParallelism(1),
@@ -383,13 +385,16 @@ export class StreamGraphBuilder {
 				}
 				const useDistributedReaders =
 					(operatorContext.workerRuntime?.workerCount ?? 1) > 1;
+				// A source without subtask readers runs at parallelism 1. In a
+				// worker group it reads on the one worker that runs subtask 0.
 				if (
-					(!parallelSource || !splitSource) &&
-					nodeParallelism.value === 1 &&
-					!useDistributedReaders &&
-					!operatorContext.restoredState.has(
-						checkpointStateKey("source", id, 0),
-					)
+					!parallelCheckpointableSource ||
+					(!splitSource &&
+						nodeParallelism.value === 1 &&
+						!useDistributedReaders &&
+						!operatorContext.restoredState.has(
+							checkpointStateKey("source", id, 0),
+						))
 				) {
 					const sourceContext = withSubtaskMetricGroup(
 						operatorContext,

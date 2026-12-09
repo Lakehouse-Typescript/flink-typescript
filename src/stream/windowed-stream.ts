@@ -330,6 +330,7 @@ export class CountWindowedStream<K, T> {
 				),
 			{
 				parallelism,
+				partitionsInputByKey: true,
 				rescaleState: rescaleKeyedCountWindowState<K, T>,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
@@ -767,6 +768,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			{
 				parallelism,
+				partitionsInputByKey: true,
 				rescaleState: (request) =>
 					rescaleWindowState<K, ACC>(request, timeDomain === "processing-time"),
 				inputPartitioner: this.input.inputPartitioner,

@@ -120,6 +120,13 @@ export interface TransformNodeOptions<T, U> {
 	 * Operators that partition their own input leave it false.
 	 */
 	readonly parallelizable?: boolean | undefined;
+	/**
+	 * Whether the transform partitions its input by key across the workers
+	 * of a group itself, as keyed operators do. It then runs on every worker,
+	 * including one that runs none of its subtasks, so that the worker's
+	 * records and end of input reach the keyed exchange.
+	 */
+	readonly partitionsInputByKey?: boolean | undefined;
 	/** Redistributes the node's checkpoint state when parallelism changes. */
 	readonly rescaleState?: StateRescaler | undefined;
 	/** How records reach the node's subtasks. */
@@ -429,6 +436,7 @@ export class StreamGraphBuilder {
 		const {
 			parallelism = 1,
 			parallelizable = false,
+			partitionsInputByKey = false,
 			rescaleState,
 			inputPartitioner,
 			manualIoMetrics = false,
@@ -497,6 +505,7 @@ export class StreamGraphBuilder {
 						inputId,
 						nodeParallelism,
 						parallelizable,
+						partitionsInputByKey,
 						inputPartitioner,
 						manualIoMetrics,
 						transform,
@@ -958,7 +967,7 @@ export class StreamGraphBuilder {
 			let subtaskInput = input;
 			if (distributed) {
 				const subtaskInputs = partitionInput();
-				if (localSubtasks.length === 0) {
+				if (localSubtasks.length === 0 && !spec.partitionsInputByKey) {
 					return mergeStreamElements([]);
 				}
 				// Merge only the inputs of this worker's subtasks. The input of a
@@ -1104,6 +1113,7 @@ interface OneInputTransformSpec<T, U> {
 	readonly inputId: number;
 	readonly nodeParallelism: NodeParallelismSetting;
 	readonly parallelizable: boolean;
+	readonly partitionsInputByKey: boolean;
 	readonly inputPartitioner: StreamEdgePartitioner | undefined;
 	readonly manualIoMetrics: boolean;
 	readonly transform: (

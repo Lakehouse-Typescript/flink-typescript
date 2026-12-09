@@ -170,6 +170,9 @@ when available. Operator, source, and sink contexts also expose
 `workerRuntime`. Collection sources and Iceberg table scans distribute
 readers across worker slots. Exchanges apply backpressure across
 processes, and keyed and broadcast inputs can cross worker boundaries.
+A keyed operator may have fewer subtasks than the group has workers: a
+worker that runs none of them still sends its records to the workers
+that do.
 [Group checkpoint setup](checkpoints.md#checkpoint-a-worker-group)
 
 ## Scheduling limits

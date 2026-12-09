@@ -840,6 +840,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		resultFailure.completion,
 		/Could not return watermark alignment wait result/u,
 	);
+	await turn();
 	assert.ok(resultEndpoints.closed[1].length > 0);
 
 	const finishFailure = new WorkerGroupCoordinator(workers);
@@ -863,6 +864,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		finishFailure.completion,
 		/Could not return worker group completion/u,
 	);
+	await turn();
 	assert.ok(finishEndpoints.closed[1].length > 0);
 
 	const controlFailure = new WorkerGroupCoordinator(workers);
@@ -879,6 +881,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		controlFailure.completion,
 		/checkpoint trigger send broke/u,
 	);
+	await turn();
 	assert.ok(controlEndpoints.closed[1].length > 0);
 
 	const cancelFailure = new WorkerGroupCoordinator(workers);
@@ -904,6 +907,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		requestId: "wait-cancel",
 	});
 	await assert.rejects(cancelFailure.completion, /wait cancel send broke/u);
+	await turn();
 	assert.ok(cancelEndpoints.closed[0].length > 0);
 
 	const acknowledgementFailure = new WorkerGroupCoordinator(workers);
@@ -927,6 +931,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		acknowledgementFailure.completion,
 		/Could not return checkpoint acknowledgement/u,
 	);
+	await turn();
 	assert.ok(acknowledgementEndpoints.closed[1].length > 0);
 
 	const commitResultFailure = new WorkerGroupCoordinator(workers);
@@ -952,6 +957,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 		commitResultFailure.completion,
 		/Could not return sink commit result to worker 0/u,
 	);
+	await turn();
 	assert.ok(commitResultEndpoints.closed[0].length > 0);
 
 	const scheduleFailure = new WorkerGroupCoordinator(workers);
@@ -964,6 +970,7 @@ test("worker groups route checkpoint send failures to the waiting peer", async (
 	scheduleFailure.receive(0, { type: "plan", plan, checkpointIntervalMs: 100 });
 	scheduleFailure.receive(1, { type: "plan", plan, checkpointIntervalMs: 100 });
 	await assert.rejects(scheduleFailure.completion, /schedule send broke/u);
+	await turn();
 	assert.ok(scheduleEndpoints.closed[0].length > 0);
 });
 

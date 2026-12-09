@@ -278,6 +278,13 @@
   import cycles. Operator fusion, the per-attempt runtime, worker-group
   checkpoints, and the source runtime have their own modules.
   `npm run check:structure` enforces both rules.
+- `DataStream` and `KeyedStream` are a thin API layer: operator code lives in
+  `stream-operators.ts` and `keyed-aggregations.ts`, `KeyedStream` in
+  `keyed-stream.ts`, and `data-stream.ts` shrank from 2,597 to 1,114 lines.
+  Graph nodes rescale state from one request object instead of eight
+  positional arguments. A test checks that every form of each record
+  operator (unfused, per element, in place, and fused) gives the same
+  output.
 - Tests pin the key group and subtask of representative keys, and restore a
   committed savepoint written by an earlier build at three parallelisms, so
   a change to key hashing or state encoding fails the tests.

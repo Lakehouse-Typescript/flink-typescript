@@ -8,9 +8,9 @@ types and calls.
 
 | Import | Main exports |
 | --- | --- |
-| `flink-typescript` | Execution environment, streams, Table API, SQL, Kafka, CEP, windows, state, watermarks, sinks, checkpoints, metrics, and worker processes |
+| `flink-typescript` | Execution environment, streams, Table API, SQL, Kafka, CEP, windows, state, watermarks, sinks, checkpoints, and metrics |
 | `flink-typescript/iceberg` | Iceberg table and REST catalog sources and sinks |
-| `flink-typescript/worker` | Worker process entry points |
+| `flink-typescript/worker` | Local worker groups, job modules, scheduling, and remote worker relays |
 
 ## Build and execute a job
 
@@ -19,7 +19,7 @@ types and calls.
 | `StreamExecutionEnvironment` | `fromElements()`, `fromCollection()`, `fromSequence()`, `fromAsyncIterable()`, `fromSource()`, `executionPlan()`, `execute()` |
 | `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
 | `KeyedStream<K, T>` | `reduce()`, `aggregate()`, `sum()`, `countWindow()`, time-window methods, keyed `process()` |
-| `DataStreamSink<T>` | Configure the sink name and parallelism before execution |
+| `DataStreamSink<T, TValue>` | `setParallelism()` before execution and `valueFrom(result)` after it. Name a sink with `sinkTo(sink, name)` |
 
 `mapSync()`, `keyBySync()`, and `reduceSync()` accept synchronous callbacks
 and let the runtime use its synchronous execution path. The regular variants
@@ -101,9 +101,9 @@ such as Kafka record timestamps. See [Build a stream](streams.md),
 | `MemoryCheckpointStorage`, `FileCheckpointStorage` | Store job checkpoints |
 | `FileSavepointStorage` | Store named savepoints |
 | `Counter`, `Gauge`, `Meter`, `Histogram` | Report operator and job metrics |
-| `submitWorkerGroup()` | Run a job in local worker processes |
-| `startRemoteWorkerGroup()` | Start a TCP or TLS worker relay |
-| `runRemoteWorkerModule()` | Connect a remote worker process to the relay |
+| `submitWorkerGroup()` from `flink-typescript/worker` | Run a job in local worker processes |
+| `startRemoteWorkerGroup()` from `flink-typescript/worker` | Start a TCP or TLS worker relay |
+| `runRemoteWorkerModule()` from `flink-typescript/worker` | Connect a remote worker process to the relay |
 
 See [Checkpoints and savepoints](checkpoints.md), [Metrics](metrics.md), and
 [Parallelism and workers](workers.md).

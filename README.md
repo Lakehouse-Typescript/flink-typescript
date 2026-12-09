@@ -91,8 +91,13 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | `flink-typescript/iceberg` | Iceberg table and REST catalog sources and sinks |
 | `flink-typescript/worker` | Worker processes, scheduling, and remote execution |
 
-The core runtime supports Node.js 22.15+, Bun 1.4.5+, and Deno 2.9.6+.
-The worker walkthrough uses Node.js.
+The package supports Node.js 22.15+, where CI runs the full test suite.
+CI also runs a smoke test of the core runtime on Bun 1.4.5+ and Deno
+2.9.6+. The worker walkthrough uses Node.js.
+
+The guides' TypeScript examples run as `.mts` files on Node.js 22.18 or
+later, which strips types. On 22.15 to 22.17, run them with
+`node --experimental-strip-types`.
 
 ## Development
 

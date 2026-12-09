@@ -115,6 +115,11 @@ try {
  * them, so a runner can import the job module saved before it.
  */
 function runExamples(examples, names) {
+	// Node.js strips TypeScript types by default from 22.18; earlier 22.x
+	// releases need the flag.
+	const stripTypes = process.features.typescript
+		? []
+		: ["--experimental-strip-types", "--no-warnings"];
 	const folders = new Map();
 	const paths = examples.map((example, index) => {
 		let folder = folders.get(example.file);
@@ -133,7 +138,7 @@ function runExamples(examples, names) {
 		ran += 1;
 		let actual;
 		try {
-			actual = execFileSync(process.execPath, [paths[index]], {
+			actual = execFileSync(process.execPath, [...stripTypes, paths[index]], {
 				cwd: directory,
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "pipe"],

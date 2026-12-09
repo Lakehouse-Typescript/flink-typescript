@@ -132,26 +132,28 @@ entries, which the platform does not support.
 
 ## Restore from a savepoint
 
-Before the first run, give stateful sources, operators, and sinks
-stable IDs with `uid()`. The runtime uses those IDs to match saved
-state to the graph on restore. Generated IDs work for an unchanged
-graph.
+Before the first run, give stateful sources and operators stable IDs
+with `uid()`. The runtime uses those IDs to match saved state to the
+graph on restore. Generated IDs work for an unchanged graph. A sink
+keeps its state under its `stateKey`, or under its name when it has
+none, so renaming a sink without a `stateKey` loses its saved state.
 
-This example runs a bounded job, saves it, then restores the
-same source and keyed reduction with two subtasks. Save it as
-`savepoint.mjs` in the built checkout and run `node savepoint.mjs`.
+This example runs a bounded job that totals purchases by customer and
+saves it. It then restores the job with two reduce subtasks and one new
+purchase. Save it as `savepoint.mjs` in the built checkout and run
+`node savepoint.mjs`.
 
 ```js
 import { StreamExecutionEnvironment } from 'flink-typescript';
 
-function buildJob(parallelism) {
+function buildJob(parallelism, newPurchases) {
   const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
-  env.fromElements(
+  const purchases = env.fromElements(
     { customerId: 'a', amount: 12 },
     { customerId: 'a', amount: 34 },
-  )
-    .uid('purchase-source')
-    .setParallelism(parallelism)
+  ).uid('purchase-source');
+  const later = env.fromCollection(newPurchases).uid('later-purchases');
+  purchases.union(later)
     .keyBy((purchase) => purchase.customerId)
     .setParallelism(parallelism)
     .reduce((total, purchase) => ({
@@ -159,27 +161,32 @@ function buildJob(parallelism) {
       amount: total.amount + purchase.amount,
     }))
     .uid('purchase-totals')
-    .forEach(() => {});
+    .forEach(({ customerId, amount }) => console.log(customerId, amount));
   return env;
 }
 
 const jobName = 'purchase-totals';
-const original = buildJob(1);
-const first = await original.execute(jobName);
-console.log('First run:', first.sinks[0].value);
+const original = buildJob(1, []);
+console.log('First run:');
+await original.execute(jobName);
 
 const path = await original.createSavepoint('./savepoints/purchases', jobName);
-const restored = buildJob(2).restoreFromSavepoint(path);
-const second = await restored.execute(jobName);
-console.log('After restore:', second.sinks[0].value);
+const restored = buildJob(2, [{ customerId: 'a', amount: 4 }])
+  .restoreFromSavepoint(path);
+console.log('After restore with two subtasks:');
+await restored.execute(jobName);
 ```
 
-The savepoint records that both source records were consumed. On
-restore, the completed input stays consumed.
+The savepoint records that the first source consumed both purchases and
+that customer `a` has a total of 46. The restored job does not read
+those purchases again. It adds the new purchase to the restored total.
 
 ```text
-First run: 2
-After restore: 0
+First run:
+a 12
+a 46
+After restore with two subtasks:
+a 50
 ```
 
 Use a fresh checkpoint directory for a restored job that uses

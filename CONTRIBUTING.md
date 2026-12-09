@@ -19,11 +19,13 @@ suite before sharing a change:
 
 ```sh
 npm run format
-npm run format:check
-npm run lint
-npm run typecheck
-npm test
+npm run check
 ```
+
+`npm run check` runs the formatting check, linter, typecheck, tests, and
+`npm run check:docs`. The docs check typechecks every example in the README
+and `docs/` that imports `flink-typescript`, and runs each example that shows
+its output to confirm it prints exactly that.
 
 `npm test` builds the package and checks the test suite against the configured
 line, function, and branch coverage thresholds. It also runs the local-table

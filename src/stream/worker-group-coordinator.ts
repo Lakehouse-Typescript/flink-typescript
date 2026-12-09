@@ -15,6 +15,12 @@ import type {
 	WorkerGroupOutboundMessage,
 	WorkerMessage,
 } from "./worker-protocol.js";
+import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+
+/** Default time a cancelled group may take to stop before it is failed. */
+export const DEFAULT_WORKER_CANCEL_TIMEOUT_MS = 10_000;
+/** How long a final cancel message may take to reach a worker before close. */
+const cancelFlushTimeoutMs = 2_000;
 
 interface WorkerGroupEndpoint {
 	send(message: WorkerGroupOutboundMessage): Promise<void>;
@@ -35,12 +41,25 @@ interface PendingSavepoint {
 	readonly reject: (error: Error) => void;
 }
 
+type CheckpointMessage<TType extends WorkerCheckpointMessage["type"]> = Extract<
+	WorkerCheckpointMessage,
+	{ type: TType }
+>;
+
 export interface WorkerGroupExecutionResult {
 	readonly workers: readonly {
 		readonly workerIndex: number;
 		readonly workerId: string;
 		readonly result: StreamExecutionResult;
 	}[];
+}
+
+export interface WorkerGroupCoordinatorOptions {
+	/**
+	 * After `cancel()`, fail the group if its workers have not stopped within
+	 * this many milliseconds. Defaults to 10 seconds.
+	 */
+	readonly cancelTimeoutMs?: number;
 }
 
 /** Coordinates a worker group over endpoints supplied by its caller. */
@@ -56,21 +75,30 @@ export class WorkerGroupCoordinator {
 	>();
 	private readonly pendingCheckpointCommits = new Map<string, number>();
 	private readonly pendingWatermarkAlignmentWaits = new Map<string, number>();
+	private readonly pendingWatermarkAlignmentStates = new Map<string, number>();
 	private readonly pendingWorkerGroupFinishes = new Map<number, string>();
 	private readonly resolveCompletion: (
 		result: WorkerGroupExecutionResult,
 	) => void;
 	private readonly rejectCompletion: (error: Error) => void;
 	private readonly abortListener: (() => void) | undefined;
+	private readonly cancelTimeoutMs: number;
+	private cancelTimer: NodeJS.Timeout | undefined;
 	private settled = false;
 
 	constructor(
 		private readonly workers: readonly WorkerSlotPoolEntry[],
 		signal?: AbortSignal,
+		options: WorkerGroupCoordinatorOptions = {},
 	) {
 		if (workers.length === 0) {
 			throw new RangeError("A worker group must contain at least one process");
 		}
+		this.cancelTimeoutMs = resolveTimeoutMs(
+			options.cancelTimeoutMs,
+			DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
+			"Worker group cancel timeout",
+		);
 		this.states = workers.map(() => ({
 			endpoint: undefined,
 			queuedControls: [],
@@ -138,83 +166,29 @@ export class WorkerGroupCoordinator {
 			);
 			return;
 		}
-		if (message.type === "ready") {
-			state.ready = true;
-			for (const queued of state.queuedControls.splice(0)) {
-				this.sendControl(workerIndex, queued);
-			}
-			return;
-		}
-		if (message.type === "plan") {
-			if (state.plan) {
-				this.finish(
-					new Error(`Worker ${workerIndex} sent its execution plan twice`),
-				);
-				return;
-			}
-			state.plan = message.plan;
-			state.checkpointIntervalMs = message.checkpointIntervalMs;
-			if (this.states.every((worker) => worker.plan !== undefined)) {
-				try {
-					const firstPlan = this.states[0]!.plan!;
-					const serializedPlan = JSON.stringify(firstPlan);
-					if (
-						this.states.some(
-							(worker) => JSON.stringify(worker.plan) !== serializedPlan,
-						)
-					) {
-						throw new Error("Worker processes built different execution plans");
-					}
-					const checkpointIntervalMs = this.states[0]!.checkpointIntervalMs;
-					if (
-						this.states.some(
-							(worker) => worker.checkpointIntervalMs !== checkpointIntervalMs,
-						)
-					) {
-						throw new Error(
-							"Worker processes configured different checkpoint intervals",
-						);
-					}
-					const schedule = scheduleExecutionPlan(firstPlan, this.workers);
-					for (const [targetWorker] of this.states.entries()) {
-						this.sendControl(targetWorker, { type: "schedule", schedule });
-					}
-				} catch (error) {
-					this.finish(asError(error));
+		switch (message.type) {
+			case "ready":
+				state.ready = true;
+				for (const queued of state.queuedControls.splice(0)) {
+					this.sendControl(workerIndex, queued);
 				}
-			}
-			return;
-		}
-		if (message.type === "savepoint-completed") {
-			this.pendingSavepoints.get(message.requestId)?.resolve(message.path);
-			this.pendingSavepoints.delete(message.requestId);
-			return;
-		}
-		if (message.type === "savepoint-failed") {
-			this.rejectSavepoint(message.requestId, toError(message.error));
-			return;
-		}
-		if (message.type === "completed") {
-			try {
-				state.result = deserialize(
-					Buffer.from(message.payload),
-				) as StreamExecutionResult;
-			} catch (error) {
-				this.finish(asError(error));
 				return;
-			}
-			if (this.states.every((worker) => worker.result !== undefined)) {
-				this.finish(undefined, {
-					workers: this.states.map((worker, index) => ({
-						workerIndex: index,
-						workerId: this.workers[index]!.id,
-						result: worker.result!,
-					})),
-				});
-			}
-			return;
+			case "plan":
+				this.receivePlan(workerIndex, state, message);
+				return;
+			case "savepoint-completed":
+				this.pendingSavepoints.get(message.requestId)?.resolve(message.path);
+				this.pendingSavepoints.delete(message.requestId);
+				return;
+			case "savepoint-failed":
+				this.rejectSavepoint(message.requestId, toError(message.error));
+				return;
+			case "completed":
+				this.receiveResult(state, message.payload);
+				return;
+			case "failed":
+				this.finish(toError(message.error));
 		}
-		if (message.type === "failed") this.finish(toError(message.error));
 	}
 
 	failWorker(workerIndex: number, error: unknown): void {
@@ -227,6 +201,10 @@ export class WorkerGroupCoordinator {
 		return this.states[workerIndex]?.result !== undefined;
 	}
 
+	/**
+	 * Ask every worker to stop. If the group has not settled within the
+	 * cancel timeout, it fails and its worker connections are closed.
+	 */
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
 		if (this.settled) return;
 		this.exchangeCoordinator.close(asError(reason));
@@ -236,6 +214,14 @@ export class WorkerGroupCoordinator {
 				reason: describeReason(reason),
 			});
 		}
+		this.cancelTimer ??= startTimeout(this.cancelTimeoutMs, () =>
+			this.finish(
+				new Error(
+					`${describeReason(reason)} (worker group did not stop within ` +
+						`${this.cancelTimeoutMs} ms of cancellation)`,
+				),
+			),
+		);
 	}
 
 	triggerSavepoint(path: string): Promise<string> {
@@ -256,6 +242,67 @@ export class WorkerGroupCoordinator {
 
 	close(error: unknown = new Error("Worker group coordinator closed")): void {
 		this.finish(asError(error));
+	}
+
+	private receivePlan(
+		workerIndex: number,
+		state: WorkerGroupState,
+		message: Extract<WorkerMessage, { type: "plan" }>,
+	): void {
+		if (state.plan) {
+			this.finish(
+				new Error(`Worker ${workerIndex} sent its execution plan twice`),
+			);
+			return;
+		}
+		state.plan = message.plan;
+		state.checkpointIntervalMs = message.checkpointIntervalMs;
+		if (!this.states.every((worker) => worker.plan !== undefined)) return;
+		try {
+			const firstPlan = this.states[0]!.plan!;
+			const serializedPlan = JSON.stringify(firstPlan);
+			if (
+				this.states.some(
+					(worker) => JSON.stringify(worker.plan) !== serializedPlan,
+				)
+			) {
+				throw new Error("Worker processes built different execution plans");
+			}
+			const checkpointIntervalMs = this.states[0]!.checkpointIntervalMs;
+			if (
+				this.states.some(
+					(worker) => worker.checkpointIntervalMs !== checkpointIntervalMs,
+				)
+			) {
+				throw new Error(
+					"Worker processes configured different checkpoint intervals",
+				);
+			}
+			const schedule = scheduleExecutionPlan(firstPlan, this.workers);
+			for (const [targetWorker] of this.states.entries()) {
+				this.sendControl(targetWorker, { type: "schedule", schedule });
+			}
+		} catch (error) {
+			this.finish(asError(error));
+		}
+	}
+
+	private receiveResult(state: WorkerGroupState, payload: Uint8Array): void {
+		try {
+			state.result = deserialize(Buffer.from(payload)) as StreamExecutionResult;
+		} catch (error) {
+			this.finish(asError(error));
+			return;
+		}
+		if (this.states.every((worker) => worker.result !== undefined)) {
+			this.finish(undefined, {
+				workers: this.states.map((worker, index) => ({
+					workerIndex: index,
+					workerId: this.workers[index]!.id,
+					result: worker.result!,
+				})),
+			});
+		}
 	}
 
 	private sendControl(
@@ -291,47 +338,62 @@ export class WorkerGroupCoordinator {
 		workerIndex: number,
 		message: WorkerCheckpointMessage,
 	): Promise<void> {
-		if (message.type === "checkpoint-snapshot") {
-			this.requireCheckpointLeader(workerIndex, message.type);
-			for (const peerIndex of this.states.keys()) {
-				if (peerIndex !== workerIndex) this.sendControl(peerIndex, message);
-			}
-			return;
-		}
-		if (
-			message.type === "checkpoint-trigger" ||
-			message.type === "checkpoint-complete" ||
-			message.type === "checkpoint-aborted" ||
-			message.type === "checkpoint-recovered"
-		) {
-			this.requireCheckpointLeader(workerIndex, message.type);
-			for (const peerIndex of this.states.keys()) {
-				if (peerIndex !== workerIndex) this.sendControl(peerIndex, message);
-			}
-			return;
-		}
-		if (message.type === "worker-group-finish-request") {
-			if (this.pendingWorkerGroupFinishes.has(workerIndex)) {
-				throw new Error(
-					`Worker ${workerIndex} reported group completion twice`,
-				);
-			}
-			this.pendingWorkerGroupFinishes.set(workerIndex, message.requestId);
-			if (this.pendingWorkerGroupFinishes.size === this.states.length) {
-				for (const [targetWorker, requestId] of this
-					.pendingWorkerGroupFinishes) {
-					this.sendControl(targetWorker, {
-						type: "worker-group-finish-result",
-						requestId,
-					});
+		switch (message.type) {
+			case "checkpoint-snapshot":
+			case "checkpoint-trigger":
+			case "checkpoint-complete":
+			case "checkpoint-aborted":
+			case "checkpoint-recovered":
+				this.requireCheckpointLeader(workerIndex, message.type);
+				for (const peerIndex of this.states.keys()) {
+					if (peerIndex !== workerIndex) this.sendControl(peerIndex, message);
 				}
-				this.pendingWorkerGroupFinishes.clear();
-			}
-			return;
+				return;
+			case "worker-group-finish-request":
+				this.routeGroupFinish(workerIndex, message);
+				return;
+			case "worker-group-finish-result":
+				throw new Error("Worker sent a group completion result");
+			case "checkpoint-ack-request":
+			case "checkpoint-ack-result":
+			case "checkpoint-sink-finished":
+				this.routeAcknowledgement(workerIndex, message);
+				return;
+			case "checkpoint-commit-request":
+			case "checkpoint-commit-result":
+				this.routeCommit(workerIndex, message);
+				return;
+			default:
+				this.routeWatermarkAlignment(workerIndex, message);
 		}
-		if (message.type === "worker-group-finish-result") {
-			throw new Error("Worker sent a group completion result");
+	}
+
+	private routeGroupFinish(
+		workerIndex: number,
+		message: CheckpointMessage<"worker-group-finish-request">,
+	): void {
+		if (this.pendingWorkerGroupFinishes.has(workerIndex)) {
+			throw new Error(`Worker ${workerIndex} reported group completion twice`);
 		}
+		this.pendingWorkerGroupFinishes.set(workerIndex, message.requestId);
+		if (this.pendingWorkerGroupFinishes.size < this.states.length) return;
+		for (const [targetWorker, requestId] of this.pendingWorkerGroupFinishes) {
+			this.sendControl(targetWorker, {
+				type: "worker-group-finish-result",
+				requestId,
+			});
+		}
+		this.pendingWorkerGroupFinishes.clear();
+	}
+
+	private routeAcknowledgement(
+		workerIndex: number,
+		message: CheckpointMessage<
+			| "checkpoint-ack-request"
+			| "checkpoint-ack-result"
+			| "checkpoint-sink-finished"
+		>,
+	): void {
 		if (message.type === "checkpoint-ack-request") {
 			if (
 				workerIndex === 0 ||
@@ -350,21 +412,21 @@ export class WorkerGroupCoordinator {
 		}
 		if (message.type === "checkpoint-ack-result") {
 			this.requireCheckpointLeader(workerIndex, message.type);
-			const requester = this.pendingCheckpointAcknowledgements.get(
-				message.requestId,
-			);
-			if (requester === undefined) return;
-			this.pendingCheckpointAcknowledgements.delete(message.requestId);
-			this.sendControl(requester, message);
+			this.relayReply(this.pendingCheckpointAcknowledgements, message);
 			return;
 		}
-		if (message.type === "checkpoint-sink-finished") {
-			if (workerIndex === 0) {
-				throw new Error("Worker 0 must finish its checkpoint sinks locally");
-			}
-			this.sendControl(0, message);
-			return;
+		if (workerIndex === 0) {
+			throw new Error("Worker 0 must finish its checkpoint sinks locally");
 		}
+		this.sendControl(0, message);
+	}
+
+	private routeCommit(
+		workerIndex: number,
+		message: CheckpointMessage<
+			"checkpoint-commit-request" | "checkpoint-commit-result"
+		>,
+	): void {
 		if (message.type === "checkpoint-commit-request") {
 			this.requireCheckpointLeader(workerIndex, message.type);
 			if (
@@ -383,58 +445,89 @@ export class WorkerGroupCoordinator {
 			this.sendControl(message.ownerWorkerIndex, message);
 			return;
 		}
-		if (message.type === "checkpoint-commit-result") {
-			const requester = this.pendingCheckpointCommits.get(message.requestId);
-			if (requester === undefined || requester !== workerIndex) return;
-			this.pendingCheckpointCommits.delete(message.requestId);
-			this.sendControl(0, message);
-			return;
-		}
-		if (message.type === "watermark-alignment-report") {
-			if (
-				workerIndex === 0 ||
-				!isWatermarkAlignmentOperation(message.operation)
-			) {
-				throw new Error("Worker sent an invalid watermark alignment report");
-			}
-			this.sendControl(0, message);
-			return;
-		}
-		if (message.type === "watermark-alignment-wait-request") {
-			if (
-				workerIndex === 0 ||
-				this.pendingWatermarkAlignmentWaits.has(message.requestId) ||
-				!isWatermarkAlignmentParticipantId(message.participantId)
-			) {
-				throw new Error(
-					"Worker sent an invalid watermark alignment wait request",
-				);
-			}
-			this.pendingWatermarkAlignmentWaits.set(message.requestId, workerIndex);
-			this.sendControl(0, message);
-			return;
-		}
-		if (message.type === "watermark-alignment-wait-cancel") {
-			if (
-				this.pendingWatermarkAlignmentWaits.get(message.requestId) !==
-				workerIndex
-			) {
+		const owner = this.pendingCheckpointCommits.get(message.requestId);
+		if (owner === undefined || owner !== workerIndex) return;
+		this.pendingCheckpointCommits.delete(message.requestId);
+		this.sendControl(0, message);
+	}
+
+	private routeWatermarkAlignment(
+		workerIndex: number,
+		message: CheckpointMessage<
+			| "watermark-alignment-report"
+			| "watermark-alignment-wait-request"
+			| "watermark-alignment-wait-result"
+			| "watermark-alignment-wait-cancel"
+			| "watermark-alignment-state-request"
+			| "watermark-alignment-state-result"
+		>,
+	): void {
+		switch (message.type) {
+			case "watermark-alignment-report":
+				if (
+					workerIndex === 0 ||
+					!isWatermarkAlignmentOperation(message.operation)
+				) {
+					throw new Error("Worker sent an invalid watermark alignment report");
+				}
+				this.sendControl(0, message);
+				return;
+			case "watermark-alignment-wait-request":
+			case "watermark-alignment-state-request": {
+				const pending =
+					message.type === "watermark-alignment-wait-request"
+						? this.pendingWatermarkAlignmentWaits
+						: this.pendingWatermarkAlignmentStates;
+				if (
+					workerIndex === 0 ||
+					pending.has(message.requestId) ||
+					!isWatermarkAlignmentParticipantId(message.participantId)
+				) {
+					throw new Error(
+						`Worker sent an invalid watermark alignment ${
+							message.type === "watermark-alignment-wait-request"
+								? "wait"
+								: "state"
+						} request`,
+					);
+				}
+				pending.set(message.requestId, workerIndex);
+				this.sendControl(0, message);
 				return;
 			}
-			this.pendingWatermarkAlignmentWaits.delete(message.requestId);
-			this.sendControl(0, message);
-			return;
+			case "watermark-alignment-wait-cancel":
+				if (
+					this.pendingWatermarkAlignmentWaits.get(message.requestId) !==
+					workerIndex
+				) {
+					return;
+				}
+				this.pendingWatermarkAlignmentWaits.delete(message.requestId);
+				this.sendControl(0, message);
+				return;
+			case "watermark-alignment-wait-result":
+				this.requireCheckpointLeader(workerIndex, message.type);
+				this.relayReply(this.pendingWatermarkAlignmentWaits, message);
+				return;
+			case "watermark-alignment-state-result":
+				this.requireCheckpointLeader(workerIndex, message.type);
+				this.relayReply(this.pendingWatermarkAlignmentStates, message);
 		}
-		if (message.type === "watermark-alignment-wait-result") {
-			this.requireCheckpointLeader(workerIndex, message.type);
-			const requester = this.pendingWatermarkAlignmentWaits.get(
-				message.requestId,
-			);
-			if (requester === undefined) return;
-			this.pendingWatermarkAlignmentWaits.delete(message.requestId);
-			this.sendControl(requester, message);
-			return;
-		}
+	}
+
+	/** Send a leader reply to the worker that made the matching request. */
+	private relayReply(
+		pending: Map<string, number>,
+		message: CheckpointMessage<
+			| "checkpoint-ack-result"
+			| "watermark-alignment-wait-result"
+			| "watermark-alignment-state-result"
+		>,
+	): void {
+		const requester = pending.get(message.requestId);
+		if (requester === undefined) return;
+		pending.delete(message.requestId);
+		this.sendControl(requester, message);
 	}
 
 	private requireCheckpointLeader(
@@ -456,97 +549,70 @@ export class WorkerGroupCoordinator {
 			message: error.message,
 			...(error.stack && { stack: error.stack }),
 		};
-		if (message.type === "checkpoint-ack-request") {
-			const requester = this.pendingCheckpointAcknowledgements.get(
-				message.requestId,
-			);
-			this.pendingCheckpointAcknowledgements.delete(message.requestId);
-			if (requester !== undefined) {
-				this.sendControl(requester, {
-					type: "checkpoint-ack-result",
+		switch (message.type) {
+			case "checkpoint-ack-request":
+				this.replyWithError(
+					this.pendingCheckpointAcknowledgements,
+					message.requestId,
+					{
+						type: "checkpoint-ack-result",
+						requestId: message.requestId,
+						error: workerError,
+					},
+				);
+				return;
+			case "checkpoint-commit-request":
+				this.pendingCheckpointCommits.delete(message.requestId);
+				this.sendControl(0, {
+					type: "checkpoint-commit-result",
 					requestId: message.requestId,
 					error: workerError,
 				});
-			}
-			return;
+				return;
+			case "watermark-alignment-wait-request":
+				this.replyWithError(
+					this.pendingWatermarkAlignmentWaits,
+					message.requestId,
+					{
+						type: "watermark-alignment-wait-result",
+						requestId: message.requestId,
+						error: workerError,
+					},
+				);
+				return;
+			case "watermark-alignment-state-request":
+				this.replyWithError(
+					this.pendingWatermarkAlignmentStates,
+					message.requestId,
+					{
+						type: "watermark-alignment-state-result",
+						requestId: message.requestId,
+						error: workerError,
+					},
+				);
+				return;
+			default:
+				this.failWorker(
+					targetWorker,
+					describeUndeliverable(message.type, targetWorker) ?? error,
+				);
 		}
-		if (message.type === "checkpoint-commit-request") {
-			this.pendingCheckpointCommits.delete(message.requestId);
-			this.sendControl(0, {
-				type: "checkpoint-commit-result",
-				requestId: message.requestId,
-				error: workerError,
-			});
-			return;
-		}
-		if (message.type === "watermark-alignment-wait-request") {
-			const requester = this.pendingWatermarkAlignmentWaits.get(
-				message.requestId,
-			);
-			this.pendingWatermarkAlignmentWaits.delete(message.requestId);
-			if (requester !== undefined) {
-				this.sendControl(requester, {
-					type: "watermark-alignment-wait-result",
-					requestId: message.requestId,
-					error: workerError,
-				});
-			}
-			return;
-		}
-		if (message.type === "watermark-alignment-wait-result") {
-			this.failWorker(
-				targetWorker,
-				new Error(
-					`Could not return watermark alignment wait result to worker ${targetWorker}`,
-				),
-			);
-			return;
-		}
-		if (message.type === "watermark-alignment-wait-cancel") {
-			this.failWorker(targetWorker, error);
-			return;
-		}
-		if (message.type === "worker-group-finish-result") {
-			this.failWorker(
-				targetWorker,
-				new Error(
-					`Could not return worker group completion to worker ${targetWorker}`,
-				),
-			);
-			return;
-		}
-		if (
-			message.type === "checkpoint-snapshot" ||
-			message.type === "checkpoint-trigger" ||
-			message.type === "checkpoint-complete" ||
-			message.type === "checkpoint-aborted" ||
-			message.type === "checkpoint-recovered" ||
-			message.type === "checkpoint-sink-finished" ||
-			message.type === "watermark-alignment-report"
-		) {
-			this.failWorker(targetWorker, error);
-			return;
-		}
-		if (message.type === "checkpoint-ack-result") {
-			this.failWorker(
-				targetWorker,
-				new Error(
-					`Could not return checkpoint acknowledgement to worker ${targetWorker}`,
-				),
-			);
-			return;
-		}
-		if (message.type === "checkpoint-commit-result") {
-			this.failWorker(
-				targetWorker,
-				new Error("Could not return sink commit result to worker 0"),
-			);
-		}
+	}
+
+	private replyWithError(
+		pending: Map<string, number>,
+		requestId: string,
+		reply: WorkerCheckpointMessage,
+	): void {
+		const requester = pending.get(requestId);
+		pending.delete(requestId);
+		if (requester !== undefined) this.sendControl(requester, reply);
 	}
 
 	private finish(error?: Error, result?: WorkerGroupExecutionResult): void {
 		if (this.settled) return;
 		this.settled = true;
+		clearTimeout(this.cancelTimer);
 		this.abortListener?.();
 		this.exchangeCoordinator.close(
 			error ?? new Error("Worker group completed"),
@@ -558,21 +624,63 @@ export class WorkerGroupCoordinator {
 		this.pendingCheckpointAcknowledgements.clear();
 		this.pendingCheckpointCommits.clear();
 		this.pendingWatermarkAlignmentWaits.clear();
+		this.pendingWatermarkAlignmentStates.clear();
 		this.pendingWorkerGroupFinishes.clear();
 		if (error) {
 			for (const state of this.states) {
-				const endpoint = state.endpoint;
-				if (!endpoint) continue;
-				void endpoint
-					.send({ type: "cancel", reason: error.message })
-					.catch(() => {});
-				endpoint.close(error);
+				if (state.endpoint) cancelThenClose(state.endpoint, error);
 			}
 			this.rejectCompletion(error);
 			return;
 		}
 		for (const state of this.states) state.endpoint?.close();
 		this.resolveCompletion(result!);
+	}
+}
+
+/**
+ * Deliver the failure reason before closing, so the worker reports why it
+ * stopped instead of a closed connection. A stalled send is bounded.
+ */
+function cancelThenClose(endpoint: WorkerGroupEndpoint, error: Error): void {
+	let timer: NodeJS.Timeout | undefined;
+	const flushed = new Promise<void>((resolve) => {
+		timer = startTimeout(cancelFlushTimeoutMs, resolve);
+		void Promise.resolve()
+			.then(() => endpoint.send({ type: "cancel", reason: error.message }))
+			.then(resolve, resolve);
+	});
+	void flushed.then(() => {
+		clearTimeout(timer);
+		endpoint.close(error);
+	});
+}
+
+function describeUndeliverable(
+	messageType: WorkerCheckpointMessage["type"],
+	targetWorker: number,
+): Error | undefined {
+	switch (messageType) {
+		case "watermark-alignment-wait-result":
+			return new Error(
+				`Could not return watermark alignment wait result to worker ${targetWorker}`,
+			);
+		case "watermark-alignment-state-result":
+			return new Error(
+				`Could not return watermark alignment state to worker ${targetWorker}`,
+			);
+		case "worker-group-finish-result":
+			return new Error(
+				`Could not return worker group completion to worker ${targetWorker}`,
+			);
+		case "checkpoint-ack-result":
+			return new Error(
+				`Could not return checkpoint acknowledgement to worker ${targetWorker}`,
+			);
+		case "checkpoint-commit-result":
+			return new Error("Could not return sink commit result to worker 0");
+		default:
+			return undefined;
 	}
 }
 

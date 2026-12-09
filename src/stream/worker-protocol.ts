@@ -51,12 +51,11 @@ export type WorkerGroupOutboundMessage =
 	| WorkerExchangeMessage
 	| WorkerGroupControlMessage;
 
-export type WorkerNetworkEnvelope =
-	| WorkerMessage
-	| WorkerGroupControlMessage
+/** Messages exchanged as JSON before a remote worker is authenticated. */
+export type WorkerRegistrationEnvelope =
 	| {
 			readonly type: "remote-register";
-			readonly protocolVersion: 1;
+			readonly protocolVersion: number;
 			readonly workerId: string;
 			readonly token: string;
 	  }
@@ -67,3 +66,42 @@ export type WorkerNetworkEnvelope =
 			readonly jobName: string;
 	  }
 	| { readonly type: "remote-rejected"; readonly reason: string };
+
+export type WorkerNetworkEnvelope =
+	| WorkerMessage
+	| WorkerGroupControlMessage
+	| WorkerRegistrationEnvelope;
+
+/** Environment variable that carries {@link WorkerProcessSettings} to a child. */
+export const WORKER_SETTINGS_ENV = "FLINK_TYPESCRIPT_WORKER_SETTINGS";
+
+/** Settings a local worker child reads from {@link WORKER_SETTINGS_ENV}. */
+export interface WorkerProcessSettings {
+	readonly requestTimeoutMs: number;
+	/** Exit this long after the parent disconnects if the job has not stopped. */
+	readonly orphanTimeoutMs: number;
+}
+
+/** Resolve an optional timeout setting to a positive safe integer of milliseconds. */
+export function resolveTimeoutMs(
+	value: number | undefined,
+	fallback: number,
+	label: string,
+): number {
+	const timeoutMs = value ?? fallback;
+	if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+		throw new RangeError(`${label} must be a positive safe integer`);
+	}
+	return timeoutMs;
+}
+
+/** Start an unreferenced timer, or none when no timeout is configured. */
+export function startTimeout(
+	timeoutMs: number | undefined,
+	onTimeout: () => void,
+): NodeJS.Timeout | undefined {
+	if (timeoutMs === undefined) return undefined;
+	const timer = setTimeout(onTimeout, timeoutMs);
+	timer.unref();
+	return timer;
+}

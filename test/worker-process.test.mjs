@@ -117,6 +117,7 @@ test("running worker jobs queue controls, relay exchanges, and settle savepoints
 		{ type: "cancel", reason: "queued cancellation" },
 	]);
 	queuedCancelChild.emit("exit", 0, null);
+	queuedCancelChild.emit("close", 0, null);
 	await assert.rejects(queuedCancelJob.completion, /exited before completing/u);
 
 	const disconnectedChild = new FakeChild();
@@ -128,6 +129,7 @@ test("running worker jobs queue controls, relay exchanges, and settle savepoints
 		/disconnected/u,
 	);
 	disconnectedChild.emit("exit", 17, null);
+	disconnectedChild.emit("close", 17, null);
 	await assert.rejects(disconnectedJob.completion, /code 17/u);
 
 	const sendFailureChild = new FakeChild();
@@ -206,11 +208,13 @@ test("running worker groups schedule children and surface child lifecycle errors
 	const exitedChildren = [new FakeChild(), new FakeChild()];
 	const exitedGroup = new RunningWorkerGroup(exitedChildren, workers);
 	exitedChildren[0].emit("exit", 3, "SIGTERM");
+	exitedChildren[0].emit("close", 3, "SIGTERM");
 	await assert.rejects(exitedGroup.completion, /exited before completing/u);
 
 	const noSignalChildren = [new FakeChild(), new FakeChild()];
 	const noSignalGroup = new RunningWorkerGroup(noSignalChildren, workers);
 	noSignalChildren[0].emit("exit", 3, null);
+	noSignalChildren[0].emit("close", 3, null);
 	await assert.rejects(noSignalGroup.completion, /signal none/u);
 });
 
@@ -357,6 +361,7 @@ test("worker jobs propagate child errors and abort pending controls", async () =
 	disconnectedChild.connected = false;
 	disconnectedJob.cancel({ code: "STOP" });
 	disconnectedChild.emit("exit", 0, null);
+	disconnectedChild.emit("close", 0, null);
 	await assert.rejects(disconnectedJob.completion, /exited before completing/u);
 });
 
@@ -384,6 +389,7 @@ test("worker groups ignore exits after completion and fail sends to disconnected
 		payload: serialize(jobResult),
 	});
 	children[0].emit("exit", 0, null);
+	children[0].emit("close", 0, null);
 	children[1].emit("message", {
 		type: "completed",
 		payload: serialize(jobResult),
@@ -404,6 +410,7 @@ test("worker groups ignore exits after completion and fail sends to disconnected
 	disconnectedChildren[0].emit("message", { type: "plan", plan });
 	disconnectedChildren[1].emit("message", { type: "plan", plan });
 	await assert.rejects(disconnectedGroup.completion, /disconnected/u);
+	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(disconnectedChildren[0].disconnected, 1);
 	assert.equal(disconnectedChildren[1].disconnected, 0);
 });

@@ -198,10 +198,12 @@ test("worker entry reports checkpoint failures and cancels after a parent discon
 		argv: [jobModule, "checkpoint-handler-failure", "1", "2", "worker-1"],
 	});
 	const checkpointMessages = [];
+	// A worker that reported a coordination failure must not also report
+	// completion, even when its job ignores cancellation and finishes.
 	const checkpointExit = new Promise((resolve, reject) => {
 		checkpointWorker.once("error", reject);
 		checkpointWorker.once("exit", (code) =>
-			code === 0 ? resolve() : reject(new Error(`worker exited ${code}`)),
+			code === 1 ? resolve() : reject(new Error(`worker exited ${code}`)),
 		);
 	});
 	checkpointWorker.on("message", (message) => {
@@ -237,6 +239,12 @@ test("worker entry reports checkpoint failures and cancels after a parent discon
 		),
 	);
 	assert.ok(checkpointMessages.some(({ kind }) => kind === "cancelled"));
+	assert.equal(
+		checkpointMessages.some(
+			({ kind, message }) => kind === "ipc" && message.type === "completed",
+		),
+		false,
+	);
 
 	const disconnectBootstrap = `
     const { parentPort } = require('node:worker_threads');

@@ -2,6 +2,7 @@ import { mergeStreamElements } from "./async-iterable.js";
 import type { StreamElement } from "./types.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { WorkerCheckpointRuntime } from "./worker-checkpoint.js";
+import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
 
 export const MAX_WORKER_EXCHANGE_BATCH_SIZE = 1_024;
 
@@ -104,6 +105,23 @@ export interface WorkerExchangeTransport {
 	measure?(message: WorkerExchangeMessage): number;
 }
 
+export interface WorkerExchangeClientOptions {
+	/**
+	 * Fail a source-coordinator relay call that gets no reply within this
+	 * many milliseconds. Defaults to five minutes.
+	 */
+	readonly requestTimeoutMs?: number;
+	/**
+	 * Fail a published delivery that is not acknowledged within this many
+	 * milliseconds. Acknowledgements follow downstream consumption, so
+	 * backpressure can legitimately delay them; disabled by default.
+	 */
+	readonly deliveryTimeoutMs?: number;
+}
+
+/** Default reply deadline for request/reply relay calls between workers. */
+export const DEFAULT_WORKER_REQUEST_TIMEOUT_MS = 300_000;
+
 export type WorkerSourceSplitAction =
 	| { readonly kind: "assign"; readonly split: unknown }
 	| { readonly kind: "no-more" };
@@ -157,6 +175,20 @@ export interface WorkerRuntimeContext {
 	readonly schedule?: StreamTaskSchedule | undefined;
 	readonly exchange: WorkerExchangeClient;
 	readonly checkpoints: WorkerCheckpointRuntime;
+}
+
+interface PendingPublish {
+	readonly resolve: () => void;
+	readonly reject: (error: Error) => void;
+	timer?: NodeJS.Timeout | undefined;
+}
+
+interface PendingSourceCall {
+	readonly resolve: () => void;
+	readonly reject: (error: Error) => void;
+	readonly signal?: AbortSignal;
+	abort?: () => void;
+	timer?: NodeJS.Timeout | undefined;
 }
 
 interface PendingDelivery {
@@ -414,22 +446,10 @@ export class WorkerExchangeCoordinator {
 export class WorkerExchangeClient {
 	private sequence = 0;
 	private sourceSequence = 0;
-	private readonly pending = new Map<
-		number,
-		{
-			readonly resolve: () => void;
-			readonly reject: (error: Error) => void;
-		}
-	>();
-	private readonly pendingSourceCalls = new Map<
-		number,
-		{
-			readonly resolve: () => void;
-			readonly reject: (error: Error) => void;
-			readonly signal?: AbortSignal;
-			readonly abort?: () => void;
-		}
-	>();
+	private readonly requestTimeoutMs: number;
+	private readonly deliveryTimeoutMs: number | undefined;
+	private readonly pending = new Map<number, PendingPublish>();
+	private readonly pendingSourceCalls = new Map<number, PendingSourceCall>();
 	private readonly sourceRequestHandlers = new Map<
 		number,
 		(
@@ -468,9 +488,23 @@ export class WorkerExchangeClient {
 		readonly workerIndex: number,
 		readonly workerCount: number,
 		private readonly transport: WorkerExchangeTransport,
+		options: WorkerExchangeClientOptions = {},
 	) {
 		validateWorkerCount(workerCount);
 		validateWorkerIndex(workerIndex, workerCount, "Worker index");
+		this.requestTimeoutMs = resolveTimeoutMs(
+			options.requestTimeoutMs,
+			DEFAULT_WORKER_REQUEST_TIMEOUT_MS,
+			"Worker exchange request timeout",
+		);
+		this.deliveryTimeoutMs =
+			options.deliveryTimeoutMs === undefined
+				? undefined
+				: resolveTimeoutMs(
+						options.deliveryTimeoutMs,
+						0,
+						"Worker exchange delivery timeout",
+					);
 	}
 
 	requestSourceSplit(
@@ -562,34 +596,52 @@ export class WorkerExchangeClient {
 				? { kind: "event" as const, event: structuredClone(action.event) }
 				: action;
 		const requestId = this.nextSourceCallId();
+		return this.callSourceRelay(
+			requestId,
+			{
+				type: "source-split-request",
+				requestId,
+				sourceId,
+				sourceWorker: this.workerIndex,
+				sourceSubtask: subtaskIndex,
+				action: transportedAction,
+			},
+			signal,
+		);
+	}
+
+	private callSourceRelay(
+		id: number,
+		message: WorkerExchangeMessage,
+		signal?: AbortSignal,
+	): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
-			const pending: {
-				resolve: () => void;
-				reject: (error: Error) => void;
-				signal?: AbortSignal;
-				abort?: () => void;
-			} = { resolve, reject, ...(signal && { signal }) };
-			this.pendingSourceCalls.set(requestId, pending);
+			const pending: PendingSourceCall = {
+				resolve,
+				reject,
+				...(signal && { signal }),
+			};
+			this.pendingSourceCalls.set(id, pending);
 			if (signal) {
 				pending.abort = () => {
-					this.rejectSourceCall(requestId, asExchangeError(signal.reason));
+					this.rejectSourceCall(id, asExchangeError(signal.reason));
 				};
 				signal.addEventListener("abort", pending.abort, { once: true });
 				if (signal.aborted) pending.abort();
 			}
-			if (!this.pendingSourceCalls.has(requestId)) return;
-			void this.transport
-				.send({
-					type: "source-split-request",
-					requestId,
-					sourceId,
-					sourceWorker: this.workerIndex,
-					sourceSubtask: subtaskIndex,
-					action: transportedAction,
-				})
-				.catch((error) => {
-					this.rejectSourceCall(requestId, asExchangeError(error));
-				});
+			if (!this.pendingSourceCalls.has(id)) return;
+			pending.timer = startTimeout(this.requestTimeoutMs, () =>
+				this.rejectSourceCall(
+					id,
+					new Error(
+						`Worker ${this.workerIndex} got no reply to ${message.type} ${id} ` +
+							`within ${this.requestTimeoutMs} ms`,
+					),
+				),
+			);
+			void this.transport.send(message).catch((error) => {
+				this.rejectSourceCall(id, asExchangeError(error));
+			});
 		});
 	}
 
@@ -617,36 +669,19 @@ export class WorkerExchangeClient {
 				? { kind: "event" as const, event: structuredClone(action.event) }
 				: action;
 		const deliveryId = this.nextSourceCallId();
-		return new Promise<void>((resolve, reject) => {
-			const pending: {
-				resolve: () => void;
-				reject: (error: Error) => void;
-				signal?: AbortSignal;
-				abort?: () => void;
-			} = { resolve, reject, ...(signal && { signal }) };
-			this.pendingSourceCalls.set(deliveryId, pending);
-			if (signal) {
-				pending.abort = () => {
-					this.rejectSourceCall(deliveryId, asExchangeError(signal.reason));
-				};
-				signal.addEventListener("abort", pending.abort, { once: true });
-				if (signal.aborted) pending.abort();
-			}
-			if (!this.pendingSourceCalls.has(deliveryId)) return;
-			void this.transport
-				.send({
-					type: "source-split-delivery",
-					deliveryId,
-					sourceId,
-					sourceWorker: this.workerIndex,
-					targetWorker,
-					targetSubtask,
-					action: transportedAction,
-				})
-				.catch((error) => {
-					this.rejectSourceCall(deliveryId, asExchangeError(error));
-				});
-		});
+		return this.callSourceRelay(
+			deliveryId,
+			{
+				type: "source-split-delivery",
+				deliveryId,
+				sourceId,
+				sourceWorker: this.workerIndex,
+				targetWorker,
+				targetSubtask,
+				action: transportedAction,
+			},
+			signal,
+		);
 	}
 
 	sendSourceEventToReader(
@@ -945,15 +980,7 @@ export class WorkerExchangeClient {
 		if (!signal) return merged;
 		const abortInput = () => {
 			const failure = asExchangeError(signal.reason);
-			for (const queue of queues) {
-				for (const delivery of queue.drain()) {
-					void this.acknowledge(
-						delivery.deliveryId,
-						delivery.sourceWorker,
-					).catch(() => {});
-				}
-				queue.close(failure, true);
-			}
+			for (const queue of queues) this.discardQueue(queue, failure);
 		};
 		if (signal.aborted) abortInput();
 		else signal.addEventListener("abort", abortInput, { once: true });
@@ -1013,68 +1040,122 @@ export class WorkerExchangeClient {
 			return;
 		}
 		if (message.type === "exchange-ack") {
-			this.pending.get(message.deliveryId)?.resolve();
-			this.pending.delete(message.deliveryId);
+			this.settlePublish(message.deliveryId);
 			return;
 		}
 		if (message.type === "exchange-failed") {
-			this.pending.get(message.deliveryId)?.reject(new Error(message.message));
-			this.pending.delete(message.deliveryId);
+			this.settlePublish(message.deliveryId, new Error(message.message));
 			return;
 		}
 		if (message.type === "exchange-input-failed") {
-			if (message.targetWorker !== this.workerIndex) return;
+			if (message.targetWorker !== this.workerIndex || this.closed) return;
 			if (!isWorkerIndex(message.sourceWorker, this.workerCount)) return;
-			const key = channelKey(
-				message.exchangeId,
-				message.sourceWorker,
-				message.sourceSubtask,
-				message.targetSubtask,
+			this.discardQueue(
+				this.channelQueue(
+					message.exchangeId,
+					message.sourceWorker,
+					message.sourceSubtask,
+					message.targetSubtask,
+				),
+				new Error(message.message),
 			);
-			let queue = this.channels.get(key);
-			if (!queue) {
-				queue = new DeliveryQueue();
-				this.channels.set(key, queue);
-			}
-			queue.close(new Error(message.message), true);
 			return;
 		}
 		if (message.type !== "exchange-deliver") return;
 		if (message.targetWorker !== this.workerIndex) return;
+		this.receiveDelivery(message);
+	}
+
+	/**
+	 * Queue a delivery for its input. Deliveries for an input that this worker
+	 * already closed or failed are dropped and acknowledged so their producer
+	 * does not wait; data after a producer's own end marker is a protocol
+	 * violation and throws.
+	 */
+	private receiveDelivery(delivery: ExchangeDelivery): void {
+		if (this.closed) {
+			this.acknowledgeDropped(delivery);
+			return;
+		}
+		const queue = this.channelQueue(
+			delivery.exchangeId,
+			delivery.sourceWorker,
+			delivery.sourceSubtask,
+			delivery.targetSubtask,
+		);
+		if (!queue.push(delivery)) this.acknowledgeDropped(delivery);
+	}
+
+	private channelQueue(
+		exchangeId: string,
+		sourceWorker: number,
+		sourceSubtask: number,
+		targetSubtask: number,
+	): DeliveryQueue {
 		const key = channelKey(
-			message.exchangeId,
-			message.sourceWorker,
-			message.sourceSubtask,
-			message.targetSubtask,
+			exchangeId,
+			sourceWorker,
+			sourceSubtask,
+			targetSubtask,
 		);
 		let queue = this.channels.get(key);
 		if (!queue) {
 			queue = new DeliveryQueue();
 			this.channels.set(key, queue);
 		}
-		queue.push(message);
+		return queue;
+	}
+
+	private discardQueue(queue: DeliveryQueue, failure: Error): void {
+		for (const delivery of queue.close(failure, true)) {
+			this.acknowledgeDropped(delivery);
+		}
+	}
+
+	private acknowledgeDropped(delivery: ExchangeDelivery): void {
+		if (delivery.sourceWorker === this.workerIndex) {
+			this.settlePublish(delivery.deliveryId);
+			return;
+		}
+		void Promise.resolve()
+			.then(() =>
+				this.transport.send({
+					type: "exchange-consumed",
+					deliveryId: delivery.deliveryId,
+					sourceWorker: delivery.sourceWorker,
+				}),
+			)
+			.catch(() => {});
+	}
+
+	private settlePublish(deliveryId: number, error?: Error): void {
+		const pending = this.pending.get(deliveryId);
+		if (!pending) return;
+		this.pending.delete(deliveryId);
+		clearTimeout(pending.timer);
+		if (error) pending.reject(error);
+		else pending.resolve();
 	}
 
 	close(error: unknown = new Error("Worker exchange client closed")): void {
 		if (this.closed) return;
 		this.closed = true;
 		const failure = asExchangeError(error);
-		for (const pending of this.pending.values()) pending.reject(failure);
-		this.pending.clear();
-		for (const pending of this.pendingSourceCalls.values()) {
-			if (pending.signal && pending.abort) {
-				pending.signal.removeEventListener("abort", pending.abort);
-			}
-			pending.reject(failure);
+		for (const deliveryId of [...this.pending.keys()]) {
+			this.settlePublish(deliveryId, failure);
 		}
-		this.pendingSourceCalls.clear();
+		for (const id of [...this.pendingSourceCalls.keys()]) {
+			this.rejectSourceCall(id, failure);
+		}
 		this.sourceRequestHandlers.clear();
 		this.sourceReaderHandlers.clear();
 		this.sourceReaderFinishedHandlers.clear();
 		this.queuedSourceRequests.clear();
 		this.queuedSourceDeliveries.clear();
 		this.queuedSourceReaderFinished.clear();
-		for (const queue of this.channels.values()) queue.close(failure, true);
+		for (const queue of this.channels.values()) {
+			this.discardQueue(queue, failure);
+		}
 		this.channels.clear();
 	}
 
@@ -1105,7 +1186,17 @@ export class WorkerExchangeClient {
 		}
 		this.sequence = deliveryId;
 		return new Promise<void>((resolve, reject) => {
-			this.pending.set(deliveryId, { resolve, reject });
+			const pending: PendingPublish = { resolve, reject };
+			this.pending.set(deliveryId, pending);
+			pending.timer = startTimeout(this.deliveryTimeoutMs, () =>
+				this.settlePublish(
+					deliveryId,
+					new Error(
+						`Worker exchange delivery ${deliveryId} was not acknowledged ` +
+							`within ${this.deliveryTimeoutMs} ms`,
+					),
+				),
+			);
 			const message: WorkerExchangeMessage = {
 				type: "exchange-publish",
 				deliveryId,
@@ -1120,14 +1211,12 @@ export class WorkerExchangeClient {
 				try {
 					this.handleMessage({ ...message, type: "exchange-deliver" });
 				} catch (error) {
-					this.pending.delete(deliveryId);
-					reject(asExchangeError(error));
+					this.settlePublish(deliveryId, asExchangeError(error));
 				}
 				return;
 			}
 			void this.transport.send(message).catch((error) => {
-				this.pending.delete(deliveryId);
-				reject(asExchangeError(error));
+				this.settlePublish(deliveryId, asExchangeError(error));
 			});
 		});
 	}
@@ -1274,17 +1363,11 @@ export class WorkerExchangeClient {
 		this.takePendingSourceCall(id)?.reject(error);
 	}
 
-	private takePendingSourceCall(id: number):
-		| {
-				readonly resolve: () => void;
-				readonly reject: (error: Error) => void;
-				readonly signal?: AbortSignal;
-				readonly abort?: () => void;
-		  }
-		| undefined {
+	private takePendingSourceCall(id: number): PendingSourceCall | undefined {
 		const pending = this.pendingSourceCalls.get(id);
 		if (!pending) return undefined;
 		this.pendingSourceCalls.delete(id);
+		clearTimeout(pending.timer);
 		if (pending.signal && pending.abort) {
 			pending.signal.removeEventListener("abort", pending.abort);
 		}
@@ -1371,17 +1454,27 @@ class DeliveryQueue {
 		readonly reject: (error: unknown) => void;
 	}> = [];
 	private closed = false;
+	/** The consuming worker closed or failed this input; drop later data. */
+	private discarding = false;
+	/** The producer already sent its end or failure marker. */
+	private producerEnded = false;
 	private failure: Error | undefined;
 
-	push(value: ExchangeDelivery): void {
-		if (this.closed) {
+	/** Queue a delivery; returns `false` when the input discards it. */
+	push(value: ExchangeDelivery): boolean {
+		if (this.discarding) return false;
+		if (this.producerEnded) {
 			throw new Error(
 				"Worker exchange producer sent data after its end marker",
 			);
 		}
+		if (value.payload.kind === "end" || value.payload.kind === "failure") {
+			this.producerEnded = true;
+		}
 		const reader = this.readers.shift();
 		if (reader) reader.resolve(value);
 		else this.values.push(value);
+		return true;
 	}
 
 	next(): Promise<ExchangeDelivery | undefined> {
@@ -1397,18 +1490,17 @@ class DeliveryQueue {
 		);
 	}
 
-	drain(): ExchangeDelivery[] {
-		return this.values.splice(0);
-	}
-
-	close(error?: Error, discard = false): void {
-		if (this.closed) return;
+	/** Close the queue; with `discard`, returns the buffered deliveries it dropped. */
+	close(error?: Error, discard = false): ExchangeDelivery[] {
+		const discarded = discard ? this.values.splice(0) : [];
+		if (discard) this.discarding = true;
+		if (this.closed) return discarded;
 		this.closed = true;
 		this.failure = error;
-		if (discard) this.values.length = 0;
 		if (error) {
 			for (const reader of this.readers.splice(0)) reader.reject(error);
 		}
+		return discarded;
 	}
 }
 

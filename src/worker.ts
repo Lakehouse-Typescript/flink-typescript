@@ -6,7 +6,10 @@ export {
 	submitJobModule,
 	submitWorkerGroup,
 } from "./stream/worker-process.js";
-export type { WorkerGroupExecutionResult } from "./stream/worker-process.js";
+export type {
+	WorkerGroupExecutionResult,
+	WorkerProcessOptions,
+} from "./stream/worker-process.js";
 export {
 	RunningRemoteWorkerGroup,
 	runRemoteWorkerModule,
@@ -17,7 +20,10 @@ export type {
 	RemoteWorkerEndpoint,
 	RemoteWorkerGroupOptions,
 } from "./stream/remote-worker.js";
-export { WorkerSocketChannel } from "./stream/worker-network.js";
+export {
+	WORKER_NETWORK_PROTOCOL_VERSION,
+	WorkerSocketChannel,
+} from "./stream/worker-network.js";
 export type { WorkerSocketChannelOptions } from "./stream/worker-network.js";
 export { scheduleExecutionPlan } from "./stream/worker-scheduler.js";
 export type {
@@ -30,6 +36,7 @@ export {
 	WorkerExchangeCoordinator,
 } from "./stream/worker-exchange.js";
 export type {
+	WorkerExchangeClientOptions,
 	WorkerExchangeProducer,
 	WorkerExchangeMessage,
 	WorkerExchangeTransport,
@@ -37,6 +44,7 @@ export type {
 } from "./stream/worker-exchange.js";
 export { WorkerCheckpointClient } from "./stream/worker-checkpoint.js";
 export type {
+	WorkerCheckpointClientOptions,
 	WorkerCheckpointError,
 	WorkerCheckpointMessage,
 	WorkerCheckpointRuntime,

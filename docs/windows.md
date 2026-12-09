@@ -183,8 +183,25 @@ Too late: [ 3 ]
 
 A process window function can read the current watermark, keyed global
 state, and window state. The runtime releases per-window state at cleanup.
-Use `clear(context)` for custom cleanup and supply a function factory for
-independent instances across parallel subtasks.
+Use `clear(context)` for custom cleanup.
+
+At parallelism 1 you can pass one process window function object. Above 1,
+pass a factory such as `() => new TotalsWindow()` so each subtask gets its
+own instance. The types enforce this: the parallelism you give to
+`setParallelism()` on the keyed stream, or on the window, is part of the
+window's type. A parallelism known only at run time also needs a factory.
+
+```ts
+keyed.setParallelism(4).windowTumbling(60_000).process(() => new TotalsWindow());
+```
+
+`setParallelism()` on a window returns a new window stream and leaves the
+one you called it on unchanged, so use the stream it returns.
+
+`reduce()`, `aggregate()`, and count windows emit a copy of their result, so
+an operator downstream can change the record without changing window state.
+Results are copied like checkpoint state: class instances arrive as plain
+objects, and a result that holds a function cannot be copied.
 
 ## Use window contents and metadata
 

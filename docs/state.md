@@ -15,7 +15,9 @@ On this page
 ## Rolling aggregations
 
 After `keyBy()`, a rolling aggregation emits a new result for the
-current key on each input record.
+current key on each input record. Each result is a copy, so changing
+it downstream does not change the stored aggregate. A class instance
+arrives as a plain object.
 
 | Need | API |
 | --- | --- |

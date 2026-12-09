@@ -133,9 +133,13 @@ may have acknowledged its positions, so an older checkpoint would replay
 output. Repair or remove the damaged files, or restore from a savepoint.
 
 One process at a time saves a job's checkpoints, coordinated through a
-`<job>.checkpoint.save-lock` file. A lock left by a process that exited is
-removed, and so are temporary files that an interrupted save left behind
-for more than 10 minutes. On Windows, the store skips flushing directory
+`<job>.checkpoint.save-lock` file. A lock left by a process on the same
+host that exited is removed, and so are temporary files that an interrupted
+save left behind for more than 10 minutes. A lock from another host is never
+removed automatically; see
+[Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
+A failed load names the job and keeps the reason as the error's `cause`;
+catch it as `InvalidCheckpointFileError`. On Windows, the store skips flushing directory
 entries, which the platform does not support.
 
 ## Restore from a savepoint

@@ -24,30 +24,16 @@ import {
 } from "./async-io.js";
 import type { AsyncFunction, AsyncWaitOptions } from "./async-io.js";
 import {
-	isStreamCheckpointBarrier,
-	isStreamSideOutput,
-	isStreamWatermark,
-	isStreamWatermarkStatus,
-	isPromiseLike,
-} from "./types.js";
-import {
-	checkpointStateKey,
-	withCheckpointState,
-} from "./checkpoint-storage.js";
-import { cloneCheckpointState } from "./checkpoint-values.js";
-import {
 	keyedProcessTransform,
 	keyedRichOperatorTransform,
 } from "./keyed-process-function.js";
 import type { KeyedProcessFunction } from "./keyed-process-function.js";
 import {
 	type AnyMapStateDescriptor,
-	keyedValueToken,
 	MapStateDescriptor,
 } from "./managed-state.js";
 import {
 	defaultMaxParallelism,
-	readRoutedKey,
 	validateParallelism,
 } from "./local-exchange.js";
 import type { StreamEdgePartitioner } from "./local-exchange.js";
@@ -98,11 +84,6 @@ import { PatternStream, createPatternProcessFunction } from "./cep.js";
 import type { Pattern } from "./cep.js";
 
 import {
-	compareKeyedComparableValues,
-	copyAggregateResult,
-	keyedComparableValue,
-	numericAggregateValue,
-	recordElement,
 	sessionWindowAssigner,
 	validateSlidingWindow,
 	validateWindow,
@@ -123,6 +104,13 @@ import type { KeyedComparableValue } from "./window-runtime.js";
 
 import { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 import { parallelKeyedOperator } from "./parallel-keyed-operator.js";
+import {
+	comparableFieldReducer,
+	keyedReduceSubtask,
+	maxByReducer,
+	minByReducer,
+	numericFieldReducer,
+} from "./keyed-aggregations.js";
 import {
 	parallelismStateRescaler,
 	rescaleKeyedProcessNodeState,
@@ -1476,58 +1464,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					nodeId,
 					parallelism,
 					selector,
-					(taskInput, subtaskIndex, metrics) => {
-						const stateKey = checkpointStateKey(
-							"operator",
-							nodeId,
-							subtaskIndex,
-						);
-						const restored = context.restoredState.get(stateKey);
-						const state =
-							restored instanceof Map
-								? new Map(restored as Map<string, { key: K; value: T }>)
-								: new Map<string, { key: K; value: T }>();
-						return transformAsyncIterable(taskInput, (element) => {
-							if ("kind" in element) metrics.recordInput(element);
-							else metrics.recordRecordInput();
-							if (isStreamCheckpointBarrier(element)) {
-								return withCheckpointState(element, stateKey, new Map(state));
-							}
-							if (isStreamSideOutput(element)) return element;
-							if (isStreamWatermark(element)) return element;
-							if (isStreamWatermarkStatus(element)) return element;
-
-							const routed = readRoutedKey<T, K>(element);
-							const selected = routed.found
-								? (routed.key as K)
-								: selector(element.value);
-							const reduceForKey = (key: K) => {
-								const token = keyedValueToken(key);
-								const previous = state.get(token);
-								const reduced = previous
-									? reducer(previous.value, element.value)
-									: element.value;
-								const emit = (value: T) => {
-									state.set(token, {
-										key: previous ? previous.key : cloneCheckpointState(key),
-										value,
-									});
-									// The state keeps `value`; emit a copy that later stages
-									// and later reductions can change independently.
-									return recordElement({
-										...element,
-										value: copyAggregateResult(value),
-									});
-								};
-								return isPromiseLike(reduced)
-									? Promise.resolve(reduced).then(emit)
-									: emit(reduced);
-							};
-							return isPromiseLike(selected)
-								? Promise.resolve(selected).then(reduceForKey)
-								: reduceForKey(selected);
-						});
-					},
+					keyedReduceSubtask(context, nodeId, selector, reducer),
 				),
 			{
 				parallelism,
@@ -1564,7 +1501,10 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		update?: (value: T, total: number) => MaybePromise<T>,
 		name = "Keyed Sum",
 	): DataStream<T> {
-		return this.aggregateNumericField("sum", selectorOrName, update, name);
+		return this.reduce(
+			numericFieldReducer(selectorOrName, update),
+			typeof selectorOrName === "string" ? selectorOrName : name,
+		);
 	}
 
 	/**
@@ -1600,7 +1540,10 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		update?: (value: T, minimum: KeyedComparableValue) => MaybePromise<T>,
 		name = "Keyed Min",
 	): DataStream<T> {
-		return this.aggregateComparableField("min", selectorOrName, update, name);
+		return this.reduce(
+			comparableFieldReducer("min", selectorOrName, update),
+			typeof selectorOrName === "string" ? selectorOrName : name,
+		);
 	}
 
 	/**
@@ -1636,7 +1579,10 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		update?: (value: T, maximum: KeyedComparableValue) => MaybePromise<T>,
 		name = "Keyed Max",
 	): DataStream<T> {
-		return this.aggregateComparableField("max", selectorOrName, update, name);
+		return this.reduce(
+			comparableFieldReducer("max", selectorOrName, update),
+			typeof selectorOrName === "string" ? selectorOrName : name,
+		);
 	}
 
 	/**
@@ -1650,17 +1596,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		first = true,
 		name = "Keyed Min By",
 	): DataStream<T> {
-		return this.reduce(async (previous, current) => {
-			const previousValue = keyedComparableValue(await selector(previous));
-			const currentValue = keyedComparableValue(await selector(current));
-			const comparison = compareKeyedComparableValues(
-				currentValue,
-				previousValue,
-			);
-			return comparison < 0 || (comparison === 0 && !first)
-				? current
-				: previous;
-		}, name);
+		return this.reduce(minByReducer(selector, first), name);
 	}
 
 	/**
@@ -1674,93 +1610,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		first = true,
 		name = "Keyed Max By",
 	): DataStream<T> {
-		return this.reduce(async (previous, current) => {
-			const previousValue = keyedComparableValue(await selector(previous));
-			const currentValue = keyedComparableValue(await selector(current));
-			const comparison = compareKeyedComparableValues(
-				currentValue,
-				previousValue,
-			);
-			return comparison > 0 || (comparison === 0 && !first)
-				? current
-				: previous;
-		}, name);
-	}
-
-	private aggregateNumericField(
-		operation: "sum",
-		selectorOrName?: ((value: T) => MaybePromise<number>) | string,
-		update?: (value: T, aggregate: number) => MaybePromise<T>,
-		name = `Keyed ${operation}`,
-	): DataStream<T> {
-		const hasSelector = typeof selectorOrName === "function";
-		if (hasSelector && typeof update !== "function") {
-			throw new TypeError("Record aggregations require an updater function");
-		}
-		if (!hasSelector && update !== undefined) {
-			throw new TypeError(
-				"A keyed aggregation updater requires a numeric selector",
-			);
-		}
-		const selector = hasSelector
-			? (selectorOrName as (value: T) => MaybePromise<number>)
-			: (value: T) => numericAggregateValue(value);
-		const updateValue = hasSelector
-			? update!
-			: (_value: T, aggregate: number) => aggregate as T;
-
-		return this.reduce(
-			async (previous, current) => {
-				const previousValue = numericAggregateValue(await selector(previous));
-				const currentValue = numericAggregateValue(await selector(current));
-				return updateValue(current, previousValue + currentValue);
-			},
-			typeof selectorOrName === "string" ? selectorOrName : name,
-		);
-	}
-
-	private aggregateComparableField(
-		operation: "min" | "max",
-		selectorOrName?:
-			| ((value: T) => MaybePromise<KeyedComparableValue>)
-			| string,
-		update?: (value: T, aggregate: KeyedComparableValue) => MaybePromise<T>,
-		name = `Keyed ${operation}`,
-	): DataStream<T> {
-		const hasSelector = typeof selectorOrName === "function";
-		if (hasSelector && typeof update !== "function") {
-			throw new TypeError("Record aggregations require an updater function");
-		}
-		if (!hasSelector && update !== undefined) {
-			throw new TypeError("A keyed aggregation updater requires a selector");
-		}
-		const selector = hasSelector
-			? (selectorOrName as (value: T) => MaybePromise<KeyedComparableValue>)
-			: (value: T) => keyedComparableValue(value);
-		const updateValue = hasSelector
-			? update!
-			: (_value: T, aggregate: KeyedComparableValue) => aggregate as T;
-
-		return this.reduce(
-			async (previous, current) => {
-				const previousValue = keyedComparableValue(await selector(previous));
-				const currentValue = keyedComparableValue(await selector(current));
-				const comparison = compareKeyedComparableValues(
-					currentValue,
-					previousValue,
-				);
-				const aggregate =
-					operation === "min"
-						? comparison < 0
-							? currentValue
-							: previousValue
-						: comparison > 0
-							? currentValue
-							: previousValue;
-				return updateValue(current, aggregate);
-			},
-			typeof selectorOrName === "string" ? selectorOrName : name,
-		);
+		return this.reduce(maxByReducer(selector, first), name);
 	}
 
 	private transform<U>(

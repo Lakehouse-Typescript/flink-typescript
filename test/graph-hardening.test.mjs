@@ -6,6 +6,7 @@ import {
 	CheckpointTriggerCoordinator,
 } from "../dist/stream/checkpoint-triggers.js";
 import { MetricRegistry } from "../dist/stream/metrics.js";
+import { producerSubtaskOf } from "../dist/stream/producer-subtask.js";
 
 const metricGroup = new MetricRegistry().rootGroup;
 const recordCount = 10_000;
@@ -184,4 +185,68 @@ test("source barriers copy object states but pass primitive states through", asy
 	assert.equal(barrier.kind, "checkpoint");
 	assert.deepEqual(barrier.states.get("source:1"), state);
 	assert.notEqual(barrier.states.get("source:1"), state);
+});
+
+const row = (value) => ({ value, timestamp: undefined });
+
+async function* plainInput(elements) {
+	yield* elements;
+}
+
+async function collect(input) {
+	const values = [];
+	for await (const value of input) values.push(value);
+	return values;
+}
+
+/** The producer subtask tags on the output of a parallel map node. */
+function graphOutputTags(consumerPartitioner) {
+	const builder = new StreamGraphBuilder();
+	const sourceId = builder.addSource("source", () => []);
+	const mapId = builder.addTransform(
+		sourceId,
+		"map",
+		(input) => input,
+		2,
+		true,
+	);
+	const consumerId = builder.addTransform(
+		mapId,
+		"consumer",
+		(input) => input,
+		2,
+		true,
+		undefined,
+		consumerPartitioner,
+	);
+	builder.addSink(consumerId, { async write() {} }, "sink");
+	const node = builder
+		.executionGraph()
+		.nodes.find((candidate) => candidate.id === mapId);
+	const output = node.create([plainInput([row(1), row(2), row(3)])], {
+		executionId: "graph-hardening",
+		jobName: "graph-hardening",
+		signal: new AbortController().signal,
+		restoredState: new Map(),
+		metricGroup,
+		getMetricGroup: () => metricGroup,
+	});
+	return collect(output).then((records) =>
+		records.map((record) => producerSubtaskOf(record)?.subtaskIndex),
+	);
+}
+
+test("parallel operators tag producer subtasks only for consumers that use them", async () => {
+	const keyedConsumer = await graphOutputTags({
+		kind: "keyed",
+		selectKey: (value) => value,
+		maxParallelism: 128,
+	});
+	assert.deepEqual(keyedConsumer, [undefined, undefined, undefined]);
+
+	const forwardConsumer = await graphOutputTags(undefined);
+	assert.equal(forwardConsumer.length, 3);
+	for (const subtaskIndex of forwardConsumer) {
+		assert.ok(subtaskIndex === 0 || subtaskIndex === 1);
+	}
 });

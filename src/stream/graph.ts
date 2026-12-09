@@ -879,6 +879,7 @@ export class StreamGraphBuilder {
 			);
 		}
 		const subtaskInputs = partitionInput();
+		const tagProducer = this.nodeNeedsProducerSubtask(id);
 		return mergeStreamElements(
 			localSubtasks.map((subtaskIndex) => {
 				const output = runSubtask(
@@ -886,7 +887,9 @@ export class StreamGraphBuilder {
 					{ ...operatorContext, subtaskIndex },
 					subtaskIndex,
 				);
-				return withProducerSubtask(output, id, parallelism, subtaskIndex);
+				return tagProducer
+					? withProducerSubtask(output, id, parallelism, subtaskIndex)
+					: output;
 			}),
 		);
 	}
@@ -938,6 +941,7 @@ export class StreamGraphBuilder {
 		if (operatorContext.workerRuntime?.schedule && localSubtasks.length === 0) {
 			return mergeStreamElements([]);
 		}
+		const tagProducer = this.nodeNeedsProducerSubtask(id);
 		return mergeStreamElements(
 			localSubtasks.map((subtaskIndex) => {
 				const metrics = createOperatorIoMetrics(
@@ -954,7 +958,9 @@ export class StreamGraphBuilder {
 					) as AsyncIterable<StreamElement<unknown>>,
 					metrics,
 				);
-				return withProducerSubtask(output, id, parallelism, subtaskIndex);
+				return tagProducer
+					? withProducerSubtask(output, id, parallelism, subtaskIndex)
+					: output;
 			}),
 		);
 	}
@@ -966,6 +972,11 @@ export class StreamGraphBuilder {
 	/**
 	 * Reports whether an edge leaving the node routes records by the subtask
 	 * that produced them, so the node must tag its parallel outputs.
+	 */
+	/**
+	 * Whether a consumer of the node routes records by their producer subtask.
+	 * Tagging records costs a wrapper and a lookup per record, so other
+	 * outputs skip it.
 	 */
 	private nodeNeedsProducerSubtask(nodeId: number): boolean {
 		for (const node of this.nodes) {

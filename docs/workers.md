@@ -151,8 +151,8 @@ worker-b 2
 ```
 
 `submitJobModule()` and `submitWorkerGroup()` both return handles
-with `completion`, `cancel()`, and `triggerSavepoint(path)` for a
-checkpointed job.
+with `completion`, `cancel()`, `close()`, and `triggerSavepoint(path)`
+for a checkpointed job.
 
 Each operator's parallelism is the total across all workers. To preview
 placement, call
@@ -169,13 +169,53 @@ readers across worker slots. Exchanges apply backpressure across
 processes, and keyed and broadcast inputs can cross worker boundaries.
 [Group checkpoint setup](checkpoints.md#checkpoint-a-worker-group)
 
+## Handle worker failures
+
+A worker group runs as one job. When any worker fails, loses its
+connection, or exits early, the whole group fails with that worker's
+error and the other workers are cancelled. Restart strategies are not
+supported inside worker groups yet; resubmit the group, from a
+savepoint or checkpoint if you keep one.
+
+`cancel(reason)` asks every worker to stop. A worker that has not
+stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
+further `killTimeoutMs`. `completion` then rejects with the reason and
+says that the group did not stop in time. `close(reason)` skips the
+grace period and kills the worker processes at once. Worker processes
+are also killed when the submitting process exits, and a worker whose
+parent disappears without exiting cleanly, for example after SIGKILL,
+exits on its own after the cancel and kill timeouts.
+
+Request/reply calls between workers, such as sink commits and source
+split requests, fail after `requestTimeoutMs`. Calls that wait for
+other workers to make progress, such as exchange acknowledgements
+under backpressure and checkpoint barriers, are not timed out.
+
+```js
+const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
+  cancelTimeoutMs: 10_000,
+  killTimeoutMs: 5_000,
+  requestTimeoutMs: 300_000,
+});
+```
+
+| Option | Default | Applies to |
+| --- | --- | --- |
+| `cancelTimeoutMs` | 10 s | local jobs and groups, remote relays |
+| `killTimeoutMs` | 5 s | local jobs and groups |
+| `requestTimeoutMs` | 5 min | local jobs and groups, remote workers |
+| `registrationTimeoutMs` | 60 s | remote relays |
+| `heartbeatIntervalMs` | 5 s | remote relays and workers |
+| `heartbeatTimeoutMs` | 30 s | remote relays and workers |
+| `connectTimeoutMs` | 30 s | remote workers |
+
 ## Connect workers on separate hosts
 
 Start the relay with `startRemoteWorkerGroup()`, then start one
 worker process per ID with the same job module on each host. The
 relay schedules the graph and coordinates data exchanges, checkpoints,
-savepoints, and watermark alignment. Use TLS when binding outside
-loopback.
+savepoints, and watermark alignment. The relay requires `tls` when its
+bind host or `advertiseHost` is outside loopback.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -199,8 +239,12 @@ The relay's `group.endpoint` contains its address and registration
 token. Pass it as JSON through your deployment's secret configuration
 and supply each worker's configured ID. The relay limits simultaneous
 connections awaiting registration to `max(16, 2 × worker count)` by default;
-set `maxUnauthenticatedConnections` to choose another positive limit. After starting the worker
-processes, await `group.completion` on the coordinator.
+set `maxUnauthenticatedConnections` to choose another positive limit.
+Connections count toward this limit from the moment they are accepted,
+including while their TLS handshake runs, and handshakes that do not
+finish within 10 seconds are dropped. Set `tls.handshakeTimeout` to
+change that bound. After starting the worker processes, await
+`group.completion` on the coordinator.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -217,3 +261,24 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
   tls: { ca: readFileSync('./coordinator-ca.pem') },
 });
 ```
+
+`runRemoteWorkerModule()` refuses a plaintext connection to a relay
+outside loopback. On a network that already authenticates and encrypts
+traffic, set `allowInsecure: true` to connect without TLS.
+
+The relay fails the group when a worker has not registered within
+`registrationTimeoutMs`, or when a connected worker sends nothing for
+`heartbeatTimeoutMs`. Both sides send a heartbeat every
+`heartbeatIntervalMs` and enable TCP keepalive. Workers take the
+relay's heartbeat settings from `group.endpoint` unless you override
+them. The relay cannot signal processes on other hosts: after
+`cancelTimeoutMs` it fails the group and closes the worker
+connections, and each `runRemoteWorkerModule()` call then rejects.
+
+Relays and workers speak worker network protocol version 2. Until a
+worker registers, both sides exchange only small JSON messages; the
+relay decodes structured job data only from registered workers.
+Upgrade relays and workers together: a relay rejects a worker on
+another protocol version with an error that names both versions, and
+a worker that reaches an older relay fails with an error that names
+the version it requires.

@@ -4,6 +4,7 @@ import type {
 	StreamInput,
 	StreamRecord,
 	StreamCheckpointBarrier,
+	StreamSideOutput,
 	StreamWatermark,
 	StreamWatermarkStatus,
 } from "./types.js";
@@ -507,59 +508,161 @@ export async function* mergeAsyncIterables<T>(
 export function mergeStreamElements<T>(
 	inputs: readonly AsyncIterable<StreamElement<T>>[],
 ): AsyncIterable<StreamElement<T>> {
-	let iterators: AsyncIterator<StreamElement<T>>[] | undefined;
-	let watermarks: number[] = [];
-	let statuses: ("active" | "idle")[] = [];
-	const ended = new Set<number>();
-	const blocked = new Map<number, StreamCheckpointBarrier>();
-	let latestCheckpointStates: Map<string, unknown>[] = [];
-	let lastCheckpointIds: bigint[] = [];
-	let pendingResults: (IteratorResult<StreamElement<T>> | undefined)[] = [];
-	let pendingFastElements: (StreamElement<T> | undefined)[] = [];
-	let hasPendingFastElements = new Uint8Array(0);
-	let fastNexts: StreamFastNextIterator<
+	const merge = new StreamElementMerge(inputs);
+	// Callers may detach these functions, so they must not depend on `this`.
+	const iterator = {
+		next: () => merge.next(),
+		[STREAM_FAST_NEXT]: () => merge.fastNext(),
+		async return(): Promise<IteratorResult<StreamElement<T>>> {
+			await merge.close();
+			return doneResult();
+		},
+	};
+	return asMaybeAsyncIterable({
+		[Symbol.asyncIterator]: () => iterator,
+	});
+}
+
+type MergeResult<T> = IteratorResult<StreamElement<T>>;
+
+function doneResult<T>(): IteratorResult<T> {
+	return { value: undefined, done: true };
+}
+
+function yieldedResult<T>(element: T): IteratorResult<T> {
+	return { value: element, done: false };
+}
+
+/**
+ * Merges stream inputs: aligns checkpoint barriers, combines watermarks and
+ * statuses, and forwards everything else. While every input yields records
+ * synchronously, records skip the general path and are read round-robin.
+ */
+class StreamElementMerge<T> {
+	private iterators: AsyncIterator<StreamElement<T>>[] = [];
+	private fastNexts: StreamFastNextIterator<
 		StreamElement<T>
 	>[typeof STREAM_FAST_NEXT][] = [];
-	let pendingErrors: unknown[] = [];
-	let hasPendingErrors = new Uint8Array(0);
-	let pendingOrder = new Float64Array(0);
-	const readyIndices: number[] = [];
-	let readyHead = 0;
-	const pendingOutputs: StreamElement<T>[] = [];
-	let nextReadOrder = 0;
-	let allReadsSynchronous = true;
-	let synchronousRecordMerge = false;
-	let nextSynchronousInput = 0;
-	const inputCount = inputs.length;
-	let resolveReady: (() => void) | undefined;
-	let emittedWatermark = Number.NEGATIVE_INFINITY;
-	let emittedStatus: "active" | "idle" = "active";
-	let hasWatermarks = false;
-	let initialized = false;
-	let closed = false;
-	let resumeIndex: number | undefined;
-	let resumeBlocked: number[] | undefined;
+	private readonly inputCount: number;
+	private readonly watermarks: number[];
+	private readonly statuses: ("active" | "idle")[];
+	private readonly ended = new Set<number>();
+	private readonly blocked = new Map<number, StreamCheckpointBarrier>();
+	private readonly latestCheckpointStates: Map<string, unknown>[];
+	private readonly lastCheckpointIds: bigint[];
+	private readonly pendingResults: (MergeResult<T> | undefined)[];
+	private readonly pendingFastElements: (StreamElement<T> | undefined)[];
+	private readonly hasPendingFastElements: Uint8Array;
+	private readonly pendingErrors: unknown[];
+	private readonly hasPendingErrors: Uint8Array;
+	private readonly pendingOrder: Float64Array;
+	private readonly readyIndices: number[] = [];
+	private readyHead = 0;
+	private readonly pendingOutputs: StreamElement<T>[] = [];
+	private nextReadOrder = 0;
+	private allReadsSynchronous = true;
+	private synchronousRecordMerge = false;
+	private nextSynchronousInput = 0;
+	private resolveReady: (() => void) | undefined = undefined;
+	private emittedWatermark = Number.NEGATIVE_INFINITY;
+	private emittedStatus: "active" | "idle" = "active";
+	private hasWatermarks = false;
+	private initialized = false;
+	private closed = false;
+	private resumeIndex: number | undefined = undefined;
+	private resumeBlocked: number[] | undefined = undefined;
 
-	const done = (): IteratorResult<StreamElement<T>> => ({
-		value: undefined,
-		done: true,
-	});
-	const yielded = (
-		element: StreamElement<T>,
-	): IteratorResult<StreamElement<T>> => ({
-		value: element,
-		done: false,
-	});
-	const notifyReady = (): void => {
-		const resolve = resolveReady;
-		resolveReady = undefined;
+	constructor(
+		private readonly inputs: readonly AsyncIterable<StreamElement<T>>[],
+	) {
+		this.inputCount = inputs.length;
+		this.watermarks = inputs.map(() => Number.NEGATIVE_INFINITY);
+		this.statuses = inputs.map((): "active" | "idle" => "active");
+		this.latestCheckpointStates = inputs.map(() => new Map<string, unknown>());
+		this.lastCheckpointIds = inputs.map(() => 0n);
+		this.pendingResults = new Array(inputs.length);
+		this.pendingFastElements = new Array(inputs.length);
+		this.hasPendingFastElements = new Uint8Array(inputs.length);
+		this.pendingErrors = new Array(inputs.length);
+		this.hasPendingErrors = new Uint8Array(inputs.length);
+		this.pendingOrder = new Float64Array(inputs.length);
+	}
+
+	next(): MergeResult<T> | Promise<MergeResult<T>> {
+		if (this.synchronousRecordMerge) {
+			const element = this.takeSynchronousRecordMerge();
+			if (element !== undefined) return yieldedResult(element);
+		}
+		return this.advance();
+	}
+
+	fastNext(): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined {
+		if (this.closed) return STREAM_FAST_NEXT_DONE;
+		this.initialize();
+		return this.takeSynchronousRecordMerge();
+	}
+
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		if (this.initialized) closeIteratorsWithoutWaiting(this.iterators);
+	}
+
+	private initialize(): void {
+		if (this.initialized) return;
+		this.initialized = true;
+		const { inputs } = this;
+		this.iterators = inputs.map((input) => input[Symbol.asyncIterator]());
+		this.fastNexts = this.iterators.map(
+			(iterator) =>
+				(iterator as StreamFastNextIterator<StreamElement<T>>)[
+					STREAM_FAST_NEXT
+				],
+		);
+		for (const index of this.iterators.keys()) this.readNext(index);
+		if (
+			inputs.length > 1 &&
+			this.allReadsSynchronous &&
+			this.onlyRecordsReady()
+		) {
+			this.synchronousRecordMerge = true;
+			this.readyIndices.length = 0;
+			this.readyHead = 0;
+		}
+	}
+
+	/** Whether every input has a record ready right after the first reads. */
+	private onlyRecordsReady(): boolean {
+		for (const index of this.iterators.keys()) {
+			const result = this.pendingResults[index];
+			const element = this.hasPendingFastElements[index]
+				? this.pendingFastElements[index]
+				: result?.value;
+			if (
+				this.hasPendingErrors[index] ||
+				(!this.hasPendingFastElements[index] && (!result || result.done)) ||
+				!element ||
+				"kind" in element
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private notifyReady(): void {
+		const resolve = this.resolveReady;
+		this.resolveReady = undefined;
 		resolve?.();
-	};
-	const markReady = (index: number): void => {
+	}
+
+	/** Queue an input whose read settled, in the order its read started. */
+	private markReady(index: number): void {
+		const { pendingOrder, readyIndices } = this;
 		const order = pendingOrder[index]!;
-		if (readyHead > 0) {
-			readyIndices.splice(0, readyHead);
-			readyHead = 0;
+		if (this.readyHead > 0) {
+			readyIndices.splice(0, this.readyHead);
+			this.readyHead = 0;
 		}
 		let low = 0;
 		let high = readyIndices.length;
@@ -569,530 +672,445 @@ export function mergeStreamElements<T>(
 			else high = middle;
 		}
 		readyIndices.splice(low, 0, index);
-		notifyReady();
-	};
-	const markReadyInOrder = (index: number): void => {
-		readyIndices.push(index);
-		notifyReady();
-	};
-	const readNext = (index: number): void => {
-		const iterator = iterators![index]!;
-		pendingOrder[index] = nextReadOrder++;
-		hasPendingErrors[index] = 0;
+		this.notifyReady();
+	}
+
+	private readNext(index: number): void {
+		const iterator = this.iterators[index]!;
+		this.pendingOrder[index] = this.nextReadOrder++;
+		this.hasPendingErrors[index] = 0;
 		try {
 			const next = readStreamIteratorNext(iterator);
 			if (isPromiseLike(next)) {
-				allReadsSynchronous = false;
-				Promise.resolve(next).then(
-					(result) => {
-						pendingResults[index] = result;
-						markReady(index);
-					},
-					(error: unknown) => {
-						pendingErrors[index] = error;
-						hasPendingErrors[index] = 1;
-						markReady(index);
-					},
-				);
+				this.awaitRead(index, next);
 			} else {
-				pendingResults[index] = next;
-				markReadyInOrder(index);
+				this.pendingResults[index] = next;
+				this.readyIndices.push(index);
+				this.notifyReady();
 			}
 		} catch (error) {
-			pendingErrors[index] = error;
-			hasPendingErrors[index] = 1;
-			markReadyInOrder(index);
+			this.pendingErrors[index] = error;
+			this.hasPendingErrors[index] = 1;
+			this.readyIndices.push(index);
+			this.notifyReady();
 		}
-	};
-	const initialize = (): void => {
-		if (initialized) return;
-		initialized = true;
-		iterators = inputs.map((input) => input[Symbol.asyncIterator]());
-		fastNexts = iterators.map(
-			(iterator) =>
-				(iterator as StreamFastNextIterator<StreamElement<T>>)[
-					STREAM_FAST_NEXT
-				],
+	}
+
+	/** Leave the synchronous paths and record the read when it settles. */
+	private awaitRead(index: number, next: PromiseLike<MergeResult<T>>): void {
+		this.allReadsSynchronous = false;
+		Promise.resolve(next).then(
+			(result) => {
+				this.pendingResults[index] = result;
+				this.markReady(index);
+			},
+			(error: unknown) => {
+				this.pendingErrors[index] = error;
+				this.hasPendingErrors[index] = 1;
+				this.markReady(index);
+			},
 		);
-		watermarks = inputs.map(() => Number.NEGATIVE_INFINITY);
-		statuses = inputs.map((): "active" | "idle" => "active");
-		latestCheckpointStates = inputs.map(() => new Map<string, unknown>());
-		lastCheckpointIds = inputs.map(() => 0n);
-		pendingResults = new Array(inputs.length);
-		pendingFastElements = new Array(inputs.length);
-		hasPendingFastElements = new Uint8Array(inputs.length);
-		pendingErrors = new Array(inputs.length);
-		hasPendingErrors = new Uint8Array(inputs.length);
-		pendingOrder = new Float64Array(inputs.length);
-		for (const index of iterators.keys()) readNext(index);
-		if (inputs.length > 1 && allReadsSynchronous) {
-			let hasOnlyRecords = true;
-			for (const index of iterators.keys()) {
-				const result = pendingResults[index];
-				const element = hasPendingFastElements[index]
-					? pendingFastElements[index]
-					: result?.value;
-				if (
-					hasPendingErrors[index] ||
-					(!hasPendingFastElements[index] && (!result || result.done)) ||
-					!element ||
-					"kind" in element
-				) {
-					hasOnlyRecords = false;
-					break;
-				}
-			}
-			if (hasOnlyRecords) {
-				synchronousRecordMerge = true;
-				readyIndices.length = 0;
-				readyHead = 0;
-			}
-		}
-	};
-	const close = async (): Promise<void> => {
-		if (closed) return;
-		closed = true;
-		if (iterators) closeIteratorsWithoutWaiting(iterators);
-	};
-	const waitForReady = (): Promise<void> =>
-		new Promise((resolve) => {
-			resolveReady = resolve;
+	}
+
+	private waitForReady(): Promise<void> {
+		return new Promise((resolve) => {
+			this.resolveReady = resolve;
 		});
-	const advanceSynchronousRecord = ():
-		| IteratorResult<StreamElement<T>>
-		| undefined => {
-		if (
-			!allReadsSynchronous ||
-			hasWatermarks ||
-			ended.size > 0 ||
-			blocked.size > 0 ||
-			resumeBlocked !== undefined ||
-			pendingOutputs.length > 0
-		) {
-			return undefined;
-		}
-		if (resumeIndex !== undefined) {
-			const index = resumeIndex;
-			resumeIndex = undefined;
-			pendingOrder[index] = nextReadOrder++;
-			hasPendingErrors[index] = 0;
+	}
+
+	/** Several inputs, all synchronous so far: return the next ready record. */
+	private advanceSynchronousRecord(): MergeResult<T> | undefined {
+		if (!this.synchronousPathOpen()) return undefined;
+		const { readyIndices } = this;
+		if (this.resumeIndex !== undefined) {
+			const index = this.resumeIndex;
+			this.resumeIndex = undefined;
+			this.pendingOrder[index] = this.nextReadOrder++;
+			this.hasPendingErrors[index] = 0;
 			try {
-				const next = readStreamIteratorNext(iterators![index]!);
+				const next = readStreamIteratorNext(this.iterators[index]!);
 				if (isPromiseLike(next)) {
-					allReadsSynchronous = false;
-					Promise.resolve(next).then(
-						(result) => {
-							pendingResults[index] = result;
-							markReady(index);
-						},
-						(error: unknown) => {
-							pendingErrors[index] = error;
-							hasPendingErrors[index] = 1;
-							markReady(index);
-						},
-					);
+					this.awaitRead(index, next);
 					return undefined;
 				}
-				pendingResults[index] = next;
+				this.pendingResults[index] = next;
 				readyIndices.push(index);
 			} catch (error) {
-				pendingErrors[index] = error;
-				hasPendingErrors[index] = 1;
+				this.pendingErrors[index] = error;
+				this.hasPendingErrors[index] = 1;
 				readyIndices.push(index);
 			}
 		}
-		if (readyHead === readyIndices.length) return undefined;
-		const index = readyIndices[readyHead]!;
-		const hasFastElement = hasPendingFastElements[index] !== 0;
-		if (
-			hasPendingErrors[index] ||
-			(!hasFastElement && pendingResults[index] === undefined)
-		)
-			return undefined;
-		const result = hasFastElement ? undefined : pendingResults[index]!;
-		const element = hasFastElement
-			? pendingFastElements[index]!
-			: result!.value;
-		if ((!hasFastElement && result!.done) || "kind" in element) {
-			return undefined;
-		}
-		readyHead += 1;
-		if (readyHead === readyIndices.length) {
+		if (this.readyHead === readyIndices.length) return undefined;
+		const index = readyIndices[this.readyHead]!;
+		const element = this.readyRecord(index);
+		if (element === undefined) return undefined;
+		this.readyHead += 1;
+		if (this.readyHead === readyIndices.length) {
 			readyIndices.length = 0;
-			readyHead = 0;
+			this.readyHead = 0;
 		}
-		if (hasFastElement) {
-			pendingFastElements[index] = undefined;
-			hasPendingFastElements[index] = 0;
-		} else {
-			pendingResults[index] = undefined;
-		}
-		resumeIndex = index;
-		return yielded(element);
-	};
-	const advanceSingleSynchronousRecord = ():
-		| IteratorResult<StreamElement<T>>
-		| undefined => {
-		if (
-			inputs.length !== 1 ||
-			!allReadsSynchronous ||
-			hasWatermarks ||
-			ended.size > 0 ||
-			blocked.size > 0 ||
-			resumeBlocked !== undefined ||
-			pendingOutputs.length > 0
-		) {
-			return undefined;
-		}
-		if (resumeIndex !== undefined) {
-			resumeIndex = undefined;
-			pendingOrder[0] = nextReadOrder++;
-			hasPendingErrors[0] = 0;
+		this.takePending(index);
+		this.resumeIndex = index;
+		return yieldedResult(element);
+	}
+
+	/** One synchronous input: return its next record without queueing. */
+	private advanceSingleSynchronousRecord(): MergeResult<T> | undefined {
+		if (!this.synchronousPathOpen()) return undefined;
+		const { readyIndices } = this;
+		if (this.resumeIndex !== undefined) {
+			this.resumeIndex = undefined;
+			this.pendingOrder[0] = this.nextReadOrder++;
+			this.hasPendingErrors[0] = 0;
 			try {
-				const next = readStreamIteratorNext(iterators![0]!);
+				const next = readStreamIteratorNext(this.iterators[0]!);
 				if (isPromiseLike(next)) {
-					allReadsSynchronous = false;
-					Promise.resolve(next).then(
-						(result) => {
-							pendingResults[0] = result;
-							markReady(0);
-						},
-						(error: unknown) => {
-							pendingErrors[0] = error;
-							hasPendingErrors[0] = 1;
-							markReady(0);
-						},
-					);
+					this.awaitRead(0, next);
 					return undefined;
 				}
-				pendingResults[0] = next;
+				this.pendingResults[0] = next;
 			} catch (error) {
-				pendingErrors[0] = error;
-				hasPendingErrors[0] = 1;
+				this.pendingErrors[0] = error;
+				this.hasPendingErrors[0] = 1;
 			}
 			readyIndices.length = 0;
-			readyHead = 0;
+			this.readyHead = 0;
 			readyIndices.push(0);
 		}
-		if (readyHead === readyIndices.length || hasPendingErrors[0]) {
+		if (this.readyHead === readyIndices.length || this.hasPendingErrors[0]) {
 			return undefined;
 		}
-		const result = pendingResults[0]!;
+		const result = this.pendingResults[0]!;
 		if (result.done || "kind" in result.value) return undefined;
-		pendingResults[0] = undefined;
+		this.pendingResults[0] = undefined;
 		readyIndices.length = 0;
-		readyHead = 0;
-		resumeIndex = 0;
-		return yielded(result.value);
-	};
-	const switchToGeneralMerge = (): void => {
-		synchronousRecordMerge = false;
-		readyIndices.length = 0;
-		readyHead = 0;
-		for (let offset = 0; offset < inputs.length; offset += 1) {
-			const index = (nextSynchronousInput + offset) % inputs.length;
-			if (
-				pendingResults[index] !== undefined ||
-				hasPendingFastElements[index] ||
-				hasPendingErrors[index]
-			) {
-				readyIndices.push(index);
-			}
-		}
-	};
-	const takeSynchronousRecordMerge = (): StreamElement<T> | undefined => {
-		if (!synchronousRecordMerge) return undefined;
-		if (resumeIndex !== undefined) {
-			const index = resumeIndex;
-			resumeIndex = undefined;
-			const readOrder = nextReadOrder++;
-			pendingOrder[index] = readOrder;
-			hasPendingErrors[index] = 0;
-			try {
-				const fastElement = fastNexts[index]?.();
-				if (fastElement === STREAM_FAST_NEXT_DONE) {
-					pendingFastElements[index] = undefined;
-					hasPendingFastElements[index] = 0;
-					pendingResults[index] = done();
-				} else if (fastElement !== undefined) {
-					pendingResults[index] = undefined;
-					pendingFastElements[index] = fastElement;
-					hasPendingFastElements[index] = 1;
-				} else {
-					const next = readStreamIteratorNext(iterators![index]!);
-					if (isPromiseLike(next)) {
-						allReadsSynchronous = false;
-						Promise.resolve(next).then(
-							(result) => {
-								pendingResults[index] = result;
-								markReady(index);
-							},
-							(error: unknown) => {
-								pendingErrors[index] = error;
-								hasPendingErrors[index] = 1;
-								markReady(index);
-							},
-						);
-						switchToGeneralMerge();
-						return undefined;
-					}
-					pendingFastElements[index] = undefined;
-					hasPendingFastElements[index] = 0;
-					pendingResults[index] = next;
-				}
-			} catch (error) {
-				pendingErrors[index] = error;
-				hasPendingErrors[index] = 1;
-			}
-		}
-		const index = nextSynchronousInput;
-		const hasFastElement = hasPendingFastElements[index] !== 0;
+		this.readyHead = 0;
+		this.resumeIndex = 0;
+		return yieldedResult(result.value);
+	}
+
+	/** Whether nothing besides plain records needs the general path. */
+	private synchronousPathOpen(): boolean {
+		return (
+			this.allReadsSynchronous &&
+			!this.hasWatermarks &&
+			this.ended.size === 0 &&
+			this.blocked.size === 0 &&
+			this.resumeBlocked === undefined &&
+			this.pendingOutputs.length === 0
+		);
+	}
+
+	/** The record pending for `index`, if its read produced one. */
+	private readyRecord(index: number): StreamElement<T> | undefined {
+		const hasFastElement = this.hasPendingFastElements[index] !== 0;
 		if (
-			hasPendingErrors[index] ||
-			(!hasFastElement && pendingResults[index] === undefined)
+			this.hasPendingErrors[index] ||
+			(!hasFastElement && this.pendingResults[index] === undefined)
 		) {
-			switchToGeneralMerge();
 			return undefined;
 		}
-		const result = hasFastElement ? undefined : pendingResults[index]!;
+		const result = hasFastElement ? undefined : this.pendingResults[index]!;
 		const element = hasFastElement
-			? pendingFastElements[index]!
+			? this.pendingFastElements[index]!
 			: result!.value;
 		if ((!hasFastElement && result!.done) || "kind" in element) {
-			switchToGeneralMerge();
 			return undefined;
 		}
-		if (hasFastElement) {
-			pendingFastElements[index] = undefined;
-			hasPendingFastElements[index] = 0;
-		} else {
-			pendingResults[index] = undefined;
-		}
-		resumeIndex = index;
-		const nextIndex = index + 1;
-		nextSynchronousInput = nextIndex === inputCount ? 0 : nextIndex;
 		return element;
-	};
-	const advanceSynchronousRecordMerge = ():
-		| IteratorResult<StreamElement<T>>
-		| undefined => {
-		const element = takeSynchronousRecordMerge();
-		return element === undefined ? undefined : yielded(element);
-	};
-	const fail = (error: unknown): Promise<IteratorResult<StreamElement<T>>> =>
-		close().then(() => {
-			throw error;
-		});
-	const advance = ():
-		| IteratorResult<StreamElement<T>>
-		| Promise<IteratorResult<StreamElement<T>>> => {
-		if (closed) return done();
+	}
+
+	/** Clear the element pending for `index` once it is taken. */
+	private takePending(index: number): void {
+		if (this.hasPendingFastElements[index] !== 0) {
+			this.pendingFastElements[index] = undefined;
+			this.hasPendingFastElements[index] = 0;
+		} else {
+			this.pendingResults[index] = undefined;
+		}
+	}
+
+	private switchToGeneralMerge(): void {
+		this.synchronousRecordMerge = false;
+		this.readyIndices.length = 0;
+		this.readyHead = 0;
+		for (let offset = 0; offset < this.inputCount; offset += 1) {
+			const index = (this.nextSynchronousInput + offset) % this.inputCount;
+			if (
+				this.pendingResults[index] !== undefined ||
+				this.hasPendingFastElements[index] ||
+				this.hasPendingErrors[index]
+			) {
+				this.readyIndices.push(index);
+			}
+		}
+	}
+
+	/** Round-robin record merge while every input yields records synchronously. */
+	private takeSynchronousRecordMerge(): StreamElement<T> | undefined {
+		if (!this.synchronousRecordMerge) return undefined;
+		if (this.resumeIndex !== undefined) {
+			const index = this.resumeIndex;
+			this.resumeIndex = undefined;
+			if (!this.readSynchronously(index)) {
+				this.switchToGeneralMerge();
+				return undefined;
+			}
+		}
+		const index = this.nextSynchronousInput;
+		const element = this.readyRecord(index);
+		if (element === undefined) {
+			this.switchToGeneralMerge();
+			return undefined;
+		}
+		this.takePending(index);
+		this.resumeIndex = index;
+		const nextIndex = index + 1;
+		this.nextSynchronousInput = nextIndex === this.inputCount ? 0 : nextIndex;
+		return element;
+	}
+
+	/** Read input `index` through its fast path; false when the read is async. */
+	private readSynchronously(index: number): boolean {
+		this.pendingOrder[index] = this.nextReadOrder++;
+		this.hasPendingErrors[index] = 0;
 		try {
-			initialize();
-			if (synchronousRecordMerge) {
-				const synchronousRecord = advanceSynchronousRecordMerge();
-				if (synchronousRecord) return synchronousRecord;
-			}
-			if (pendingOutputs.length > 0) {
-				return yielded(pendingOutputs.shift()!);
-			}
-			const synchronousRecord =
-				inputs.length === 1
-					? advanceSingleSynchronousRecord()
-					: advanceSynchronousRecord();
-			if (synchronousRecord) return synchronousRecord;
-			if (resumeBlocked) {
-				const blockedIndices = resumeBlocked;
-				resumeBlocked = undefined;
-				for (const index of blockedIndices) {
-					blocked.delete(index);
-					readNext(index);
+			const fastElement = this.fastNexts[index]?.();
+			if (fastElement === STREAM_FAST_NEXT_DONE) {
+				this.pendingFastElements[index] = undefined;
+				this.hasPendingFastElements[index] = 0;
+				this.pendingResults[index] = doneResult();
+			} else if (fastElement !== undefined) {
+				this.pendingResults[index] = undefined;
+				this.pendingFastElements[index] = fastElement;
+				this.hasPendingFastElements[index] = 1;
+			} else {
+				const next = readStreamIteratorNext(this.iterators[index]!);
+				if (isPromiseLike(next)) {
+					this.awaitRead(index, next);
+					return false;
 				}
-			}
-			if (resumeIndex !== undefined) {
-				const index = resumeIndex;
-				resumeIndex = undefined;
-				readNext(index);
-			}
-
-			while (true) {
-				if (pendingOutputs.length > 0) {
-					return yielded(pendingOutputs.shift()!);
-				}
-				if (ended.size === inputs.length) {
-					return close().then(done);
-				}
-				if (readyHead === readyIndices.length) {
-					return waitForReady().then(() => advance());
-				}
-				const index = readyIndices[readyHead++]!;
-				if (readyHead === readyIndices.length) {
-					readyIndices.length = 0;
-					readyHead = 0;
-				}
-				if (hasPendingErrors[index]) return fail(pendingErrors[index]);
-				const hasFastElement = hasPendingFastElements[index] !== 0;
-				const result = hasFastElement ? undefined : pendingResults[index]!;
-				const element = hasFastElement
-					? pendingFastElements[index]!
-					: result!.value;
-				if (hasFastElement) {
-					pendingFastElements[index] = undefined;
-					hasPendingFastElements[index] = 0;
-				} else {
-					pendingResults[index] = undefined;
-				}
-				if (!hasFastElement && result!.done) {
-					ended.add(index);
-					watermarks[index] = Number.POSITIVE_INFINITY;
-					const status = mergedWatermarkStatus(statuses, ended);
-					if (status !== emittedStatus) {
-						emittedStatus = status;
-						pendingOutputs.push(watermarkStatusElement(status));
-					}
-					if (hasWatermarks) {
-						const watermark =
-							ended.size === inputs.length
-								? Number.POSITIVE_INFINITY
-								: minimumActiveWatermark(watermarks, statuses, ended);
-						if (watermark !== undefined && watermark > emittedWatermark) {
-							emittedWatermark = watermark;
-							pendingOutputs.push(watermarkElement(watermark));
-						}
-					}
-					const activeInputs = inputs.length - ended.size;
-					if (blocked.size > 0 && blocked.size === activeInputs) {
-						pendingOutputs.push(
-							alignedCheckpoint(
-								inputs.length,
-								ended,
-								blocked,
-								latestCheckpointStates,
-								lastCheckpointIds,
-							),
-						);
-						resumeBlocked = [...blocked.keys()];
-					}
-					continue;
-				}
-
-				if (!("kind" in element)) {
-					resumeIndex = index;
-					return yielded(element);
-				}
-				if (element.kind === "checkpoint") {
-					const previousId = lastCheckpointIds[index] ?? 0n;
-					if (element.checkpointId <= previousId) {
-						throw new Error(
-							`Union input ${index} emitted checkpoint ${element.checkpointId} ` +
-								`after ${previousId}`,
-						);
-					}
-					blocked.set(index, element);
-					latestCheckpointStates[index] = new Map(element.states);
-					lastCheckpointIds[index] = element.checkpointId;
-					const activeInputs = inputs.length - ended.size;
-					if (blocked.size === activeInputs) {
-						pendingOutputs.push(
-							alignedCheckpoint(
-								inputs.length,
-								ended,
-								blocked,
-								latestCheckpointStates,
-								lastCheckpointIds,
-							),
-						);
-						resumeBlocked = [...blocked.keys()];
-					}
-					continue;
-				}
-				if (element.kind === "watermark") {
-					hasWatermarks = true;
-					validateWatermark(element);
-					const previous = watermarks[index] ?? Number.NEGATIVE_INFINITY;
-					if (element.timestamp > previous) {
-						watermarks[index] = element.timestamp;
-						const watermark = minimumActiveWatermark(
-							watermarks,
-							statuses,
-							ended,
-						);
-						if (watermark !== undefined && watermark > emittedWatermark) {
-							emittedWatermark = watermark;
-							resumeIndex = index;
-							return yielded(watermarkElement(watermark));
-						}
-					}
-				} else if (
-					element.kind === "watermark-status" &&
-					isSourceSplitFinished(element)
-				) {
-					// Split completion is not an input status change; forward it to
-					// the split-aware watermark generator downstream.
-					if (element.sourceSplitId !== undefined) {
-						resumeIndex = index;
-						return yielded(sourceSplitFinishedMarker(element, emittedStatus));
-					}
-				} else if (element.kind === "watermark-status") {
-					statuses[index] = element.status;
-					const status = mergedWatermarkStatus(statuses, ended);
-					if (status !== emittedStatus) {
-						emittedStatus = status;
-						pendingOutputs.push(watermarkStatusElement(status));
-					}
-					if (status === "active" && hasWatermarks) {
-						const watermark = minimumActiveWatermark(
-							watermarks,
-							statuses,
-							ended,
-						);
-						if (watermark !== undefined && watermark > emittedWatermark) {
-							emittedWatermark = watermark;
-							pendingOutputs.push(watermarkElement(watermark));
-						}
-					}
-					if (pendingOutputs.length > 0) {
-						resumeIndex = index;
-						return yielded(pendingOutputs.shift()!);
-					}
-				} else {
-					resumeIndex = index;
-					return yielded(element);
-				}
-
-				readNext(index);
+				this.pendingFastElements[index] = undefined;
+				this.hasPendingFastElements[index] = 0;
+				this.pendingResults[index] = next;
 			}
 		} catch (error) {
-			return fail(error);
+			this.pendingErrors[index] = error;
+			this.hasPendingErrors[index] = 1;
 		}
-	};
-	const next = ():
-		| IteratorResult<StreamElement<T>>
-		| Promise<IteratorResult<StreamElement<T>>> => {
-		if (synchronousRecordMerge) {
-			const synchronousRecord = advanceSynchronousRecordMerge();
+		return true;
+	}
+
+	private fail(error: unknown): Promise<MergeResult<T>> {
+		return this.close().then(() => {
+			throw error;
+		});
+	}
+
+	private advance(): MergeResult<T> | Promise<MergeResult<T>> {
+		if (this.closed) return doneResult();
+		try {
+			this.initialize();
+			if (this.synchronousRecordMerge) {
+				const element = this.takeSynchronousRecordMerge();
+				if (element !== undefined) return yieldedResult(element);
+			}
+			if (this.pendingOutputs.length > 0) {
+				return yieldedResult(this.pendingOutputs.shift()!);
+			}
+			const synchronousRecord =
+				this.inputCount === 1
+					? this.advanceSingleSynchronousRecord()
+					: this.advanceSynchronousRecord();
 			if (synchronousRecord) return synchronousRecord;
+			if (this.resumeBlocked) {
+				const blockedIndices = this.resumeBlocked;
+				this.resumeBlocked = undefined;
+				for (const index of blockedIndices) {
+					this.blocked.delete(index);
+					this.readNext(index);
+				}
+			}
+			if (this.resumeIndex !== undefined) {
+				const index = this.resumeIndex;
+				this.resumeIndex = undefined;
+				this.readNext(index);
+			}
+			return this.advanceReady();
+		} catch (error) {
+			return this.fail(error);
 		}
-		return advance();
-	};
-	const iterator = {
-		next,
-		[STREAM_FAST_NEXT]():
-			| StreamElement<T>
-			| typeof STREAM_FAST_NEXT_DONE
-			| undefined {
-			if (closed) return STREAM_FAST_NEXT_DONE;
-			initialize();
-			return takeSynchronousRecordMerge();
-		},
-		async return(): Promise<IteratorResult<StreamElement<T>>> {
-			await close();
-			return done();
-		},
-	};
-	return asMaybeAsyncIterable({
-		[Symbol.asyncIterator]: () => iterator,
-	});
+	}
+
+	/** Consume settled reads until one of them produces output. */
+	private advanceReady(): MergeResult<T> | Promise<MergeResult<T>> {
+		const { readyIndices } = this;
+		while (true) {
+			if (this.pendingOutputs.length > 0) {
+				return yieldedResult(this.pendingOutputs.shift()!);
+			}
+			if (this.ended.size === this.inputCount) {
+				return this.close().then(doneResult<StreamElement<T>>);
+			}
+			if (this.readyHead === readyIndices.length) {
+				return this.waitForReady().then(() => this.advance());
+			}
+			const index = readyIndices[this.readyHead++]!;
+			if (this.readyHead === readyIndices.length) {
+				readyIndices.length = 0;
+				this.readyHead = 0;
+			}
+			if (this.hasPendingErrors[index]) {
+				return this.fail(this.pendingErrors[index]);
+			}
+			const hasFastElement = this.hasPendingFastElements[index] !== 0;
+			const result = hasFastElement ? undefined : this.pendingResults[index]!;
+			const element = hasFastElement
+				? this.pendingFastElements[index]!
+				: result!.value;
+			this.takePending(index);
+			if (!hasFastElement && result!.done) {
+				this.onInputEnded(index);
+				continue;
+			}
+			if (!("kind" in element)) {
+				this.resumeIndex = index;
+				return yieldedResult(element);
+			}
+			if (element.kind === "checkpoint") {
+				this.onCheckpoint(index, element);
+				continue;
+			}
+			const output = this.onControlElement(index, element);
+			if (output) return output;
+			this.readNext(index);
+		}
+	}
+
+	private onInputEnded(index: number): void {
+		const { ended } = this;
+		ended.add(index);
+		this.watermarks[index] = Number.POSITIVE_INFINITY;
+		const status = mergedWatermarkStatus(this.statuses, ended);
+		if (status !== this.emittedStatus) {
+			this.emittedStatus = status;
+			this.pendingOutputs.push(watermarkStatusElement(status));
+		}
+		if (this.hasWatermarks) {
+			const watermark =
+				ended.size === this.inputCount
+					? Number.POSITIVE_INFINITY
+					: minimumActiveWatermark(this.watermarks, this.statuses, ended);
+			if (watermark !== undefined && watermark > this.emittedWatermark) {
+				this.emittedWatermark = watermark;
+				this.pendingOutputs.push(watermarkElement(watermark));
+			}
+		}
+		const activeInputs = this.inputCount - ended.size;
+		if (this.blocked.size > 0 && this.blocked.size === activeInputs) {
+			this.emitAlignedCheckpoint();
+		}
+	}
+
+	/** Block an input at its barrier until every active input reaches one. */
+	private onCheckpoint(index: number, element: StreamCheckpointBarrier): void {
+		const previousId = this.lastCheckpointIds[index] ?? 0n;
+		if (element.checkpointId <= previousId) {
+			throw new Error(
+				`Union input ${index} emitted checkpoint ${element.checkpointId} ` +
+					`after ${previousId}`,
+			);
+		}
+		this.blocked.set(index, element);
+		this.latestCheckpointStates[index] = new Map(element.states);
+		this.lastCheckpointIds[index] = element.checkpointId;
+		if (this.blocked.size === this.inputCount - this.ended.size) {
+			this.emitAlignedCheckpoint();
+		}
+	}
+
+	private emitAlignedCheckpoint(): void {
+		this.pendingOutputs.push(
+			alignedCheckpoint(
+				this.inputCount,
+				this.ended,
+				this.blocked,
+				this.latestCheckpointStates,
+				this.lastCheckpointIds,
+			),
+		);
+		this.resumeBlocked = [...this.blocked.keys()];
+	}
+
+	/**
+	 * Combine a watermark or status into the merged output. Returns the output
+	 * to yield, or undefined when the input should be read again.
+	 */
+	private onControlElement(
+		index: number,
+		element: StreamWatermark | StreamWatermarkStatus | StreamSideOutput,
+	): MergeResult<T> | undefined {
+		if (element.kind === "watermark") {
+			this.hasWatermarks = true;
+			validateWatermark(element);
+			const previous = this.watermarks[index] ?? Number.NEGATIVE_INFINITY;
+			if (element.timestamp > previous) {
+				this.watermarks[index] = element.timestamp;
+				const watermark = minimumActiveWatermark(
+					this.watermarks,
+					this.statuses,
+					this.ended,
+				);
+				if (watermark !== undefined && watermark > this.emittedWatermark) {
+					this.emittedWatermark = watermark;
+					this.resumeIndex = index;
+					return yieldedResult(watermarkElement(watermark));
+				}
+			}
+			return undefined;
+		}
+		if (element.kind === "watermark-status" && isSourceSplitFinished(element)) {
+			// Split completion is not an input status change; forward it to the
+			// split-aware watermark generator downstream.
+			if (element.sourceSplitId === undefined) return undefined;
+			this.resumeIndex = index;
+			return yieldedResult(
+				sourceSplitFinishedMarker(element, this.emittedStatus),
+			);
+		}
+		if (element.kind === "watermark-status") {
+			return this.onInputStatus(index, element.status);
+		}
+		this.resumeIndex = index;
+		return yieldedResult(element);
+	}
+
+	private onInputStatus(
+		index: number,
+		inputStatus: "active" | "idle",
+	): MergeResult<T> | undefined {
+		this.statuses[index] = inputStatus;
+		const status = mergedWatermarkStatus(this.statuses, this.ended);
+		if (status !== this.emittedStatus) {
+			this.emittedStatus = status;
+			this.pendingOutputs.push(watermarkStatusElement(status));
+		}
+		if (status === "active" && this.hasWatermarks) {
+			const watermark = minimumActiveWatermark(
+				this.watermarks,
+				this.statuses,
+				this.ended,
+			);
+			if (watermark !== undefined && watermark > this.emittedWatermark) {
+				this.emittedWatermark = watermark;
+				this.pendingOutputs.push(watermarkElement(watermark));
+			}
+		}
+		if (this.pendingOutputs.length === 0) return undefined;
+		this.resumeIndex = index;
+		return yieldedResult(this.pendingOutputs.shift()!);
+	}
 }
 
 async function closeIterator<T>(iterator: AsyncIterator<T>): Promise<void> {

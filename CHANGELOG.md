@@ -55,6 +55,12 @@
 - A pending savepoint in a worker group fails when worker 0 completes,
   instead of waiting for the rest of the group.
 - A remote worker connection must register within 5 seconds.
+- A SQL `WHERE` comparison between values of different types, or with a
+  value that is not a scalar such as a `Date`, fails the job with a
+  `TableQueryError` for every operator. Before, `=` and `<>` silently
+  compared such values as unequal while `<` and the other orderings threw.
+  Booleans can now be ordered (`FALSE < TRUE`), `=` treats `-0` as `0`,
+  and NaN compares as in IEEE 754.
 - `withWatermarks(strategy)` applies the strategy's timestamp assigner in a
   new `"<name> Timestamp Assigner"` operator, as `fromSource()` does. Before,
   it ignored the assigner, so a job failed on records without timestamps or
@@ -129,6 +135,17 @@
 - An operator or sink that ignores the abort signal no longer blocks
   recovery or `cancel()`. After 6 seconds the job stops waiting and names
   the stuck operator.
+- Two-input keyed operators (interval and window joins, `coGroup()`,
+  `KeyedCoProcessFunction`, and keyed broadcast) at parallelism 1 used the
+  key of an earlier `keyBy()` when a keyed operator such as `filter()` came
+  between, so they silently missed matches or read another key's state.
+  Every keyed exchange now sets its own key on the records it routes.
+- An interval join no longer misses matches when records at timestamps
+  `-0` and `0` share a key.
+- `sqlQuery()` rejects a `WHERE` clause nesting parentheses and `NOT` more
+  than 100 levels deep with a `TableQueryError` instead of a stack
+  overflow, and long chains of `AND` and `OR` no longer overflow the stack
+  when the job runs.
 - Checkpoint state too large for a remote worker frame fails with an error
   that names the checkpoint, the largest operator states, and the
   `maxFrameBytes` option that raises the limit, instead of a bare

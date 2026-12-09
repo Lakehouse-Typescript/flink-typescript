@@ -1,4 +1,7 @@
-import type { StreamExecutionEnvironment } from "./execution-environment.js";
+import type {
+	StreamExecutionEnvironment,
+	StreamExecutionResult,
+} from "./execution-environment.js";
 import type { StreamNodeStateRescaler } from "./graph.js";
 import { transformAsyncIterable } from "./async-iterable.js";
 import type {
@@ -39,7 +42,11 @@ import {
 	rescaleKeyedProcessState as rescaleKeyedProcessSnapshots,
 } from "./keyed-process-function.js";
 import type { KeyedProcessFunction } from "./keyed-process-function.js";
-import { keyedValueToken, MapStateDescriptor } from "./managed-state.js";
+import {
+	type AnyMapStateDescriptor,
+	keyedValueToken,
+	MapStateDescriptor,
+} from "./managed-state.js";
 import {
 	defaultMaxParallelism,
 	FLINK_KEY_GROUP_HASH_ALGORITHM,
@@ -168,10 +175,10 @@ export class DataStream<T> {
 
 	broadcast(): DataStream<T>;
 	broadcast(
-		...stateDescriptors: readonly MapStateDescriptor<unknown, unknown>[]
+		...stateDescriptors: readonly AnyMapStateDescriptor[]
 	): BroadcastStream<T>;
 	broadcast(
-		...stateDescriptors: readonly MapStateDescriptor<unknown, unknown>[]
+		...stateDescriptors: readonly AnyMapStateDescriptor[]
 	): DataStream<T> | BroadcastStream<T> {
 		if (stateDescriptors.length === 0) {
 			return this.withInputPartitioner({ kind: "broadcast" });
@@ -836,10 +843,26 @@ export class DataStream<T> {
 		return this.environment.stream<T>(nodeId);
 	}
 
+	/**
+	 * Writes the stream to a sink. Read the sink's value after the job with
+	 * {@link DataStreamSink.valueFrom}.
+	 */
+	sinkTo<TResult>(
+		sink: StreamSink<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, TResult>;
+	sinkTo<TResult>(
+		sink: StreamSinkFactory<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, SinkFactoryValue<TResult>>;
+	sinkTo<TResult>(
+		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
 		name = sink.name ?? "Sink",
-	): DataStreamSink<T> {
+	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>> {
 		return this.environment.registerSink(
 			this.nodeId,
 			sink,
@@ -1121,16 +1144,37 @@ export class KeyedStream<K, T> {
 		return this.input.union(...others);
 	}
 
+	/**
+	 * Writes the stream to a sink partitioned by key. Read the sink's value
+	 * after the job with {@link DataStreamSink.valueFrom}.
+	 */
+	sinkTo<TResult>(
+		sink: StreamSink<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, TResult>;
+	sinkTo<TResult>(
+		sink: StreamSinkFactory<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, SinkFactoryValue<TResult>>;
+	sinkTo<TResult>(
+		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
+		name?: string,
+	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
 		name = sink.name ?? "Keyed Sink",
-	): DataStreamSink<T> {
+	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>> {
 		return this.input.environment
-			.registerSink(this.input.nodeId, sink, name, {
-				kind: "keyed",
-				selectKey: (value) => this.selector(value as T),
-				maxParallelism: defaultMaxParallelism(this.parallelism),
-			})
+			.registerSink<T, TResult | SinkFactoryValue<TResult>>(
+				this.input.nodeId,
+				sink,
+				name,
+				{
+					kind: "keyed",
+					selectKey: (value) => this.selector(value as T),
+					maxParallelism: defaultMaxParallelism(this.parallelism),
+				},
+			)
 			.setParallelism(this.parallelism);
 	}
 
@@ -1713,19 +1757,25 @@ export class KeyedStream<K, T> {
 }
 
 export class BroadcastStream<T> extends DataStream<T> {
-	readonly stateDescriptors: readonly MapStateDescriptor<unknown, unknown>[];
+	readonly stateDescriptors: readonly AnyMapStateDescriptor[];
 
 	constructor(
 		stream: DataStream<T>,
-		stateDescriptors: readonly MapStateDescriptor<unknown, unknown>[],
+		stateDescriptors: readonly AnyMapStateDescriptor[],
 	) {
 		super(stream.environment, stream.nodeId, stream.inputPartitioner);
 		this.stateDescriptors = stateDescriptors;
 	}
 }
 
+/**
+ * The value a sink factory returns: one writer's value when the sink runs
+ * as one subtask, or every writer's value in subtask order.
+ */
+export type SinkFactoryValue<TResult> = TResult | readonly TResult[];
+
 // biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
-export class DataStreamSink<T = unknown> {
+export class DataStreamSink<T = unknown, TValue = unknown> {
 	constructor(
 		readonly id: number,
 		readonly nodeId: number,
@@ -1739,6 +1789,20 @@ export class DataStreamSink<T = unknown> {
 		}
 		this.environment.setSinkParallelism(this.id, parallelism);
 		return this;
+	}
+
+	/**
+	 * Reads this sink's value from a finished job. Throws when the job did not
+	 * run the sink in this process, as on a worker that hosts none of it.
+	 */
+	valueFrom(result: StreamExecutionResult): TValue {
+		const entry = result.sinks.find(({ id }) => id === this.id);
+		if (!entry) {
+			throw new Error(
+				`Sink ${this.name} has no value in job ${result.jobName}; it did not run in this process`,
+			);
+		}
+		return entry.value as TValue;
 	}
 }
 

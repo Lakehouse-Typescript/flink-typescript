@@ -10,7 +10,10 @@ export {
 	KeyedStream,
 	TimeWindowedStream,
 } from "./stream/data-stream.js";
-export type { TimestampAssigner } from "./stream/data-stream.js";
+export type {
+	SinkFactoryValue,
+	TimestampAssigner,
+} from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
 export type { TemporaryViewOptions } from "./stream/table-api.js";
@@ -162,6 +165,8 @@ export type {
 	OperatorStateContext,
 	BroadcastState,
 	ManagedStateContext,
+	AnyListStateDescriptor,
+	AnyMapStateDescriptor,
 	KeyedStateContext,
 	KeyedStateFunction,
 	KeyedStateKind,

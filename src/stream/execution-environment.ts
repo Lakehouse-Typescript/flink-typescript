@@ -656,14 +656,14 @@ export class StreamExecutionEnvironment {
 		return this.graph.addUnion(inputIds, name);
 	}
 
-	registerSink<T, TResult>(
+	registerSink<T, TValue>(
 		nodeId: number,
-		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
+		sink: StreamSink<T, unknown> | StreamSinkFactory<T, unknown>,
 		name: string,
 		inputPartitioner?: StreamEdgePartitioner,
-	): DataStreamSink<T> {
+	): DataStreamSink<T, TValue> {
 		const id = this.graph.addSink(nodeId, sink, name, inputPartitioner);
-		return new DataStreamSink<T>(id, nodeId, name, this);
+		return new DataStreamSink<T, TValue>(id, nodeId, name, this);
 	}
 
 	executionPlan(): StreamExecutionPlan {

@@ -135,10 +135,24 @@ export interface ReadOnlyBroadcastState<UK, UV> {
 	isEmpty(): boolean;
 }
 
+/**
+ * Any map state descriptor, whatever its key and value types. Its type
+ * marker takes a key, so only `never` accepts every key type.
+ */
+export type AnyMapStateDescriptor = MapStateDescriptor<never, unknown>;
+
+/** Any list state descriptor, whatever its element type. */
+export interface AnyListStateDescriptor {
+	readonly kind: "list";
+	readonly name: string;
+	readonly __stateType?: (value: never) => unknown;
+}
+
+/** Any value, list, or map state descriptor, whatever its types. */
 export type ManagedStateDescriptor =
 	| ValueStateDescriptor<unknown>
-	| ListStateDescriptor<unknown>
-	| MapStateDescriptor<unknown, unknown>;
+	| AnyListStateDescriptor
+	| AnyMapStateDescriptor;
 
 export type ManagedStateValue<Descriptor extends ManagedStateDescriptor> =
 	Descriptor extends ValueStateDescriptor<infer T>
@@ -354,7 +368,9 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 						descriptor,
 					) as ManagedStateValue<Descriptor>;
 				} else if (descriptor instanceof MapStateDescriptor) {
-					state = this.getMapState(descriptor) as ManagedStateValue<Descriptor>;
+					state = this.getMapState(
+						descriptor as MapStateDescriptor<unknown, unknown>,
+					) as ManagedStateValue<Descriptor>;
 				} else {
 					throw new TypeError("Unsupported keyed state descriptor");
 				}

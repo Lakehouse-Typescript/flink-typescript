@@ -290,3 +290,44 @@ test("one-shot collection sources run without checkpoints and reject checkpoint 
 		/must implement checkpoint snapshot and restore support/u,
 	);
 });
+
+test("a sink reads its own value from the job result", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const numbers = environment.fromElements(1, 2, 3, 4);
+	const collected = numbers.map((value) => value * 10).sinkTo(collectSink());
+	const counting = {
+		name: "Counting Sink",
+		createWriter() {
+			return {
+				async write(records) {
+					let count = 0;
+					for await (const _record of records) count += 1;
+					return count;
+				},
+			};
+		},
+	};
+	const counted = numbers
+		.keyBy((value) => value % 2)
+		.setParallelism(2)
+		.sinkTo(counting);
+	const result = await environment.execute("sink-values");
+
+	assert.deepEqual(
+		collected.valueFrom(result).map(({ value }) => value),
+		[10, 20, 30, 40],
+	);
+	const counts = counted.valueFrom(result);
+	assert.equal(counts.length, 2);
+	assert.equal(
+		counts.reduce((total, count) => total + count, 0),
+		4,
+	);
+
+	const other = new StreamExecutionEnvironment();
+	const unrun = other.fromElements(1).sinkTo(collectSink(), "Unrun");
+	assert.throws(
+		() => unrun.valueFrom({ ...result, sinks: [] }),
+		/Sink Unrun has no value in job sink-values/u,
+	);
+});

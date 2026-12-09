@@ -5,6 +5,23 @@ import test from "node:test";
 const declarations = (file) =>
 	readFile(new URL(`../dist/stream/${file}.d.ts`, import.meta.url), "utf8");
 
+/**
+ * Asserts that class `name` can be created only by the library: the build
+ * declares its internal constructor `protected` and without parameters.
+ */
+function assertNoPublicConstructor(declaration, name) {
+	assert.doesNotMatch(
+		declaration,
+		/^\s+(?:public\s+)?constructor\(/mu,
+		`${name} constructor`,
+	);
+	assert.match(
+		declaration,
+		/^\s+protected constructor\(\);$/mu,
+		`${name} constructor`,
+	);
+}
+
 /** The declaration of class `name` in `source`, whatever its type parameters. */
 function classDeclaration(source, name) {
 	const match = new RegExp(`^export declare class ${name}\\b`, "mu").exec(
@@ -46,10 +63,9 @@ test("published stream classes have no public constructors or graph fields", asy
 		["keyed-stream", "KeyedStream"],
 		["data-stream", "BroadcastStream"],
 	]) {
-		assert.doesNotMatch(
+		assertNoPublicConstructor(
 			classDeclaration(await declarations(file), name),
-			/constructor\(/u,
-			`${name} constructor`,
+			name,
 		);
 	}
 	assert.doesNotMatch(
@@ -64,10 +80,9 @@ test("published join and pattern streams have no public constructors", async () 
 		["window-join", "CoGroupedStreams"],
 		["cep", "PatternStream"],
 	]) {
-		assert.doesNotMatch(
+		assertNoPublicConstructor(
 			classDeclaration(await declarations(file), name),
-			/constructor\(/u,
-			`${name} constructor`,
+			name,
 		);
 	}
 });

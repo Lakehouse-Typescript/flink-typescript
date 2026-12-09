@@ -27,12 +27,15 @@ test("the interval waits the minimum pause after a checkpoint completes", async 
 	try {
 		triggers.start();
 		await waitFor(() => requested.length === 1);
-		await triggers.complete(1n);
+		// Read the clock before complete(), which records the completion
+		// time itself, so the measured pause can only be too long.
 		const completedAt = performance.now();
+		await triggers.complete(1n);
 		await delay(200);
 		assert.equal(requested.length, 1, "no checkpoint during the pause");
 		await waitFor(() => requested.length === 2);
-		assert.ok(requested[1].at - completedAt >= 395);
+		const pauseMs = requested[1].at - completedAt;
+		assert.ok(pauseMs >= 400, `paused ${pauseMs} ms`);
 		assert.equal(requested[1].checkpointId, 2n);
 	} finally {
 		triggers.close();
@@ -48,13 +51,16 @@ test("the default pause is as long as the previous checkpoint took", async () =>
 		triggers.start();
 		await waitFor(() => requested.length === 1);
 		await delay(400);
-		await triggers.complete(1n);
+		// The checkpoint started before the request was recorded and ends
+		// after this reading, so tookMs is at most its real duration.
 		const completedAt = performance.now();
 		const tookMs = completedAt - requested[0].at;
+		await triggers.complete(1n);
 		await delay(200);
 		assert.equal(requested.length, 1, "no checkpoint during the pause");
 		await waitFor(() => requested.length === 2);
-		assert.ok(requested[1].at - completedAt >= tookMs - 5);
+		const pauseMs = requested[1].at - completedAt;
+		assert.ok(pauseMs >= tookMs, `paused ${pauseMs} ms after ${tookMs} ms`);
 	} finally {
 		triggers.close();
 	}

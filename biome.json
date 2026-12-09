@@ -23,5 +23,27 @@
 				"noExplicitAny": "error"
 			}
 		}
-	}
+	},
+	"overrides": [
+		{
+			"includes": ["src/**/*.ts"],
+			"linter": {
+				"rules": {
+					"nursery": {
+						"noFloatingPromises": "error"
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/stream/source-runtime.ts"],
+			"linter": {
+				"rules": {
+					"nursery": {
+						"noFloatingPromises": "info"
+					}
+				}
+			}
+		}
+	]
 }

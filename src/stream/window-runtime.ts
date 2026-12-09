@@ -652,6 +652,15 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 
 const processingTimeWindowWatermarks = new WeakSet<object>();
 
+/**
+ * Marks a prefetched promise as handled. The consumer may be busy in user code
+ * when the prefetch rejects; the rejection is still raised when it is awaited.
+ */
+function observeRejection<T>(promise: Promise<T>): Promise<T> {
+	promise.catch(() => {});
+	return promise;
+}
+
 export async function* processingTimeWindowInput<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	signal: AbortSignal,
@@ -664,9 +673,14 @@ export async function* processingTimeWindowInput<T>(
 		readonly kind: "input";
 		readonly result: IteratorResult<StreamElement<T>>;
 	};
-	let nextInput: Promise<InputEvent> = Promise.resolve(iterator.next()).then(
-		(result) => ({ kind: "input" as const, result }),
-	);
+	const readInput = (): Promise<InputEvent> =>
+		observeRejection(
+			Promise.resolve(iterator.next()).then((result) => ({
+				kind: "input" as const,
+				result,
+			})),
+		);
+	let nextInput = readInput();
 	let nextTimer: Promise<{ readonly kind: "timer" }> | undefined;
 	let inputCompleted = false;
 	let finalWatermarkEmitted = false;
@@ -712,10 +726,7 @@ export async function* processingTimeWindowInput<T>(
 				inputCompleted = true;
 				continue;
 			}
-			nextInput = Promise.resolve(iterator.next()).then((result) => ({
-				kind: "input" as const,
-				result,
-			}));
+			nextInput = readInput();
 			onInput?.(next.result.value);
 			if (
 				isStreamCheckpointBarrier(next.result.value) &&

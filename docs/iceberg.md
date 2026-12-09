@@ -110,9 +110,17 @@ const rows = env.fromSource(
 The scan pins a snapshot and emits rows as groups make progress.
 `limit` caps the combined row count across readers. A checkpoint
 records the snapshot ID and completed groups so recovery can
-redistribute the remaining work. On recovery, the rows already
-emitted by every reader count against `limit`, and the rows still
-allowed are divided among the workers that run the readers.
+redistribute the remaining work.
+
+Readers in one process share the `limit` budget. When the readers run
+on more than one worker, every start of the scan divides the budget as
+evenly as possible among those workers, and each worker stops at its
+share. A fresh start divides all of `limit`. Recovery first subtracts
+the rows that every reader already emitted and divides the rest. A
+worker does not pass unused budget to another, so a scan can return
+fewer rows than `limit` even when the table holds more: with
+`limit: 10` on two workers, a worker whose task groups hold 3 rows
+emits 3, and the other emits at most 5.
 
 When the readers run on more than one [worker](workers.md), each
 worker plans task groups with its own table handle, and every worker

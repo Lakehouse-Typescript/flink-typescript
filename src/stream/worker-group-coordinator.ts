@@ -53,7 +53,9 @@ type RelayedRequestType =
 	| "watermark-alignment-wait-request"
 	| "watermark-alignment-state-request";
 
+/** The results of a worker group that completed. */
 export interface WorkerGroupExecutionResult {
+	/** Each worker's index, ID, and execution result, in group order. */
 	readonly workers: readonly {
 		readonly workerIndex: number;
 		readonly workerId: string;

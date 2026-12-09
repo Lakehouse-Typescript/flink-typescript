@@ -1,21 +1,34 @@
 import type { StreamExecutionPlan } from "./graph.js";
 
+/** A worker of a group and the number of task slots it offers. */
 export interface WorkerSlotPoolEntry {
+	/** The worker's ID, unique in the group. */
 	readonly id: string;
+	/** Number of slots; each subtask of one operator or sink takes its own slot. */
 	readonly slots: number;
 }
 
+/** One subtask placed on a worker slot by {@link scheduleExecutionPlan}. */
 export interface ScheduledStreamTask {
+	/** `"operator"` for a source or operator subtask, `"sink"` for a sink writer. */
 	readonly kind: "operator" | "sink";
+	/** ID of the node or sink in the execution plan. */
 	readonly id: number;
+	/** Name of the node or sink. */
 	readonly name: string;
+	/** Zero-based index of the subtask. */
 	readonly subtaskIndex: number;
+	/** ID of the worker that runs the subtask. */
 	readonly workerId: string;
+	/** Zero-based index of the slot within that worker. */
 	readonly slotIndex: number;
 }
 
+/** Where every subtask of a job runs, from {@link scheduleExecutionPlan}. */
 export interface StreamTaskSchedule {
+	/** Every subtask with its worker and slot, nodes first, then sinks. */
 	readonly tasks: readonly ScheduledStreamTask[];
+	/** Number of subtasks placed on each slot, by worker in group order. */
 	readonly workerLoads: readonly {
 		readonly workerId: string;
 		readonly slots: readonly {
@@ -31,7 +44,16 @@ interface WorkerSlot {
 	taskCount: number;
 }
 
-/** Assign stream subtasks to worker slots in a stable, inspectable order. */
+/**
+ * Assign stream subtasks to worker slots in a stable, inspectable order.
+ * The subtasks of one operator or sink each take a different slot.
+ *
+ * @throws RangeError if `workers` is empty, a slot count or parallelism is
+ * not a positive safe integer, or an operator or sink has more subtasks
+ * than the workers have slots.
+ * @throws TypeError if a worker ID is empty.
+ * @throws Error if two workers share an ID.
+ */
 export function scheduleExecutionPlan(
 	plan: StreamExecutionPlan,
 	workers: readonly WorkerSlotPoolEntry[],

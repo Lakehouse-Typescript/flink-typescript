@@ -46,9 +46,16 @@ interface ChunkedCheckpointManifest {
 	readonly workerGroupWorkerCount?: number;
 }
 
-/** A stored checkpoint file that cannot be read; `cause` says why. */
+/**
+ * A stored checkpoint file that cannot be read or fails validation. `cause`
+ * holds the underlying error when there is one, such as a failed read or
+ * deserialization. A failed check, such as a chunk whose digest does not
+ * match, can leave `cause` undefined.
+ */
 export class InvalidCheckpointFileError extends Error {
+	/** Create the error; the message names the job. */
 	constructor(
+		/** Name of the job whose checkpoint could not be loaded. */
 		readonly jobName: string,
 		cause?: unknown,
 	) {

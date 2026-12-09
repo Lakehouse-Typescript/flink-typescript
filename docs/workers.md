@@ -10,6 +10,7 @@ On this page
 - [Route records between subtasks](#route-records-between-subtasks)
 - [Run one writer per sink subtask](#run-one-writer-per-sink-subtask)
 - [Run a local worker group](#run-a-local-worker-group)
+- [Scheduling limits](#scheduling-limits)
 - [Connect workers on separate hosts](#connect-workers-on-separate-hosts)
 - [Authenticate each worker](#authenticate-each-worker)
 - [Share checkpoint storage between hosts](#share-checkpoint-storage-between-hosts)
@@ -171,6 +172,59 @@ readers across worker slots. Exchanges apply backpressure across
 processes, and keyed and broadcast inputs can cross worker boundaries.
 [Group checkpoint setup](checkpoints.md#checkpoint-a-worker-group)
 
+## Scheduling limits
+
+A worker group has as many slots as its workers' `slots` add up to.
+The scheduler gives each subtask of one operator or sink its own slot,
+and lets subtasks of different operators and sinks share a slot. So
+each operator and each sink must fit the group on its own: its
+parallelism cannot exceed the group's slot count. The parallelisms of
+all operators together may exceed it.
+
+A local or remote group checks this when every worker has sent the
+plan it built, before any subtask runs. If an operator or sink has
+more subtasks than the group has slots, the group fails with a
+`RangeError` that names it, `Operator <name> has parallelism <n>, but
+the worker topology has <slots> slots`, or `Sink <name> ...` for a
+sink. `scheduleExecutionPlan()` throws the same error, so you can check
+a plan before you start workers. This plan has a source, a map with
+four subtasks, and a sink.
+
+```js
+import { StreamExecutionEnvironment } from 'flink-typescript';
+import { scheduleExecutionPlan } from 'flink-typescript/worker';
+
+const env = new StreamExecutionEnvironment();
+env.fromElements(1, 2, 3)
+  .map((value) => value * 2)
+  .setParallelism(4)
+  .forEach((value) => console.log(value));
+const plan = env.executionPlan();
+
+const { tasks } = scheduleExecutionPlan(plan, [
+  { id: 'worker-a', slots: 2 },
+  { id: 'worker-b', slots: 2 },
+]);
+console.log(`${tasks.length} subtasks share 4 slots`);
+
+try {
+  scheduleExecutionPlan(plan, [
+    { id: 'worker-a', slots: 2 },
+    { id: 'worker-b', slots: 1 },
+  ]);
+} catch (error) {
+  console.log(error instanceof RangeError ? error.message : error);
+}
+```
+
+Four slots hold all six subtasks, but three slots cannot hold the four
+map subtasks.
+
+```text
+6 subtasks share 4 slots
+Operator Map has parallelism 4, but the worker topology has 3 slots
+```
+
 ## Handle worker failures
 
 A worker group runs as one job. When any worker fails, loses its
@@ -210,7 +264,7 @@ const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
 | `requestTimeoutMs` | 5 min | local jobs and groups, remote workers |
 | `registrationTimeoutMs` | 60 s | remote relays |
 | `heartbeatIntervalMs` | 5 s | remote relays and workers |
-| `heartbeatTimeoutMs` | 30 s | remote relays and workers |
+| `heartbeatTimeoutMs` | 30 s, or twice `heartbeatIntervalMs` if longer | remote relays and workers |
 | `connectTimeoutMs` | 30 s | remote workers |
 
 ## Connect workers on separate hosts
@@ -384,6 +438,7 @@ match certificates to worker IDs; the tokens tie each connection to
 one worker. A worker without a certificate fails its TLS handshake. A
 worker whose certificate the relay does not accept sees the connection
 close and tries again until `connectTimeoutMs`.
+[What the relay and its workers trust](security.md)
 
 ## Share checkpoint storage between hosts
 

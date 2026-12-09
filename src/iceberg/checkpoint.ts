@@ -28,6 +28,7 @@ export interface IcebergSinkWapEvidence {
 
 /** The parts of an Iceberg snapshot that the sink checkpoint functions read. */
 export interface IcebergSnapshotMetadata {
+	/** The snapshot's ID. */
 	readonly "snapshot-id": bigint | number | string;
 	/** The parent snapshot; absent or `null` for a snapshot without one. */
 	readonly "parent-snapshot-id"?: bigint | number | string | null;
@@ -49,7 +50,9 @@ export interface IcebergCheckpointMetadata {
 
 /** Progress of a checkpointed Iceberg sink. */
 export interface IcebergSinkCheckpoint {
+	/** The sink's job ID, from its `jobId` option. */
 	readonly jobId: string;
+	/** The sink's ID within the job, from its `sinkId` option. */
 	readonly sinkId: string;
 	/** The last checkpoint the sink published. */
 	readonly checkpointId: bigint;

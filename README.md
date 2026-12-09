@@ -75,12 +75,14 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Keep running totals, state, and timers | [State and process functions](docs/state.md) |
 | Join inputs or share rules across subtasks | [Combine streams](docs/joins.md) |
 | Resume a job or restore state after a graph change | [Checkpoints and savepoints](docs/checkpoints.md) |
+| Write a checkpointable source, split source, or two-phase commit sink | [Write sources and sinks](docs/extending.md) |
 | Read or write an Iceberg table | [Iceberg connector](docs/iceberg.md) |
 | Read or write Kafka records | [Kafka connector](docs/kafka.md) |
 | Detect a sequence of events | [Complex event processing](docs/cep.md) |
 | Project and filter rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
 | Set parallelism and run worker processes | [Parallelism and workers](docs/workers.md) |
 | See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
+| Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |
 | Find public types and methods | [API reference](docs/api-reference.md) |
 
 ## Choose an import
@@ -103,9 +105,13 @@ later, which strips types. On 22.15 to 22.17, run them with
 
 - `npm test` builds the package and runs the Node.js test suite.
 - `npm run typecheck` checks the TypeScript source and public API contracts.
-- `npm run format` formats source, tests, examples, and scripts with Biome.
+- `npm run format` formats source, tests, type tests, benchmarks, and
+  scripts with Biome.
 - `npm run format:check` verifies formatting in CI.
-- `npm run lint` checks source, tests, and benchmarks with Biome.
+- `npm run lint` lints the same files with Biome.
+- `npm run check:docs` typechecks the examples in README.md and docs/
+  against the build and runs those that show their output. Run
+  `npm run build` first.
 - CI checks Node.js 22.15 and 24, and runs a stream smoke job on Bun 1.4.5
   and Deno 2.9.6.
 

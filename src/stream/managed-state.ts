@@ -133,6 +133,7 @@ export interface StateBackend {
 export class ValueStateDescriptor<T> {
 	/** Marks the descriptor as value state. */
 	readonly kind = "value" as const;
+	/** Type-only marker that carries `T`; it holds no value at run time. */
 	declare readonly __stateType?: (value: T) => T;
 
 	/**
@@ -143,7 +144,9 @@ export class ValueStateDescriptor<T> {
 	 * @throws TypeError when `name` is empty or only whitespace.
 	 */
 	constructor(
+		/** Identifies the state in the operator and in checkpoints. */
 		readonly name: string,
+		/** What `value()` returns, as a copy, for a key with no value. */
 		readonly defaultValue?: T,
 	) {
 		validateStateName(name);
@@ -154,13 +157,17 @@ export class ValueStateDescriptor<T> {
 export class ListStateDescriptor<T> {
 	/** Marks the descriptor as list state. */
 	readonly kind = "list" as const;
+	/** Type-only marker that carries `T`; it holds no value at run time. */
 	declare readonly __stateType?: (value: T) => T;
 
 	/**
 	 * @param name - Identifies the state in the operator and in checkpoints.
 	 * @throws TypeError when `name` is empty or only whitespace.
 	 */
-	constructor(readonly name: string) {
+	constructor(
+		/** Identifies the state in the operator and in checkpoints. */
+		readonly name: string,
+	) {
 		validateStateName(name);
 	}
 }
@@ -173,13 +180,17 @@ export class MapStateDescriptor<UK, UV> {
 	/** Marks the descriptor as map state. */
 	readonly kind = "map" as const;
 	// Takes and returns both types, so a descriptor is invariant in each.
+	/** Type-only marker that carries `UK` and `UV`; it holds no value at run time. */
 	declare readonly __stateType?: (key: UK, value: UV) => readonly [UK, UV];
 
 	/**
 	 * @param name - Identifies the state in the operator and in checkpoints.
 	 * @throws TypeError when `name` is empty or only whitespace.
 	 */
-	constructor(readonly name: string) {
+	constructor(
+		/** Identifies the state in the operator and in checkpoints. */
+		readonly name: string,
+	) {
 		validateStateName(name);
 	}
 }
@@ -438,6 +449,7 @@ export interface OperatorStateSnapshot extends KeyedStateSnapshot<undefined> {
 
 /** Operator state of a kind that cannot move to a different parallelism. */
 export class UnsupportedOperatorStateRedistributionError extends Error {
+	/** Create the error; the message names the state and its kind. */
 	constructor(stateName: string, kind: KeyedStateKind) {
 		super(`Operator ${kind} state ${stateName} cannot be redistributed`);
 		this.name = "UnsupportedOperatorStateRedistributionError";

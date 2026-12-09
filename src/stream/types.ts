@@ -95,13 +95,17 @@ export type StreamElement<T> =
  * with the same `id` refer to the same side output.
  */
 export class OutputTag<T> {
+	/** Type-only marker that carries `T`; it holds no value at run time. */
 	declare readonly __outputType?: (value: T) => T;
 
 	/**
 	 * @param id - Identifies the side output.
 	 * @throws Error when `id` is empty or only whitespace.
 	 */
-	constructor(readonly id: string) {
+	constructor(
+		/** Identifies the side output. */
+		readonly id: string,
+	) {
 		if (id.trim().length === 0) {
 			throw new Error("OutputTag id must be non-empty");
 		}

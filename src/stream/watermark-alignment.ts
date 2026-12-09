@@ -6,25 +6,45 @@ export interface WatermarkAlignmentRegistration {
 	readonly config: WatermarkAlignmentConfig;
 }
 
+/**
+ * Coordinates watermark alignment. Each participant, one subtask in an
+ * alignment group, pauses its input while its watermark is more than the
+ * group's allowed drift ahead of the lowest watermark of the group's active
+ * participants.
+ */
 export interface WatermarkAlignmentRuntime {
+	/** Report a participant's watermark; one that does not advance is ignored. */
 	reportWatermark(
 		participantId: string,
 		watermark: number,
 	): void | Promise<void>;
+	/** Report whether a participant is active or idle; idle ones do not hold the group back. */
 	reportStatus(
 		participantId: string,
 		status: "active" | "idle",
 	): void | Promise<void>;
+	/** Report that a participant finished; it no longer holds the group back. */
 	finish(participantId: string): void | Promise<void>;
+	/**
+	 * Resolve once the participant's watermark is within the allowed drift of
+	 * the group's aligned watermark. Rejects when `signal` aborts.
+	 */
 	waitUntilAllowed(participantId: string, signal: AbortSignal): Promise<void>;
+	/** Return the group's aligned watermark and allowed drift for a participant. */
 	getAlignmentState(
 		participantId: string,
 		signal?: AbortSignal,
 	): Promise<WatermarkAlignmentState>;
 }
 
+/** The alignment state of a participant's group. */
 export interface WatermarkAlignmentState {
+	/**
+	 * The lowest watermark of the group's active participants, `undefined`
+	 * until each has reported one, or `Infinity` when none is active.
+	 */
 	readonly alignedWatermark: number | undefined;
+	/** How far, in milliseconds, a participant may run ahead of it. */
 	readonly maxAllowedDriftMs: number;
 }
 

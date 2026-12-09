@@ -248,7 +248,9 @@ env.enableCheckpointing(1_000, {
 The backend stores managed keyed, operator, and process-window state outside
 the JavaScript heap between state calls. Each handle operation reads the value
 it needs from disk, and updates are written atomically. Map state reads and
-writes single entries. What stays in memory:
+writes single entries. Adding to list state, or to a list in map state as
+window and join buffers do, writes only the new items, so it costs the same
+however long the list is. What stays in memory:
 
 - **Between checkpoints:** an index of the keys that have state and the names
   of their states, but no state values. After a checkpoint is stored, the

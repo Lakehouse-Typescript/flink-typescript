@@ -31,6 +31,18 @@ export interface StateValueStorage {
 	/** Removes the value for the key and state. */
 	delete(keyToken: string, stateName: string): void;
 	/**
+	 * Appends `values` to the array stored for the key and state, or stores
+	 * them as a new array when there is none, without reading the stored
+	 * array; later reads return the array with the values at its end. List
+	 * state uses it to add values. Without it, adding to a list reads the
+	 * whole list and writes it back, so the cost grows with the list.
+	 */
+	append?(
+		keyToken: string,
+		stateName: string,
+		values: readonly unknown[],
+	): void;
+	/**
 	 * Per-entry access to map state, so single map entries are read and
 	 * written without the whole map. Without it, a map state value is read
 	 * and written whole, as a `Map` from map key token to key and value.
@@ -62,6 +74,20 @@ export interface StateValueStorage {
 		has(keyToken: string, stateName: string, mapKeyToken: string): boolean;
 		delete(keyToken: string, stateName: string, mapKeyToken: string): boolean;
 		size(keyToken: string, stateName: string): number;
+		/**
+		 * Appends `values` to the array stored as the entry's value, or
+		 * stores a new entry of `key` and an array of `values` when there is
+		 * none, without reading the stored array. Returns `false`, and
+		 * changes nothing, when the stored value is not an array. Without it,
+		 * `MapState.appendToList()` reads the entry and writes it back.
+		 */
+		append?(
+			keyToken: string,
+			stateName: string,
+			mapKeyToken: string,
+			key: unknown,
+			values: readonly unknown[],
+		): boolean;
 	};
 }
 
@@ -658,23 +684,15 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				const stored = this.currentStateValue(descriptor.name);
 				return stored === undefined ? [] : copyStateList(stored as T[]);
 			},
-			add: (value) => {
-				const stored = this.currentStateValue(descriptor.name);
-				const list = stored === undefined ? [] : (stored as T[]);
-				list.push(cloneCheckpointState(value));
-				this.setCurrentStateValue(descriptor.name, list);
-			},
+			add: (value) =>
+				this.appendToCurrentList(descriptor.name, [
+					cloneCheckpointState(value),
+				]),
 			addAll: (items) => {
 				const additions = [...items].map(cloneCheckpointState);
-				if (additions.length === 0) {
-					return;
+				if (additions.length > 0) {
+					this.appendToCurrentList(descriptor.name, additions);
 				}
-				const stored = this.currentStateValue(descriptor.name);
-				const list = stored === undefined ? [] : (stored as T[]);
-				// A loop, not push(...additions): spread arguments overflow the
-				// stack for large batches.
-				for (const addition of additions) list.push(addition);
-				this.setCurrentStateValue(descriptor.name, list);
 			},
 			update: (items) => {
 				const values = [...items].map(cloneCheckpointState);
@@ -790,9 +808,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					map.set(token, stored);
 				}
 				if (!Array.isArray(stored.value)) {
-					throw new Error(
-						`MapState ${descriptor.name} list append requires array values`,
-					);
+					throw listAppendError(descriptor.name);
 				}
 				(stored.value as unknown[]).push(cloneCheckpointState(value));
 				this.setCurrentStateValue(descriptor.name, map);
@@ -856,14 +872,26 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			appendToList: (key, value) => {
 				const active = activeKey(true)!;
 				const token = keyedValueToken(key);
+				const item = cloneCheckpointState(value);
+				if (store.append) {
+					// Writes only the new item, so appends cost the same however
+					// long the list is.
+					const appended = store.append(
+						active.token,
+						name,
+						token,
+						cloneCheckpointState(key),
+						[item],
+					);
+					if (!appended) throw listAppendError(name);
+					return;
+				}
 				const stored = store.get(active.token, name, token);
 				const list = stored?.value ?? [];
-				if (!Array.isArray(list)) {
-					throw new Error(`MapState ${name} list append requires array values`);
-				}
+				if (!Array.isArray(list)) throw listAppendError(name);
 				store.put(active.token, name, token, {
 					key: stored?.key ?? cloneCheckpointState(key),
-					value: [...list, cloneCheckpointState(value)],
+					value: [...list, item],
 				});
 			},
 			remove: (key) => {
@@ -980,6 +1008,29 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		if (!values.has(name)) values.set(name, value);
 	}
 
+	/**
+	 * Appends copies the caller made to the current key's list. Spill
+	 * storage that can append writes only the additions; otherwise the list
+	 * is read, extended, and written back, which on the heap costs nothing
+	 * more because reads return the stored array.
+	 */
+	private appendToCurrentList(name: string, additions: unknown[]): void {
+		const storage = this.stateValueStorage;
+		if (storage?.append) {
+			const active = this.requireActiveKey();
+			const values = this.valuesForCurrentKey(true)!;
+			storage.append(active.token, name, additions);
+			values.set(name, SPILLED_STATE_VALUE);
+			return;
+		}
+		const stored = this.currentStateValue(name);
+		const list = stored === undefined ? [] : (stored as unknown[]);
+		// A loop, not push(...additions): spread arguments overflow the stack
+		// for large batches.
+		for (const addition of additions) list.push(addition);
+		this.setCurrentStateValue(name, list);
+	}
+
 	private readStateValue(
 		token: string,
 		name: string,
@@ -1061,6 +1112,10 @@ function copyStateList<T>(values: T[], fresh = false): T[] {
 		return cloneCheckpointState(values);
 	}
 	return fresh ? values : values.slice();
+}
+
+function listAppendError(stateName: string): Error {
+	return new Error(`MapState ${stateName} list append requires array values`);
 }
 
 export function appendMapListValue<K, T>(

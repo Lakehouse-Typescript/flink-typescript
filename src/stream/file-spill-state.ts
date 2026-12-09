@@ -1,12 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	closeSync,
 	existsSync,
+	fstatSync,
+	ftruncateSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { deserialize, serialize } from "node:v8";
@@ -199,6 +205,8 @@ class FileStateValueStorage implements StateValueStorage {
 		delete: (keyToken, stateName, mapKeyToken) =>
 			this.deleteMapEntry(keyToken, stateName, mapKeyToken),
 		size: (keyToken, stateName) => this.mapStateSize(keyToken, stateName),
+		append: (keyToken, stateName, mapKeyToken, key, values) =>
+			this.appendMapEntry(keyToken, stateName, mapKeyToken, key, values),
 	};
 
 	private invalidation: string | undefined;
@@ -210,12 +218,23 @@ class FileStateValueStorage implements StateValueStorage {
 	}
 
 	read(keyToken: string, stateName: string): unknown {
-		return deserialize(readFileSync(this.pathFor(keyToken, stateName)));
+		const [value, ...appended] = readFrames(this.pathFor(keyToken, stateName));
+		return withAppendedItems(value, appended, "File spill list state");
 	}
 
 	write(keyToken: string, stateName: string, value: unknown): void {
 		const destination = this.pathFor(keyToken, stateName);
-		this.writeAtomic(destination, serialize(value));
+		this.writeAtomic(destination, encodeFrame(value));
+	}
+
+	append(
+		keyToken: string,
+		stateName: string,
+		values: readonly unknown[],
+	): void {
+		const path = this.pathFor(keyToken, stateName);
+		if (existsSync(path)) appendFrame(path, encodeFrame(values));
+		else this.writeAtomic(path, encodeFrame(values));
 	}
 
 	delete(keyToken: string, stateName: string): void {
@@ -303,12 +322,13 @@ class FileStateValueStorage implements StateValueStorage {
 		stateName: string,
 		mapKeyToken: string,
 		entry: { readonly key: unknown; readonly value: unknown },
+		appended?: readonly unknown[],
 	): void {
 		const directory = this.mapDirectoryFor(keyToken, stateName);
 		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const path = this.mapEntryPath(keyToken, stateName, mapKeyToken);
 		const existed = existsSync(path);
-		const previous = existed ? this.readStoredMapStateEntry(path) : undefined;
+		const previous = existed ? this.readMapEntryHead(path) : undefined;
 		if (previous && previous.mapKeyToken !== mapKeyToken) {
 			throw new Error("File spill MapState key token collision");
 		}
@@ -318,6 +338,7 @@ class FileStateValueStorage implements StateValueStorage {
 			mapKeyToken,
 			entry,
 			previous?.order ?? metadata!.nextOrder,
+			appended,
 		);
 		if (!existed) {
 			try {
@@ -330,6 +351,52 @@ class FileStateValueStorage implements StateValueStorage {
 				throw error;
 			}
 		}
+	}
+
+	/**
+	 * Appends to the array value of an entry. Appends read only the entry's
+	 * first frame, which holds its key and an empty array once the entry has
+	 * been appended to, and add a frame with the new items.
+	 */
+	private appendMapEntry(
+		keyToken: string,
+		stateName: string,
+		mapKeyToken: string,
+		key: unknown,
+		values: readonly unknown[],
+	): boolean {
+		const path = this.mapEntryPath(keyToken, stateName, mapKeyToken);
+		if (!existsSync(path)) {
+			this.writeMapEntry(
+				keyToken,
+				stateName,
+				mapKeyToken,
+				{ key, value: [] },
+				values,
+			);
+			return true;
+		}
+		const head = this.readMapEntryHead(path);
+		if (head.mapKeyToken !== mapKeyToken) {
+			throw new Error("File spill MapState key token collision");
+		}
+		const list = head.entry.value;
+		if (!Array.isArray(list)) return false;
+		if (list.length === 0) {
+			appendFrame(path, encodeFrame(values));
+			return true;
+		}
+		// Items in the first frame mean that the entry was written whole, as
+		// one frame. Move them out of it, so that later appends read only the
+		// key.
+		this.writeAtomic(
+			path,
+			mapEntryFrames({ ...head, entry: { key: head.entry.key, value: [] } }, [
+				...list,
+				...values,
+			]),
+		);
+		return true;
 	}
 
 	private hasMapEntry(
@@ -389,7 +456,7 @@ class FileStateValueStorage implements StateValueStorage {
 		let nextOrder = 0;
 		for (const filename of readdirSync(directory)) {
 			if (!filename.endsWith(".bin")) continue;
-			const stored = this.readStoredMapStateEntry(join(directory, filename));
+			const stored = this.readMapEntryHead(join(directory, filename));
 			size += 1;
 			nextOrder = Math.max(nextOrder, stored.order + 1);
 		}
@@ -421,20 +488,42 @@ class FileStateValueStorage implements StateValueStorage {
 		mapKeyToken: string,
 		entry: { readonly key: unknown; readonly value: unknown },
 		order: number,
+		appended?: readonly unknown[],
 	): void {
 		const filename = this.mapEntryFilename(mapKeyToken);
 		const path = join(directory, filename);
 		if (existsSync(path)) {
-			const previous = this.readStoredMapStateEntry(path);
+			const previous = this.readMapEntryHead(path);
 			if (previous.mapKeyToken !== mapKeyToken) {
 				throw new Error("File spill MapState key token collision");
 			}
 		}
-		this.writeAtomic(path, serialize({ mapKeyToken, entry, order }));
+		this.writeAtomic(
+			path,
+			mapEntryFrames({ mapKeyToken, entry, order }, appended),
+		);
 	}
 
+	/** Reads an entry with the items appended to its value. */
 	private readStoredMapStateEntry(path: string): StoredMapStateEntry {
-		const stored = deserialize(readFileSync(path)) as unknown;
+		const [stored, ...appended] = readFrames(path);
+		if (!isStoredMapStateEntry(stored)) {
+			throw new Error("File spill MapState entry is invalid");
+		}
+		withAppendedItems(
+			stored.entry.value,
+			appended,
+			"File spill MapState entry",
+		);
+		return stored;
+	}
+
+	/**
+	 * Reads an entry's first frame: its key token and order, and its value
+	 * without the items appended to it.
+	 */
+	private readMapEntryHead(path: string): StoredMapStateEntry {
+		const stored = readFirstFrame(path);
 		if (!isStoredMapStateEntry(stored)) {
 			throw new Error("File spill MapState entry is invalid");
 		}
@@ -483,6 +572,136 @@ class FileStateValueStorage implements StateValueStorage {
 			`${stateScopeDigest(`${keyToken}\u0000${stateName}`)}.bin`,
 		);
 	}
+}
+
+/**
+ * Bytes of the length that precedes each frame of a state file. A file holds
+ * its value in the first frame, and a frame for each batch of items appended
+ * to that value since, so an append writes only the new items.
+ */
+const frameLengthBytes = 6;
+
+function encodeFrame(value: unknown): Buffer {
+	const payload = serialize(value);
+	const frame = Buffer.allocUnsafe(frameLengthBytes + payload.length);
+	frame.writeUIntLE(payload.length, 0, frameLengthBytes);
+	payload.copy(frame, frameLengthBytes);
+	return frame;
+}
+
+/** The frames of a map entry file: the entry, then any appended items. */
+function mapEntryFrames(
+	stored: StoredMapStateEntry,
+	appended: readonly unknown[] | undefined,
+): Buffer {
+	const head = encodeFrame(stored);
+	return appended === undefined
+		? head
+		: Buffer.concat([head, encodeFrame(appended)]);
+}
+
+/** Reads the value of every frame of a state file. */
+function readFrames(path: string): unknown[] {
+	const bytes = readFileSync(path);
+	const values: unknown[] = [];
+	let offset = 0;
+	do {
+		if (bytes.length - offset < frameLengthBytes) throw truncatedStateFile();
+		const start = offset + frameLengthBytes;
+		const end = start + bytes.readUIntLE(offset, frameLengthBytes);
+		if (end > bytes.length) throw truncatedStateFile();
+		values.push(deserialize(bytes.subarray(start, end)));
+		offset = end;
+	} while (offset < bytes.length);
+	return values;
+}
+
+/** Reads the value of the first frame of a state file, and nothing after it. */
+function readFirstFrame(path: string): unknown {
+	const descriptor = openSync(path, "r");
+	try {
+		const header = Buffer.alloc(frameLengthBytes);
+		readExactly(descriptor, header, 0);
+		const payload = Buffer.allocUnsafe(header.readUIntLE(0, frameLengthBytes));
+		readExactly(descriptor, payload, frameLengthBytes);
+		return deserialize(payload);
+	} finally {
+		closeSync(descriptor);
+	}
+}
+
+function readExactly(
+	descriptor: number,
+	buffer: Buffer,
+	position: number,
+): void {
+	let read = 0;
+	while (read < buffer.length) {
+		const count = readSync(
+			descriptor,
+			buffer,
+			read,
+			buffer.length - read,
+			position + read,
+		);
+		if (count === 0) throw truncatedStateFile();
+		read += count;
+	}
+}
+
+/**
+ * Appends a frame to a state file. A failed write is cut off, so that later
+ * reads do not take what it left for the start of a frame.
+ */
+function appendFrame(path: string, frame: Buffer): void {
+	const descriptor = openSync(path, "r+");
+	try {
+		const size = fstatSync(descriptor).size;
+		try {
+			let written = 0;
+			while (written < frame.length) {
+				written += writeSync(
+					descriptor,
+					frame,
+					written,
+					frame.length - written,
+					size + written,
+				);
+			}
+		} catch (error) {
+			ftruncateSync(descriptor, size);
+			throw error;
+		}
+	} finally {
+		closeSync(descriptor);
+	}
+}
+
+/**
+ * Pushes the items of later frames onto the array of the first frame, in
+ * place, and returns it.
+ */
+function withAppendedItems(
+	value: unknown,
+	appended: readonly unknown[],
+	description: string,
+): unknown {
+	if (appended.length === 0) return value;
+	if (!Array.isArray(value)) {
+		throw new Error(
+			`${description} has items appended to a value that is not an array`,
+		);
+	}
+	for (const items of appended) {
+		// A loop, not push(...items): spread arguments overflow the stack for
+		// large batches.
+		for (const item of items as unknown[]) value.push(item);
+	}
+	return value;
+}
+
+function truncatedStateFile(): Error {
+	return new Error("File spill state file is truncated");
 }
 
 function stateScopeDigest(value: string): string {

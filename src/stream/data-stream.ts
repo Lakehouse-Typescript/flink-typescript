@@ -1780,6 +1780,25 @@ export class BroadcastStream<T> extends DataStream<T> {
  */
 export type SinkFactoryValue<TResult> = TResult | readonly TResult[];
 
+/**
+ * The environment that ran each job result. Sink ids restart at 1 in every
+ * environment, so a sink must not read a result of another environment's
+ * job by id alone.
+ */
+const resultEnvironments = new WeakMap<
+	StreamExecutionResult,
+	StreamExecutionEnvironment
+>();
+
+/** Records that `environment` produced `result`, for valueFrom(). */
+export function recordResultEnvironment(
+	result: StreamExecutionResult,
+	environment: StreamExecutionEnvironment,
+): StreamExecutionResult {
+	resultEnvironments.set(result, environment);
+	return result;
+}
+
 // biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
 export class DataStreamSink<T = unknown, TValue = unknown> {
 	constructor(
@@ -1798,11 +1817,23 @@ export class DataStreamSink<T = unknown, TValue = unknown> {
 	}
 
 	/**
-	 * Reads this sink's value from a finished job. Throws when the job did not
-	 * run the sink in this process, as on a worker that hosts none of it.
+	 * Reads this sink's value from a finished job. Throws when another
+	 * environment ran the job, or when the job did not run the sink in this
+	 * process, as on a worker that hosts none of it. A result with no known
+	 * environment, such as one a worker process sent back, must match both
+	 * the sink's id and its name.
 	 */
 	valueFrom(result: StreamExecutionResult): TValue {
-		const entry = result.sinks.find(({ id }) => id === this.id);
+		const producer = resultEnvironments.get(result);
+		if (producer !== undefined && producer !== this.environment) {
+			throw new Error(
+				`Sink ${this.name} belongs to another execution environment than job ${result.jobName}`,
+			);
+		}
+		const entry = result.sinks.find(
+			({ id, name }) =>
+				id === this.id && (producer !== undefined || name === this.name),
+		);
 		if (!entry) {
 			throw new Error(
 				`Sink ${this.name} has no value in job ${result.jobName}; it did not run in this process`,

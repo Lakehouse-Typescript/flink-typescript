@@ -1,8 +1,9 @@
 import type {
 	MaybePromise,
-	SourceContext,
+	StreamCheckpointBarrier,
 	StreamElement,
 	StreamRecord,
+	StreamWatermark,
 	OutputTag,
 	TimeWindow,
 } from "./types.js";
@@ -15,9 +16,6 @@ import type { StreamFastNextIterator } from "./async-iterable.js";
 import {
 	isStreamCheckpointBarrier,
 	isStreamControlElement,
-	isStreamSideOutput,
-	isStreamWatermark,
-	isStreamWatermarkStatus,
 	isPromiseLike,
 } from "./types.js";
 import {
@@ -28,15 +26,15 @@ import {
 import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";
+import type { StateValueStorage } from "./managed-state.js";
 import {
 	FLINK_KEY_GROUP_HASH_ALGORITHM,
-	readRoutedKey,
 	readRoutedKeyOr,
 	validateParallelism,
 } from "./local-exchange.js";
 import type { AggregateFunction } from "./aggregate-function.js";
 import type { ProcessWindowFunction } from "./window-function.js";
-import type { MetricGroup } from "./metrics.js";
+import type { MetricGroup, OperatorIoMetrics } from "./metrics.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import {
 	advanceWindowWatermark,
@@ -50,7 +48,7 @@ import {
 	createWindowValueRuntime,
 	eventTimeWindowInput,
 	fixedWindowsFor,
-	isProcessingTimeWindowWatermark,
+	isProcessingTimeTick,
 	mergeWindowElementBuffers,
 	processingTimeWindowInput,
 	recordElement,
@@ -69,8 +67,11 @@ import {
 	WindowDeadlineQueue,
 } from "./window-runtime.js";
 import type {
+	FixedWindowAssigner,
+	SessionWindowAssigner,
 	WindowAccumulator,
 	WindowAssigner,
+	WindowFiring,
 	WindowCheckpoint,
 	WindowElementBuffer,
 	KeyedWindowState,
@@ -88,14 +89,146 @@ import {
 import type { CountWindowAccumulator } from "./state-rescaling.js";
 export type { CountWindowAccumulator } from "./state-rescaling.js";
 
+/**
+ * Attaches checkpoint state that the caller already copied, so later operator
+ * updates cannot reach it, without withCheckpointState's second clone.
+ */
+function withIsolatedCheckpointState(
+	barrier: StreamCheckpointBarrier,
+	key: string,
+	state: unknown,
+): StreamCheckpointBarrier {
+	const states = new Map(barrier.states);
+	states.set(key, state);
+	return { ...barrier, states };
+}
+
+const SMALL_KEY_LIMIT = 4_096;
+
 function smallIntegerKey(key: unknown): number | undefined {
 	return typeof key === "number" &&
 		Number.isSafeInteger(key) &&
 		key >= 0 &&
-		key < 4_096 &&
+		key < SMALL_KEY_LIMIT &&
 		!Object.is(key, -0)
 		? key
 		: undefined;
+}
+
+/**
+ * Latest values of one key's count window. `head` marks the oldest value still
+ * inside the window so appending is O(1) instead of Array#shift's O(size).
+ */
+class CountWindowBuffer<K, T> {
+	head = 0;
+
+	constructor(
+		readonly key: K,
+		public count: bigint,
+		public nextWindowEnd: bigint,
+		readonly values: T[],
+	) {}
+
+	/** Appends a value and keeps at most the latest `size` values. */
+	push(value: T, size: number): void {
+		this.values.push(value);
+		if (this.values.length - this.head <= size) return;
+		this.head += 1;
+		// Compact once the dead prefix is a full window long, so each value is
+		// moved at most once.
+		if (this.head >= size) this.compact();
+	}
+
+	checkpoint(): CountWindowAccumulator<K, T> {
+		this.compact();
+		return {
+			key: this.key,
+			count: this.count,
+			nextWindowEnd: this.nextWindowEnd,
+			values: this.values,
+		};
+	}
+
+	private compact(): void {
+		if (this.head === 0) return;
+		this.values.copyWithin(0, this.head);
+		this.values.length -= this.head;
+		this.head = 0;
+	}
+}
+
+function restoreCountWindows<K, T>(
+	restored: unknown,
+): Map<string, CountWindowBuffer<K, T>> {
+	const state = new Map<string, CountWindowBuffer<K, T>>();
+	if (restored === undefined) return state;
+	if (!(restored instanceof Map)) {
+		throw new Error("Count window checkpoint state must be a map");
+	}
+	const saved = cloneCheckpointState(
+		restored as Map<string, CountWindowAccumulator<K, T>>,
+	);
+	for (const [token, window] of saved) {
+		state.set(
+			token,
+			new CountWindowBuffer(
+				window.key,
+				window.count,
+				window.nextWindowEnd,
+				window.values,
+			),
+		);
+	}
+	return state;
+}
+
+async function* runCountWindowTask<K, T, OUT>(
+	input: AsyncIterable<StreamElement<T>>,
+	restored: unknown,
+	stateKey: string,
+	selector: (value: T) => MaybePromise<K>,
+	size: number,
+	slide: number,
+	evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
+): AsyncGenerator<StreamElement<OUT>> {
+	const state = restoreCountWindows<K, T>(restored);
+	const slideCount = BigInt(slide);
+	for await (const element of input) {
+		if (isStreamCheckpointBarrier(element)) {
+			const checkpoint = new Map<string, CountWindowAccumulator<K, T>>();
+			for (const [token, window] of state) {
+				checkpoint.set(token, window.checkpoint());
+			}
+			// withCheckpointState clones the live values synchronously.
+			yield withCheckpointState(element, stateKey, checkpoint);
+			continue;
+		}
+		if (isStreamControlElement(element)) {
+			yield element;
+			continue;
+		}
+		const selected = readRoutedKeyOr(element, selector);
+		const key = (isPromiseLike(selected) ? await selected : selected) as K;
+		const token = keyedValueToken(key);
+		let window = state.get(token);
+		if (!window) {
+			window = new CountWindowBuffer<K, T>(
+				cloneCheckpointState(key),
+				0n,
+				slideCount,
+				[],
+			);
+			state.set(token, window);
+		}
+		window.count += 1n;
+		window.nextWindowEnd = ((window.count - 1n) / slideCount + 1n) * slideCount;
+		window.push(element.value, size);
+		if (window.count === window.nextWindowEnd) {
+			const value = await evaluate(window.values, window.head);
+			window.nextWindowEnd += slideCount;
+			yield recordElement({ ...element, value });
+		}
+	}
 }
 
 export class CountWindowedStream<K, T> {
@@ -119,10 +252,10 @@ export class CountWindowedStream<K, T> {
 		reducer: (previous: T, current: T) => MaybePromise<T>,
 		name = "Keyed Count Window Reduce",
 	): DataStream<T> {
-		return this.runWindow(name, async (values) => {
-			let result = values[0] as T;
-			for (const value of values.slice(1)) {
-				result = await reducer(result, value);
+		return this.runWindow(name, async (values, start) => {
+			let result = values[start] as T;
+			for (let index = start + 1; index < values.length; index += 1) {
+				result = await reducer(result, values[index] as T);
 			}
 			return result;
 		});
@@ -132,10 +265,13 @@ export class CountWindowedStream<K, T> {
 		aggregateFunction: AggregateFunction<T, ACC, OUT>,
 		name = "Keyed Count Window Aggregate",
 	): DataStream<OUT> {
-		return this.runWindow(name, async (values) => {
+		return this.runWindow(name, async (values, start) => {
 			let accumulator = await aggregateFunction.createAccumulator();
-			for (const value of values) {
-				accumulator = await aggregateFunction.add(value, accumulator);
+			for (let index = start; index < values.length; index += 1) {
+				accumulator = await aggregateFunction.add(
+					values[index] as T,
+					accumulator,
+				);
 			}
 			return await aggregateFunction.getResult(accumulator);
 		});
@@ -143,12 +279,9 @@ export class CountWindowedStream<K, T> {
 
 	private runWindow<OUT>(
 		name: string,
-		evaluate: (values: readonly T[]) => MaybePromise<OUT>,
+		evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
 	): DataStream<OUT> {
-		const selector = this.selector;
-		const parallelism = this.parallelism;
-		const size = this.size;
-		const slide = this.slide;
+		const { selector, parallelism, size, slide } = this;
 		let nodeId = 0;
 		nodeId = this.input.environment.addTransform<T, OUT>(
 			this.input.nodeId,
@@ -160,71 +293,22 @@ export class CountWindowedStream<K, T> {
 					nodeId,
 					parallelism,
 					selector,
-					(taskInput, subtaskIndex) =>
-						(async function* () {
-							const stateKey = checkpointStateKey(
-								"operator",
-								nodeId,
-								subtaskIndex,
-							);
-							const restored = context.restoredState.get(stateKey);
-							if (restored !== undefined && !(restored instanceof Map)) {
-								throw new Error("Count window checkpoint state must be a map");
-							}
-							const state =
-								restored === undefined
-									? new Map<string, CountWindowAccumulator<K, T>>()
-									: new Map(
-											cloneCheckpointState(
-												restored as Map<string, CountWindowAccumulator<K, T>>,
-											),
-										);
-							const slideCount = BigInt(slide);
-
-							for await (const element of taskInput) {
-								if (isStreamCheckpointBarrier(element)) {
-									yield withCheckpointState(
-										element,
-										stateKey,
-										cloneCheckpointState(state),
-									);
-									continue;
-								}
-								if (isStreamControlElement(element)) {
-									yield element;
-									continue;
-								}
-
-								const routed = readRoutedKey<T, K>(element);
-								const selected = routed.found
-									? (routed.key as K)
-									: selector(element.value);
-								const key = isPromiseLike(selected) ? await selected : selected;
-								const token = keyedValueToken(key);
-								let accumulator = state.get(token);
-								if (!accumulator) {
-									accumulator = {
-										key: cloneCheckpointState(key),
-										count: 0n,
-										nextWindowEnd: slideCount,
-										values: [],
-									};
-									state.set(token, accumulator);
-								}
-								accumulator.count += 1n;
-								accumulator.nextWindowEnd =
-									((accumulator.count - 1n) / slideCount + 1n) * slideCount;
-								accumulator.values.push(element.value);
-								if (accumulator.values.length > size) {
-									accumulator.values.shift();
-								}
-								if (accumulator.count === accumulator.nextWindowEnd) {
-									const value = await evaluate(accumulator.values);
-									accumulator.nextWindowEnd += slideCount;
-									yield recordElement({ ...element, value });
-								}
-							}
-						})(),
+					(taskInput, subtaskIndex) => {
+						const stateKey = checkpointStateKey(
+							"operator",
+							nodeId,
+							subtaskIndex,
+						);
+						return runCountWindowTask(
+							taskInput,
+							context.restoredState.get(stateKey),
+							stateKey,
+							selector,
+							size,
+							slide,
+							evaluate,
+						);
+					},
 				),
 			parallelism,
 			false,
@@ -279,7 +363,9 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		},
 		private parallelism = 1,
 		private readonly timeDomain: WindowTimeDomain = "event-time",
-		private readonly selectorIsSynchronous = false,
+		// Still accepted from callers, but no longer needed: records are handled
+		// synchronously whenever the key selector and callbacks return values.
+		_selectorIsSynchronous = false,
 	) {}
 
 	setParallelism<NEXT_PARALLELISM extends number>(
@@ -368,23 +454,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => value,
 			reducer,
 			reducer,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
 					(value) => [value],
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -406,7 +484,6 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			reducer,
 			reducer,
 			() => createWindowValueRuntime<K, T>(),
-			true,
 		);
 	}
 
@@ -443,23 +520,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => bufferWindowElement(value),
 			appendWindowElement,
 			mergeWindowElementBuffers,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrFactory,
 					isFactory,
 					restored,
 					windowElementValues,
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -530,23 +599,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			initialize,
 			addValue,
 			mergeValues,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
 					async (value) => [await aggregateFunction.getResult(value)],
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -559,21 +620,20 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		createRuntime: (
 			restored: WindowFunctionState<K> | undefined,
 			metricGroup: MetricGroup,
-			context: SourceContext,
-			operatorId: number,
+			createStateStorage: (storeName: string) => StateValueStorage | undefined,
 		) => WindowRuntime<K, ACC, OUT>,
-		synchronousCallbacks = false,
 	): DataStream<OUT> {
-		const selector = this.selector;
-		const keySelector: (value: T) => MaybePromise<K> =
-			selector ?? (() => undefined as K);
-		const assigner = this.assigner;
-		const latenessMs = this.latenessMs;
-		const lateOutputTag = this.lateOutputTag;
-		const timeDomain = this.timeDomain;
-		const parallelism = this.parallelism;
-		const selectorIsSynchronous =
-			this.selector === undefined || this.selectorIsSynchronous;
+		const { selector, timeDomain, parallelism } = this;
+		const spec: WindowOperatorSpec<K, T, ACC> = {
+			assigner: this.assigner,
+			timeDomain,
+			latenessMs: this.latenessMs,
+			lateOutputTag: this.lateOutputTag,
+			selector,
+			initialize,
+			addValue,
+			mergeValues,
+		};
 		let nodeId = 0;
 		nodeId = this.input.environment.addTransform<T, OUT>(
 			this.input.nodeId,
@@ -584,671 +644,35 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					context,
 					nodeId,
 					parallelism,
-					keySelector,
-					(taskInput, subtaskIndex, metrics) =>
-						(async function* () {
-							const stateKey = checkpointStateKey(
-								"operator",
-								nodeId,
-								subtaskIndex,
-							);
-							const restoredValue = context.restoredState.get(stateKey);
-							const restored =
-								restoredValue === undefined
-									? undefined
-									: windowCheckpoint<K, ACC>(restoredValue);
-							const state = cloneWindows<K, ACC>(restored?.windows);
-							const globalAccumulators = new Map<
-								string,
-								WindowAccumulator<ACC>
-							>();
-							const integerGlobalAccumulators =
-								assigner.kind === "global"
-									? new Array<WindowAccumulator<ACC> | undefined>(4_096).fill(
-											undefined,
-										)
-									: [];
-							const rebuildGlobalAccumulatorCache = (): void => {
-								globalAccumulators.clear();
-								integerGlobalAccumulators.fill(undefined);
-								for (const [token, keyedWindows] of state) {
-									const accumulator = keyedWindows.windows.get(
-										Number.MIN_SAFE_INTEGER,
-									);
-									if (!accumulator) continue;
-									const integerKey = smallIntegerKey(keyedWindows.key);
-									if (integerKey === undefined) {
-										globalAccumulators.set(token, accumulator);
-									} else {
-										integerGlobalAccumulators[integerKey] = accumulator;
-									}
-								}
-							};
-							if (assigner.kind === "global") {
-								rebuildGlobalAccumulatorCache();
-							}
-							const runtimeState =
-								restored?.globalState !== undefined &&
-								restored.windowState !== undefined
-									? {
-											globalState: restored.globalState,
-											windowState: restored.windowState,
-										}
-									: undefined;
-							const runtime = createRuntime(
-								runtimeState,
-								subtaskMetricGroup(context.metricGroup, subtaskIndex),
-								context,
-								nodeId,
-							);
-							const deadlines = new WindowDeadlineQueue();
-							if (assigner.kind !== "global") {
-								for (const [token, keyedWindows] of state) {
-									for (const [start, window] of keyedWindows.windows) {
-										scheduleWindowDeadlines(
-											deadlines,
-											token,
-											start,
-											window,
-											latenessMs,
-										);
-									}
-								}
-							}
-							let currentWatermark =
-								timeDomain === "processing-time"
-									? Number.NEGATIVE_INFINITY
-									: (restored?.currentWatermark ?? Number.NEGATIVE_INFINITY);
-							let hasSeenWatermark =
-								timeDomain === "processing-time" ||
-								currentWatermark !== Number.NEGATIVE_INFINITY ||
-								restored?.windows !== undefined;
-							const timerScheduler =
-								timeDomain === "processing-time"
-									? new ProcessingTimeTimerScheduler(() => {
-											const nextDeadline = deadlines.peek();
-											return nextDeadline
-												? nextDeadline.timestamp + 1
-												: Number.POSITIVE_INFINITY;
-										})
-									: undefined;
-							let opened = false;
-							let failing = false;
-							let operatorIterator: AsyncIterator<StreamElement<T>> | undefined;
-							let fastNextRecordsOnly = false;
-							let operatorInputDone = false;
-							try {
-								opened = true;
-								await runtime.open();
-								const operatorInput = timerScheduler
-									? processingTimeWindowInput(
-											taskInput,
-											context.signal,
-											timerScheduler,
-											() => deadlines.peek() !== undefined,
-											(element) =>
-												"kind" in element
-													? metrics.recordInput(element)
-													: metrics.recordRecordInput(),
-										)
-									: eventTimeWindowInput(taskInput, (element) =>
-											"kind" in element
-												? metrics.recordInput(element)
-												: metrics.recordRecordInput(),
-										);
-								operatorIterator = operatorInput[Symbol.asyncIterator]();
-								const fastNext = (
-									operatorIterator as StreamFastNextIterator<StreamElement<T>>
-								)[STREAM_FAST_NEXT];
-								while (true) {
-									const fastElement = fastNext?.(context.signal);
-									if (
-										!fastNextRecordsOnly &&
-										operatorIterator &&
-										(
-											operatorIterator as StreamFastNextIterator<
-												StreamElement<T>
-											>
-										)[STREAM_FAST_NEXT_RECORDS_ONLY] === true
-									) {
-										fastNextRecordsOnly = true;
-									}
-									if (fastElement === STREAM_FAST_NEXT_DONE) {
-										operatorInputDone = true;
-										break;
-									}
-									const knownRecord =
-										fastElement !== undefined && fastNextRecordsOnly;
-									if (
-										fastElement !== undefined &&
-										fastNextRecordsOnly &&
-										synchronousCallbacks &&
-										selectorIsSynchronous
-									) {
-										const record = fastElement as StreamRecord<T>;
-										if (assigner.kind === "global") {
-											const key = readRoutedKeyOr(record, selector) as
-												| K
-												| undefined;
-											const integerKey = smallIntegerKey(key);
-											let token: string | undefined;
-											const previous =
-												integerKey === undefined
-													? globalAccumulators.get(
-															(token = keyedValueToken(key)),
-														)
-													: integerGlobalAccumulators[integerKey];
-											let keyedWindows: KeyedWindowState<K, ACC> | undefined;
-											if (!previous) {
-												token ??= keyedValueToken(key);
-												keyedWindows = state.get(token);
-												if (!keyedWindows) {
-													keyedWindows = {
-														key: cloneCheckpointState(key),
-														windows: new Map<number, WindowAccumulator<ACC>>(),
-													};
-													state.set(token, keyedWindows);
-												}
-											}
-											const updated = previous
-												? addValue(previous.value, record.value)
-												: initialize(record.value);
-											if (previous) {
-												previous.value = updated as ACC;
-											} else {
-												const accumulator = {
-													end: Number.MAX_SAFE_INTEGER,
-													value: updated as ACC,
-													fired: false,
-												};
-												keyedWindows!.windows.set(
-													Number.MIN_SAFE_INTEGER,
-													accumulator,
-												);
-												if (integerKey === undefined) {
-													globalAccumulators.set(token!, accumulator);
-												} else {
-													integerGlobalAccumulators[integerKey] = accumulator;
-												}
-											}
-											continue;
-										}
-										if (
-											assigner.kind === "tumbling" &&
-											timeDomain === "event-time" &&
-											currentWatermark === Number.NEGATIVE_INFINITY &&
-											!hasSeenWatermark
-										) {
-											const timestamp = record.timestamp;
-											if (timestamp === undefined) {
-												throw new Error(
-													"Event-time windows require timestamps; " +
-														"call assignTimestampsAndWatermarks first",
-												);
-											}
-											assertEventTimestamp(timestamp);
-											const key = readRoutedKeyOr(record, selector) as
-												| K
-												| undefined;
-											const token = keyedValueToken(key);
-											let keyedWindows = state.get(token);
-											if (!keyedWindows) {
-												keyedWindows = {
-													key: cloneCheckpointState(key),
-													windows: new Map<number, WindowAccumulator<ACC>>(),
-												};
-												state.set(token, keyedWindows);
-											}
-											const start = tumblingWindowStart(
-												timestamp,
-												assigner.sizeMs,
-												assigner.offsetMs,
-											);
-											const end = checkedWindowEnd(start, assigner.sizeMs);
-											const previous = keyedWindows.windows.get(start);
-											const updated = previous
-												? addValue(previous.value, record.value)
-												: initialize(record.value);
-											if (previous && previous.end === end) {
-												previous.value = updated as ACC;
-												previous.fired = false;
-											} else {
-												keyedWindows.windows.set(start, {
-													end,
-													value: updated as ACC,
-													fired: false,
-												});
-											}
-											continue;
-										}
-									}
-									let element: StreamElement<T>;
-									if (fastElement !== undefined) {
-										element = fastElement;
-									} else {
-										const next = readStreamIteratorNext(operatorIterator);
-										const result = isPromiseLike(next) ? await next : next;
-										if (result.done) {
-											operatorInputDone = true;
-											break;
-										}
-										element = result.value;
-									}
-									if (!knownRecord && isStreamCheckpointBarrier(element)) {
-										const runtimeSnapshot = runtime.snapshot();
-										yield withCheckpointState(element, stateKey, {
-											version: 2,
-											windows: cloneWindows(state),
-											currentWatermark,
-											...(runtimeSnapshot && {
-												globalState: runtimeSnapshot.globalState,
-												windowState: runtimeSnapshot.windowState,
-											}),
-										} satisfies WindowCheckpoint<K, ACC>);
-										continue;
-									}
-									if (!knownRecord && isStreamSideOutput(element)) {
-										yield element;
-										continue;
-									}
-									if (!knownRecord && isStreamWatermark(element)) {
-										if (
-											timeDomain === "processing-time" &&
-											!isProcessingTimeWindowWatermark(element)
-										) {
-											continue;
-										}
-										if (element.timestamp <= currentWatermark) {
-											continue;
-										}
-										const previousGlobalStateSize =
-											assigner.kind === "global" ? state.size : 0;
-										currentWatermark = element.timestamp;
-										if (assigner.kind === "global") {
-											hasSeenWatermark = true;
-										}
-										const transition = advanceWindowWatermark(
-											state,
-											deadlines,
-											runtime,
-											element,
-											currentWatermark,
-											latenessMs,
-											hasSeenWatermark,
-										);
-										const result = isPromiseLike(transition)
-											? await transition
-											: transition;
-										hasSeenWatermark = result.hasSeenWatermark;
-										if (
-											assigner.kind === "global" &&
-											state.size !== previousGlobalStateSize
-										) {
-											rebuildGlobalAccumulatorCache();
-										}
-										for (const output of result.outputs) yield output;
-										timerScheduler?.update();
-										continue;
-									}
-									if (!knownRecord && isStreamWatermarkStatus(element)) {
-										yield element;
-										continue;
-									}
-
-									const record = element as StreamRecord<T>;
-									const timestamp =
-										assigner.kind === "global"
-											? 0
-											: timeDomain === "processing-time"
-												? Date.now()
-												: record.timestamp;
-									if (timestamp === undefined) {
-										throw new Error(
-											"Event-time windows require timestamps; " +
-												"call assignTimestampsAndWatermarks first",
-										);
-									}
-									assertEventTimestamp(timestamp);
-									const selected = readRoutedKeyOr(record, selector);
-									const key = isPromiseLike(selected)
-										? await selected
-										: selected;
-									if (assigner.kind === "global") {
-										const integerKey = smallIntegerKey(key);
-										let token: string | undefined;
-										const previous =
-											integerKey === undefined
-												? globalAccumulators.get((token = keyedValueToken(key)))
-												: integerGlobalAccumulators[integerKey];
-										let keyedWindows: KeyedWindowState<K, ACC> | undefined;
-										if (!previous) {
-											token ??= keyedValueToken(key);
-											keyedWindows = state.get(token);
-											if (!keyedWindows) {
-												keyedWindows = {
-													key: cloneCheckpointState(key),
-													windows: new Map<number, WindowAccumulator<ACC>>(),
-												};
-												state.set(token, keyedWindows);
-											}
-										}
-										const updated = previous
-											? addValue(previous.value, record.value)
-											: initialize(record.value);
-										const value = isPromiseLike(updated)
-											? await updated
-											: updated;
-										if (previous) {
-											previous.value = value;
-										} else {
-											const accumulator = {
-												end: Number.MAX_SAFE_INTEGER,
-												value,
-												fired: false,
-											};
-											keyedWindows!.windows.set(
-												Number.MIN_SAFE_INTEGER,
-												accumulator,
-											);
-											if (integerKey === undefined) {
-												globalAccumulators.set(token!, accumulator);
-											} else {
-												integerGlobalAccumulators[integerKey] = accumulator;
-											}
-										}
-										continue;
-									}
-									const token = keyedValueToken(key);
-									let keyedWindows = state.get(token);
-									if (!keyedWindows) {
-										keyedWindows = {
-											key: cloneCheckpointState(key),
-											windows: new Map<number, WindowAccumulator<ACC>>(),
-										};
-										state.set(token, keyedWindows);
-									}
-									if (assigner.kind === "tumbling") {
-										const start = tumblingWindowStart(
-											timestamp,
-											assigner.sizeMs,
-											assigner.offsetMs,
-										);
-										const end = checkedWindowEnd(start, assigner.sizeMs);
-										const accepted =
-											windowCleanupTime(end, latenessMs) > currentWatermark;
-										if (accepted) {
-											const previous = keyedWindows.windows.get(start);
-											const updated = previous
-												? addValue(previous.value, record.value)
-												: initialize(record.value);
-											const value = isPromiseLike(updated)
-												? await updated
-												: updated;
-											const fired = windowMaxTimestamp(end) <= currentWatermark;
-											if (previous && previous.end === end) {
-												previous.value = value;
-												previous.fired = fired;
-											} else {
-												if (previous && hasSeenWatermark) {
-													deadlines.removeWindow(token, start, previous.end);
-												}
-												const accumulator = { end, value, fired };
-												keyedWindows.windows.set(start, accumulator);
-												if (hasSeenWatermark) {
-													scheduleWindowDeadlines(
-														deadlines,
-														token,
-														start,
-														accumulator,
-														latenessMs,
-													);
-												}
-											}
-											if (fired) {
-												for (const output of await runtime.fire(
-													keyedWindows.key,
-													{ start, end },
-													value,
-													currentWatermark,
-												)) {
-													yield output;
-												}
-											}
-										} else if (timestamp <= currentWatermark) {
-											if (lateOutputTag) {
-												yield {
-													kind: "side-output",
-													tagId: lateOutputTag.id,
-													value: record.value,
-													timestamp,
-												};
-											} else {
-												metrics.recordLateRecordDropped();
-											}
-										}
-										if (keyedWindows.windows.size === 0) {
-											state.delete(token);
-										}
-										timerScheduler?.update();
-										continue;
-									}
-									const lateFirings: Array<{
-										readonly key: K | undefined;
-										readonly window: TimeWindow;
-										readonly value: ACC;
-									}> = [];
-									const discardedWindowOutputs: StreamElement<OUT>[] = [];
-									let accepted = false;
-									if (assigner.kind === "session") {
-										const gapValue = assigner.gapForValue(record.value);
-										const gap = validateSessionGap(
-											isPromiseLike(gapValue) ? await gapValue : gapValue,
-										);
-										const incoming = {
-											start: timestamp,
-											end: checkedWindowEnd(timestamp, gap),
-										};
-										const merged: Array<[number, WindowAccumulator<ACC>]> = [];
-										for (const [start, window] of keyedWindows.windows) {
-											if (
-												windowCleanupTime(window.end, latenessMs) <=
-												currentWatermark
-											) {
-												discardedWindowOutputs.push(
-													...(await runtime.clear(
-														keyedWindows.key,
-														{ start, end: window.end },
-														currentWatermark,
-													)),
-												);
-												keyedWindows.windows.delete(start);
-												if (hasSeenWatermark) {
-													deadlines.removeWindow(token, start, window.end);
-												}
-												continue;
-											}
-											if (
-												sessionsConnect(
-													start,
-													window.end,
-													incoming.start,
-													incoming.end,
-												)
-											) {
-												merged.push([start, window]);
-											}
-										}
-										if (
-											merged.length > 0 ||
-											windowCleanupTime(incoming.end, latenessMs) >
-												currentWatermark
-										) {
-											accepted = true;
-											const pieces = merged.map(([start, window]) => ({
-												start,
-												value: window.value,
-												incoming: false,
-											}));
-											const initial = initialize(record.value);
-											pieces.push({
-												start: incoming.start,
-												value: isPromiseLike(initial) ? await initial : initial,
-												incoming: true,
-											});
-											pieces.sort((left, right) => left.start - right.start);
-											const first = pieces[0]!;
-											let value = first.value;
-											for (const piece of pieces.slice(1)) {
-												const combined = piece.incoming
-													? addValue(value, record.value)
-													: mergeValues(value, piece.value);
-												value = isPromiseLike(combined)
-													? await combined
-													: combined;
-											}
-											let start = incoming.start;
-											let end = incoming.end;
-											for (const [previousStart, window] of merged) {
-												start = Math.min(start, previousStart);
-												end = Math.max(end, window.end);
-												keyedWindows.windows.delete(previousStart);
-											}
-											const range = { start, end };
-											const mergeResult = runtime.merge(
-												keyedWindows.key,
-												range,
-												merged
-													.map(([previousStart, window]) => ({
-														start: previousStart,
-														end: window.end,
-													}))
-													.sort((left, right) => left.start - right.start),
-											);
-											if (isPromiseLike(mergeResult)) await mergeResult;
-											const unchangedBounds =
-												merged.length === 1 &&
-												merged[0]?.[0] === start &&
-												merged[0]?.[1].end === end;
-											const fired = windowMaxTimestamp(end) <= currentWatermark;
-											const accumulator = unchangedBounds
-												? merged[0]![1]
-												: { end, value, fired };
-											accumulator.end = end;
-											accumulator.value = value;
-											accumulator.fired = fired;
-											keyedWindows.windows.set(start, accumulator);
-											if (!unchangedBounds && hasSeenWatermark) {
-												for (const [previousStart, window] of merged) {
-													deadlines.removeWindow(
-														token,
-														previousStart,
-														window.end,
-													);
-												}
-												scheduleWindowDeadlines(
-													deadlines,
-													token,
-													start,
-													accumulator,
-													latenessMs,
-												);
-											}
-											if (fired) {
-												lateFirings.push({
-													key: keyedWindows.key,
-													window: range,
-													value,
-												});
-											}
-										}
-									} else {
-										for (const { start, end } of fixedWindowsFor(
-											timestamp,
-											assigner,
-										)) {
-											if (
-												windowCleanupTime(end, latenessMs) <= currentWatermark
-											) {
-												continue;
-											}
-											accepted = true;
-											const previous = keyedWindows.windows.get(start);
-											const updated = previous
-												? addValue(previous.value, record.value)
-												: initialize(record.value);
-											const value = isPromiseLike(updated)
-												? await updated
-												: updated;
-											const fired = windowMaxTimestamp(end) <= currentWatermark;
-											if (previous && previous.end === end) {
-												previous.value = value;
-												previous.fired = fired;
-											} else {
-												if (previous && hasSeenWatermark) {
-													deadlines.removeWindow(token, start, previous.end);
-												}
-												const accumulator = { end, value, fired };
-												keyedWindows.windows.set(start, accumulator);
-												if (hasSeenWatermark) {
-													scheduleWindowDeadlines(
-														deadlines,
-														token,
-														start,
-														accumulator,
-														latenessMs,
-													);
-												}
-											}
-											if (fired) {
-												lateFirings.push({
-													key: keyedWindows.key,
-													window: { start, end },
-													value,
-												});
-											}
-										}
-									}
-
-									if (keyedWindows.windows.size === 0) {
-										state.delete(token);
-									}
-									if (!accepted && timestamp <= currentWatermark) {
-										if (lateOutputTag) {
-											yield {
-												kind: "side-output",
-												tagId: lateOutputTag.id,
-												value: record.value,
-												timestamp,
-											};
-										} else {
-											metrics.recordLateRecordDropped();
-										}
-									}
-									yield* discardedWindowOutputs;
-									lateFirings.sort(
-										(left, right) => left.window.end - right.window.end,
-									);
-									for (const item of lateFirings) {
-										yield* await runtime.fire(
-											item.key,
-											item.window,
-											item.value,
-											currentWatermark,
-										);
-									}
-									timerScheduler?.update();
-								}
-							} catch (error) {
-								failing = true;
-								throw error;
-							} finally {
-								if (!operatorInputDone) await operatorIterator?.return?.();
-								timerScheduler?.close();
-								if (opened) {
-									await closeUserFunction(() => runtime.close(), failing);
-								}
-							}
-						})(),
+					selector ?? (() => undefined as K),
+					(taskInput, subtaskIndex, metrics) => {
+						const stateKey = checkpointStateKey(
+							"operator",
+							nodeId,
+							subtaskIndex,
+						);
+						return runWindowTask(taskInput, context.signal, () =>
+							createWindowOperator<K, T, ACC, OUT>({
+								spec,
+								restored: context.restoredState.get(stateKey),
+								stateKey,
+								metrics,
+								createRuntime: (restored) =>
+									createRuntime(
+										restored,
+										subtaskMetricGroup(context.metricGroup, subtaskIndex),
+										// The node context is shared by in-process subtasks, so the
+										// subtask index must come from the keyed operator.
+										(storeName) =>
+											context.createStateValueStorage?.(
+												nodeId,
+												subtaskIndex,
+												storeName,
+											),
+									),
+							}),
+						);
+					},
 					true,
 					true,
 				),
@@ -1285,4 +709,865 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<OUT>(nodeId);
 	}
+}
+
+const EMPTY: readonly never[] = Object.freeze([]);
+const GLOBAL_WINDOW_START = Number.MIN_SAFE_INTEGER;
+
+/** How one time-window operator assigns and folds records. */
+export interface WindowOperatorSpec<K, T, ACC> {
+	readonly assigner: WindowAssigner<T>;
+	readonly timeDomain: WindowTimeDomain;
+	readonly latenessMs: number;
+	readonly lateOutputTag: OutputTag<T> | undefined;
+	readonly selector: ((value: T) => MaybePromise<K>) | undefined;
+	readonly initialize: (value: T) => MaybePromise<ACC>;
+	readonly addValue: (previous: ACC, current: T) => MaybePromise<ACC>;
+	readonly mergeValues: (previous: ACC, current: ACC) => MaybePromise<ACC>;
+}
+
+export interface WindowOperatorSetup<K, T, ACC, OUT> {
+	readonly spec: WindowOperatorSpec<K, T, ACC>;
+	/** This subtask's checkpointed operator state, when restoring. */
+	readonly restored: unknown;
+	readonly stateKey: string;
+	readonly metrics: OperatorIoMetrics;
+	readonly createRuntime: (
+		restored: WindowFunctionState<K> | undefined,
+	) => WindowRuntime<K, ACC, OUT>;
+}
+
+export function createWindowOperator<K, T, ACC, OUT>(
+	setup: WindowOperatorSetup<K, T, ACC, OUT>,
+): WindowOperator<K, T, ACC, OUT> {
+	const assigner = setup.spec.assigner;
+	switch (assigner.kind) {
+		case "global":
+			return new GlobalWindowOperator(setup);
+		case "session":
+			return new SessionWindowOperator(setup, assigner);
+		default:
+			return new FixedWindowOperator(setup, assigner);
+	}
+}
+
+/**
+ * Runs one time-window subtask: reads its input (synchronously when upstream
+ * supports fast-next), hands every element to the operator and yields the
+ * outputs. The operator is created lazily, on the first read.
+ */
+export async function* runWindowTask<K, T, ACC, OUT>(
+	input: AsyncIterable<StreamElement<T>>,
+	signal: AbortSignal,
+	createOperator: () => WindowOperator<K, T, ACC, OUT>,
+): AsyncGenerator<StreamElement<OUT>> {
+	const operator = createOperator();
+	const timerScheduler = operator.timerScheduler;
+	let opened = false;
+	let failing = false;
+	let iterator: AsyncIterator<StreamElement<T>> | undefined;
+	let inputDone = false;
+	try {
+		opened = true;
+		await operator.runtime.open();
+		iterator = operator.windowInput(input, signal)[Symbol.asyncIterator]();
+		const fastIterator = iterator as StreamFastNextIterator<StreamElement<T>>;
+		const fastNext = fastIterator[STREAM_FAST_NEXT];
+		let recordsOnly = false;
+		while (true) {
+			const fastElement = fastNext?.(signal);
+			// A records-only upstream never returns control elements from fast-next.
+			if (
+				!recordsOnly &&
+				fastIterator[STREAM_FAST_NEXT_RECORDS_ONLY] === true
+			) {
+				recordsOnly = true;
+			}
+			if (fastElement === STREAM_FAST_NEXT_DONE) {
+				inputDone = true;
+				break;
+			}
+			let pending: MaybePromise<readonly StreamElement<OUT>[]>;
+			if (fastElement !== undefined) {
+				pending = recordsOnly
+					? operator.processRecord(fastElement as StreamRecord<T>)
+					: operator.processElement(fastElement);
+			} else {
+				const next = readStreamIteratorNext(iterator);
+				const result = isPromiseLike(next) ? await next : next;
+				if (result.done) {
+					inputDone = true;
+					break;
+				}
+				pending = operator.processElement(result.value);
+			}
+			if (pending !== EMPTY) {
+				const outputs = isPromiseLike(pending) ? await pending : pending;
+				for (const output of outputs) yield output;
+			}
+			timerScheduler?.update();
+		}
+	} catch (error) {
+		failing = true;
+		throw error;
+	} finally {
+		if (!inputDone) await iterator?.return?.();
+		timerScheduler?.close();
+		if (opened) {
+			await closeUserFunction(() => operator.runtime.close(), failing);
+		}
+	}
+}
+
+/**
+ * State of one time-window subtask with the handling every window kind
+ * shares: watermarks and processing-time timers, late records, late firings
+ * and checkpoints. Subclasses assign records to windows. Record and watermark
+ * methods only return a promise when a user callback does.
+ */
+export abstract class WindowOperator<K, T, ACC, OUT> {
+	readonly state: Map<string, KeyedWindowState<K, ACC>>;
+	readonly deadlines = new WindowDeadlineQueue();
+	readonly runtime: WindowRuntime<K, ACC, OUT>;
+	readonly timerScheduler: ProcessingTimeTimerScheduler | undefined;
+	/** Firing clock: the event-time watermark, or the processing time. */
+	currentWatermark: number;
+	/** Upstream event-time watermark, seen by window functions and saved. */
+	eventTimeWatermark: number;
+	/** Deadlines are queued once the first watermark scans every window. */
+	hasSeenWatermark: boolean;
+	protected readonly spec: WindowOperatorSpec<K, T, ACC>;
+	private readonly stateKey: string;
+	private readonly metrics: OperatorIoMetrics;
+
+	constructor(setup: WindowOperatorSetup<K, T, ACC, OUT>) {
+		const spec = setup.spec;
+		this.spec = spec;
+		this.stateKey = setup.stateKey;
+		this.metrics = setup.metrics;
+		const restored =
+			setup.restored === undefined
+				? undefined
+				: windowCheckpoint<K, ACC>(setup.restored);
+		this.state = cloneWindows<K, ACC>(restored?.windows);
+		this.runtime = setup.createRuntime(
+			restored?.globalState !== undefined && restored.windowState !== undefined
+				? {
+						globalState: restored.globalState,
+						windowState: restored.windowState,
+					}
+				: undefined,
+		);
+		// Global windows never fire, so they never queue deadlines.
+		if (spec.assigner.kind !== "global") {
+			for (const [token, keyedWindows] of this.state) {
+				for (const [start, window] of keyedWindows.windows) {
+					scheduleWindowDeadlines(
+						this.deadlines,
+						token,
+						start,
+						window,
+						spec.latenessMs,
+					);
+				}
+			}
+		}
+		const processingTime = spec.timeDomain === "processing-time";
+		this.currentWatermark = processingTime
+			? Number.NEGATIVE_INFINITY
+			: (restored?.currentWatermark ?? Number.NEGATIVE_INFINITY);
+		this.eventTimeWatermark = processingTime
+			? Number.NEGATIVE_INFINITY
+			: this.currentWatermark;
+		this.hasSeenWatermark =
+			processingTime ||
+			spec.assigner.kind === "global" ||
+			this.currentWatermark !== Number.NEGATIVE_INFINITY ||
+			restored !== undefined;
+		this.timerScheduler = processingTime
+			? new ProcessingTimeTimerScheduler(() => {
+					const next = this.deadlines.peek();
+					return next ? next.timestamp + 1 : Number.POSITIVE_INFINITY;
+				})
+			: undefined;
+	}
+
+	/** Adds end-of-input handling and, for processing time, timer ticks. */
+	windowInput(
+		input: AsyncIterable<StreamElement<T>>,
+		signal: AbortSignal,
+	): AsyncIterable<StreamElement<T>> {
+		const metrics = this.metrics;
+		const recordInput = (element: StreamElement<T>): void =>
+			"kind" in element
+				? metrics.recordInput(element)
+				: metrics.recordRecordInput();
+		if (!this.timerScheduler) return eventTimeWindowInput(input, recordInput);
+		return processingTimeWindowInput(
+			input,
+			signal,
+			this.timerScheduler,
+			() => this.deadlines.peek() !== undefined,
+			recordInput,
+		);
+	}
+
+	processElement(
+		element: StreamElement<T>,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		if (!("kind" in element)) return this.processRecord(element);
+		if (element.kind === "watermark") return this.processWatermark(element);
+		if (element.kind === "checkpoint") return [this.checkpoint(element)];
+		return [element];
+	}
+
+	processRecord(
+		record: StreamRecord<T>,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const timestamp = this.recordTimestamp(record);
+		const key = readRoutedKeyOr(record, this.spec.selector);
+		if (isPromiseLike(key)) {
+			return Promise.resolve(key).then((ready) =>
+				this.addRecord(record, timestamp, ready),
+			);
+		}
+		return this.addRecord(record, timestamp, key);
+	}
+
+	/**
+	 * Event-time watermarks and processing-time ticks advance the firing clock.
+	 * Processing-time windows forward upstream watermarks unchanged, like
+	 * Flink's WindowOperator, and never emit their ticks.
+	 */
+	processWatermark(
+		element: StreamWatermark,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const processingTime = this.spec.timeDomain === "processing-time";
+		const isTick = processingTime && isProcessingTimeTick(element);
+		if (processingTime && !isTick) {
+			if (element.timestamp <= this.eventTimeWatermark) return EMPTY;
+			this.eventTimeWatermark = element.timestamp;
+			return [element];
+		}
+		if (element.timestamp <= this.currentWatermark) return EMPTY;
+		this.currentWatermark = element.timestamp;
+		if (!isTick) this.eventTimeWatermark = element.timestamp;
+		const outputs = advanceWindowWatermark(
+			this.state,
+			this.deadlines,
+			this.runtime,
+			this.currentWatermark,
+			this.eventTimeWatermark,
+			this.spec.latenessMs,
+			this.hasSeenWatermark,
+		);
+		this.hasSeenWatermark = true;
+		if (isTick) return outputs;
+		if (isPromiseLike(outputs)) {
+			return Promise.resolve(outputs).then((ready) => [...ready, element]);
+		}
+		return [...outputs, element];
+	}
+
+	/** Saves the windows with one copy; the runtime snapshot is already one. */
+	checkpoint(barrier: StreamCheckpointBarrier): StreamCheckpointBarrier {
+		const runtimeSnapshot = this.runtime.snapshot();
+		return withIsolatedCheckpointState(barrier, this.stateKey, {
+			version: 2,
+			windows: cloneCheckpointState(this.state),
+			currentWatermark: this.eventTimeWatermark,
+			...(runtimeSnapshot && {
+				globalState: runtimeSnapshot.globalState,
+				windowState: runtimeSnapshot.windowState,
+			}),
+		} satisfies WindowCheckpoint<K, ACC>);
+	}
+
+	protected abstract addRecord(
+		record: StreamRecord<T>,
+		timestamp: number,
+		key: K | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]>;
+
+	protected recordTimestamp(record: StreamRecord<T>): number {
+		const timestamp =
+			this.spec.timeDomain === "processing-time"
+				? Date.now()
+				: record.timestamp;
+		if (timestamp === undefined) {
+			throw new Error(
+				"Event-time windows require timestamps; " +
+					"call assignTimestampsAndWatermarks first",
+			);
+		}
+		assertEventTimestamp(timestamp);
+		return timestamp;
+	}
+
+	protected windowsFor(
+		token: string,
+		key: K | undefined,
+	): KeyedWindowState<K, ACC> {
+		let keyedWindows = this.state.get(token);
+		if (!keyedWindows) {
+			keyedWindows = {
+				key: cloneCheckpointState(key),
+				windows: new Map<number, WindowAccumulator<ACC>>(),
+			};
+			this.state.set(token, keyedWindows);
+		}
+		return keyedWindows;
+	}
+
+	/** Whether a window ending at `end` still accepts records. */
+	protected isLive(end: number): boolean {
+		return windowCleanupTime(end, this.spec.latenessMs) > this.currentWatermark;
+	}
+
+	/**
+	 * Ends a record: drops an emptied key, reports a late record, then emits
+	 * the outputs of cleared windows and re-fires windows that were already
+	 * fired (allowed lateness), earliest end first.
+	 */
+	protected finishRecord(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		accepted: boolean,
+		cleared: readonly StreamElement<OUT>[],
+		firings: readonly WindowFiring<K, ACC>[],
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		if (keyedWindows.windows.size === 0) this.state.delete(token);
+		const late = accepted ? EMPTY : this.lateRecord(record, timestamp);
+		if (cleared.length === 0 && firings.length === 0) return late;
+		return this.fireLateWindows([...late, ...cleared], firings);
+	}
+
+	private lateRecord(
+		record: StreamRecord<T>,
+		timestamp: number,
+	): readonly StreamElement<OUT>[] {
+		if (timestamp > this.currentWatermark) return EMPTY;
+		const tag = this.spec.lateOutputTag;
+		if (!tag) {
+			this.metrics.recordLateRecordDropped();
+			return EMPTY;
+		}
+		return [
+			{ kind: "side-output", tagId: tag.id, value: record.value, timestamp },
+		];
+	}
+
+	private async fireLateWindows(
+		outputs: StreamElement<OUT>[],
+		firings: readonly WindowFiring<K, ACC>[],
+	): Promise<StreamElement<OUT>[]> {
+		const ordered = [...firings].sort(
+			(left, right) => left.window.end - right.window.end,
+		);
+		for (const { key, window, value } of ordered) {
+			const fired = await this.runtime.fire(
+				key,
+				window,
+				value,
+				this.eventTimeWatermark,
+			);
+			for (const output of fired) outputs.push(output);
+		}
+		return outputs;
+	}
+}
+
+/** Global windows never fire: records only fold into one value per key. */
+class GlobalWindowOperator<K, T, ACC, OUT> extends WindowOperator<
+	K,
+	T,
+	ACC,
+	OUT
+> {
+	/** Accumulators by key token; small integer keys skip the token. */
+	private readonly accumulators = new Map<string, WindowAccumulator<ACC>>();
+	private readonly smallKeyAccumulators = new Array<
+		WindowAccumulator<ACC> | undefined
+	>(SMALL_KEY_LIMIT).fill(undefined);
+
+	constructor(setup: WindowOperatorSetup<K, T, ACC, OUT>) {
+		super(setup);
+		for (const [token, keyedWindows] of this.state) {
+			const accumulator = keyedWindows.windows.get(GLOBAL_WINDOW_START);
+			if (accumulator) {
+				this.cache(token, smallIntegerKey(keyedWindows.key), accumulator);
+			}
+		}
+	}
+
+	protected override recordTimestamp(): number {
+		return 0;
+	}
+
+	protected addRecord(
+		record: StreamRecord<T>,
+		_timestamp: number,
+		key: K | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const smallKey = smallIntegerKey(key);
+		const token = smallKey === undefined ? keyedValueToken(key) : undefined;
+		const accumulator =
+			token === undefined
+				? this.smallKeyAccumulators[smallKey!]
+				: this.accumulators.get(token);
+		if (accumulator) {
+			const updated = this.spec.addValue(accumulator.value, record.value);
+			if (!isPromiseLike(updated)) {
+				accumulator.value = updated;
+				return EMPTY;
+			}
+			return Promise.resolve(updated).then((value) => {
+				accumulator.value = value;
+				return EMPTY;
+			});
+		}
+		const fullToken = token ?? keyedValueToken(key);
+		const keyedWindows = this.windowsFor(fullToken, key);
+		const initial = this.spec.initialize(record.value);
+		if (!isPromiseLike(initial)) {
+			this.start(keyedWindows, fullToken, smallKey, initial);
+			return EMPTY;
+		}
+		return Promise.resolve(initial).then((value) => {
+			this.start(keyedWindows, fullToken, smallKey, value);
+			return EMPTY;
+		});
+	}
+
+	private start(
+		keyedWindows: KeyedWindowState<K, ACC>,
+		token: string,
+		smallKey: number | undefined,
+		value: ACC,
+	): void {
+		const accumulator = { end: Number.MAX_SAFE_INTEGER, value, fired: false };
+		keyedWindows.windows.set(GLOBAL_WINDOW_START, accumulator);
+		this.cache(token, smallKey, accumulator);
+	}
+
+	private cache(
+		token: string,
+		smallKey: number | undefined,
+		accumulator: WindowAccumulator<ACC>,
+	): void {
+		if (smallKey === undefined) this.accumulators.set(token, accumulator);
+		else this.smallKeyAccumulators[smallKey] = accumulator;
+	}
+}
+
+/** Tumbling and sliding windows: fixed-size windows aligned to the epoch. */
+class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
+	K,
+	T,
+	ACC,
+	OUT
+> {
+	constructor(
+		setup: WindowOperatorSetup<K, T, ACC, OUT>,
+		private readonly assigner: FixedWindowAssigner,
+	) {
+		super(setup);
+	}
+
+	protected addRecord(
+		record: StreamRecord<T>,
+		timestamp: number,
+		key: K | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const token = keyedValueToken(key);
+		const keyedWindows = this.windowsFor(token, key);
+		if (this.assigner.kind === "sliding") {
+			return this.addToWindows({
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				windows: fixedWindowsFor(timestamp, this.assigner),
+				accepted: false,
+				firings: [],
+			});
+		}
+		// Tumbling windows hold one window per record, so skip the list.
+		const { sizeMs, offsetMs } = this.assigner;
+		const start = tumblingWindowStart(timestamp, sizeMs, offsetMs);
+		const end = checkedWindowEnd(start, sizeMs);
+		if (!this.isLive(end)) {
+			return this.finishRecord(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				false,
+				EMPTY,
+				EMPTY,
+			);
+		}
+		const firing = this.addToWindow(
+			record.value,
+			token,
+			keyedWindows,
+			start,
+			end,
+		);
+		if (isPromiseLike(firing)) {
+			return Promise.resolve(firing).then((ready) =>
+				this.finishRecord(
+					record,
+					timestamp,
+					token,
+					keyedWindows,
+					true,
+					EMPTY,
+					ready ? [ready] : EMPTY,
+				),
+			);
+		}
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			true,
+			EMPTY,
+			firing ? [firing] : EMPTY,
+		);
+	}
+
+	/** Adds the record to `update.windows[index..]` in order. */
+	private addToWindows(
+		update: FixedWindowUpdate<K, T, ACC>,
+		index = 0,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const { record, token, keyedWindows, windows } = update;
+		for (; index < windows.length; index += 1) {
+			const { start, end } = windows[index]!;
+			if (!this.isLive(end)) continue;
+			update.accepted = true;
+			const firing = this.addToWindow(
+				record.value,
+				token,
+				keyedWindows,
+				start,
+				end,
+			);
+			if (isPromiseLike(firing)) {
+				const next = index + 1;
+				return Promise.resolve(firing).then((ready) => {
+					if (ready) update.firings.push(ready);
+					return this.addToWindows(update, next);
+				});
+			}
+			if (firing) update.firings.push(firing);
+		}
+		return this.finishRecord(
+			record,
+			update.timestamp,
+			token,
+			keyedWindows,
+			update.accepted,
+			EMPTY,
+			update.firings,
+		);
+	}
+
+	/** Folds `value` into one window; returns it if it must fire again. */
+	private addToWindow(
+		value: T,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		start: number,
+		end: number,
+	): MaybePromise<WindowFiring<K, ACC> | undefined> {
+		const previous = keyedWindows.windows.get(start);
+		const updated = previous
+			? this.spec.addValue(previous.value, value)
+			: this.spec.initialize(value);
+		if (isPromiseLike(updated)) {
+			return Promise.resolve(updated).then((ready) =>
+				this.storeWindow(token, keyedWindows, start, end, previous, ready),
+			);
+		}
+		return this.storeWindow(token, keyedWindows, start, end, previous, updated);
+	}
+
+	private storeWindow(
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		start: number,
+		end: number,
+		previous: WindowAccumulator<ACC> | undefined,
+		value: ACC,
+	): WindowFiring<K, ACC> | undefined {
+		const fired = windowMaxTimestamp(end) <= this.currentWatermark;
+		if (previous && previous.end === end) {
+			previous.value = value;
+			previous.fired = fired;
+		} else {
+			if (previous && this.hasSeenWatermark) {
+				this.deadlines.removeWindow(token, start, previous.end);
+			}
+			const accumulator = { end, value, fired };
+			keyedWindows.windows.set(start, accumulator);
+			if (this.hasSeenWatermark) {
+				scheduleWindowDeadlines(
+					this.deadlines,
+					token,
+					start,
+					accumulator,
+					this.spec.latenessMs,
+				);
+			}
+		}
+		return fired
+			? { key: keyedWindows.key, window: { start, end }, value }
+			: undefined;
+	}
+}
+
+interface FixedWindowUpdate<K, T, ACC> {
+	readonly record: StreamRecord<T>;
+	readonly timestamp: number;
+	readonly token: string;
+	readonly keyedWindows: KeyedWindowState<K, ACC>;
+	readonly windows: readonly TimeWindow[];
+	accepted: boolean;
+	readonly firings: WindowFiring<K, ACC>[];
+}
+
+interface SessionUpdate<K, T, ACC> {
+	readonly record: StreamRecord<T>;
+	readonly timestamp: number;
+	readonly token: string;
+	readonly keyedWindows: KeyedWindowState<K, ACC>;
+	/** The record's own session, `[timestamp, timestamp + gap)`. */
+	readonly incoming: TimeWindow;
+	/** Live sessions of the key that connect to `incoming`. */
+	readonly merged: readonly (readonly [number, WindowAccumulator<ACC>])[];
+}
+
+/** Session windows: each record's session merges with sessions it touches. */
+class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
+	K,
+	T,
+	ACC,
+	OUT
+> {
+	constructor(
+		setup: WindowOperatorSetup<K, T, ACC, OUT>,
+		private readonly assigner: SessionWindowAssigner<T>,
+	) {
+		super(setup);
+	}
+
+	protected addRecord(
+		record: StreamRecord<T>,
+		timestamp: number,
+		key: K | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const gap = this.assigner.gapForValue(record.value);
+		return andThen(gap, (gapMs) =>
+			this.addToSessions(record, timestamp, key, validateSessionGap(gapMs)),
+		);
+	}
+
+	private addToSessions(
+		record: StreamRecord<T>,
+		timestamp: number,
+		key: K | undefined,
+		gapMs: number,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const token = keyedValueToken(key);
+		const keyedWindows = this.windowsFor(token, key);
+		const incoming = {
+			start: timestamp,
+			end: checkedWindowEnd(timestamp, gapMs),
+		};
+		const expired: TimeWindow[] = [];
+		const merged: Array<[number, WindowAccumulator<ACC>]> = [];
+		for (const [start, window] of keyedWindows.windows) {
+			if (!this.isLive(window.end)) {
+				expired.push({ start, end: window.end });
+				keyedWindows.windows.delete(start);
+				if (this.hasSeenWatermark) {
+					this.deadlines.removeWindow(token, start, window.end);
+				}
+			} else if (
+				sessionsConnect(start, window.end, incoming.start, incoming.end)
+			) {
+				merged.push([start, window]);
+			}
+		}
+		const update = { record, timestamp, token, keyedWindows, incoming, merged };
+		if (expired.length === 0) return this.mergeSessions(update, EMPTY);
+		return this.clearWindows(keyedWindows.key, expired).then((cleared) =>
+			this.mergeSessions(update, cleared),
+		);
+	}
+
+	private mergeSessions(
+		update: SessionUpdate<K, T, ACC>,
+		cleared: readonly StreamElement<OUT>[],
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const { record, timestamp, token, keyedWindows, incoming, merged } = update;
+		if (merged.length === 0 && !this.isLive(incoming.end)) {
+			return this.finishRecord(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				false,
+				cleared,
+				EMPTY,
+			);
+		}
+		const value = andThen(this.spec.initialize(record.value), (initial) =>
+			this.combineSessions(update, initial),
+		);
+		const firing = andThen(value, (ready) => this.storeSession(update, ready));
+		return andThen(firing, (ready) =>
+			this.finishRecord(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				true,
+				cleared,
+				ready ? [ready] : EMPTY,
+			),
+		);
+	}
+
+	/** Folds the merged sessions and the record in start order. */
+	private combineSessions(
+		update: SessionUpdate<K, T, ACC>,
+		initial: ACC,
+	): MaybePromise<ACC> {
+		const pieces = update.merged.map(([start, window]) => ({
+			start,
+			value: window.value,
+			incoming: false,
+		}));
+		pieces.push({
+			start: update.incoming.start,
+			value: initial,
+			incoming: true,
+		});
+		pieces.sort((left, right) => left.start - right.start);
+		return foldInOrder(
+			pieces,
+			pieces[0]!.value,
+			(value, piece) =>
+				piece.incoming
+					? this.spec.addValue(value, update.record.value)
+					: this.spec.mergeValues(value, piece.value),
+			1,
+		);
+	}
+
+	private storeSession(
+		update: SessionUpdate<K, T, ACC>,
+		value: ACC,
+	): MaybePromise<WindowFiring<K, ACC> | undefined> {
+		const { keyedWindows, incoming, merged } = update;
+		let start = incoming.start;
+		let end = incoming.end;
+		for (const [previousStart, window] of merged) {
+			start = Math.min(start, previousStart);
+			end = Math.max(end, window.end);
+			keyedWindows.windows.delete(previousStart);
+		}
+		const window = { start, end };
+		const sources = merged
+			.map(([previousStart, previous]) => ({
+				start: previousStart,
+				end: previous.end,
+			}))
+			.sort((left, right) => left.start - right.start);
+		return andThen(this.runtime.merge(keyedWindows.key, window, sources), () =>
+			this.commitSession(update, window, value),
+		);
+	}
+
+	private commitSession(
+		update: SessionUpdate<K, T, ACC>,
+		window: TimeWindow,
+		value: ACC,
+	): WindowFiring<K, ACC> | undefined {
+		const { token, keyedWindows, merged } = update;
+		const { start, end } = window;
+		const only = merged.length === 1 ? merged[0] : undefined;
+		const unchangedBounds = only?.[0] === start && only[1].end === end;
+		const fired = windowMaxTimestamp(end) <= this.currentWatermark;
+		const accumulator =
+			unchangedBounds && only ? only[1] : { end, value, fired };
+		accumulator.end = end;
+		accumulator.value = value;
+		accumulator.fired = fired;
+		keyedWindows.windows.set(start, accumulator);
+		if (!unchangedBounds && this.hasSeenWatermark) {
+			for (const [previousStart, previous] of merged) {
+				this.deadlines.removeWindow(token, previousStart, previous.end);
+			}
+			scheduleWindowDeadlines(
+				this.deadlines,
+				token,
+				start,
+				accumulator,
+				this.spec.latenessMs,
+			);
+		}
+		return fired ? { key: keyedWindows.key, window, value } : undefined;
+	}
+
+	private async clearWindows(
+		key: K | undefined,
+		windows: readonly TimeWindow[],
+	): Promise<StreamElement<OUT>[]> {
+		const outputs: StreamElement<OUT>[] = [];
+		for (const window of windows) {
+			const cleared = await this.runtime.clear(
+				key,
+				window,
+				this.eventTimeWatermark,
+			);
+			for (const output of cleared) outputs.push(output);
+		}
+		return outputs;
+	}
+}
+
+/** Continues with `next` at once when `value` is ready, else after it settles. */
+function andThen<A, B>(
+	value: MaybePromise<A>,
+	next: (ready: A) => MaybePromise<B>,
+): MaybePromise<B> {
+	return isPromiseLike(value) ? Promise.resolve(value).then(next) : next(value);
+}
+
+/** Left fold that stays synchronous until a step returns a promise. */
+function foldInOrder<A, B>(
+	items: readonly B[],
+	initial: A,
+	step: (accumulator: A, item: B) => MaybePromise<A>,
+	from: number,
+): MaybePromise<A> {
+	let accumulator = initial;
+	for (let index = from; index < items.length; index += 1) {
+		const next = step(accumulator, items[index]!);
+		if (isPromiseLike(next)) {
+			const resume = index + 1;
+			return Promise.resolve(next).then((ready) =>
+				foldInOrder(items, ready, step, resume),
+			);
+		}
+		accumulator = next;
+	}
+	return accumulator;
 }

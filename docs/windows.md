@@ -71,9 +71,19 @@ Durations are in milliseconds.
 | Session, for bursts of activity separated by a gap | `windowSession(gap)` | `windowSessionProcessingTime(gap)` |
 
 Time windows work on keyed streams, and session gaps can be fixed or
-selected per event. Processing-time windows use the runtime clock. If a
-bounded job has open processing-time windows, it waits for them to fire.
-Checkpoint restore rebuilds pending window deadlines.
+selected per event. A record's session covers `[timestamp, timestamp + gap)`,
+and sessions that overlap or touch merge, as in Flink. With a gap of
+`10`, records at `0` and `10` share the session `[0, 20)`, while a record
+at `30` starts a new one. Checkpoint restore rebuilds pending window
+deadlines.
+
+Processing-time windows fire on timers driven by the runtime clock. Like
+Flink's window operator, they pass upstream event-time watermarks through
+unchanged and never emit wall-clock watermarks of their own, so a
+downstream event-time operator keeps following event time. A window
+function's `context.currentWatermark()` returns that upstream watermark.
+If a bounded job has open processing-time windows, it waits for them to
+fire and then sends the final end-of-input watermark.
 
 `windowGlobal()` puts an unkeyed stream into one global window. On a keyed
 stream it creates one global window per key. The global window uses the

@@ -1031,19 +1031,13 @@ test("session co-group merges buffered sides across multiple existing windows", 
 	const output = await collect(
 		registration.transform([left, right], context()),
 	);
+	// [6, 11) touches [1, 6) and overlaps [10, 15), so all three merge.
 	assert.deepEqual(
 		output.filter((element) => !("kind" in element)),
 		[
 			{
 				value: {
-					left: ["early-left"],
-					right: [],
-				},
-				timestamp: 5,
-			},
-			{
-				value: {
-					left: ["bridge-left"],
+					left: ["early-left", "bridge-left"],
 					right: ["late-right"],
 				},
 				timestamp: 14,
@@ -1169,7 +1163,8 @@ test("window session state keeps both side buffers for each merged window", asyn
 			{ collect() {} },
 		);
 
-		assert.deepEqual([...timers], [5, 14]);
+		// The bridge touches [1, 6) and overlaps [10, 15), merging all three.
+		assert.deepEqual([...timers], [14]);
 		const emitted = [];
 		const output = {
 			collect(value, timestamp) {
@@ -1197,14 +1192,10 @@ test("window session state keeps both side buffers for each merged window", asyn
 		assert.deepEqual(emitted, [
 			{
 				value: {
-					left: [{ key: "a", side: "left", label: "early" }],
-					right: [],
-				},
-				timestamp: 5,
-			},
-			{
-				value: {
-					left: [{ key: "a", side: "left", label: "bridge" }],
+					left: [
+						{ key: "a", side: "left", label: "early" },
+						{ key: "a", side: "left", label: "bridge" },
+					],
 					right: [{ key: "a", side: "right", label: "late" }],
 				},
 				timestamp: 14,

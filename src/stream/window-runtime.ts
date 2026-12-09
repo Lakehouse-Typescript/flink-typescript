@@ -7,7 +7,11 @@ import {
 	readStreamIteratorNext,
 } from "./async-iterable.js";
 import type { StreamFastNextIterator } from "./async-iterable.js";
-import { isStreamCheckpointBarrier, isPromiseLike } from "./types.js";
+import {
+	isStreamCheckpointBarrier,
+	isStreamWatermark,
+	isPromiseLike,
+} from "./types.js";
 import type {
 	MaybePromise,
 	OutputTag,
@@ -48,174 +52,199 @@ export function eventTimeWindowInput<T>(
 	onFastRecordInput?: () => void,
 ): AsyncIterable<StreamElement<T>> {
 	return asMaybeAsyncIterable({
-		[Symbol.asyncIterator]() {
-			const iterator = input[Symbol.asyncIterator]();
-			const upstreamFastNext = (
-				iterator as AsyncIterator<StreamElement<T>> &
-					StreamFastNextIterator<StreamElement<T>>
-			)[STREAM_FAST_NEXT];
-			let fastRecordsOnly = false;
-			const terminalCheckpoints: StreamCheckpointBarrier[] = [];
-			let sourceDone = false;
-			let watermarkPending = true;
-			let checkpointIndex = 0;
-			let completed = false;
-			const done = (value?: unknown): IteratorResult<StreamElement<T>> => ({
-				value: value as StreamElement<T> | undefined,
-				done: true,
-			});
-			const flush = (): IteratorResult<StreamElement<T>> => {
-				if (watermarkPending) {
-					watermarkPending = false;
-					return {
-						value: watermarkElement(Number.POSITIVE_INFINITY),
-						done: false,
-					};
-				}
-				if (checkpointIndex < terminalCheckpoints.length) {
-					return {
-						value: terminalCheckpoints[checkpointIndex++]!,
-						done: false,
-					};
-				}
-				completed = true;
-				return done();
-			};
-			const closeInput = async (): Promise<void> => {
-				try {
-					await iterator.return?.();
-				} catch {
-					// Preserve the original stream result.
-				}
-			};
-			const fail = (
-				error: unknown,
-			): Promise<IteratorResult<StreamElement<T>>> => {
-				completed = true;
-				return closeInput().then(() => {
-					throw error;
-				});
-			};
-			const consume = (
-				result: IteratorResult<StreamElement<T>>,
-			): IteratorResult<StreamElement<T>> | undefined => {
-				if (result.done) {
-					sourceDone = true;
-					return flush();
-				}
-				const element = result.value;
-				onInput?.(element);
-				if (
-					"kind" in element &&
-					element.kind === "checkpoint" &&
-					element.isTerminal
-				) {
-					terminalCheckpoints.push(element);
-					return undefined;
-				}
-				return result;
-			};
-			const next = ():
-				| IteratorResult<StreamElement<T>>
-				| Promise<IteratorResult<StreamElement<T>>> => {
-				if (completed) return done();
-				if (sourceDone) return flush();
-				try {
-					while (true) {
-						const result = readStreamIteratorNext(iterator);
-						if (isPromiseLike(result)) {
-							return Promise.resolve(result)
-								.then((ready) => {
-									const output = consume(ready);
-									return output === undefined ? next() : output;
-								})
-								.catch(fail);
-						}
-						if (!result.done && !("kind" in result.value)) {
-							onInput?.(result.value);
-							return result;
-						}
-						const output = consume(result);
-						if (output !== undefined) return output;
-						if (sourceDone) return flush();
-					}
-				} catch (error) {
-					return fail(error);
-				}
-			};
-			const fastNext = (signal?: AbortSignal) => {
-				if (completed) return STREAM_FAST_NEXT_DONE;
-				if (sourceDone) {
-					const output = flush();
-					return output.done ? STREAM_FAST_NEXT_DONE : output.value!;
-				}
-				if (!upstreamFastNext) return undefined;
-				try {
-					while (true) {
-						const element = upstreamFastNext(signal);
-						if (
-							!fastRecordsOnly &&
-							(iterator as StreamFastNextIterator<StreamElement<T>>)[
-								STREAM_FAST_NEXT_RECORDS_ONLY
-							] === true
-						) {
-							fastRecordsOnly = true;
-						}
-						if (fastRecordsOnly) {
-							if (element === STREAM_FAST_NEXT_DONE) {
-								sourceDone = true;
-								return undefined;
-							}
-							if (element === undefined) return undefined;
-							if (onFastRecordInput) onFastRecordInput();
-							else onInput?.(element);
-							return element;
-						}
-						if (element === STREAM_FAST_NEXT_DONE) {
-							sourceDone = true;
-							const output = flush();
-							return output.done ? STREAM_FAST_NEXT_DONE : output.value!;
-						}
-						if (element === undefined) return undefined;
-						onInput?.(element);
-						if (
-							"kind" in element &&
-							element.kind === "checkpoint" &&
-							element.isTerminal
-						) {
-							terminalCheckpoints.push(element);
-							continue;
-						}
-						return element;
-					}
-				} catch (error) {
-					void fail(error).catch(() => {});
-					throw error;
-				}
-			};
-			return {
-				next: next as AsyncIterator<StreamElement<T>>["next"],
-				get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
-					return fastRecordsOnly;
-				},
-				[STREAM_FAST_NEXT]: fastNext,
-				async return(
-					value?: unknown,
-				): Promise<IteratorResult<StreamElement<T>>> {
-					completed = true;
-					await iterator.return?.();
-					return done(value);
-				},
-				async throw(
-					error?: unknown,
-				): Promise<IteratorResult<StreamElement<T>>> {
-					completed = true;
-					await closeInput();
-					throw error;
-				},
-			};
-		},
+		[Symbol.asyncIterator]: () =>
+			new EventTimeWindowInput(
+				input[Symbol.asyncIterator](),
+				onInput,
+				onFastRecordInput,
+			),
 	});
+}
+
+/**
+ * Window input for event-time operators. When upstream ends it emits a final
+ * +Infinity watermark and then replays any terminal checkpoint barriers, which
+ * are held back so that the last windows fire before the job's final
+ * checkpoint. Supports the synchronous fast-next protocol of its upstream.
+ */
+class EventTimeWindowInput<T> {
+	private readonly upstreamFastNext: StreamFastNextIterator<
+		StreamElement<T>
+	>[typeof STREAM_FAST_NEXT];
+	private fastRecordsOnly = false;
+	private readonly terminalCheckpoints: StreamCheckpointBarrier[] = [];
+	private sourceDone = false;
+	private watermarkPending = true;
+	private checkpointIndex = 0;
+	private completed = false;
+
+	constructor(
+		private readonly iterator: AsyncIterator<StreamElement<T>>,
+		private readonly onInput?: (element: StreamElement<T>) => void,
+		private readonly onFastRecordInput?: () => void,
+	) {
+		this.upstreamFastNext = (
+			iterator as StreamFastNextIterator<StreamElement<T>>
+		)[STREAM_FAST_NEXT];
+	}
+
+	get [STREAM_FAST_NEXT_RECORDS_ONLY](): boolean {
+		return this.fastRecordsOnly;
+	}
+
+	next():
+		| IteratorResult<StreamElement<T>>
+		| Promise<IteratorResult<StreamElement<T>>> {
+		if (this.completed) return iteratorDone();
+		if (this.sourceDone) return this.flush();
+		try {
+			while (true) {
+				const result = readStreamIteratorNext(this.iterator);
+				if (isPromiseLike(result)) {
+					return Promise.resolve(result)
+						.then((ready) => this.consume(ready) ?? this.next())
+						.catch((error: unknown) => this.fail(error));
+				}
+				// Records skip consume(): they are neither terminal nor the end.
+				if (!result.done && !("kind" in result.value)) {
+					this.onInput?.(result.value);
+					return result;
+				}
+				const output = this.consume(result);
+				if (output !== undefined) return output;
+			}
+		} catch (error) {
+			return this.fail(error);
+		}
+	}
+
+	/** Fast-next is read off the iterator and called unbound, so it is a field. */
+	readonly [STREAM_FAST_NEXT] = (
+		signal?: AbortSignal,
+	): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined => {
+		if (this.completed) return STREAM_FAST_NEXT_DONE;
+		if (this.sourceDone) return this.fastFlush();
+		const upstreamFastNext = this.upstreamFastNext;
+		if (!upstreamFastNext) return undefined;
+		try {
+			while (true) {
+				const element = upstreamFastNext(signal);
+				if (
+					!this.fastRecordsOnly &&
+					(this.iterator as StreamFastNextIterator<StreamElement<T>>)[
+						STREAM_FAST_NEXT_RECORDS_ONLY
+					] === true
+				) {
+					this.fastRecordsOnly = true;
+				}
+				if (this.fastRecordsOnly) return this.fastRecord(element);
+				if (element === STREAM_FAST_NEXT_DONE) {
+					this.sourceDone = true;
+					return this.fastFlush();
+				}
+				if (element === undefined) return undefined;
+				this.onInput?.(element);
+				if (!isTerminalCheckpoint(element)) return element;
+				this.terminalCheckpoints.push(element);
+			}
+		} catch (error) {
+			void this.fail(error).catch(() => {});
+			throw error;
+		}
+	};
+
+	async return(value?: unknown): Promise<IteratorResult<StreamElement<T>>> {
+		this.completed = true;
+		await this.iterator.return?.();
+		return iteratorDone(value);
+	}
+
+	async throw(error?: unknown): Promise<IteratorResult<StreamElement<T>>> {
+		this.completed = true;
+		await this.closeInput();
+		throw error;
+	}
+
+	/** A records-only upstream never yields control elements on fast-next. */
+	private fastRecord(
+		element: StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined,
+	): StreamElement<T> | undefined {
+		if (element === STREAM_FAST_NEXT_DONE) {
+			this.sourceDone = true;
+			return undefined;
+		}
+		if (element === undefined) return undefined;
+		if (this.onFastRecordInput) this.onFastRecordInput();
+		else this.onInput?.(element);
+		return element;
+	}
+
+	private consume(
+		result: IteratorResult<StreamElement<T>>,
+	): IteratorResult<StreamElement<T>> | undefined {
+		if (result.done) {
+			this.sourceDone = true;
+			return this.flush();
+		}
+		const element = result.value;
+		this.onInput?.(element);
+		if (!isTerminalCheckpoint(element)) return result;
+		this.terminalCheckpoints.push(element);
+		return undefined;
+	}
+
+	private flush(): IteratorResult<StreamElement<T>> {
+		if (this.watermarkPending) {
+			this.watermarkPending = false;
+			return {
+				value: watermarkElement(Number.POSITIVE_INFINITY),
+				done: false,
+			};
+		}
+		if (this.checkpointIndex < this.terminalCheckpoints.length) {
+			return {
+				value: this.terminalCheckpoints[this.checkpointIndex++]!,
+				done: false,
+			};
+		}
+		this.completed = true;
+		return iteratorDone();
+	}
+
+	private fastFlush(): StreamElement<T> | typeof STREAM_FAST_NEXT_DONE {
+		const output = this.flush();
+		return output.done ? STREAM_FAST_NEXT_DONE : output.value;
+	}
+
+	private async closeInput(): Promise<void> {
+		try {
+			await this.iterator.return?.();
+		} catch {
+			// Preserve the original stream result.
+		}
+	}
+
+	private async fail(
+		error: unknown,
+	): Promise<IteratorResult<StreamElement<T>>> {
+		this.completed = true;
+		await this.closeInput();
+		throw error;
+	}
+}
+
+function iteratorDone<T>(value?: unknown): IteratorResult<StreamElement<T>> {
+	return { value: value as StreamElement<T> | undefined, done: true };
+}
+
+function isTerminalCheckpoint<T>(
+	element: StreamElement<T>,
+): element is StreamCheckpointBarrier {
+	return (
+		"kind" in element &&
+		element.kind === "checkpoint" &&
+		element.isTerminal === true
+	);
 }
 
 export function timestampMilliseconds(value: number | Date): number {
@@ -250,7 +279,7 @@ export function assertEventTimestamp(timestamp: number): void {
 	}
 }
 
-interface FixedWindowAssigner {
+export interface FixedWindowAssigner {
 	readonly kind: "tumbling" | "sliding";
 	readonly sizeMs: number;
 	readonly slideMs: number;
@@ -258,13 +287,13 @@ interface FixedWindowAssigner {
 	readonly descriptor: string;
 }
 
-interface SessionWindowAssigner<T> {
+export interface SessionWindowAssigner<T> {
 	readonly kind: "session";
 	readonly gapForValue: (value: T) => MaybePromise<number>;
 	readonly descriptor: string;
 }
 
-interface GlobalWindowAssigner {
+export interface GlobalWindowAssigner {
 	readonly kind: "global";
 	readonly descriptor: "global";
 }
@@ -324,6 +353,7 @@ export interface WindowRuntime<K, ACC, OUT> {
 		target: TimeWindow,
 		sources: readonly TimeWindow[],
 	): MaybePromise<void>;
+	/** Returns window-function state copied away from later updates. */
 	snapshot(): WindowFunctionState<K> | undefined;
 	close(): MaybePromise<void>;
 }
@@ -520,138 +550,167 @@ export class WindowDeadlineQueue {
 	}
 }
 
+/** A window whose function must run with the window's accumulated value. */
+export interface WindowFiring<K, ACC> {
+	readonly key: K | undefined;
+	readonly window: TimeWindow;
+	readonly value: ACC;
+}
+
+interface DueWindows<K, ACC> {
+	readonly ready: WindowFiring<K, ACC>[];
+	readonly cleanup: Array<{
+		readonly key: K | undefined;
+		readonly window: TimeWindow;
+	}>;
+}
+
+/**
+ * Fires and cleans up the windows whose deadlines are at or before `time`
+ * (the event-time watermark, or the processing time of a timer tick). The
+ * caller forwards any watermark itself; `functionWatermark` is the event-time
+ * watermark that window functions observe through their context.
+ */
 export function advanceWindowWatermark<K, ACC, OUT>(
 	state: Map<string, KeyedWindowState<K, ACC>>,
 	deadlines: WindowDeadlineQueue,
 	runtime: WindowRuntime<K, ACC, OUT>,
-	element: StreamWatermark,
-	currentWatermark: number,
+	time: number,
+	functionWatermark: number,
 	latenessMs: number,
 	hasSeenWatermark: boolean,
-):
-	| {
-			readonly hasSeenWatermark: true;
-			readonly outputs: StreamElement<OUT>[];
-	  }
-	| PromiseLike<{
-			readonly hasSeenWatermark: true;
-			readonly outputs: StreamElement<OUT>[];
-	  }> {
-	const ready: Array<{
-		readonly key: K | undefined;
-		readonly window: TimeWindow;
-		readonly value: ACC;
-	}> = [];
-	const cleanup: Array<{
-		readonly key: K | undefined;
-		readonly window: TimeWindow;
-	}> = [];
-	if (!hasSeenWatermark) {
-		for (const [token, activeWindows] of state) {
-			for (const [start, activeWindow] of activeWindows.windows) {
-				const window = { start, end: activeWindow.end };
-				if (
-					!activeWindow.fired &&
-					windowMaxTimestamp(activeWindow.end) <= currentWatermark
-				) {
-					ready.push({
-						key: activeWindows.key,
-						window,
-						value: activeWindow.value,
-					});
-					activeWindow.fired = true;
-				}
-				if (
-					windowCleanupTime(activeWindow.end, latenessMs) <= currentWatermark
-				) {
-					cleanup.push({ key: activeWindows.key, window });
-					activeWindows.windows.delete(start);
-				} else {
-					scheduleWindowDeadlines(
-						deadlines,
-						token,
-						start,
-						activeWindow,
-						latenessMs,
-					);
-				}
-			}
-			if (activeWindows.windows.size === 0) state.delete(token);
-		}
+): MaybePromise<StreamElement<OUT>[]> {
+	const due: DueWindows<K, ACC> = { ready: [], cleanup: [] };
+	if (hasSeenWatermark) {
+		popDueWindows(state, deadlines, time, due);
 	} else {
-		while (true) {
-			const deadline = deadlines.peek();
-			if (!deadline || deadline.timestamp > currentWatermark) break;
-			deadlines.pop();
-			const activeWindows = state.get(deadline.token);
-			const activeWindow = activeWindows?.windows.get(deadline.start);
-			if (
-				!activeWindows ||
-				!activeWindow ||
-				activeWindow.end !== deadline.end
-			) {
-				continue;
-			}
-			const window = { start: deadline.start, end: activeWindow.end };
-			if (deadline.kind === "fire") {
-				if (!activeWindow.fired) {
-					ready.push({
-						key: activeWindows.key,
-						window,
-						value: activeWindow.value,
-					});
-					activeWindow.fired = true;
-				}
-			} else {
-				cleanup.push({ key: activeWindows.key, window });
-				activeWindows.windows.delete(deadline.start);
-				deadlines.removeWindow(
-					deadline.token,
-					deadline.start,
-					activeWindow.end,
-				);
-				if (activeWindows.windows.size === 0) {
-					state.delete(deadline.token);
-				}
-			}
-		}
+		scanWindowsOnFirstWatermark(state, deadlines, time, latenessMs, due);
 	}
-	if (ready.length === 0 && cleanup.length === 0) {
-		return { hasSeenWatermark: true, outputs: [element] };
-	}
-	ready.sort(
+	if (due.ready.length === 0 && due.cleanup.length === 0) return [];
+	due.ready.sort(
 		(left, right) =>
 			left.window.end - right.window.end ||
 			left.window.start - right.window.start,
 	);
-	const fireAndClear = async (): Promise<{
-		hasSeenWatermark: true;
-		outputs: StreamElement<OUT>[];
-	}> => {
-		const outputs: StreamElement<OUT>[] = [];
-		for (const item of ready) {
-			outputs.push(
-				...(await runtime.fire(
-					item.key,
-					item.window,
-					item.value,
-					currentWatermark,
-				)),
-			);
-		}
-		for (const item of cleanup) {
-			outputs.push(
-				...(await runtime.clear(item.key, item.window, currentWatermark)),
-			);
-		}
-		outputs.push(element);
-		return { hasSeenWatermark: true, outputs };
-	};
-	return fireAndClear();
+	return fireAndClearWindows(runtime, due, functionWatermark);
 }
 
-const processingTimeWindowWatermarks = new WeakSet<object>();
+/**
+ * Event-time records skip the deadline queue until the first watermark, so
+ * that watermark checks every window once and schedules the rest.
+ */
+function scanWindowsOnFirstWatermark<K, ACC>(
+	state: Map<string, KeyedWindowState<K, ACC>>,
+	deadlines: WindowDeadlineQueue,
+	time: number,
+	latenessMs: number,
+	due: DueWindows<K, ACC>,
+): void {
+	for (const [token, activeWindows] of state) {
+		for (const [start, activeWindow] of activeWindows.windows) {
+			const window = { start, end: activeWindow.end };
+			if (!activeWindow.fired && windowMaxTimestamp(activeWindow.end) <= time) {
+				due.ready.push({
+					key: activeWindows.key,
+					window,
+					value: activeWindow.value,
+				});
+				activeWindow.fired = true;
+			}
+			if (windowCleanupTime(activeWindow.end, latenessMs) <= time) {
+				due.cleanup.push({ key: activeWindows.key, window });
+				activeWindows.windows.delete(start);
+			} else {
+				scheduleWindowDeadlines(
+					deadlines,
+					token,
+					start,
+					activeWindow,
+					latenessMs,
+				);
+			}
+		}
+		if (activeWindows.windows.size === 0) state.delete(token);
+	}
+}
 
+function popDueWindows<K, ACC>(
+	state: Map<string, KeyedWindowState<K, ACC>>,
+	deadlines: WindowDeadlineQueue,
+	time: number,
+	due: DueWindows<K, ACC>,
+): void {
+	while (true) {
+		const deadline = deadlines.peek();
+		if (!deadline || deadline.timestamp > time) break;
+		deadlines.pop();
+		const activeWindows = state.get(deadline.token);
+		const activeWindow = activeWindows?.windows.get(deadline.start);
+		if (!activeWindows || !activeWindow || activeWindow.end !== deadline.end) {
+			continue;
+		}
+		const window = { start: deadline.start, end: activeWindow.end };
+		if (deadline.kind === "fire") {
+			if (!activeWindow.fired) {
+				due.ready.push({
+					key: activeWindows.key,
+					window,
+					value: activeWindow.value,
+				});
+				activeWindow.fired = true;
+			}
+			continue;
+		}
+		due.cleanup.push({ key: activeWindows.key, window });
+		activeWindows.windows.delete(deadline.start);
+		deadlines.removeWindow(deadline.token, deadline.start, activeWindow.end);
+		if (activeWindows.windows.size === 0) state.delete(deadline.token);
+	}
+}
+
+async function fireAndClearWindows<K, ACC, OUT>(
+	runtime: WindowRuntime<K, ACC, OUT>,
+	due: DueWindows<K, ACC>,
+	functionWatermark: number,
+): Promise<StreamElement<OUT>[]> {
+	const outputs: StreamElement<OUT>[] = [];
+	for (const item of due.ready) {
+		outputs.push(
+			...(await runtime.fire(
+				item.key,
+				item.window,
+				item.value,
+				functionWatermark,
+			)),
+		);
+	}
+	for (const item of due.cleanup) {
+		outputs.push(
+			...(await runtime.clear(item.key, item.window, functionWatermark)),
+		);
+	}
+	return outputs;
+}
+
+const processingTimeTicks = new WeakSet<object>();
+
+/**
+ * Marks a prefetched promise as handled. The consumer may be busy in user code
+ * when the prefetch rejects; the rejection is still raised when it is awaited.
+ */
+function observeRejection<T>(promise: Promise<T>): Promise<T> {
+	promise.catch(() => {});
+	return promise;
+}
+
+/**
+ * Interleaves the window input with processing-time timer ticks. A tick is a
+ * watermark-shaped marker (see isProcessingTimeTick) that drives window firing
+ * and is never forwarded. Upstream event-time watermarks pass through, except
+ * the end-of-input +Infinity watermark, which is held back and emitted only
+ * after every pending processing-time window has fired so that those results
+ * are not late downstream.
+ */
 export async function* processingTimeWindowInput<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	signal: AbortSignal,
@@ -664,24 +723,23 @@ export async function* processingTimeWindowInput<T>(
 		readonly kind: "input";
 		readonly result: IteratorResult<StreamElement<T>>;
 	};
-	let nextInput: Promise<InputEvent> = Promise.resolve(iterator.next()).then(
-		(result) => ({ kind: "input" as const, result }),
-	);
+	const readInput = (): Promise<InputEvent> =>
+		observeRejection(
+			Promise.resolve(iterator.next()).then((result) => ({
+				kind: "input" as const,
+				result,
+			})),
+		);
+	let nextInput = readInput();
 	let nextTimer: Promise<{ readonly kind: "timer" }> | undefined;
 	let inputCompleted = false;
-	let finalWatermarkEmitted = false;
 	let terminalCheckpoint: StreamElement<T> | undefined;
 
 	try {
 		while (true) {
 			signal.throwIfAborted();
 			if (inputCompleted && !hasPendingDeadline()) {
-				if (!finalWatermarkEmitted) {
-					const watermark = watermarkElement(Number.POSITIVE_INFINITY);
-					processingTimeWindowWatermarks.add(watermark);
-					finalWatermarkEmitted = true;
-					yield watermark;
-				}
+				yield watermarkElement(Number.POSITIVE_INFINITY);
 				if (terminalCheckpoint) {
 					const completion = await nextInput;
 					if (completion && !completion.result.done) {
@@ -703,19 +761,16 @@ export async function* processingTimeWindowInput<T>(
 				: await Promise.race([nextInput, nextTimer]);
 			if (next.kind === "timer") {
 				nextTimer = undefined;
-				const watermark = watermarkElement(Date.now() - 1);
-				processingTimeWindowWatermarks.add(watermark);
-				yield watermark;
+				const tick = watermarkElement(Date.now() - 1);
+				processingTimeTicks.add(tick);
+				yield tick;
 				continue;
 			}
 			if (next.result.done) {
 				inputCompleted = true;
 				continue;
 			}
-			nextInput = Promise.resolve(iterator.next()).then((result) => ({
-				kind: "input" as const,
-				result,
-			}));
+			nextInput = readInput();
 			onInput?.(next.result.value);
 			if (
 				isStreamCheckpointBarrier(next.result.value) &&
@@ -723,6 +778,12 @@ export async function* processingTimeWindowInput<T>(
 			) {
 				terminalCheckpoint = next.result.value;
 				inputCompleted = true;
+				continue;
+			}
+			if (
+				isStreamWatermark(next.result.value) &&
+				next.result.value.timestamp === Number.POSITIVE_INFINITY
+			) {
 				continue;
 			}
 			yield next.result.value;
@@ -735,10 +796,8 @@ export async function* processingTimeWindowInput<T>(
 	}
 }
 
-export function isProcessingTimeWindowWatermark(
-	element: StreamWatermark,
-): boolean {
-	return processingTimeWindowWatermarks.has(element);
+export function isProcessingTimeTick(element: StreamWatermark): boolean {
+	return processingTimeTicks.has(element);
 }
 
 export function scheduleWindowDeadlines(
@@ -924,13 +983,17 @@ export function fixedWindowsFor(
 	return windows;
 }
 
+/**
+ * Mirrors Flink's TimeWindow.intersects: sessions that merely touch (one ends
+ * where the other starts) belong to the same session and are merged.
+ */
 export function sessionsConnect(
 	leftStart: number,
 	leftEnd: number,
 	rightStart: number,
 	rightEnd: number,
 ): boolean {
-	return leftStart < rightEnd && rightStart < leftEnd;
+	return leftStart <= rightEnd && rightStart <= leftEnd;
 }
 
 export function windowReduceName<T>(

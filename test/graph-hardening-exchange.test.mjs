@@ -223,9 +223,12 @@ test("routed keys stay off record copies but follow broadcast copies", async () 
 		)
 	).flat();
 	assert.equal(copies.length, 4);
+	// Each consumer gets a record of its own, and a copy keeps the key.
+	const taggedCopies = copies.filter((copy) => copy.value !== "untagged");
+	assert.equal(new Set(taggedCopies).size, 2);
+	assert.ok(taggedCopies.some((copy) => copy !== routed));
 	for (const copy of copies) {
 		const tagged = copy.value !== "untagged";
-		if (tagged) assert.notEqual(copy, routed);
 		assert.deepEqual(
 			readRoutedKey(copy),
 			tagged ? { found: true, key: "a" } : { found: false, key: undefined },

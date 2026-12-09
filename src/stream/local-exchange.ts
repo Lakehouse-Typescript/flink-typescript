@@ -1,4 +1,5 @@
 import {
+	asMaybeAsyncIterable,
 	asMaybeAsyncIterator,
 	awaitWithAbort,
 	closeAsyncIteratorWithoutWaiting,
@@ -425,13 +426,25 @@ class ExchangeQueue<T> {
 	}
 }
 
+/**
+ * Splits `input` among `parallelism` keyed subtasks. Each record it emits is
+ * a copy that carries the key this shuffle selected for it, at any
+ * parallelism, so the keyed operator it feeds reuses that key instead of
+ * selecting it again.
+ *
+ * A record can arrive with the key of an earlier shuffle still attached:
+ * a keyed filter, for one, passes its input records on unchanged. Keyed
+ * operators trust the routed key they find, so this shuffle must replace it
+ * even at parallelism 1. Pass `false` for `tagSingleSubtaskRecords` only
+ * when the consumer never reads routed keys.
+ */
 export function keyedShuffle<T, K>(
 	input: AsyncIterable<StreamElement<T>>,
 	parallelism: number,
 	keySelector: (value: T) => MaybePromise<K>,
 	signal: AbortSignal,
 	maxParallelism = parallelism,
-	tagSingleSubtaskRecords = false,
+	tagSingleSubtaskRecords = true,
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateKeyGroupParallelism(parallelism, maxParallelism);
 	if (parallelism === 1) {
@@ -448,34 +461,54 @@ export function keyedShuffle<T, K>(
 	});
 }
 
-/** Attaches the selected key to each record of a single keyed subtask. */
-async function* withRoutedKeys<T, K>(
+/**
+ * Attaches the selected key to each record of a single keyed subtask. It
+ * stays synchronous while the input and the key selector are.
+ */
+function withRoutedKeys<T, K>(
 	input: AsyncIterable<StreamElement<T>>,
 	keySelector: (value: T) => MaybePromise<K>,
 	signal: AbortSignal,
-): AsyncGenerator<StreamElement<T>, void, unknown> {
-	const iterator = input[Symbol.asyncIterator]();
-	const abortSafe = isAbortSafeForRead(input);
-	let completed = false;
-	try {
-		while (true) {
-			const result = await readWithAbort(iterator, signal, abortSafe);
-			if (result.done) {
-				completed = true;
-				return;
-			}
-			const element = result.value;
-			if (isStreamControlElement(element)) {
-				yield element;
-				continue;
-			}
-			const selected = keySelector(element.value);
-			const key = isPromiseLike(selected) ? await selected : selected;
-			yield withRoutedKey(element, key);
-		}
-	} finally {
-		if (!completed) closeAsyncIteratorWithoutWaiting(iterator);
-	}
+): AsyncIterable<StreamElement<T>> {
+	const tag = (element: StreamElement<T>): MaybePromise<StreamElement<T>> => {
+		if (isStreamControlElement(element)) return element;
+		const selected = keySelector(element.value);
+		return isPromiseLike(selected)
+			? Promise.resolve(selected).then((key) => withRoutedKey(element, key))
+			: withRoutedKey(element, selected);
+	};
+	return transformAsyncIterable(readsWithAbort(input, signal), tag);
+}
+
+/**
+ * Returns `input` with its pending reads rejected when `signal` aborts, as
+ * `readWithAbort()` does. Reads that complete synchronously pass through.
+ */
+function readsWithAbort<T>(
+	input: AsyncIterable<T>,
+	signal: AbortSignal,
+): AsyncIterable<T> {
+	if (isAbortSafeForRead(input)) return input;
+	return asMaybeAsyncIterable({
+		[Symbol.asyncIterator]() {
+			const iterator = input[Symbol.asyncIterator]();
+			const fastNext = (iterator as StreamFastNextIterator<T>)[
+				STREAM_FAST_NEXT
+			];
+			return {
+				next() {
+					signal.throwIfAborted();
+					const next: MaybePromise<IteratorResult<T>> = iterator.next();
+					return isPromiseLike(next) ? awaitWithAbort(next, signal) : next;
+				},
+				...(fastNext && { [STREAM_FAST_NEXT]: fastNext }),
+				async return() {
+					await iterator.return?.();
+					return { value: undefined, done: true };
+				},
+			};
+		},
+	});
 }
 
 export function workerKeyedShuffle<T, K>(

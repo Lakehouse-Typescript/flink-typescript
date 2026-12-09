@@ -15,6 +15,7 @@ import {
 	STREAM_FAST_NEXT_READERS,
 	STREAM_FAST_NEXT_RECORDS_ONLY,
 } from "../dist/stream/async-iterable.js";
+import { withRoutedKey } from "../dist/stream/routed-key.js";
 
 const row = (value) => ({ value, timestamp: undefined });
 
@@ -186,6 +187,65 @@ test("keyed shuffles attach the routed key on every path", async () => {
 	const [record, watermark] = await collect(single);
 	assert.deepEqual(readRoutedKey(record), { found: true, key: "a" });
 	assert.equal(watermark.kind, "watermark");
+});
+
+test("keyed shuffles replace the routed key of an earlier shuffle at any parallelism", async () => {
+	const signal = new AbortController().signal;
+	// A keyed filter passes on the records of its own keyed shuffle unchanged,
+	// so they reach the next shuffle with the key the first one selected.
+	const stale = withRoutedKey(row({ id: "o1", customer: "c1" }), "o1");
+	for (const parallelism of [1, 3]) {
+		const outputs = keyedShuffle(
+			plainInput([stale, { kind: "watermark", timestamp: 1 }]),
+			parallelism,
+			(value) => value.customer,
+			signal,
+			128,
+		);
+		const elements = (await Promise.all(outputs.map(collect))).flat();
+		const [record] = elements.filter((element) => !("kind" in element));
+		assert.notEqual(record, stale);
+		assert.deepEqual(record, stale);
+		assert.deepEqual(readRoutedKey(record), { found: true, key: "c1" });
+	}
+	assert.deepEqual(readRoutedKey(stale), { found: true, key: "o1" });
+});
+
+test("a single keyed subtask tags records synchronously on its fast path", async () => {
+	const signal = new AbortController().signal;
+	const [single] = keyedShuffle(
+		fastRecordInput([{ key: "a" }, { key: "b" }]),
+		1,
+		(value) => value.key,
+		signal,
+	);
+	const iterator = single[Symbol.asyncIterator]();
+	const fastNext = iterator[STREAM_FAST_NEXT];
+	assert.deepEqual(readRoutedKey(fastNext()), { found: true, key: "a" });
+	assert.deepEqual(readRoutedKey(fastNext()), { found: true, key: "b" });
+	assert.equal(fastNext(), STREAM_FAST_NEXT_DONE);
+	await iterator.return();
+});
+
+test("a single keyed subtask tags the records of an abort-safe exchange", async () => {
+	const signal = new AbortController().signal;
+	// Exchange outputs observe the abort themselves.
+	const [first, second] = partitionStream(
+		plainInput([row({ key: "a" }), row({ key: "b" })]),
+		{ kind: "rebalance" },
+		1,
+		2,
+		signal,
+	);
+	const [single] = keyedShuffle(first, 1, (value) => value.key, signal);
+	const [records, rest] = await Promise.all([collect(single), collect(second)]);
+	assert.equal(records.length + rest.length, 2);
+	for (const record of records) {
+		assert.deepEqual(readRoutedKey(record), {
+			found: true,
+			key: record.value.key,
+		});
+	}
 });
 
 test("routed keys stay off record copies but follow broadcast copies", async () => {

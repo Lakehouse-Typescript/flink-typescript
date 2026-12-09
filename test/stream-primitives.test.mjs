@@ -370,11 +370,14 @@ test("local exchange validates parallelism and partitions stable key tokens", as
 		keyPartitionForToken("customer-a", 7),
 	);
 	assert.ok(keyPartitionForToken("customer-a", 7) < 7);
+	// A consumer that never reads routed keys can opt out of them.
 	const input = asAsyncIterable([]);
+	const signal = new AbortController().signal;
 	assert.equal(
-		keyedShuffle(input, 1, (value) => value, new AbortController().signal)[0],
+		keyedShuffle(input, 1, (value) => value, signal, 1, false)[0],
 		input,
 	);
+	assert.notEqual(keyedShuffle(input, 1, (value) => value, signal)[0], input);
 });
 
 test("keyed and round-robin shuffles route records and preserve controls", async () => {

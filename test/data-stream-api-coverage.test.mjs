@@ -3017,3 +3017,45 @@ test("keyed comparisons cover mixed scalar types, NaN, and signed zero", async (
 	]);
 	assert.ok(Object.is(zeros.at(-1)?.value.rank, -0));
 });
+
+test("flatMap and flatMapRich take arrays, iterables, and promises of either", async () => {
+	const h = harness();
+	const run = () =>
+		collect(
+			h.registrations
+				.at(-1)
+				.transform(
+					[
+						...records([{ key: "a", value: 1 }]),
+						{ kind: "watermark", timestamp: 5 },
+					],
+					context(),
+				),
+		);
+	const flattened = [
+		{ value: 1, timestamp: 0 },
+		{ value: 2, timestamp: 0 },
+		{ kind: "watermark", timestamp: 5 },
+	];
+	const shapes = [
+		(row) => [row.value, Promise.resolve(row.value + 1)],
+		async (row) => [row.value, row.value + 1],
+		(row) => new Set([row.value, row.value + 1]),
+		async function* (row) {
+			yield row.value;
+			yield row.value + 1;
+		},
+	];
+	for (const flatMap of shapes) {
+		h.input.flatMap(flatMap);
+		assert.deepEqual(await run(), flattened);
+		h.input.flatMapRich(() => ({ flatMap }));
+		assert.deepEqual(await run(), flattened);
+	}
+	h.input.flatMap(() => [Promise.reject(new Error("flatMap failed"))]);
+	await assert.rejects(run(), /flatMap failed/u);
+	h.input.flatMapRich(() => ({
+		flatMap: () => [Promise.reject(new Error("rich flatMap failed"))],
+	}));
+	await assert.rejects(run(), /rich flatMap failed/u);
+});

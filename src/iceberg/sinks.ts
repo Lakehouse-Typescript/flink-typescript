@@ -473,6 +473,7 @@ function commitStagedAppends<T extends object, TWriteOptions>(
 						previous,
 						context,
 						attempt === 0,
+						staged,
 					);
 					if (
 						checkpointAlreadyCommitted(current, previous, next, {

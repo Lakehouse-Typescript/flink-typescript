@@ -254,3 +254,15 @@ Keep the staged snapshots and their branch ancestry through recovery
 so the sink can verify published work. When intentionally starting a
 new sink identity on a table with expired ancestry, set
 `allowFreshStartWithIncompleteHistory: true` to mark a fresh start.
+
+A fresh sink can also recover its first checkpoint, or retry its
+publication, without the expired ancestry. A staged snapshot can only
+be published on top of the snapshot it was staged on, so the sink
+looks for its WAP IDs in the branch ancestry back to that snapshot.
+If it finds every writer published, it verifies them and keeps the
+checkpoint; if it finds none, it publishes the staged appends. This
+needs the staged snapshots, and the branch snapshots they were staged
+on, to stay in the table until the first checkpoint completes. If
+they expire first, recovery fails with
+`IncompleteIcebergSinkCheckpointHistoryError` instead of risking a
+second publication.

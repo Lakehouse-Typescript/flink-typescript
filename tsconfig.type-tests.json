@@ -4,7 +4,8 @@
     "rootDir": ".",
     "noEmit": true,
     "declaration": false,
-    "sourceMap": false
+    "sourceMap": false,
+    "inlineSources": false
   },
   "include": ["type-tests/**/*.ts"]
 }

@@ -7,6 +7,8 @@ after changing the graph or the number of subtasks.
 On this page
 
 - [Enable checkpoints and retries](#enable-checkpoints-and-retries)
+- [Limit checkpoint duration](#limit-checkpoint-duration)
+- [Keep checkpoints in files](#keep-checkpoints-in-files)
 - [Restore from a savepoint](#restore-from-a-savepoint)
 - [Checkpoint a worker group](#checkpoint-a-worker-group)
 
@@ -14,6 +16,7 @@ On this page
 | --- | --- |
 | Capture progress periodically | `env.enableCheckpointing(options)` |
 | Retry a failed execution | `env.setRestartStrategy(options)` |
+| Fail checkpoints that do not finish | `checkpointTimeoutMs` and `tolerableCheckpointFailures` options |
 | Save state from a completed job | `env.createSavepoint(path, jobName)` |
 | Save state while a job runs | `env.submit(jobName)`, then `job.triggerSavepoint(path)` |
 | Restore a job from a savepoint | `env.restoreFromSavepoint(path, options?)` |
@@ -39,14 +42,10 @@ await env.execute('purchases');
 ```
 
 To resume in a new process, use the same graph, checkpoint directory,
-and job name. The file store can fall back to an earlier valid
-checkpoint. `maxAttempts` counts restarts after the first execution.
-Before reading resumes, the runtime restores source and operator state
-and recovers pending sink commits.
-
-`FileCheckpointStorage` stores state values in content-addressed chunks and
-records a full manifest for each checkpoint. Unchanged state values reuse
-their existing chunks, while each retained checkpoint can be loaded directly.
+and job name. The file store restores the newest checkpoint and never
+an older one ([why](#keep-checkpoints-in-files)). `maxAttempts` counts
+restarts after the first execution. Before reading resumes, the runtime
+restores source and operator state and recovers pending sink commits.
 
 - Use a source that can replay input from a saved position. Collections,
   split sources, and Iceberg sources can save their progress. For custom
@@ -69,6 +68,57 @@ their existing chunks, while each retained checkpoint can be loaded directly.
 For bounded jobs, the final watermark closes remaining event-time
 windows. Pending async results also drain before the terminal
 checkpoint, which captures the final output.
+
+## Limit checkpoint duration
+
+A checkpoint that does not complete within `checkpointTimeoutMs` of its
+trigger expires. The default is 600000 (10 minutes), as in Flink. A
+checkpoint can stall when a barrier cannot pass a blocked operator, or
+when a sink or the checkpoint storage stops responding.
+
+`tolerableCheckpointFailures` sets how many checkpoints in a row may
+expire before the job fails. The default is 0, as in Flink: the first
+expired checkpoint fails the job, and the restart strategy restores the
+latest completed checkpoint. A stalled pipeline rarely recovers on its
+own, so a restart is the safe default.
+
+```js
+env.enableCheckpointing({
+  intervalMs: 1_000,
+  checkpointTimeoutMs: 60_000,
+  tolerableCheckpointFailures: 2,
+});
+```
+
+With a tolerance, an expired checkpoint is skipped and the next interval
+triggers a new one. A completed checkpoint resets the count. When a sink
+stages output for commits, the runtime cannot drop an expired checkpoint
+without losing that output, so the checkpoint stays pending and later
+checkpoints wait for it; if it never completes, the following expirations
+fail the job.
+
+## Keep checkpoints in files
+
+`FileCheckpointStorage` writes each state value once as a content-addressed
+chunk and records a manifest for each checkpoint. Unchanged state values
+reuse their chunks, so a checkpoint writes only the values that changed.
+The store keeps the manifests of the two newest checkpoints, and a copy of
+the newest at `<job>.checkpoint`. Between saves it keeps only content
+digests in memory, no state values.
+
+When a job restores, the store reads only the newest checkpoint and checks
+every chunk against its SHA-256 digest. If one copy of the newest checkpoint
+is damaged, the store uses another copy of the same checkpoint. If every
+copy is damaged, loading fails instead of restoring an older checkpoint:
+sinks may already have committed the newer checkpoint's output, and sources
+may have acknowledged its positions, so an older checkpoint would replay
+output. Repair or remove the damaged files, or restore from a savepoint.
+
+One process at a time saves a job's checkpoints, coordinated through a
+`<job>.checkpoint.save-lock` file. A lock left by a process that exited is
+removed, and so are temporary files that an interrupted save left behind
+for more than 10 minutes. On Windows, the store skips flushing directory
+entries, which the platform does not support.
 
 ## Restore from a savepoint
 

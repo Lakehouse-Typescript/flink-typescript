@@ -313,7 +313,7 @@ test("processing-time windows hold the end-of-input watermark until pending wind
 	const registration = harness((stream) =>
 		stream
 			.keyBy((value) => value.key)
-			.windowSessionProcessingTime(5)
+			.windowSessionProcessingTime(250)
 			.reduce((left, right) => ({
 				key: left.key,
 				total: left.total + right.total,

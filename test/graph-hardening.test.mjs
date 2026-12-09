@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import { StreamGraphBuilder } from "../dist/stream/graph.js";
 import {
 	attachCheckpointTriggers,
@@ -7,6 +7,19 @@ import {
 } from "../dist/stream/checkpoint-triggers.js";
 import { MetricRegistry } from "../dist/stream/metrics.js";
 import { producerSubtaskOf } from "../dist/stream/producer-subtask.js";
+
+// A coordinator keeps an armed checkpoint expiry timer referenced, as a job
+// does, so each test closes its coordinators to let the process exit.
+const openCoordinators = new Set();
+function triggerCoordinator() {
+	const coordinator = new CheckpointTriggerCoordinator(0n, 60_000);
+	openCoordinators.add(coordinator);
+	return coordinator;
+}
+afterEach(() => {
+	for (const coordinator of openCoordinators) coordinator.close();
+	openCoordinators.clear();
+});
 
 const metricGroup = new MetricRegistry().rootGroup;
 const recordCount = 10_000;
@@ -91,7 +104,7 @@ test("synchronous checkpointed sources snapshot only for emitted barriers", asyn
 			yield state.position;
 		}
 	});
-	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+	const triggers = triggerCoordinator();
 
 	const result = await readWithCheckpoints(sourceNode(source), triggers);
 
@@ -107,7 +120,7 @@ test("request-mode asynchronous sources snapshot only for emitted barriers", asy
 			yield state.position;
 		}
 	}, "request");
-	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+	const triggers = triggerCoordinator();
 
 	const result = await readWithCheckpoints(sourceNode(source), triggers);
 
@@ -136,7 +149,7 @@ test("asynchronous sources keep exact barriers while a read is pending", async (
 		await readBlocked;
 		yield 4;
 	});
-	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+	const triggers = triggerCoordinator();
 	const iterator = sourceNode(source)
 		.create([], checkpointContext(triggers))
 		[Symbol.asyncIterator]();
@@ -174,7 +187,7 @@ test("source barriers copy object states but pass primitive states through", asy
 	});
 	builder.addSink(sourceId, { async write() {} }, "sink");
 	const node = builder.executionGraph().nodes[0];
-	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+	const triggers = triggerCoordinator();
 
 	const output = [];
 	for await (const element of node.create([], checkpointContext(triggers))) {

@@ -122,6 +122,39 @@ and hands to every worker. Without it the source throws instead of
 risking duplicate or missing rows. Recovery from a checkpoint reuses
 the checkpointed snapshot ID, so it needs no option.
 
+### Checkpoints during a bounded scan
+
+With checkpointing enabled, `icebergTableSource` plans task groups
+and reads them the same way at every parallelism, including the
+default parallelism of 1, when the table provides
+`iterateTaskGroups()`. Each reader can stop for a checkpoint only
+after it finishes a task group, or a wave of `taskGroupConcurrency`
+groups. A checkpoint triggered while a reader is inside a group
+completes when that group ends. The first checkpoint also waits for
+task group planning. Recovery skips the groups that the checkpoint
+records as completed and reads the others again.
+
+The other bounded sources cannot save a position partway through
+their scan. These are `restIcebergSource`, the append and changelog
+sources for a table handle or a REST catalog, `icebergSource`,
+`icebergScanSource`, and `icebergTableSource` for a table without
+`iterateTaskGroups()`. Their rows have no position a new scan could
+resume from, so the source stops for a checkpoint only when its scan
+ends. No checkpoint triggered during the scan can complete before the
+scan ends.
+
+Each such checkpoint expires after `checkpointTimeoutMs`, which
+defaults to 10 minutes. With the default `tolerableCheckpointFailures`
+of 0, the first expiry fails the job. No checkpoint has recorded
+progress through the scan, so the restart reads it again from the
+beginning, and a scan that always takes longer than
+`checkpointTimeoutMs` never finishes. For these sources, set
+`checkpointTimeoutMs` above the longest expected scan time, or set
+`tolerableCheckpointFailures` to cover every checkpoint that can
+expire during the scan. To checkpoint a REST catalog table during
+the scan, open a table handle with `catalog.openTable(identifier)`
+and read it with `icebergTableSource`.
+
 ## Follow new appends
 
 A continuous append source polls a branch for new snapshots. Choose

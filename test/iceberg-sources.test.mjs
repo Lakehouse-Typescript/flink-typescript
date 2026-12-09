@@ -2132,3 +2132,129 @@ test("parallel Iceberg source integrates with the execution environment", async 
 		["file-a", "file-b", "file-c"],
 	);
 });
+
+function slowTaskGroupTable(groups, delayMs, reads, calls = []) {
+	return {
+		scan(options, tasks) {
+			calls.push({ options, tasks });
+			return (async function* () {
+				for (const entry of tasks ?? groups.flat()) {
+					await new Promise((resolve) => setTimeout(resolve, delayMs));
+					reads.push(entry.file.path);
+					yield { file: entry.file.path };
+				}
+			})();
+		},
+		async *iterateTaskGroups() {
+			yield* groups;
+		},
+	};
+}
+
+test("a single-reader table scan completes checkpoints between task groups", {
+	timeout: 30_000,
+}, async () => {
+	const groups = Array.from({ length: 6 }, (_, index) => [
+		task(`file-${index}`),
+	]);
+	const reads = [];
+	const environment = new StreamExecutionEnvironment();
+	// The scan takes longer than the checkpoint timeout, but every task group
+	// finishes well within it.
+	environment.enableCheckpointing({ intervalMs: 10, checkpointTimeoutMs: 300 });
+	environment.setRestartStrategy({ maxAttempts: 0, delayMs: 0 });
+	const completed = [];
+	const source = icebergTableSource(slowTaskGroupTable(groups, 80, reads));
+	const notify = source.notifyCheckpointComplete;
+	source.notifyCheckpointComplete = (checkpointId, context) => {
+		completed.push({ checkpointId, readsSoFar: reads.length });
+		return notify?.call(source, checkpointId, context);
+	};
+	environment.fromSource(source).sinkTo(collectSink());
+	const result = await environment.execute("iceberg-single-reader-scan");
+	const paths = groups.map(([entry]) => entry.file.path);
+	assert.deepEqual(
+		result.sinks[0]?.value.map(({ value }) => value.file),
+		paths,
+	);
+	assert.deepEqual(reads, paths);
+	assert.ok(
+		completed.some(({ readsSoFar }) => readsSoFar < groups.length),
+		"a checkpoint completed while the scan was running",
+	);
+});
+
+test("a single-reader table scan checkpoints completed task groups and resumes after them", async () => {
+	const groups = [[task("file-a")], [task("file-b")], [task("file-c")]];
+	const calls = [];
+	const source = icebergTableSource(taskGroupTable(groups, calls), {
+		ref: "archive",
+	});
+	const context = sourceContext({ checkpointingEnabled: true });
+	await source.restoreState(undefined, context);
+	const iterator = (await source.openWithCheckpoints(context))[
+		Symbol.asyncIterator
+	]();
+	assert.deepEqual(await iterator.next(), {
+		value: { kind: "record", value: { file: "file-a" } },
+		done: false,
+	});
+	assert.deepEqual(await iterator.next(), {
+		value: { kind: "checkpoint" },
+		done: false,
+	});
+	const saved = await source.snapshotState(context, 1n);
+	assert.equal(saved.snapshotId, 9n);
+	assert.deepEqual([...saved.completedGroups.keys()], [0]);
+	assert.equal(saved.finished, false);
+	assert.equal(calls.find(({ options }) => options)?.options.snapshotId, 9n);
+	assert.equal(calls.find(({ options }) => options)?.options.ref, undefined);
+	await iterator.return();
+
+	await source.restoreState(saved, context);
+	assert.deepEqual(await source.snapshotState(context), saved);
+	const resumed = await collect(await source.openWithCheckpoints(context));
+	assert.deepEqual(
+		resumed.filter(({ kind }) => kind === "record").map(({ value }) => value),
+		[{ file: "file-b" }, { file: "file-c" }],
+	);
+	const finished = await source.snapshotState(context);
+	assert.equal(finished.finished, true);
+	assert.deepEqual([...finished.completedGroups.keys()], [0, 1, 2]);
+
+	await source.restoreState(finished, context);
+	assert.deepEqual(
+		await collect(await source.openWithCheckpoints(context)),
+		[],
+	);
+	// Checkpoints of earlier versions mark a finished scan with `true`.
+	await source.restoreState(true, context);
+	assert.deepEqual(
+		await collect(await source.openWithCheckpoints(context)),
+		[],
+	);
+	assert.equal(await source.snapshotState(context), true);
+	await assert.rejects(
+		async () => source.restoreState({ version: 9 }, context),
+		/Invalid restored Iceberg split source state/u,
+	);
+
+	// Without checkpointing, the source reads the table with one ordinary scan.
+	const reads = [];
+	const plainCalls = [];
+	const plain = icebergTableSource(
+		slowTaskGroupTable(groups, 0, reads, plainCalls),
+	);
+	assert.deepEqual(
+		await collect(await plain.openWithCheckpoints(sourceContext())),
+		[
+			{ kind: "record", value: { file: "file-a" } },
+			{ kind: "record", value: { file: "file-b" } },
+			{ kind: "record", value: { file: "file-c" } },
+		],
+	);
+	assert.deepEqual(
+		plainCalls.map(({ tasks }) => tasks),
+		[undefined],
+	);
+});

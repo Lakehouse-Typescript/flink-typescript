@@ -594,7 +594,9 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 		);
 	});
 	return {
-		...bounded,
+		...(table.iterateTaskGroups
+			? singleReaderIcebergTableSource(source, bounded)
+			: bounded),
 		rescaleSubtaskStates: (oldParallelism, newParallelism, states, context) =>
 			rescaleIcebergSplitStates(
 				source,
@@ -611,6 +613,62 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 				restoredSubtaskStates,
 			),
 	};
+}
+
+/**
+ * Run a table scan at parallelism 1 as the single reader of a parallel scan,
+ * so that checkpoints complete between task groups instead of only after the
+ * scan. Without checkpointing, it runs the ordinary scan of `plainScan`.
+ */
+function singleReaderIcebergTableSource<
+	T extends object,
+	TOptions extends object,
+>(
+	source: IcebergSplitSource<T, TOptions>,
+	plainScan: CheckpointableStreamSource<T>,
+): CheckpointableStreamSource<T> {
+	// The restored reader state; `true` is the finished state that earlier
+	// versions saved when this source only checkpointed at the end.
+	let restored: unknown;
+	let reader: CheckpointableStreamSource<T> | undefined;
+	return {
+		supportsRestore: true,
+		open: plainScan.open!,
+		restoreState(state) {
+			if (state !== undefined && state !== true) {
+				parseIcebergSplitSourceState(state);
+			}
+			restored = state;
+			reader = undefined;
+		},
+		snapshotState(context, checkpointId) {
+			return reader ? reader.snapshotState(context, checkpointId) : restored;
+		},
+		async openWithCheckpoints(context) {
+			if (!context.checkpointingEnabled) {
+				return icebergRecordEvents(await plainScan.open!(context));
+			}
+			if (restored === true) {
+				return [];
+			}
+			// The graph reads this source directly only on a single worker;
+			// readers on several workers go through createSubtaskSources.
+			const readerContext: SourceContext = { ...context };
+			delete (readerContext as { workerRuntime?: unknown }).workerRuntime;
+			[reader] = await createIcebergSubtaskSources(source, 1, readerContext, [
+				restored,
+			]);
+			return reader!.openWithCheckpoints!(context);
+		},
+	};
+}
+
+async function* icebergRecordEvents<T>(
+	rows: StreamInput<T>,
+): AsyncGenerator<StreamSourceEvent<T>> {
+	for await (const value of rows) {
+		yield { kind: "record", value };
+	}
 }
 
 type IcebergSplitScanTable<T, TOptions extends object> = Pick<

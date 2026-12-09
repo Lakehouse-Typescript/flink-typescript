@@ -567,6 +567,11 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 		taskGroupConcurrency?: number;
 	};
 	delete scanOptions.taskGroupConcurrency;
+	const source: IcebergSplitSource<T, TOptions> = {
+		table,
+		scanOptions,
+		taskGroupConcurrency,
+	};
 
 	const bounded = boundedCheckpointSource((context) => {
 		const settings = {
@@ -590,365 +595,500 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 	});
 	return {
 		...bounded,
-		async rescaleSubtaskStates(
-			oldParallelism,
-			newParallelism,
-			states,
-			context,
-		) {
-			validateParallelism(oldParallelism);
-			validateParallelism(newParallelism);
-			if (states.size !== oldParallelism) {
-				throw new Error(
-					"Iceberg source rescaling requires state from every saved reader",
-				);
-			}
-			const completedGroups = new Map<number, string>();
-			const legacyStates = new Map<
-				number | undefined,
-				LegacyIcebergSplitSourceState
-			>();
-			let snapshotId: bigint | null | undefined;
-			let rowsEmitted = 0n;
-			let allFinished = states.size > 0;
-			for (const [subtaskIndex, value] of states) {
-				validateIcebergSourceSubtaskIndex(subtaskIndex, oldParallelism);
-				if (value === true || value === false) {
-					if (oldParallelism !== 1) {
-						throw new Error("Invalid single-reader Iceberg source checkpoint");
-					}
-					allFinished &&= value;
-					continue;
-				}
-				const state = parseIcebergSplitSourceState(value);
-				if (state.version === 1) {
-					legacyStates.set(subtaskIndex, state);
-					if (snapshotId === undefined) {
-						snapshotId = state.snapshotId;
-					} else if (snapshotId !== state.snapshotId) {
-						throw new Error(
-							"Iceberg split checkpoints refer to different snapshots",
-						);
-					}
-					rowsEmitted += state.rowsEmitted;
-					allFinished &&= state.finished;
-					continue;
-				}
-				if (snapshotId === undefined) {
-					snapshotId = state.snapshotId;
-				} else if (snapshotId !== state.snapshotId) {
-					throw new Error(
-						"Iceberg split checkpoints refer to different snapshots",
-					);
-				}
-				rowsEmitted += state.rowsEmitted;
-				allFinished &&= state.finished;
-				for (const [index, hash] of state.completedGroups) {
-					const previous = completedGroups.get(index);
-					if (previous !== undefined) {
-						throw new Error(
-							`Iceberg task group ${index} appears in multiple reader states`,
-						);
-					}
-					if (index % oldParallelism !== (subtaskIndex ?? 0)) {
-						throw new Error(
-							`Iceberg task group ${index} is stored under the wrong saved reader`,
-						);
-					}
-					completedGroups.set(index, hash);
-				}
-			}
-
-			if (legacyStates.size > 0) {
-				if (legacyStates.size !== states.size) {
-					throw new Error(
-						"Iceberg split checkpoint mixes incompatible reader state versions",
-					);
-				}
-				if (!table.iterateTaskGroups) {
-					throw new Error(
-						"Rescaling this Iceberg savepoint requires table.iterateTaskGroups()",
-					);
-				}
-				const planningOptions =
-					snapshotId === null || snapshotId === undefined
-						? scanOptions
-						: pinIcebergScanSnapshot(scanOptions, snapshotId);
-				const taskGroups: (readonly unknown[])[] = [];
-				for await (const group of table.iterateTaskGroups({
-					...planningOptions,
-					signal: context.signal,
-				} as TOptions & { readonly signal?: AbortSignal })) {
-					context.signal.throwIfAborted();
-					taskGroups.push(group);
-				}
-				const plannedSnapshotId =
-					snapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
-				for (const [subtaskIndex, state] of legacyStates) {
-					const owner = subtaskIndex ?? 0;
-					const assignment = taskGroups
-						.map((group, index) => ({ group, index }))
-						.filter(({ index }) => index % oldParallelism === owner);
-					validateLegacyIcebergSplitSourcePosition(
-						state,
-						assignment.map(({ group }) => group),
-						plannedSnapshotId,
-					);
-					for (const { group, index } of assignment.slice(0, state.nextGroup)) {
-						completedGroups.set(index, icebergTaskGroupHash(group));
-					}
-				}
-				snapshotId = plannedSnapshotId;
-			}
-
-			const result = new Map<number | undefined, unknown>();
-			const targetGroups = Array.from(
-				{ length: newParallelism },
-				() => new Map<number, string>(),
-			);
-			for (const [index, hash] of completedGroups) {
-				targetGroups[index % newParallelism]!.set(index, hash);
-			}
-			for (let index = 0; index < newParallelism; index += 1) {
-				result.set(index, {
-					version: 2,
-					snapshotId: snapshotId ?? null,
-					completedGroups: targetGroups[index]!,
-					rowsEmitted: index === 0 ? rowsEmitted : 0n,
-					finished: allFinished,
-				} satisfies IcebergSplitSourceState);
-			}
-			return result;
-		},
-		async createSubtaskSources(parallelism, context, restoredSubtaskStates) {
-			validateParallelism(parallelism);
-			const workerRuntime = context.workerRuntime;
-			const workerIndex = workerRuntime?.workerIndex ?? 0;
-			const globalParallelism = parallelism;
-			const restoredStates = restoredSubtaskStates.map((state) =>
-				state === undefined ? undefined : parseIcebergSplitSourceState(state),
-			);
-			const restoredSnapshotIds = new Set(
-				restoredStates
-					.filter(
-						(state): state is SavedIcebergSplitSourceState =>
-							state !== undefined,
-					)
-					.map((state) => state.snapshotId?.toString() ?? "none"),
-			);
-			if (restoredSnapshotIds.size > 1) {
-				throw new Error(
-					"Iceberg split checkpoints refer to different snapshots",
-				);
-			}
-			const restoredSnapshotId =
-				restoredStates.find((state) => state !== undefined)?.snapshotId ?? null;
-			const savedRows = restoredStates.reduce(
-				(total, state) => total + (state?.rowsEmitted ?? 0n),
-				0n,
-			);
-			const requestedLimit = icebergSourceRowLimit(scanOptions);
-			const activeWorkerIndexes = workerRuntime?.schedule
-				? [
-						...new Set(
-							workerRuntime.schedule.tasks
-								.filter(
-									(task) =>
-										task.kind === "operator" && task.id === context.operatorId,
-								)
-								.map((task) =>
-									workerRuntime.schedule!.workerLoads.findIndex(
-										({ workerId: scheduledWorkerId }) =>
-											scheduledWorkerId === task.workerId,
-									),
-								),
-						),
-					].sort((left, right) => left - right)
-				: [workerIndex];
-			const localLimitIndex = activeWorkerIndexes.indexOf(workerIndex);
-			if (localLimitIndex < 0) {
-				throw new Error(
-					"Iceberg source worker has no assigned reader subtasks",
-				);
-			}
-			if (requestedLimit !== undefined && savedRows > requestedLimit) {
-				throw new Error("Iceberg split checkpoint exceeds the scan row limit");
-			}
-			// Every worker restores every reader's state, so `savedRows` is the
-			// job-wide count. Split the rows still allowed across the workers.
-			const rowLimit: IcebergSharedRowLimit = {
-				remaining:
-					requestedLimit === undefined
-						? undefined
-						: divideIcebergRowLimit(
-								requestedLimit - savedRows,
-								activeWorkerIndexes.length,
-								localLimitIndex,
-							),
-				stopController: new AbortController(),
-			};
-			if (rowLimit.remaining === 0n) {
-				rowLimit.stopController.abort(
-					new Error("Iceberg scan row limit reached"),
-				);
-			}
-
-			if (
-				restoredStates.length > 0 &&
-				restoredStates.every((state) => state?.finished === true)
-			) {
-				return restoredStates.map((state) =>
-					createIcebergTaskGroupSubtaskSource(
-						table as IcebergTaskGroupScanTable<T, TOptions>,
-						[],
-						scanOptions,
-						taskGroupConcurrency,
-						rowLimit,
-						upgradeIcebergSplitSourceState(state!),
-						[],
-					),
-				);
-			}
-			if (rowLimit.remaining === 0n) {
-				const snapshotId = restoredSnapshotId;
-				return Array.from({ length: parallelism }, (_, index) =>
-					createIcebergTaskGroupSubtaskSource(
-						table as IcebergTaskGroupScanTable<T, TOptions>,
-						[],
-						scanOptions,
-						taskGroupConcurrency,
-						rowLimit,
-						restoredStates[index]
-							? {
-									...upgradeIcebergSplitSourceState(restoredStates[index]!),
-									finished: true,
-								}
-							: initialIcebergSplitSourceState(snapshotId, new Map(), 0n, true),
-						[],
-					),
-				);
-			}
-			if (!table.iterateTaskGroups) {
-				throw new Error(
-					"Iceberg source parallelism requires a table with iterateTaskGroups()",
-				);
-			}
-			if (
-				activeWorkerIndexes.length > 1 &&
-				restoredStates.every((state) => state === undefined) &&
-				!hasPinnedIcebergSnapshot(scanOptions)
-			) {
-				// Each worker plans on its own table handle. Without an agreed
-				// snapshot, task group numbers can differ between workers.
-				throw new Error(
-					"Iceberg source readers on several workers require the snapshotId " +
-						"scan option so every worker plans the same task groups",
-				);
-			}
-
-			const planningOptions =
-				restoredSnapshotId === null
-					? scanOptions
-					: pinIcebergScanSnapshot(scanOptions, restoredSnapshotId);
-			const taskGroups: (readonly unknown[])[] = [];
-			for await (const group of table.iterateTaskGroups({
-				...planningOptions,
-				signal: context.signal,
-			} as TOptions & { readonly signal?: AbortSignal })) {
-				context.signal.throwIfAborted();
-				taskGroups.push(group);
-			}
-			const plannedSnapshotId =
-				restoredSnapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
-			const groupHashes = taskGroups.map(icebergTaskGroupHash);
-			const scanSettings =
-				plannedSnapshotId === null
-					? scanOptions
-					: pinIcebergScanSnapshot(scanOptions, plannedSnapshotId);
-			const completedGroups = new Map<number, string>();
-			for (const [subtaskIndex, saved] of restoredStates.entries()) {
-				if (!saved) {
-					continue;
-				}
-				if (saved.version === 2) {
-					validateIcebergSplitSourcePosition(
-						saved,
-						groupHashes,
-						plannedSnapshotId,
-					);
-					for (const [index, hash] of saved.completedGroups) {
-						const previous = completedGroups.get(index);
-						if (previous !== undefined) {
-							throw new Error(
-								`Iceberg task group ${index} appears in multiple reader states`,
-							);
-						}
-						const globalReader = index % globalParallelism;
-						if (globalReader !== subtaskIndex) {
-							throw new Error(
-								`Iceberg task group ${index} is stored under the wrong saved reader`,
-							);
-						}
-						completedGroups.set(index, hash);
-					}
-				} else {
-					const assignment = taskGroups
-						.map((group, index) => ({ group, index }))
-						.filter(({ index }) => index % globalParallelism === subtaskIndex);
-					validateLegacyIcebergSplitSourcePosition(
-						saved,
-						assignment.map(({ group }) => group),
-						plannedSnapshotId,
-					);
-					for (const { group, index } of assignment.slice(0, saved.nextGroup)) {
-						completedGroups.set(index, icebergTaskGroupHash(group));
-					}
-				}
-			}
-
-			const assignments = Array.from(
-				{ length: parallelism },
-				() => [] as IcebergPlannedTaskGroup[],
-			);
-			const completedBySubtask = Array.from(
-				{ length: parallelism },
-				() => new Map<number, string>(),
-			);
-			for (const [index, hash] of completedGroups) {
-				completedBySubtask[index % parallelism]!.set(index, hash);
-			}
-			for (const [index, group] of taskGroups.entries()) {
-				if (completedGroups.has(index)) {
-					continue;
-				}
-				const globalReader = index % globalParallelism;
-				assignments[globalReader]!.push({
-					index,
-					hash: groupHashes[index]!,
-					group,
-				});
-			}
-
-			return assignments.map((groups, subtaskIndex) => {
-				const saved = restoredStates[subtaskIndex];
-				const initial = initialIcebergSplitSourceState(
-					plannedSnapshotId,
-					completedBySubtask[subtaskIndex]!,
-					saved?.rowsEmitted ?? 0n,
-					groups.length === 0,
-				);
-				return createIcebergTaskGroupSubtaskSource(
-					table as IcebergTaskGroupScanTable<T, TOptions>,
-					groups,
-					scanSettings,
-					taskGroupConcurrency,
-					rowLimit,
-					initial,
-					groupHashes,
-				);
-			});
-		},
+		rescaleSubtaskStates: (oldParallelism, newParallelism, states, context) =>
+			rescaleIcebergSplitStates(
+				source,
+				oldParallelism,
+				newParallelism,
+				states,
+				context,
+			),
+		createSubtaskSources: (parallelism, context, restoredSubtaskStates) =>
+			createIcebergSubtaskSources(
+				source,
+				parallelism,
+				context,
+				restoredSubtaskStates,
+			),
 	};
+}
+
+type IcebergSplitScanTable<T, TOptions extends object> = Pick<
+	IcebergTaskGroupScanTable<T, TOptions>,
+	"scan"
+> &
+	Partial<Pick<IcebergTaskGroupScanTable<T, TOptions>, "iterateTaskGroups">>;
+
+/** A bounded table scan that can be split into task groups across readers. */
+interface IcebergSplitSource<T, TOptions extends object> {
+	readonly table: IcebergSplitScanTable<T, TOptions>;
+	/** Scan options without source-only settings such as taskGroupConcurrency. */
+	readonly scanOptions: TOptions;
+	readonly taskGroupConcurrency: number;
+}
+
+/** Reader states from a checkpoint, merged for redistribution. */
+interface CollectedIcebergSplitStates {
+	readonly completedGroups: Map<number, string>;
+	readonly legacyStates: ReadonlyMap<
+		number | undefined,
+		LegacyIcebergSplitSourceState
+	>;
+	readonly snapshotId: bigint | null | undefined;
+	readonly rowsEmitted: bigint;
+	readonly allFinished: boolean;
+}
+
+async function rescaleIcebergSplitStates<
+	T extends object,
+	TOptions extends object,
+>(
+	source: IcebergSplitSource<T, TOptions>,
+	oldParallelism: number,
+	newParallelism: number,
+	states: ReadonlyMap<number | undefined, unknown>,
+	context: SourceContext,
+): Promise<ReadonlyMap<number | undefined, unknown>> {
+	validateParallelism(oldParallelism);
+	validateParallelism(newParallelism);
+	if (states.size !== oldParallelism) {
+		throw new Error(
+			"Iceberg source rescaling requires state from every saved reader",
+		);
+	}
+	const collected = collectIcebergSplitStates(states, oldParallelism);
+	const { completedGroups, legacyStates } = collected;
+	let snapshotId = collected.snapshotId;
+	if (legacyStates.size > 0) {
+		if (legacyStates.size !== states.size) {
+			throw new Error(
+				"Iceberg split checkpoint mixes incompatible reader state versions",
+			);
+		}
+		if (!source.table.iterateTaskGroups) {
+			throw new Error(
+				"Rescaling this Iceberg savepoint requires table.iterateTaskGroups()",
+			);
+		}
+		const taskGroups = await planIcebergTaskGroups(
+			source.table as IcebergTaskGroupScanTable<T, TOptions>,
+			source.scanOptions,
+			snapshotId ?? null,
+			context.signal,
+		);
+		const plannedSnapshotId =
+			snapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
+		for (const [subtaskIndex, state] of legacyStates) {
+			addLegacyCompletedGroups(
+				completedGroups,
+				state,
+				subtaskIndex ?? 0,
+				oldParallelism,
+				taskGroups,
+				plannedSnapshotId,
+			);
+		}
+		snapshotId = plannedSnapshotId;
+	}
+
+	const targetGroups = completedGroupsByReader(completedGroups, newParallelism);
+	const result = new Map<number | undefined, unknown>();
+	for (let index = 0; index < newParallelism; index += 1) {
+		result.set(index, {
+			version: 2,
+			snapshotId: snapshotId ?? null,
+			completedGroups: targetGroups[index]!,
+			rowsEmitted: index === 0 ? collected.rowsEmitted : 0n,
+			finished: collected.allFinished,
+		} satisfies IcebergSplitSourceState);
+	}
+	return result;
+}
+
+function collectIcebergSplitStates(
+	states: ReadonlyMap<number | undefined, unknown>,
+	parallelism: number,
+): CollectedIcebergSplitStates {
+	const completedGroups = new Map<number, string>();
+	const legacyStates = new Map<
+		number | undefined,
+		LegacyIcebergSplitSourceState
+	>();
+	let snapshotId: bigint | null | undefined;
+	let rowsEmitted = 0n;
+	let allFinished = states.size > 0;
+	for (const [subtaskIndex, value] of states) {
+		validateIcebergSourceSubtaskIndex(subtaskIndex, parallelism);
+		if (value === true || value === false) {
+			if (parallelism !== 1) {
+				throw new Error("Invalid single-reader Iceberg source checkpoint");
+			}
+			allFinished &&= value;
+			continue;
+		}
+		const state = parseIcebergSplitSourceState(value);
+		if (snapshotId === undefined) {
+			snapshotId = state.snapshotId;
+		} else if (snapshotId !== state.snapshotId) {
+			throw new Error("Iceberg split checkpoints refer to different snapshots");
+		}
+		rowsEmitted += state.rowsEmitted;
+		allFinished &&= state.finished;
+		if (state.version === 1) {
+			legacyStates.set(subtaskIndex, state);
+		} else {
+			addSavedCompletedGroups(
+				completedGroups,
+				state.completedGroups,
+				subtaskIndex ?? 0,
+				parallelism,
+			);
+		}
+	}
+	return {
+		completedGroups,
+		legacyStates,
+		snapshotId,
+		rowsEmitted,
+		allFinished,
+	};
+}
+
+/** Add a saved reader's completed groups, checking they belong to that reader. */
+function addSavedCompletedGroups(
+	completedGroups: Map<number, string>,
+	saved: ReadonlyMap<number, string>,
+	reader: number,
+	parallelism: number,
+): void {
+	for (const [index, hash] of saved) {
+		if (completedGroups.get(index) !== undefined) {
+			throw new Error(
+				`Iceberg task group ${index} appears in multiple reader states`,
+			);
+		}
+		if (index % parallelism !== reader) {
+			throw new Error(
+				`Iceberg task group ${index} is stored under the wrong saved reader`,
+			);
+		}
+		completedGroups.set(index, hash);
+	}
+}
+
+/** Mark the groups a version 1 reader state had read as completed. */
+function addLegacyCompletedGroups(
+	completedGroups: Map<number, string>,
+	state: LegacyIcebergSplitSourceState,
+	reader: number,
+	parallelism: number,
+	taskGroups: readonly (readonly unknown[])[],
+	snapshotId: bigint | null,
+): void {
+	const assignment = taskGroups
+		.map((group, index) => ({ group, index }))
+		.filter(({ index }) => index % parallelism === reader);
+	validateLegacyIcebergSplitSourcePosition(
+		state,
+		assignment.map(({ group }) => group),
+		snapshotId,
+	);
+	for (const { group, index } of assignment.slice(0, state.nextGroup)) {
+		completedGroups.set(index, icebergTaskGroupHash(group));
+	}
+}
+
+function completedGroupsByReader(
+	completedGroups: ReadonlyMap<number, string>,
+	parallelism: number,
+): Map<number, string>[] {
+	const byReader = Array.from(
+		{ length: parallelism },
+		() => new Map<number, string>(),
+	);
+	for (const [index, hash] of completedGroups) {
+		byReader[index % parallelism]!.set(index, hash);
+	}
+	return byReader;
+}
+
+async function planIcebergTaskGroups<T, TOptions extends object>(
+	table: IcebergTaskGroupScanTable<T, TOptions>,
+	scanOptions: TOptions,
+	snapshotId: bigint | null,
+	signal: AbortSignal,
+): Promise<(readonly unknown[])[]> {
+	const planningOptions =
+		snapshotId === null
+			? scanOptions
+			: pinIcebergScanSnapshot(scanOptions, snapshotId);
+	const taskGroups: (readonly unknown[])[] = [];
+	for await (const group of table.iterateTaskGroups({
+		...planningOptions,
+		signal,
+	} as TOptions & { readonly signal?: AbortSignal })) {
+		signal.throwIfAborted();
+		taskGroups.push(group);
+	}
+	return taskGroups;
+}
+
+/** Restored reader states of one source, checked to share one snapshot. */
+interface RestoredIcebergSplitStates {
+	readonly states: readonly (SavedIcebergSplitSourceState | undefined)[];
+	readonly snapshotId: bigint | null;
+	/** Rows emitted by all readers before the checkpoint. */
+	readonly savedRows: bigint;
+}
+
+function readRestoredIcebergSplitStates(
+	restoredSubtaskStates: readonly unknown[],
+): RestoredIcebergSplitStates {
+	const states = restoredSubtaskStates.map((state) =>
+		state === undefined ? undefined : parseIcebergSplitSourceState(state),
+	);
+	const restoredSnapshotIds = new Set(
+		states
+			.filter(
+				(state): state is SavedIcebergSplitSourceState => state !== undefined,
+			)
+			.map((state) => state.snapshotId?.toString() ?? "none"),
+	);
+	if (restoredSnapshotIds.size > 1) {
+		throw new Error("Iceberg split checkpoints refer to different snapshots");
+	}
+	return {
+		states,
+		snapshotId: states.find((state) => state !== undefined)?.snapshotId ?? null,
+		savedRows: states.reduce(
+			(total, state) => total + (state?.rowsEmitted ?? 0n),
+			0n,
+		),
+	};
+}
+
+/** The workers that run this source's readers, and this worker's position. */
+function icebergSourceWorkers(context: SourceContext): {
+	readonly count: number;
+	readonly localIndex: number;
+} {
+	const workerRuntime = context.workerRuntime;
+	const workerIndex = workerRuntime?.workerIndex ?? 0;
+	const activeWorkerIndexes = workerRuntime?.schedule
+		? [
+				...new Set(
+					workerRuntime.schedule.tasks
+						.filter(
+							(task) =>
+								task.kind === "operator" && task.id === context.operatorId,
+						)
+						.map((task) =>
+							workerRuntime.schedule!.workerLoads.findIndex(
+								({ workerId: scheduledWorkerId }) =>
+									scheduledWorkerId === task.workerId,
+							),
+						),
+				),
+			].sort((left, right) => left - right)
+		: [workerIndex];
+	const localIndex = activeWorkerIndexes.indexOf(workerIndex);
+	if (localIndex < 0) {
+		throw new Error("Iceberg source worker has no assigned reader subtasks");
+	}
+	return { count: activeWorkerIndexes.length, localIndex };
+}
+
+function icebergSharedRowLimit(
+	requestedLimit: bigint | undefined,
+	savedRows: bigint,
+	workers: { readonly count: number; readonly localIndex: number },
+): IcebergSharedRowLimit {
+	if (requestedLimit !== undefined && savedRows > requestedLimit) {
+		throw new Error("Iceberg split checkpoint exceeds the scan row limit");
+	}
+	// Every worker restores every reader's state, so `savedRows` is the
+	// job-wide count. Split the rows still allowed across the workers.
+	const rowLimit: IcebergSharedRowLimit = {
+		remaining:
+			requestedLimit === undefined
+				? undefined
+				: divideIcebergRowLimit(
+						requestedLimit - savedRows,
+						workers.count,
+						workers.localIndex,
+					),
+		stopController: new AbortController(),
+	};
+	if (rowLimit.remaining === 0n) {
+		rowLimit.stopController.abort(new Error("Iceberg scan row limit reached"));
+	}
+	return rowLimit;
+}
+
+async function createIcebergSubtaskSources<
+	T extends object,
+	TOptions extends object,
+>(
+	source: IcebergSplitSource<T, TOptions>,
+	parallelism: number,
+	context: SourceContext,
+	restoredSubtaskStates: readonly unknown[],
+): Promise<CheckpointableStreamSource<T>[]> {
+	validateParallelism(parallelism);
+	const restored = readRestoredIcebergSplitStates(restoredSubtaskStates);
+	const restoredStates = restored.states;
+	const requestedLimit = icebergSourceRowLimit(source.scanOptions);
+	const workers = icebergSourceWorkers(context);
+	const rowLimit = icebergSharedRowLimit(
+		requestedLimit,
+		restored.savedRows,
+		workers,
+	);
+	const table = source.table as IcebergTaskGroupScanTable<T, TOptions>;
+	const idleSource = (state: IcebergSplitSourceState) =>
+		createIcebergTaskGroupSubtaskSource(
+			table,
+			[],
+			source.scanOptions,
+			source.taskGroupConcurrency,
+			rowLimit,
+			state,
+			[],
+		);
+
+	if (
+		restoredStates.length > 0 &&
+		restoredStates.every((state) => state?.finished === true)
+	) {
+		return restoredStates.map((state) =>
+			idleSource(upgradeIcebergSplitSourceState(state!)),
+		);
+	}
+	if (rowLimit.remaining === 0n) {
+		return Array.from({ length: parallelism }, (_, index) =>
+			idleSource(
+				restoredStates[index]
+					? {
+							...upgradeIcebergSplitSourceState(restoredStates[index]!),
+							finished: true,
+						}
+					: initialIcebergSplitSourceState(
+							restored.snapshotId,
+							new Map(),
+							0n,
+							true,
+						),
+			),
+		);
+	}
+	if (!source.table.iterateTaskGroups) {
+		throw new Error(
+			"Iceberg source parallelism requires a table with iterateTaskGroups()",
+		);
+	}
+	if (
+		workers.count > 1 &&
+		restoredStates.every((state) => state === undefined) &&
+		!hasPinnedIcebergSnapshot(source.scanOptions)
+	) {
+		// Each worker plans on its own table handle. Without an agreed
+		// snapshot, task group numbers can differ between workers.
+		throw new Error(
+			"Iceberg source readers on several workers require the snapshotId " +
+				"scan option so every worker plans the same task groups",
+		);
+	}
+
+	const taskGroups = await planIcebergTaskGroups(
+		table,
+		source.scanOptions,
+		restored.snapshotId,
+		context.signal,
+	);
+	const plannedSnapshotId =
+		restored.snapshotId ?? icebergTaskGroupSnapshotId(taskGroups);
+	const groupHashes = taskGroups.map(icebergTaskGroupHash);
+	const scanSettings =
+		plannedSnapshotId === null
+			? source.scanOptions
+			: pinIcebergScanSnapshot(source.scanOptions, plannedSnapshotId);
+	const completedGroups = restoredCompletedGroups(
+		restoredStates,
+		taskGroups,
+		groupHashes,
+		plannedSnapshotId,
+		parallelism,
+	);
+	const completedBySubtask = completedGroupsByReader(
+		completedGroups,
+		parallelism,
+	);
+	const assignments = Array.from(
+		{ length: parallelism },
+		() => [] as IcebergPlannedTaskGroup[],
+	);
+	for (const [index, group] of taskGroups.entries()) {
+		if (completedGroups.has(index)) {
+			continue;
+		}
+		assignments[index % parallelism]!.push({
+			index,
+			hash: groupHashes[index]!,
+			group,
+		});
+	}
+
+	return assignments.map((groups, subtaskIndex) =>
+		createIcebergTaskGroupSubtaskSource(
+			table,
+			groups,
+			scanSettings,
+			source.taskGroupConcurrency,
+			rowLimit,
+			initialIcebergSplitSourceState(
+				plannedSnapshotId,
+				completedBySubtask[subtaskIndex]!,
+				restoredStates[subtaskIndex]?.rowsEmitted ?? 0n,
+				groups.length === 0,
+			),
+			groupHashes,
+		),
+	);
+}
+
+/** Merge the completed groups of every restored reader, checking positions. */
+function restoredCompletedGroups(
+	restoredStates: readonly (SavedIcebergSplitSourceState | undefined)[],
+	taskGroups: readonly (readonly unknown[])[],
+	groupHashes: readonly string[],
+	snapshotId: bigint | null,
+	parallelism: number,
+): Map<number, string> {
+	const completedGroups = new Map<number, string>();
+	for (const [subtaskIndex, saved] of restoredStates.entries()) {
+		if (!saved) {
+			continue;
+		}
+		if (saved.version === 2) {
+			validateIcebergSplitSourcePosition(saved, groupHashes, snapshotId);
+			addSavedCompletedGroups(
+				completedGroups,
+				saved.completedGroups,
+				subtaskIndex,
+				parallelism,
+			);
+		} else {
+			addLegacyCompletedGroups(
+				completedGroups,
+				saved,
+				subtaskIndex,
+				parallelism,
+				taskGroups,
+				snapshotId,
+			);
+		}
+	}
+	return completedGroups;
 }
 
 interface LegacyIcebergSplitSourceState {

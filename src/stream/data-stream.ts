@@ -84,8 +84,9 @@ import { PatternStream, createPatternProcessFunction } from "./cep.js";
 import type { Pattern } from "./cep.js";
 
 import {
+	globalWindowAssigner,
 	sessionWindowAssigner,
-	validateSlidingWindow,
+	slidingWindowAssigner,
 	validateWindow,
 } from "./window-runtime.js";
 import {
@@ -805,10 +806,13 @@ export class DataStream<T> {
 
 	/** Create one never-firing global window for the whole stream. */
 	windowGlobal(): TimeWindowedStream<undefined, T> {
-		return new TimeWindowedStream(this, undefined, 0, 0, {
-			kind: "global",
-			descriptor: "global",
-		});
+		return new TimeWindowedStream(
+			this,
+			undefined,
+			0,
+			0,
+			globalWindowAssigner(),
+		);
 	}
 
 	/**
@@ -850,14 +854,13 @@ export class DataStream<T> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<undefined, T> {
-		validateSlidingWindow(sizeMs, slideMs, offsetMs);
-		return new TimeWindowedStream(this, undefined, sizeMs, offsetMs, {
-			kind: "sliding",
+		return new TimeWindowedStream(
+			this,
+			undefined,
 			sizeMs,
-			slideMs,
 			offsetMs,
-			descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
-		});
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
+		);
 	}
 
 	/**
@@ -873,19 +876,12 @@ export class DataStream<T> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<undefined, T> {
-		validateSlidingWindow(sizeMs, slideMs, offsetMs);
 		return new TimeWindowedStream(
 			this,
 			undefined,
 			sizeMs,
 			offsetMs,
-			{
-				kind: "sliding",
-				sizeMs,
-				slideMs,
-				offsetMs,
-				descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
-			},
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			1,
 			"processing-time",
 		);
@@ -1789,7 +1785,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			this.selector,
 			0,
 			0,
-			{ kind: "global", descriptor: "global" },
+			globalWindowAssigner(),
 			this.parallelism,
 			"event-time",
 		);
@@ -1832,19 +1828,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
-		validateSlidingWindow(sizeMs, slideMs, offsetMs);
 		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
 			offsetMs,
-			{
-				kind: "sliding",
-				sizeMs,
-				slideMs,
-				offsetMs,
-				descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
-			},
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			this.parallelism,
 			"event-time",
 		);
@@ -1863,19 +1852,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		slideMs: number,
 		offsetMs = 0,
 	): TimeWindowedStream<K, T, PARALLELISM> {
-		validateSlidingWindow(sizeMs, slideMs, offsetMs);
 		return new TimeWindowedStream<K, T, PARALLELISM>(
 			this.input,
 			this.selector,
 			sizeMs,
 			offsetMs,
-			{
-				kind: "sliding",
-				sizeMs,
-				slideMs,
-				offsetMs,
-				descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
-			},
+			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			this.parallelism,
 			"processing-time",
 		);

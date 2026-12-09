@@ -1,3 +1,8 @@
+/// <reference types="node" preserve="true" />
+// The declarations use Node's types, such as `AbortSignal`. Every entry
+// point's declarations import this module, so the reference above brings
+// them to TypeScript users of `flink-typescript/iceberg` too.
+
 /** A data record in a stream, with its event timestamp. */
 export interface StreamRecord<T> {
 	/** The record's value. */

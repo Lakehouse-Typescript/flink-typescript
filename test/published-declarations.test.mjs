@@ -67,3 +67,59 @@ test("published join and pattern streams have no public constructors", async () 
 		);
 	}
 });
+
+/** The declaration of interface `name` in `source`. */
+function interfaceDeclaration(source, name) {
+	const match = new RegExp(`^export interface ${name}\\b`, "mu").exec(source);
+	assert.ok(match, `${name} is declared`);
+	const end = source.indexOf("\n}", match.index);
+	return source.slice(match.index, end);
+}
+
+test("published source contexts leave out the runtime's hooks", async () => {
+	const context = interfaceDeclaration(
+		await declarations("types"),
+		"SourceContext",
+	);
+	for (const name of [
+		"createStateValueStorage",
+		"sourceReaderControl",
+		"watermarkAlignment",
+	]) {
+		assert.doesNotMatch(
+			context,
+			new RegExp(`^\\s+readonly ${name}\\b`, "mu"),
+			`${name} is internal`,
+		);
+	}
+	// Sources may read the worker they run on, as the Iceberg sources do.
+	assert.match(context, /^\s+readonly workerRuntime\?:/mu);
+});
+
+test("published declarations reference Node's types for every entry point", async () => {
+	// The declarations use AbortSignal and other Node types, so they bring
+	// @types/node into a consumer's program, even one with `types: []`.
+	const reference = /^\/\/\/ <reference types="node" preserve="true" \/>$/mu;
+	const entry = (path) =>
+		readFile(new URL(`../dist/${path}.d.ts`, import.meta.url), "utf8");
+	assert.match(await entry("index"), reference);
+	assert.match(await entry("worker"), reference);
+	// The Iceberg entry point gets it through the shared stream types.
+	assert.match(await declarations("types"), reference);
+	assert.match(
+		await entry("iceberg/sources"),
+		/from "\.\.\/stream\/types\.js"/u,
+	);
+});
+
+test("the data stream module does not re-export runtime helpers", async () => {
+	const dataStream = await declarations("data-stream");
+	for (const name of [
+		"parallelKeyedOperator",
+		"rescaleKeyedCountWindowState",
+		"rescaleKeyedReduceState",
+		"rescaleWindowState",
+	]) {
+		assert.doesNotMatch(dataStream, new RegExp(`\\b${name}\\b`, "u"), name);
+	}
+});

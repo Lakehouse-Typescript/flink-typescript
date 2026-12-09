@@ -10,6 +10,7 @@ On this page
 - [Read from a source](#read-from-a-source)
 - [Transform records](#transform-records)
 - [Write to a sink](#write-to-a-sink)
+- [Set parallelism](#set-parallelism)
 - [Enrich records with async I/O](#enrich-records-with-async-io)
 - [Build a split source](#build-a-split-source)
 
@@ -85,6 +86,75 @@ returned once the job finishes, typed by the sink. A sink created from a
 factory, such as one with several writers, returns one value per writer.
 `result.sinks` also lists every executed sink's id, name, and value. A
 `forEach()` sink reports how many records it handled.
+
+## Set parallelism
+
+`setParallelism(n)` sets how many subtasks run an operator. `n` must be
+an integer from 1 to 32768; any other value throws a `RangeError`. What
+it changes depends on the stream you call it on:
+
+| Called on | Effect |
+| --- | --- |
+| `DataStream` | Sets the parallelism of the operator that produced the stream and returns the same stream. Partitioning methods such as `rebalance()` return a stream of the same operator, so calling it there changes that operator. On a stream from `assignTimestamps()` or `withWatermarks()` and their variants, it also sets the assigners and generators directly before it, and the source when the watermark strategy was given to `fromSource()`. |
+| `KeyedStream` | Returns a new keyed stream. Keyed operators, windows, and keyed sinks created from it run at `n`; window and interval joins started from it do not. The stream you called it on keeps its parallelism. |
+| `TimeWindowedStream`, `CountWindowedStream` | Returns a new window stream whose `reduce()`, `aggregate()`, or `process()` runs at `n`. The stream you called it on keeps its parallelism. |
+| `DataStreamSink` | Sets the number of sink writers. Only a sink factory can run more than one; otherwise it throws `Sink <name> requires a writer factory for parallelism above one`. |
+
+A keyed or time-window stream carries its parallelism in its type, so a
+window function given as a single object, rather than a factory, is
+accepted only at parallelism 1. Use the stream that `setParallelism()`
+returns: here the map runs as two subtasks, and only the second
+reduction runs as three.
+
+```js
+import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+
+const keyed = env.fromElements(1, 2, 3, 4, 5, 6)
+  .map((value) => value * 10, 'Scale')
+  .setParallelism(2)
+  .keyBy((value) => value % 3);
+const parallelKeyed = keyed.setParallelism(3);
+
+keyed.reduce((total, value) => total + value, 'Totals')
+  .sinkTo(collectSink(), 'Totals sink');
+parallelKeyed.reduce((total, value) => total + value, 'Parallel totals')
+  .sinkTo(collectSink(), 'Parallel totals sink');
+
+for (const { name, parallelism } of env.executionPlan().nodes) {
+  console.log(name, parallelism);
+}
+```
+
+```text
+Elements Source 1
+Scale 2
+Totals 1
+Parallel totals 3
+```
+
+Most operators start at parallelism 1 and take a new one from
+`setParallelism()` on the stream they return, including the two-input
+operators of `connect()`, window joins, and interval joins. These
+operators instead get their parallelism when they are created:
+
+- Operators created from a `KeyedStream`, such as `reduce()` and the
+  other rolling aggregations, `map()`, `flatMap()`, `filter()`, the rich
+  functions, `process()`, `asyncWait()`, `assignTimestamps()`, and keyed
+  time and count windows. They run at the parallelism of the keyed or
+  window stream, so set it there first.
+- Windows over a `DataStream` without `keyBy()`, and `DataStream.match()`,
+  at parallelism 1.
+- `union()` and `getSideOutput()`, at parallelism 1.
+- Sources that cannot run in parallel, such as `fromAsyncIterable()` and
+  the [Kafka source](kafka.md), at parallelism 1.
+
+`setParallelism()` on the stream such an operator returns accepts only
+its current parallelism. Any other value throws
+`Operator <name> runs at parallelism <n> and cannot change it after it is
+created`, followed by a hint to set it on the `KeyedStream` first. See
+[Parallelism and workers](workers.md) to run subtasks across processes.
 
 ## Enrich records with async I/O
 

@@ -368,10 +368,14 @@ export interface ManagedStateContext {
 
 /**
  * State access for a function on a keyed stream, passed to its `open()`.
- * The states it returns act on the key being processed.
+ * The states it returns act on the key being processed, of type `K`.
  */
-// biome-ignore lint/correctness/noUnusedVariables: K names the key type for callers.
 export interface KeyedStateContext<K> extends ManagedStateContext {
+	/**
+	 * Type marker only; never set at runtime. It makes a context for keys of
+	 * type `K` assignable only to contexts for `K` or a wider key type.
+	 */
+	readonly __keyType?: () => K;
 	/** Returns the metric group of the operator subtask. */
 	getMetricGroup(): MetricGroup;
 }

@@ -15,6 +15,7 @@ import {
 	isWorkerCheckpointMessage,
 } from "./worker-checkpoint.js";
 import {
+	describeWorkerError,
 	WORKER_SETTINGS_ENV,
 	type WorkerProcessSettings,
 } from "./worker-protocol.js";
@@ -37,12 +38,6 @@ type WorkerControlMessage =
 type WorkerScheduleMessage = {
 	readonly type: "schedule";
 	readonly schedule: StreamTaskSchedule;
-};
-
-type WorkerError = {
-	readonly name: string;
-	readonly message: string;
-	readonly stack?: string;
 };
 
 let runningJob: RunningStreamJob | undefined;
@@ -104,7 +99,7 @@ process.on("message", (message: unknown) => {
 		if (scheduleSettled || taskSchedule) {
 			void sendMessage({
 				type: "failed",
-				error: describeError(
+				error: describeWorkerError(
 					new Error("Worker received its task schedule twice"),
 				),
 			}).catch(() => {});
@@ -197,7 +192,7 @@ async function runWorkerJob(): Promise<void> {
 	} catch (error) {
 		process.exitCode = 1;
 		try {
-			await sendMessage({ type: "failed", error: describeError(error) });
+			await sendMessage({ type: "failed", error: describeWorkerError(error) });
 		} catch {
 			// The parent may have closed its IPC channel after cancelling the job.
 		}
@@ -217,7 +212,7 @@ function failWorker(error: unknown): void {
 	workerFailure = error instanceof Error ? error : new Error(String(error));
 	void sendMessage({
 		type: "failed",
-		error: describeError(workerFailure),
+		error: describeWorkerError(workerFailure),
 	}).catch(() => {});
 	runningJob?.cancel(workerFailure);
 }
@@ -241,7 +236,7 @@ function handleControl(message: WorkerControlMessage): void {
 				sendMessage({
 					type: "savepoint-failed",
 					requestId: message.requestId,
-					error: describeError(error),
+					error: describeWorkerError(error),
 				}),
 		)
 		.catch(() => {});
@@ -270,17 +265,6 @@ function isClosedIpcError(error: unknown): boolean {
 		error.code === "ERR_IPC_CHANNEL_CLOSED" ||
 		error.code === "ERR_IPC_DISCONNECTED"
 	);
-}
-
-function describeError(error: unknown): WorkerError {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			...(error.stack && { stack: error.stack }),
-		};
-	}
-	return { name: "Error", message: String(error) };
 }
 
 function isWorkerExchangeMessage(

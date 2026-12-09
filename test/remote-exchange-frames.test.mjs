@@ -163,7 +163,7 @@ test("a remote record larger than a frame names maxFrameBytes", async () => {
 		/^Worker exchange record is \d+ bytes, over the 1024-byte frame limit .* Raise maxFrameBytes/u,
 	);
 	assert.match(failure.cause.message, /maximum frame size is 1024/u);
-	assert.ok(groupFailure, "the group fails");
+	assert.equal(groupFailure.message, failure.message);
 
 	const sideOutput = await publishToPeer(
 		[
@@ -203,9 +203,12 @@ test("checkpoint state larger than a frame names the checkpoint and its operator
 	);
 	assert.match(failure.message, /orders-sink, \d+ bytes/u);
 
-	// The relay sees the same error from the worker's report.
+	// The relay sees the same error, with its cause, from the worker's report.
 	assert.equal(groupFailure.name, "RangeError");
 	assert.equal(groupFailure.message, failure.message);
+	assert.equal(groupFailure.cause.name, "RangeError");
+	assert.equal(groupFailure.cause.maxFrameBytes, 16_384);
+	assert.ok(groupFailure.cause.messageBytes > 16_384);
 });
 
 test("checkpoint requests that carry state larger than a frame name the checkpoint", async () => {

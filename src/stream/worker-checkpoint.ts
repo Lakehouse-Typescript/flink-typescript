@@ -8,7 +8,12 @@ import {
 	oversizedCheckpointError,
 	WorkerFrameSizeError,
 } from "./worker-network.js";
-import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+import {
+	describeWorkerError,
+	resolveTimeoutMs,
+	restoreWorkerError,
+	startTimeout,
+} from "./worker-protocol.js";
 
 const defaultRequestTimeoutMs = 300_000;
 
@@ -121,6 +126,18 @@ export interface WorkerCheckpointError {
 	readonly name: string;
 	readonly message: string;
 	readonly stack?: string;
+	/**
+	 * The error's `cause`: another described error, or a value that crosses
+	 * as a structured clone.
+	 */
+	readonly cause?:
+		| { readonly error: WorkerCheckpointError }
+		| { readonly value: unknown };
+	/**
+	 * The error's own enumerable properties, such as `code`, that can be
+	 * structured-cloned.
+	 */
+	readonly properties?: Readonly<Record<string, unknown>>;
 }
 
 /** Carries a checkpoint client's messages to the group coordinator. */
@@ -521,7 +538,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid checkpoint acknowledgement response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 	}
 
 	registerAcknowledger(
@@ -587,7 +604,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (response.type !== "checkpoint-commit-result") {
 			throw new Error("Worker received an invalid sink commit response");
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 		return response.state;
 	}
 
@@ -701,7 +718,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid watermark alignment wait response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 	}
 
 	/**
@@ -731,7 +748,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid watermark alignment state response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 		if (!response.state) {
 			throw new Error(
 				"Worker received an empty watermark alignment state response",
@@ -877,7 +894,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				message.committable,
 			);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "checkpoint-ack-result",
@@ -902,7 +919,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				message.hasPendingCheckpointCommit,
 			);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "checkpoint-commit-result",
@@ -948,7 +965,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		let error: WorkerCheckpointError | undefined;
 		const controller = new AbortController();
 		if (this.pendingWatermarkAlignmentWaits.has(message.requestId)) {
-			error = describeError(
+			error = describeWorkerError(
 				new Error("Duplicate watermark alignment wait request"),
 			);
 		} else {
@@ -962,7 +979,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 					controller.signal,
 				);
 			} catch (cause) {
-				error = describeError(cause);
+				error = describeWorkerError(cause);
 			} finally {
 				this.pendingWatermarkAlignmentWaits.delete(message.requestId);
 			}
@@ -991,7 +1008,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			const handler = await this.waitForWatermarkAlignmentHandler();
 			state = await handler.getAlignmentState(message.participantId);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "watermark-alignment-state-result",
@@ -1205,24 +1222,6 @@ export function isWorkerCheckpointMessage(
 		default:
 			return false;
 	}
-}
-
-export function describeError(error: unknown): WorkerCheckpointError {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			...(error.stack && { stack: error.stack }),
-		};
-	}
-	return { name: "Error", message: String(error) };
-}
-
-function toError(value: WorkerCheckpointError): Error {
-	const error = new Error(value.message);
-	error.name = value.name;
-	if (value.stack) error.stack = value.stack;
-	return error;
 }
 
 function asError(error: unknown): Error {

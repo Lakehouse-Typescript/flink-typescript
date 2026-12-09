@@ -179,6 +179,15 @@ error and the other workers are cancelled. Restart strategies are not
 supported inside worker groups yet; resubmit the group, from a
 savepoint or checkpoint if you keep one.
 
+A worker's error reaches `completion` with what can cross between
+processes: its `name`, `message`, and `stack`, its `cause` chain, and
+its own enumerable properties, such as `code`, that can be
+structured-cloned. Properties that cannot, such as functions, are left
+out. The class does not cross, so the error arrives as an `Error`;
+check its `name` or `code` rather than `instanceof`. When a remote
+worker's error does not fit a message frame, the worker sends it again
+without its cause and properties, and then without its stack.
+
 `cancel(reason)` asks every worker to stop. A worker that has not
 stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
 further `killTimeoutMs`. `completion` then rejects with the reason and

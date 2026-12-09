@@ -10,12 +10,16 @@ import {
 import { isWorkerCheckpointMessage } from "./worker-checkpoint.js";
 import type { WorkerCheckpointMessage } from "./worker-checkpoint.js";
 import type {
-	WorkerError,
 	WorkerGroupControlMessage,
 	WorkerGroupOutboundMessage,
 	WorkerMessage,
 } from "./worker-protocol.js";
-import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+import {
+	describeWorkerError,
+	resolveTimeoutMs,
+	restoreWorkerError,
+	startTimeout,
+} from "./worker-protocol.js";
 
 /** Default time a cancelled group may take to stop before it is failed. */
 export const DEFAULT_WORKER_CANCEL_TIMEOUT_MS = 10_000;
@@ -188,7 +192,10 @@ export class WorkerGroupCoordinator {
 				this.pendingSavepoints.delete(message.requestId);
 				return;
 			case "savepoint-failed":
-				this.rejectSavepoint(message.requestId, toError(message.error));
+				this.rejectSavepoint(
+					message.requestId,
+					restoreWorkerError(message.error),
+				);
 				return;
 			case "completed":
 				this.receiveResult(workerIndex, state, message.payload);
@@ -197,7 +204,8 @@ export class WorkerGroupCoordinator {
 				// A worker's result is final once it completes. A late failure, for
 				// example from a message that arrived during its shutdown, must not
 				// fail a group whose other workers may still succeed.
-				if (state.result === undefined) this.finish(toError(message.error));
+				if (state.result === undefined)
+					this.finish(restoreWorkerError(message.error));
 		}
 	}
 
@@ -644,11 +652,7 @@ export class WorkerGroupCoordinator {
 		requestId: string,
 		error: Error,
 	): void {
-		const workerError: WorkerError = {
-			name: error.name,
-			message: error.message,
-			...(error.stack && { stack: error.stack }),
-		};
+		const workerError = describeWorkerError(error);
 		switch (type) {
 			case "checkpoint-ack-request":
 				this.replyWithError(this.pendingCheckpointAcknowledgements, requestId, {
@@ -851,13 +855,6 @@ function describeReason(reason: unknown): string {
 	if (reason instanceof Error) return reason.message;
 	if (typeof reason === "string") return reason;
 	return "Stream execution cancelled";
-}
-
-function toError(value: WorkerError): Error {
-	const error = new Error(value.message);
-	error.name = value.name;
-	if (value.stack) error.stack = value.stack;
-	return error;
 }
 
 function asError(error: unknown): Error {

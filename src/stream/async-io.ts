@@ -20,49 +20,114 @@ import type {
 } from "./types.js";
 import { isStreamCheckpointBarrier, isStreamControlElement } from "./types.js";
 
+/** Completes one attempt of an `asyncWait()` request. */
 export interface ResultFuture<T> {
+	/**
+	 * Completes the attempt with zero or more results, each emitted as a
+	 * record. Only the first completion of an attempt counts.
+	 */
 	complete(results: Iterable<T>): void;
+	/**
+	 * Fails the attempt. Unless the retry strategy retries it, the error
+	 * fails the job.
+	 */
 	completeExceptionally(error: unknown): void;
 }
 
+/**
+ * The asynchronous call that `asyncWait()` makes for each record. As a rich
+ * function, its `open()` gets a runtime context with operator state.
+ */
 export interface AsyncFunction<IN, OUT> extends RichFunction {
+	/**
+	 * Starts the request for `input` and completes `resultFuture` once, now
+	 * or later. A throw or a rejected promise fails the attempt, as
+	 * `completeExceptionally()` does.
+	 */
 	asyncInvoke(input: IN, resultFuture: ResultFuture<OUT>): MaybePromise<void>;
+	/**
+	 * Called when a request's total time, retries included, reaches
+	 * `timeoutMs`. It must complete `resultFuture`, for example with a
+	 * fallback. Without this hook, a timeout fails the job.
+	 */
 	timeout?(input: IN, resultFuture: ResultFuture<OUT>): MaybePromise<void>;
 }
 
+/** Decides which outcomes of an async request to retry. */
 export interface AsyncRetryPredicate<OUT> {
+	/** Returns true to retry a request that completed with these results. */
 	resultPredicate?: (results: readonly OUT[]) => boolean;
+	/** Returns true to retry a request that failed with this error. */
 	exceptionPredicate?: (error: unknown) => boolean;
 }
 
+/**
+ * Decides whether and when `asyncWait()` retries a request. Retries stop at
+ * the request's timeout. Once the input ends, a retry that waits for its
+ * delay runs at once, and no further retries start.
+ */
 export interface AsyncRetryStrategy<OUT> {
+	/** Returns whether to retry after `currentAttempts` attempts, the first included. */
 	canRetry(currentAttempts: number): boolean;
+	/**
+	 * Returns the delay before the next attempt after `currentAttempts`
+	 * attempts: an integer from 0 to 2147483647 milliseconds, or the request
+	 * fails.
+	 */
 	getBackoffTimeMillis(currentAttempts: number): number;
+	/** Returns the predicates that pick which outcomes to retry. */
 	getRetryPredicate(): AsyncRetryPredicate<OUT>;
 }
 
+/**
+ * Options of the built-in async retry strategies. Without a predicate, no
+ * outcome is retried.
+ */
 export interface AsyncRetryStrategyOptions<OUT> {
+	/** The most retries after the first attempt, a positive safe integer. */
 	readonly maxAttempts: number;
+	/** Returns true to retry a request that completed with these results. */
 	readonly resultPredicate?: (results: readonly OUT[]) => boolean;
+	/** Returns true to retry a request that failed with this error. */
 	readonly exceptionPredicate?: (error: unknown) => boolean;
 }
 
+/** Options of {@link fixedDelayAsyncRetryStrategy}. */
 export interface FixedDelayAsyncRetryOptions<OUT>
 	extends AsyncRetryStrategyOptions<OUT> {
+	/** The delay before each retry, an integer from 1 to 2147483647 ms. */
 	readonly backoffTimeMs: number;
 }
 
+/** Options of {@link exponentialBackoffAsyncRetryStrategy}. */
 export interface ExponentialBackoffAsyncRetryOptions<OUT>
 	extends AsyncRetryStrategyOptions<OUT> {
+	/** The delay before the first retry, an integer from 1 to 2147483647 ms. */
 	readonly initialDelayMs: number;
+	/** The longest delay, an integer from `initialDelayMs` to 2147483647 ms. */
 	readonly maxDelayMs: number;
+	/** The factor each delay grows by, a finite number of at least 1. */
 	readonly multiplier: number;
 }
 
+/** Options of `asyncWait()`. */
 export interface AsyncWaitOptions<OUT = unknown> {
+	/**
+	 * The most requests a subtask has in flight, a positive safe integer.
+	 * Reading input pauses at this limit.
+	 */
 	readonly capacity: number;
+	/**
+	 * The total time for a record, retries included, from 1 to 2147483647
+	 * ms. Then the function's `timeout()` runs, or the job fails.
+	 */
 	readonly timeoutMs: number;
+	/**
+	 * `"ordered"`, the default, emits results in input order. `"unordered"`
+	 * emits them as requests finish, but never past a watermark.
+	 */
 	readonly outputMode?: "ordered" | "unordered";
+	/** Retries failed or unwanted outcomes. Without it, nothing is retried. */
 	readonly retryStrategy?: AsyncRetryStrategy<OUT>;
 }
 
@@ -313,6 +378,13 @@ export function validateAsyncWaitOptions<OUT>(
 	}
 }
 
+/**
+ * Returns a strategy that retries a request up to `maxAttempts` times,
+ * waiting `backoffTimeMs` before each retry.
+ *
+ * @throws TypeError if `options` is not an object.
+ * @throws RangeError if `maxAttempts` or `backoffTimeMs` is out of range.
+ */
 export function fixedDelayAsyncRetryStrategy<OUT>(
 	options: FixedDelayAsyncRetryOptions<OUT>,
 ): AsyncRetryStrategy<OUT> {
@@ -335,6 +407,16 @@ export function fixedDelayAsyncRetryStrategy<OUT>(
 	};
 }
 
+/**
+ * Returns a strategy that retries a request up to `maxAttempts` times,
+ * waiting `initialDelayMs` before the first retry and `multiplier` times
+ * longer before each next one, up to `maxDelayMs`. Delays are rounded down
+ * to whole milliseconds.
+ *
+ * @throws TypeError if `options` is not an object.
+ * @throws RangeError if `maxAttempts`, a delay, or `multiplier` is out of
+ * range.
+ */
 export function exponentialBackoffAsyncRetryStrategy<OUT>(
 	options: ExponentialBackoffAsyncRetryOptions<OUT>,
 ): AsyncRetryStrategy<OUT> {

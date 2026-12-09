@@ -13,28 +13,52 @@ import {
 import type { KeyedStateContext, MapState } from "./managed-state.js";
 import type { MaybePromise, OutputTag } from "./types.js";
 
+/** The pair a {@link ProcessJoinFunction} gets, with its timestamps. */
 export interface IntervalJoinContext {
+	/** Returns the left record's timestamp. */
 	leftTimestamp(): number;
+	/** Returns the right record's timestamp. */
 	rightTimestamp(): number;
+	/** Returns the later of the two timestamps, which outputs get by default. */
 	timestamp(): number;
+	/** Emits `value` to the side output `tag`, with the pair's timestamp. */
 	output<T>(tag: OutputTag<T>, value: T): void;
 }
 
+/** Emits output for each pair of records that an interval join matches. */
 export interface ProcessJoinFunction<IN1, IN2, OUT> {
+	/** Called when a join subtask starts, before its first pair. */
 	open?(): MaybePromise<void>;
+	/**
+	 * Called once per matching pair. Outputs collected without a timestamp
+	 * get the later of the two record timestamps.
+	 */
 	processElement(
 		left: IN1,
 		right: IN2,
 		context: IntervalJoinContext,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/** Called when the join subtask stops. */
 	close?(): MaybePromise<void>;
 }
 
+/**
+ * Two keyed streams to join by time interval, made by
+ * `KeyedStream.intervalJoin()`. Set the interval with `between()`.
+ */
 export class IntervalJoinedStreams<K, IN1, IN2> {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(private readonly streams: KeyedConnectedStreams<K, IN1, IN2>) {}
 
+	/**
+	 * Matches each left record with the right records of the same key whose
+	 * timestamps lie from `lowerBoundMs` to `upperBoundMs` after its own, both
+	 * bounds included. Bounds can be negative.
+	 *
+	 * @throws RangeError if a bound is not a safe integer, or the lower bound
+	 * exceeds the upper bound.
+	 */
 	between(
 		lowerBoundMs: number,
 		upperBoundMs: number,
@@ -44,6 +68,10 @@ export class IntervalJoinedStreams<K, IN1, IN2> {
 	}
 }
 
+/**
+ * The event-time interval of an interval join, set by `between()`. Choose
+ * whether each bound is included, then join the pairs with `process()`.
+ */
 export class IntervalJoinWindow<K, IN1, IN2> {
 	private lowerIsExclusive = false;
 	private upperIsExclusive = false;
@@ -55,16 +83,36 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 		private readonly upperBoundMs: number,
 	) {}
 
+	/**
+	 * Excludes the lower bound from the interval, or includes it again when
+	 * `exclusive` is false.
+	 */
 	lowerBoundExclusive(exclusive = true): this {
 		this.lowerIsExclusive = exclusive;
 		return this;
 	}
 
+	/**
+	 * Excludes the upper bound from the interval, or includes it again when
+	 * `exclusive` is false.
+	 */
 	upperBoundExclusive(exclusive = true): this {
 		this.upperIsExclusive = exclusive;
 		return this;
 	}
 
+	/**
+	 * Calls `joinFunction` for each matching pair when the second record of
+	 * the pair arrives. Records wait in keyed state until the watermark passes the
+	 * last time they can match, and records behind the watermark are dropped.
+	 * Both inputs need timestamps; execution fails otherwise. The join runs at
+	 * parallelism 1 until `setParallelism()` is called on the returned stream.
+	 * Pass a factory to give each subtask its own function; a single one
+	 * works only at parallelism 1. The default operator name is
+	 * `"Interval Join"`.
+	 *
+	 * @throws TypeError if a single function has no `processElement()`.
+	 */
 	process<OUT>(
 		joinFunction: ProcessJoinFunction<IN1, IN2, OUT>,
 		name?: string,

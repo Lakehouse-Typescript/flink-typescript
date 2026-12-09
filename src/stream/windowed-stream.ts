@@ -235,6 +235,11 @@ async function* runCountWindowTask<K, T, OUT>(
 	}
 }
 
+/**
+ * A keyed stream's records grouped into count windows by
+ * `KeyedStream.countWindow()`. Each key's latest records are keyed state,
+ * saved with checkpoints and moved with their key on rescale.
+ */
 export class CountWindowedStream<K, T> {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
@@ -248,11 +253,23 @@ export class CountWindowedStream<K, T> {
 		this.parallelism = validateParallelism(parallelism);
 	}
 
+	/**
+	 * Sets the parallelism of the window operators that `reduce()` and
+	 * `aggregate()` create after this call, and returns this stream.
+	 *
+	 * @throws RangeError if `parallelism` is not an integer from 1 to 32768.
+	 */
 	setParallelism(parallelism: number): this {
 		this.parallelism = validateParallelism(parallelism);
 		return this;
 	}
 
+	/**
+	 * Emits, after every `slide` records of a key, `reducer` folded over the
+	 * records in that key's window, oldest first. The result has the timestamp
+	 * of the record that completed the window. The default operator name is
+	 * `"Keyed Count Window Reduce"`.
+	 */
 	reduce(
 		reducer: (previous: T, current: T) => MaybePromise<T>,
 		name = "Keyed Count Window Reduce",
@@ -266,6 +283,13 @@ export class CountWindowedStream<K, T> {
 		});
 	}
 
+	/**
+	 * Emits, after every `slide` records of a key, the result of a new
+	 * accumulator that adds the records in that key's window, oldest first;
+	 * `merge()` is not used. The result has the timestamp of the record that
+	 * completed the window. The default operator name is
+	 * `"Keyed Count Window Aggregate"`.
+	 */
 	aggregate<ACC, OUT>(
 		aggregateFunction: AggregateFunction<T, ACC, OUT>,
 		name = "Keyed Count Window Aggregate",
@@ -351,6 +375,17 @@ type SingleParallelismProcessor<PARALLELISM extends number, IN, OUT, KEY> = [
 	? ProcessWindowFunction<IN, OUT, KEY>
 	: never;
 
+/**
+ * Records grouped into time windows by a window method of `DataStream` or
+ * `KeyedStream`. Choose how each window emits with `reduce()`, `aggregate()`,
+ * or `process()`; results get the timestamp `end - 1`. Window contents are
+ * saved with checkpoints. Windows over a `DataStream` run at parallelism 1.
+ * `PARALLELISM` is the parallelism of the windows, so a single shared
+ * process function is accepted only when it is 1.
+ *
+ * Operator names end with the window settings in brackets, and default
+ * names include `"Processing Time"` for processing-time windows.
+ */
 export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 	private latenessMs = 0;
 	private lateOutputTag: OutputTag<T> | undefined;
@@ -399,6 +434,16 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		return next;
 	}
 
+	/**
+	 * Keeps event-time windows for `latenessMs` after they fire. A late
+	 * record that still reaches a window fires it again with the updated
+	 * result; records later than that are dropped, or sent to the tag of
+	 * `sideOutputLateData()`. The default is 0. Call it before `reduce()`,
+	 * `aggregate()`, or `process()`.
+	 *
+	 * @throws RangeError if `latenessMs` is not a non-negative safe integer.
+	 * @throws Error if `latenessMs` is above 0 for processing-time windows.
+	 */
 	allowedLateness(latenessMs: number): this {
 		validateDuration(latenessMs, "Allowed lateness");
 		if (this.timeDomain === "processing-time" && latenessMs > 0) {
@@ -408,6 +453,14 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		return this;
 	}
 
+	/**
+	 * Sends records that arrive after all their windows were cleaned up to
+	 * the side output `tag` of the stream that `reduce()`, `aggregate()`, or
+	 * `process()` returns, instead of dropping them. Call it before those
+	 * methods.
+	 *
+	 * @throws Error for processing-time windows.
+	 */
 	sideOutputLateData(tag: OutputTag<T>): this {
 		if (this.timeDomain === "processing-time") {
 			throw new Error("Processing-time windows do not produce late records");
@@ -416,10 +469,25 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		return this;
 	}
 
+	/**
+	 * Emits one result per window and key: `reducer` folded over the window's
+	 * records as they arrive, so a window keeps one value. The default
+	 * operator name names the window, such as
+	 * `"Tumbling Event Time Window Reduce"`.
+	 */
 	reduce(
 		reducer: (previous: T, current: T) => MaybePromise<T>,
 		name?: string,
 	): DataStream<T>;
+	/**
+	 * Reduces each window as `reduce(reducer)` does, then passes the result to
+	 * `processor` with the key and the window context when the window fires.
+	 * A single processor is accepted only when the windows run at parallelism
+	 * 1; pass a factory otherwise. The default operator name is
+	 * `"Window Reduce Process Function"`.
+	 *
+	 * @throws Error if a single processor is given at parallelism above 1.
+	 */
 	reduce<OUT>(
 		reducer: (previous: T, current: T) => MaybePromise<T>,
 		processor: SingleParallelismProcessor<PARALLELISM, T, OUT, K>,
@@ -487,6 +555,10 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		);
 	}
 
+	/**
+	 * Same as `reduce(reducer)`, but typed to accept only a reducer that
+	 * returns its result itself rather than a promise.
+	 */
 	reduceSync(
 		reducer: (previous: T, current: T) => T,
 		name?: string,
@@ -507,6 +579,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		);
 	}
 
+	/**
+	 * Keeps every record of each window and key, and passes them to
+	 * `processor` when the window fires, with the key and a context for the
+	 * window bounds, watermark, state, and side outputs. A single processor is
+	 * accepted only when the windows run at parallelism 1; pass a factory
+	 * otherwise. The default operator name is `"Window Process Function"`.
+	 *
+	 * @throws Error if a single processor is given at parallelism above 1.
+	 */
 	process<OUT>(
 		processor: SingleParallelismProcessor<PARALLELISM, T, OUT, K>,
 		name?: string,
@@ -553,10 +634,25 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		);
 	}
 
+	/**
+	 * Emits one result per window and key: records are added to the window's
+	 * accumulator as they arrive, merging session windows combine theirs
+	 * with `merge()`, and `getResult()` gives the output. The default operator
+	 * name is `"Window Aggregate"`.
+	 */
 	aggregate<ACC, AGG_OUT>(
 		aggregateFunction: AggregateFunction<T, ACC, AGG_OUT>,
 		name?: string,
 	): DataStream<AGG_OUT>;
+	/**
+	 * Aggregates each window as `aggregate(aggregateFunction)` does, then
+	 * passes the result to `processor` with the key and the window context
+	 * when the window fires. A single processor is accepted only when the
+	 * windows run at parallelism 1; pass a factory otherwise. The default
+	 * operator name is `"Window Aggregate Process Function"`.
+	 *
+	 * @throws Error if a single processor is given at parallelism above 1.
+	 */
 	aggregate<ACC, AGG_OUT, OUT>(
 		aggregateFunction: AggregateFunction<T, ACC, AGG_OUT>,
 		processor: SingleParallelismProcessor<PARALLELISM, AGG_OUT, OUT, K>,

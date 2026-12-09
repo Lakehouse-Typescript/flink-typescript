@@ -10,12 +10,31 @@ import type { KeyedStateContext, MapState } from "./managed-state.js";
 import { fixedWindowsFor, sessionsConnect } from "./window-runtime.js";
 import type { MaybePromise } from "./types.js";
 
+/**
+ * The windows of a window join or co-group. Use a window class such as
+ * `TumblingEventTimeWindows`, or an object of this shape.
+ */
 export interface JoinWindowAssigner {
+	/** Adjacent fixed windows, overlapping fixed windows, or sessions. */
 	readonly kind: "tumbling" | "sliding" | "session";
+	/**
+	 * Whether records are placed by their timestamps or by the processing
+	 * time they arrive at. Defaults to event time.
+	 */
 	readonly timeDomain?: "event-time" | "processing-time";
+	/** The window size in milliseconds, or a session window's gap. */
 	readonly sizeMs: number;
+	/**
+	 * How often a window starts, in milliseconds. Must equal `sizeMs` for
+	 * tumbling and session windows.
+	 */
 	readonly slideMs: number;
+	/**
+	 * How far window starts are shifted from the epoch, in milliseconds. Must
+	 * be 0 for session windows.
+	 */
 	readonly offsetMs: number;
+	/** Describes the windows, such as `tumbling:60000:0`. Joins do not read it. */
 	readonly descriptor: string;
 }
 
@@ -23,59 +42,109 @@ interface NormalizedJoinWindowAssigner extends JoinWindowAssigner {
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/**
+ * Event-time tumbling windows for a window join or co-group: adjacent
+ * windows of one size, aligned to the epoch plus an offset.
+ */
 export class TumblingEventTimeWindows implements JoinWindowAssigner {
+	/** Always `"tumbling"`. */
 	readonly kind = "tumbling" as const;
+	/** Always `"event-time"`. */
 	readonly timeDomain = "event-time" as const;
+	/** Equal to `sizeMs`. */
 	readonly slideMs: number;
+	/** `tumbling:<sizeMs>:<offsetMs>`. */
 	readonly descriptor: string;
 
 	private constructor(
+		/** The window size in milliseconds. */
 		readonly sizeMs: number,
+		/** How far window starts are shifted from the epoch, in milliseconds. */
 		readonly offsetMs: number,
 	) {
 		this.slideMs = sizeMs;
 		this.descriptor = `tumbling:${sizeMs}:${offsetMs}`;
 	}
 
+	/**
+	 * Returns windows of `sizeMs`, aligned to the epoch plus `offsetMs`.
+	 *
+	 * @throws RangeError if `sizeMs` is not a positive safe integer or
+	 * `offsetMs` is not a safe integer.
+	 */
 	static of(sizeMs: number, offsetMs = 0): TumblingEventTimeWindows {
 		validateWindow(sizeMs, offsetMs);
 		return new TumblingEventTimeWindows(sizeMs, offsetMs);
 	}
 }
 
+/**
+ * Processing-time tumbling windows for a window join or co-group: adjacent
+ * windows of one size, aligned to the epoch plus an offset, with records
+ * placed by the time they arrive.
+ */
 export class TumblingProcessingTimeWindows implements JoinWindowAssigner {
+	/** Always `"tumbling"`. */
 	readonly kind = "tumbling" as const;
+	/** Always `"processing-time"`. */
 	readonly timeDomain = "processing-time" as const;
+	/** Equal to `sizeMs`. */
 	readonly slideMs: number;
+	/** `processing-tumbling:<sizeMs>:<offsetMs>`. */
 	readonly descriptor: string;
 
 	private constructor(
+		/** The window size in milliseconds. */
 		readonly sizeMs: number,
+		/** How far window starts are shifted from the epoch, in milliseconds. */
 		readonly offsetMs: number,
 	) {
 		this.slideMs = sizeMs;
 		this.descriptor = `processing-tumbling:${sizeMs}:${offsetMs}`;
 	}
 
+	/**
+	 * Returns windows of `sizeMs`, aligned to the epoch plus `offsetMs`.
+	 *
+	 * @throws RangeError if `sizeMs` is not a positive safe integer or
+	 * `offsetMs` is not a safe integer.
+	 */
 	static of(sizeMs: number, offsetMs = 0): TumblingProcessingTimeWindows {
 		validateWindow(sizeMs, offsetMs);
 		return new TumblingProcessingTimeWindows(sizeMs, offsetMs);
 	}
 }
 
+/**
+ * Event-time sliding windows for a window join or co-group: windows of one
+ * size that start at a fixed interval, so a record can fall in several.
+ */
 export class SlidingEventTimeWindows implements JoinWindowAssigner {
+	/** Always `"sliding"`. */
 	readonly kind = "sliding" as const;
+	/** Always `"event-time"`. */
 	readonly timeDomain = "event-time" as const;
+	/** `sliding:<sizeMs>:<slideMs>:<offsetMs>`. */
 	readonly descriptor: string;
 
 	private constructor(
+		/** The window size in milliseconds. */
 		readonly sizeMs: number,
+		/** How often a window starts, in milliseconds. */
 		readonly slideMs: number,
+		/** How far window starts are shifted from the epoch, in milliseconds. */
 		readonly offsetMs: number,
 	) {
 		this.descriptor = `sliding:${sizeMs}:${slideMs}:${offsetMs}`;
 	}
 
+	/**
+	 * Returns windows of `sizeMs` that start every `slideMs`, aligned to the
+	 * epoch plus `offsetMs`.
+	 *
+	 * @throws RangeError if `sizeMs` or `slideMs` is not a positive safe
+	 * integer, or `offsetMs` is not a safe integer.
+	 */
 	static of(
 		sizeMs: number,
 		slideMs: number,
@@ -89,19 +158,37 @@ export class SlidingEventTimeWindows implements JoinWindowAssigner {
 	}
 }
 
+/**
+ * Processing-time sliding windows for a window join or co-group: windows of
+ * one size that start at a fixed interval, with records placed by the time
+ * they arrive.
+ */
 export class SlidingProcessingTimeWindows implements JoinWindowAssigner {
+	/** Always `"sliding"`. */
 	readonly kind = "sliding" as const;
+	/** Always `"processing-time"`. */
 	readonly timeDomain = "processing-time" as const;
+	/** `processing-sliding:<sizeMs>:<slideMs>:<offsetMs>`. */
 	readonly descriptor: string;
 
 	private constructor(
+		/** The window size in milliseconds. */
 		readonly sizeMs: number,
+		/** How often a window starts, in milliseconds. */
 		readonly slideMs: number,
+		/** How far window starts are shifted from the epoch, in milliseconds. */
 		readonly offsetMs: number,
 	) {
 		this.descriptor = `processing-sliding:${sizeMs}:${slideMs}:${offsetMs}`;
 	}
 
+	/**
+	 * Returns windows of `sizeMs` that start every `slideMs`, aligned to the
+	 * epoch plus `offsetMs`.
+	 *
+	 * @throws RangeError if `sizeMs` or `slideMs` is not a positive safe
+	 * integer, or `offsetMs` is not a safe integer.
+	 */
 	static of(
 		sizeMs: number,
 		slideMs: number,
@@ -115,51 +202,96 @@ export class SlidingProcessingTimeWindows implements JoinWindowAssigner {
 	}
 }
 
+/**
+ * Event-time session windows for a window join or co-group: a record's
+ * session covers `[timestamp, timestamp + gap)` for its key, and sessions
+ * that overlap or touch merge.
+ */
 export class EventTimeSessionWindows implements JoinWindowAssigner {
+	/** Always `"session"`. */
 	readonly kind = "session" as const;
+	/** Always `"event-time"`. */
 	readonly timeDomain = "event-time" as const;
+	/** Equal to `sizeMs`, the gap. */
 	readonly slideMs: number;
+	/** Always 0. */
 	readonly offsetMs = 0;
+	/** `event-session:<gap>`. */
 	readonly descriptor: string;
 
-	private constructor(readonly sizeMs: number) {
+	private constructor(
+		/** The session gap in milliseconds. */
+		readonly sizeMs: number,
+	) {
 		this.slideMs = sizeMs;
 		this.descriptor = `event-session:${sizeMs}`;
 	}
 
+	/**
+	 * Returns session windows with a gap of `gapMs`.
+	 *
+	 * @throws RangeError if `gapMs` is not a positive safe integer.
+	 */
 	static withGap(gapMs: number): EventTimeSessionWindows {
 		validateWindow(gapMs, 0);
 		return new EventTimeSessionWindows(gapMs);
 	}
 }
 
+/**
+ * Processing-time session windows for a window join or co-group: a record's
+ * session covers `[arrival, arrival + gap)` for its key, and sessions that
+ * overlap or touch merge.
+ */
 export class ProcessingTimeSessionWindows implements JoinWindowAssigner {
+	/** Always `"session"`. */
 	readonly kind = "session" as const;
+	/** Always `"processing-time"`. */
 	readonly timeDomain = "processing-time" as const;
+	/** Equal to `sizeMs`, the gap. */
 	readonly slideMs: number;
+	/** Always 0. */
 	readonly offsetMs = 0;
+	/** `processing-session:<gap>`. */
 	readonly descriptor: string;
 
-	private constructor(readonly sizeMs: number) {
+	private constructor(
+		/** The session gap in milliseconds. */
+		readonly sizeMs: number,
+	) {
 		this.slideMs = sizeMs;
 		this.descriptor = `processing-session:${sizeMs}`;
 	}
 
+	/**
+	 * Returns session windows with a gap of `gapMs`.
+	 *
+	 * @throws RangeError if `gapMs` is not a positive safe integer.
+	 */
 	static withGap(gapMs: number): ProcessingTimeSessionWindows {
 		validateWindow(gapMs, 0);
 		return new ProcessingTimeSessionWindows(gapMs);
 	}
 }
 
+/** Joins one pair of records that a window join matches into one output. */
 export interface JoinFunction<IN1, IN2, OUT> extends WindowPairLifecycle {
+	/** Returns the output for one matching pair. */
 	join(left: IN1, right: IN2): MaybePromise<OUT>;
 }
 
+/** Emits any number of outputs for each pair that a window join matches. */
 export interface FlatJoinFunction<IN1, IN2, OUT> extends WindowPairLifecycle {
+	/** Emits the outputs for one matching pair through `output`. */
 	join(left: IN1, right: IN2, output: StreamCollector<OUT>): MaybePromise<void>;
 }
 
+/** Processes the records of both inputs that share a key and a window. */
 export interface CoGroupFunction<IN1, IN2, OUT> extends WindowPairLifecycle {
+	/**
+	 * Called once per key and fired window, with the records of each input;
+	 * either side can be empty.
+	 */
 	coGroup(
 		leftValues: Iterable<IN1>,
 		rightValues: Iterable<IN2>,
@@ -168,7 +300,9 @@ export interface CoGroupFunction<IN1, IN2, OUT> extends WindowPairLifecycle {
 }
 
 interface WindowPairLifecycle {
+	/** Called when a subtask starts, before its first record. */
 	open?(): MaybePromise<void>;
+	/** Called when the subtask stops. */
 	close?(): MaybePromise<void>;
 }
 
@@ -178,12 +312,19 @@ interface WindowInfo {
 	readonly maxTimestamp: number;
 }
 
+/**
+ * Two streams to join by key and window, made by `DataStream.join()`.
+ * Continue with `where()`, `equalTo()`, and `window()`, then `apply()` or
+ * `flatApply()`.
+ */
 export class JoinedStreams<IN1, IN2> {
+	/** Pairs two streams for a window join, as `DataStream.join()` does. */
 	constructor(
 		private readonly first: DataStream<IN1>,
 		private readonly second: DataStream<IN2>,
 	) {}
 
+	/** Sets the join key of the first stream's records. */
 	where<K>(
 		selector: (value: IN1) => MaybePromise<K>,
 	): JoinedWhere<K, IN1, IN2> {
@@ -198,6 +339,13 @@ class JoinedWhere<K, IN1, IN2> {
 		private readonly firstSelector: (value: IN1) => MaybePromise<K>,
 	) {}
 
+	/**
+	 * Sets the join key of the second stream's records; a pair matches when
+	 * both keys are equal.
+	 *
+	 * @throws Error if the two streams belong to different execution
+	 * environments.
+	 */
 	equalTo(
 		selector: (value: IN2) => MaybePromise<K>,
 	): JoinedEqualTo<K, IN1, IN2> {
@@ -211,6 +359,11 @@ class JoinedWhere<K, IN1, IN2> {
 class JoinedEqualTo<K, IN1, IN2> {
 	constructor(private readonly streams: KeyedConnectedStreams<K, IN1, IN2>) {}
 
+	/**
+	 * Sets the windows that records of both streams are grouped into.
+	 *
+	 * @throws TypeError or RangeError if the assigner's settings are invalid.
+	 */
 	window(assigner: JoinWindowAssigner): WindowedJoin<K, IN1, IN2> {
 		return new WindowedJoin(this.streams, assigner);
 	}
@@ -226,6 +379,19 @@ class WindowedJoin<K, IN1, IN2> {
 		this.assigner = validateJoinWindowAssigner(assigner);
 	}
 
+	/**
+	 * Calls `joinFunction` for every pair of records with the same key in the
+	 * same window when the window fires, and emits each result with the
+	 * timestamp `end - 1`. In event time, records are dropped from windows
+	 * the watermark has already passed. The join runs at parallelism 1 until
+	 * `setParallelism()` is called on the returned stream. Pass a factory to
+	 * give each subtask its own function; a single one works only at
+	 * parallelism 1. The default operator name is `"Window Join"`.
+	 *
+	 * `apply()` also takes a `FlatJoinFunction`, which it tells apart by a
+	 * `join()` that declares three or more parameters. Use `flatApply()` when
+	 * that may not hold, as with rest or default parameters.
+	 */
 	apply<OUT>(
 		joinFunction: JoinFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -286,6 +452,11 @@ class WindowedJoin<K, IN1, IN2> {
 		);
 	}
 
+	/**
+	 * Like `apply()`, with a `FlatJoinFunction` that emits any number of
+	 * outputs per pair; outputs without a timestamp get `end - 1`. The default
+	 * operator name is `"Window Flat Join"`.
+	 */
 	flatApply<OUT>(
 		joinFunction: FlatJoinFunction<IN1, IN2, OUT>,
 		name?: string,
@@ -321,12 +492,18 @@ class WindowedJoin<K, IN1, IN2> {
 	}
 }
 
+/**
+ * Two streams to co-group by key and window, made by `DataStream.coGroup()`.
+ * Continue with `where()`, `equalTo()`, and `window()`, then `apply()`.
+ */
 export class CoGroupedStreams<IN1, IN2> {
+	/** Pairs two streams for a window co-group, as `DataStream.coGroup()` does. */
 	constructor(
 		private readonly first: DataStream<IN1>,
 		private readonly second: DataStream<IN2>,
 	) {}
 
+	/** Sets the co-group key of the first stream's records. */
 	where<K>(
 		selector: (value: IN1) => MaybePromise<K>,
 	): CoGroupWhere<K, IN1, IN2> {
@@ -341,6 +518,13 @@ class CoGroupWhere<K, IN1, IN2> {
 		private readonly firstSelector: (value: IN1) => MaybePromise<K>,
 	) {}
 
+	/**
+	 * Sets the co-group key of the second stream's records; records of both
+	 * streams with equal keys are grouped together.
+	 *
+	 * @throws Error if the two streams belong to different execution
+	 * environments.
+	 */
 	equalTo(
 		selector: (value: IN2) => MaybePromise<K>,
 	): CoGroupEqualTo<K, IN1, IN2> {
@@ -354,6 +538,11 @@ class CoGroupWhere<K, IN1, IN2> {
 class CoGroupEqualTo<K, IN1, IN2> {
 	constructor(private readonly streams: KeyedConnectedStreams<K, IN1, IN2>) {}
 
+	/**
+	 * Sets the windows that records of both streams are grouped into.
+	 *
+	 * @throws TypeError or RangeError if the assigner's settings are invalid.
+	 */
 	window(assigner: JoinWindowAssigner): WindowedCoGroup<K, IN1, IN2> {
 		return new WindowedCoGroup(this.streams, assigner);
 	}
@@ -369,6 +558,16 @@ class WindowedCoGroup<K, IN1, IN2> {
 		this.assigner = validateJoinWindowAssigner(assigner);
 	}
 
+	/**
+	 * Calls `coGroupFunction` once per key and window when the window fires,
+	 * with the records of both inputs; either side can be empty. Outputs
+	 * without a timestamp get `end - 1`. In event time, records are dropped
+	 * from windows the watermark has already passed. The operator runs at
+	 * parallelism 1 until `setParallelism()` is called on the returned
+	 * stream. Pass a factory to give each subtask its own function; a single
+	 * one works only at parallelism 1. The default operator name is
+	 * `"Window CoGroup"`.
+	 */
 	apply<OUT>(
 		coGroupFunction: CoGroupFunction<IN1, IN2, OUT>,
 		name?: string,

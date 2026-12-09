@@ -8,28 +8,50 @@ import type {
 import type { MaybePromise } from "./types.js";
 import type { DataStream } from "./data-stream.js";
 
+/** The records of one pattern match, by stage name. */
 export type PatternMatch<T> = Readonly<Record<string, readonly T[]>>;
 
+/**
+ * Decides whether a record matches a stage. `matched` holds the records that
+ * matched the earlier stages of the same partial match.
+ */
 export type PatternCondition<T> = (
 	value: T,
 	matched: PatternMatch<T>,
 ) => MaybePromise<boolean>;
 
+/**
+ * How a stage follows the one before it: `"start"` for the first stage,
+ * `"next"` for the very next record, `"followedBy"` for the first later
+ * record that matches, and `"followedByAny"` for every later record that
+ * matches.
+ */
 export type PatternContiguity =
 	| "start"
 	| "next"
 	| "followedBy"
 	| "followedByAny";
 
+/** One stage of a compiled pattern. */
 export interface PatternStage<T> {
+	/** The stage name, under which a match holds the stage's records. */
 	readonly name: string;
+	/** How the stage follows the one before it. */
 	readonly contiguity: PatternContiguity;
+	/** The conditions a record must all meet to match the stage. */
 	readonly conditions: readonly PatternCondition<T>[];
 }
 
+/** A compiled pattern, as `Pattern.compile()` returns it. */
 export interface PatternDefinition<T> {
+	/** The stages, in order. */
 	readonly stages: readonly PatternStage<T>[];
+	/**
+	 * The time from a match's first record within which its last record must
+	 * come, when set with `within()`.
+	 */
 	readonly withinMs?: number;
+	/** The name of the keyed state that holds partial matches. */
 	readonly stateName: string;
 }
 
@@ -49,6 +71,12 @@ export class Pattern<T> {
 		this.stages = [{ name, contiguity: "start", conditions: [] }];
 	}
 
+	/**
+	 * Starts a pattern whose first stage is `name`.
+	 *
+	 * @throws Error if `name` is blank, contains `:`, or is `__proto__`,
+	 * `constructor`, or `prototype`.
+	 */
 	static begin<T>(name: string): Pattern<T> {
 		return new Pattern<T>(name);
 	}
@@ -142,8 +170,14 @@ interface PatternProcessState<T> {
 
 /** Select one output for every completed event pattern. */
 export class PatternStream<T> {
+	/** Wraps a stream of matches, as `match()` does. */
 	constructor(private readonly matches: DataStream<PatternMatch<T>>) {}
 
+	/**
+	 * Returns a stream of `selector`'s result for each match, with the
+	 * timestamp of the record that completed the match. The default operator
+	 * name is `"CEP Select"`.
+	 */
 	select<OUT>(
 		selector: (match: PatternMatch<T>) => MaybePromise<OUT>,
 		name = "CEP Select",

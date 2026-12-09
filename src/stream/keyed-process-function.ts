@@ -102,122 +102,240 @@ interface ScheduledTimer {
 	readonly timestamp: number;
 }
 
-class EventTimeTimerQueue {
-	private readonly entries: ScheduledTimer[] = [];
-	private readonly indices = new Map<string, number>();
+/**
+ * A binary min-heap of timers that can also remove an entry by its ID. Keyed
+ * and co-process timer services share it.
+ */
+export class TimerHeap<E, Id> {
+	private readonly entries: E[] = [];
+	private readonly indices = new Map<Id, number>();
 
-	push(entry: ScheduledTimer): void {
-		const key = scheduledTimerKey(entry);
-		let index = this.entries.length;
+	constructor(
+		private readonly compare: (left: E, right: E) => number,
+		private readonly idOf: (entry: E) => Id,
+	) {}
+
+	/** Adds an entry. Callers queue each ID at most once. */
+	push(entry: E): void {
 		this.entries.push(entry);
-		this.indices.set(key, index);
-		while (index > 0) {
-			const parent = Math.floor((index - 1) / 2);
-			const parentEntry = this.entries[parent]!;
-			if (compareTimers(parentEntry, entry) <= 0) {
-				break;
-			}
-			this.entries[index] = parentEntry;
-			this.indices.set(scheduledTimerKey(parentEntry), index);
-			index = parent;
-		}
-		this.entries[index] = entry;
-		this.indices.set(key, index);
+		this.siftUp(this.entries.length - 1);
 	}
 
-	peek(): ScheduledTimer | undefined {
+	peek(): E | undefined {
 		return this.entries[0];
 	}
 
-	pop(): ScheduledTimer {
+	pop(): E {
 		const first = this.entries[0]!;
 		const last = this.entries.pop()!;
-		this.indices.delete(scheduledTimerKey(first));
-		if (this.entries.length === 0) {
-			return first;
+		this.indices.delete(this.idOf(first));
+		if (this.entries.length > 0) {
+			this.place(last, 0);
+			this.siftDown(0);
 		}
-
-		let index = 0;
-		while (true) {
-			const leftIndex = index * 2 + 1;
-			const rightIndex = leftIndex + 1;
-			const left = this.entries[leftIndex];
-			const right = this.entries[rightIndex];
-			if (!left) {
-				break;
-			}
-			const childIndex =
-				right && compareTimers(right, left) < 0 ? rightIndex : leftIndex;
-			const child = this.entries[childIndex]!;
-			if (compareTimers(last, child) <= 0) {
-				break;
-			}
-			this.entries[index] = child;
-			this.indices.set(scheduledTimerKey(child), index);
-			index = childIndex;
-		}
-		this.entries[index] = last;
-		this.indices.set(scheduledTimerKey(last), index);
 		return first;
 	}
 
-	remove(token: string, timestamp: number): void {
-		const key = scheduledTimerKey({ token, timestamp });
-		const index = this.indices.get(key);
-		if (index === undefined) {
-			return;
-		}
+	remove(id: Id): void {
+		const index = this.indices.get(id);
+		if (index === undefined) return;
 		const last = this.entries.pop()!;
-		this.indices.delete(key);
-		if (index === this.entries.length) {
-			return;
-		}
-		this.entries[index] = last;
-		this.indices.set(scheduledTimerKey(last), index);
-		this.restoreHeap(index);
+		this.indices.delete(id);
+		if (index === this.entries.length) return;
+		this.place(last, index);
+		this.siftDown(this.siftUp(index));
 	}
 
-	private restoreHeap(startIndex: number): void {
-		let index = startIndex;
+	private place(entry: E, index: number): void {
+		this.entries[index] = entry;
+		this.indices.set(this.idOf(entry), index);
+	}
+
+	/** Moves the entry at `start` toward the root and returns its new index. */
+	private siftUp(start: number): number {
+		let index = start;
 		const entry = this.entries[index]!;
 		while (index > 0) {
 			const parent = Math.floor((index - 1) / 2);
 			const parentEntry = this.entries[parent]!;
-			if (compareTimers(parentEntry, entry) <= 0) {
-				break;
-			}
-			this.entries[index] = parentEntry;
-			this.indices.set(scheduledTimerKey(parentEntry), index);
+			if (this.compare(parentEntry, entry) <= 0) break;
+			this.place(parentEntry, index);
 			index = parent;
 		}
-		this.entries[index] = entry;
-		this.indices.set(scheduledTimerKey(entry), index);
+		this.place(entry, index);
+		return index;
+	}
+
+	private siftDown(start: number): void {
+		let index = start;
+		const entry = this.entries[index]!;
 		while (true) {
-			const leftIndex = index * 2 + 1;
-			const rightIndex = leftIndex + 1;
-			const left = this.entries[leftIndex];
-			const right = this.entries[rightIndex];
-			if (!left) {
-				break;
-			}
-			const childIndex =
-				right && compareTimers(right, left) < 0 ? rightIndex : leftIndex;
-			const child = this.entries[childIndex]!;
-			const current = this.entries[index]!;
-			if (compareTimers(current, child) <= 0) {
-				break;
-			}
-			this.entries[index] = child;
-			this.indices.set(scheduledTimerKey(child), index);
-			this.entries[childIndex] = current;
-			this.indices.set(scheduledTimerKey(current), childIndex);
-			index = childIndex;
+			const left = index * 2 + 1;
+			if (left >= this.entries.length) break;
+			const right = left + 1;
+			const child =
+				right < this.entries.length &&
+				this.compare(this.entries[right]!, this.entries[left]!) < 0
+					? right
+					: left;
+			const childEntry = this.entries[child]!;
+			if (this.compare(entry, childEntry) <= 0) break;
+			this.place(childEntry, index);
+			index = child;
 		}
+		this.place(entry, index);
 	}
 }
 
 function scheduledTimerKey(entry: ScheduledTimer): string {
 	return JSON.stringify([entry.token, entry.timestamp]);
+}
+
+function keyedTimerHeap(): TimerHeap<ScheduledTimer, string> {
+	return new TimerHeap(compareTimers, scheduledTimerKey);
+}
+
+export type TimeDomain = "event-time" | "processing-time";
+
+/**
+ * The event-time and processing-time timers of one keyed process subtask,
+ * with the subtask's current watermark.
+ */
+class KeyedTimers<K> {
+	readonly eventTimers: Map<string, TimerBucket<K>>;
+	readonly processingTimers: Map<string, TimerBucket<K>>;
+	currentWatermark: number;
+	private readonly eventQueue = keyedTimerHeap();
+	private readonly processingQueue = keyedTimerHeap();
+	private readonly scheduler = new ProcessingTimeTimerScheduler(
+		() => this.processingQueue.peek()?.timestamp ?? Number.POSITIVE_INFINITY,
+	);
+
+	constructor(snapshot: KeyedProcessSnapshot<K> | undefined) {
+		this.eventTimers = cloneTimers(snapshot?.timers);
+		this.processingTimers = cloneTimers(snapshot?.processingTimers);
+		for (const [timers, queue] of [
+			[this.eventTimers, this.eventQueue],
+			[this.processingTimers, this.processingQueue],
+		] as const) {
+			for (const [token, bucket] of timers) {
+				for (const timestamp of bucket.timestamps) {
+					queue.push({ token, timestamp });
+				}
+			}
+		}
+		this.currentWatermark =
+			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
+	}
+
+	/** Resolves when the earliest processing-time timer is due. */
+	nextProcessingTimer(): Promise<{ readonly kind: "timer" }> {
+		return this.scheduler
+			.waitUntilDue()
+			.then(() => ({ kind: "timer" as const }));
+	}
+
+	close(): void {
+		this.scheduler.close();
+	}
+
+	timerService(key: K): KeyedTimerService {
+		const token = keyedValueToken(key);
+		const stableKey = cloneCheckpointState(key);
+		const register = (domain: TimeDomain, timestamp: number) => {
+			validateTimerTimestamp(timestamp);
+			const timers = this.domainTimers(domain);
+			let bucket = timers.get(token);
+			if (!bucket) {
+				bucket = { key: stableKey, timestamps: new Set() };
+				timers.set(token, bucket);
+			}
+			if (bucket.timestamps.has(timestamp)) return;
+			bucket.timestamps.add(timestamp);
+			this.domainQueue(domain).push({ token, timestamp });
+			if (domain === "processing-time") this.scheduler.update();
+		};
+		const remove = (domain: TimeDomain, timestamp: number) => {
+			validateTimerTimestamp(timestamp);
+			const timers = this.domainTimers(domain);
+			const bucket = timers.get(token);
+			if (!bucket?.timestamps.delete(timestamp)) return;
+			if (bucket.timestamps.size === 0) timers.delete(token);
+			this.domainQueue(domain).remove(scheduledTimerKey({ token, timestamp }));
+			if (domain === "processing-time") this.scheduler.update();
+		};
+		return {
+			currentProcessingTime: () => Date.now(),
+			currentWatermark: () => this.currentWatermark,
+			registerEventTimeTimer: (timestamp) => register("event-time", timestamp),
+			deleteEventTimeTimer: (timestamp) => remove("event-time", timestamp),
+			registerProcessingTimeTimer: (timestamp) =>
+				register("processing-time", timestamp),
+			deleteProcessingTimeTimer: (timestamp) =>
+				remove("processing-time", timestamp),
+		};
+	}
+
+	/** Fires every timer of `timeDomain` that is due at `time`, in order. */
+	async *fireDue<I, O>(
+		time: number,
+		timeDomain: TimeDomain,
+		processor: KeyedProcessFunction<K, I, O>,
+		stateBackend: KeyedStateBackend<K>,
+	): AsyncGenerator<StreamElement<O>, void, unknown> {
+		const timers = this.domainTimers(timeDomain);
+		const queue = this.domainQueue(timeDomain);
+		const fired = new Set<string>();
+		while (true) {
+			const candidate = queue.peek();
+			if (!candidate || candidate.timestamp > time) return;
+			queue.pop();
+			const bucket = timers.get(candidate.token);
+			if (!bucket?.timestamps.has(candidate.timestamp)) continue;
+			const { key } = bucket;
+			const { timestamp } = candidate;
+			const firedKey = scheduledTimerKey(candidate);
+			if (fired.has(firedKey)) {
+				throw new Error(
+					`Keyed process function re-registered ${timeDomain} timer ${timestamp} ` +
+						"while that timer was firing",
+				);
+			}
+			fired.add(firedKey);
+			bucket.timestamps.delete(timestamp);
+			if (bucket.timestamps.size === 0) timers.delete(candidate.token);
+			if (timeDomain === "processing-time") this.scheduler.update();
+
+			stateBackend.setCurrentKey(key);
+			const emitted: StreamElement<O>[] = [];
+			const timerService = this.timerService(key);
+			try {
+				await processor.onTimer?.(
+					timestamp,
+					{
+						key,
+						timestamp,
+						timeDomain,
+						currentWatermark: this.currentWatermark,
+						timerService: () => timerService,
+						output: sideOutputCollector(emitted, timestamp),
+					},
+					collector(emitted, timestamp),
+				);
+			} finally {
+				stateBackend.clearCurrentKey();
+			}
+			yield* emitted;
+		}
+	}
+
+	private domainTimers(domain: TimeDomain): Map<string, TimerBucket<K>> {
+		return domain === "event-time" ? this.eventTimers : this.processingTimers;
+	}
+
+	private domainQueue(domain: TimeDomain): TimerHeap<ScheduledTimer, string> {
+		return domain === "event-time" ? this.eventQueue : this.processingQueue;
+	}
 }
 
 interface KeyedProcessSnapshot<K> {
@@ -256,8 +374,7 @@ export function keyedProcessTransform<K, I, O>(
 			getOperatorId(),
 			subtaskIndex,
 		);
-		const restored = context.restoredState.get(stateKey);
-		const snapshot = readSnapshot<K>(restored);
+		const snapshot = readSnapshot<K>(context.restoredState.get(stateKey));
 		const additionalState = stateExtension?.restore(snapshot?.additionalState);
 		const stateBackend = new KeyedStateBackend<K>(
 			snapshot?.state,
@@ -271,29 +388,32 @@ export function keyedProcessTransform<K, I, O>(
 				"keyed-state",
 			),
 		);
-		const timers = cloneTimers(snapshot?.timers);
-		const processingTimers = cloneTimers(snapshot?.processingTimers);
-		const timerQueue = new EventTimeTimerQueue();
-		const processingTimerQueue = new EventTimeTimerQueue();
-		for (const [token, bucket] of timers) {
-			for (const timestamp of bucket.timestamps) {
-				timerQueue.push({ token, timestamp });
-			}
+		const timers = new KeyedTimers<K>(snapshot);
+		const fireDue = (time: number, timeDomain: TimeDomain) =>
+			timers.fireDue(time, timeDomain, processor, stateBackend);
+		async function* finishEventTime(): AsyncGenerator<StreamElement<O>> {
+			timers.currentWatermark = Number.POSITIVE_INFINITY;
+			yield* fireDue(timers.currentWatermark, "event-time");
+			yield { kind: "watermark", timestamp: timers.currentWatermark };
 		}
-		for (const [token, bucket] of processingTimers) {
-			for (const timestamp of bucket.timestamps) {
-				processingTimerQueue.push({ token, timestamp });
-			}
-		}
-		let currentWatermark =
-			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
-		const processingTimerScheduler = new ProcessingTimeTimerScheduler(() => {
-			return processingTimerQueue.peek()?.timestamp ?? Number.POSITIVE_INFINITY;
-		});
+		const recordContext = (
+			key: K,
+			timestamp: number | undefined,
+			emitted: StreamElement<O>[],
+		): KeyedProcessContext<K> => {
+			const timerService = timers.timerService(key);
+			return {
+				key,
+				timestamp,
+				currentWatermark: timers.currentWatermark,
+				timerService: () => timerService,
+				output: sideOutputCollector(emitted, timestamp),
+			};
+		};
 		const inputIterator = withAbort(input, context.signal)[
 			Symbol.asyncIterator
 		]();
-		let nextInput = readKeyedProcessInput(inputIterator);
+		let nextInput = readInputEvent(inputIterator);
 		let nextProcessingTimer: Promise<{ readonly kind: "timer" }> | undefined;
 		let inputCompleted = false;
 		let opened = false;
@@ -305,26 +425,11 @@ export function keyedProcessTransform<K, I, O>(
 
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
-				if (!nextProcessingTimer) {
-					nextProcessingTimer = processingTimerScheduler
-						.waitUntilDue()
-						.then(() => ({ kind: "timer" as const }));
-				}
+				nextProcessingTimer ??= timers.nextProcessingTimer();
 				const next = await Promise.race([nextInput, nextProcessingTimer]);
 				if (next.kind === "timer") {
 					nextProcessingTimer = undefined;
-					yield* fireDueTimers(
-						Date.now(),
-						"processing-time",
-						processor,
-						stateBackend,
-						timers,
-						timerQueue,
-						processingTimerQueue,
-						processingTimers,
-						processingTimerScheduler,
-						() => currentWatermark,
-					);
+					yield* fireDue(Date.now(), "processing-time");
 					continue;
 				}
 				if (next.kind === "error") throw next.error;
@@ -332,144 +437,62 @@ export function keyedProcessTransform<K, I, O>(
 					inputCompleted = true;
 					break;
 				}
-				nextInput = readKeyedProcessInput(inputIterator);
+				nextInput = readInputEvent(inputIterator);
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
-					if (element.isTerminal) {
-						currentWatermark = Number.POSITIVE_INFINITY;
-						yield* fireDueTimers(
-							currentWatermark,
-							"event-time",
-							processor,
-							stateBackend,
-							timers,
-							timerQueue,
-							processingTimerQueue,
-							processingTimers,
-							processingTimerScheduler,
-							() => currentWatermark,
-						);
-						yield { kind: "watermark", timestamp: currentWatermark };
-					}
+					if (element.isTerminal) yield* finishEventTime();
 					yield withCheckpointState(element, stateKey, {
 						version: 1,
 						state: stateBackend.snapshot(),
-						timers,
-						processingTimers,
+						timers: timers.eventTimers,
+						processingTimers: timers.processingTimers,
 						...(stateExtension && {
 							additionalState: stateExtension.snapshot(additionalState),
 						}),
-						currentWatermark,
+						currentWatermark: timers.currentWatermark,
 					} satisfies KeyedProcessSnapshot<K>);
 					continue;
 				}
-
-				if (isStreamSideOutput(element)) {
-					yield element;
-					continue;
-				}
-
 				if (isStreamWatermark(element)) {
-					if (element.timestamp <= currentWatermark) {
-						continue;
+					if (element.timestamp > timers.currentWatermark) {
+						timers.currentWatermark = element.timestamp;
+						yield* fireDue(timers.currentWatermark, "event-time");
+						yield element;
 					}
-					currentWatermark = element.timestamp;
-					yield* fireDueTimers(
-						currentWatermark,
-						"event-time",
-						processor,
-						stateBackend,
-						timers,
-						timerQueue,
-						processingTimerQueue,
-						processingTimers,
-						processingTimerScheduler,
-						() => currentWatermark,
-					);
+					continue;
+				}
+				if (isStreamSideOutput(element) || isStreamWatermarkStatus(element)) {
 					yield element;
 					continue;
 				}
-				if (isStreamWatermarkStatus(element)) {
-					yield element;
-					continue;
-				}
-
 				const routed = readRoutedKey<I, K>(element);
 				const key = routed.found
 					? (routed.key as K)
 					: await selector(element.value);
-				stateBackend.setCurrentKey(key);
 				const emitted: StreamElement<O>[] = [];
-				const timerService = createTimerService(
-					key,
-					timers,
-					timerQueue,
-					processingTimerQueue,
-					processingTimers,
-					processingTimerScheduler,
-					() => currentWatermark,
-				);
+				stateBackend.setCurrentKey(key);
 				try {
+					// Call without an extra await so a synchronous failure closes the
+					// input in the same turn it was thrown.
 					await processor.processElement(
 						element.value,
-						{
-							key,
-							timestamp: element.timestamp,
-							currentWatermark,
-							timerService: () => timerService,
-							output: <T>(
-								tag: OutputTag<T>,
-								value: T,
-								outputTimestamp = element.timestamp,
-							) => {
-								emitted.push({
-									kind: "side-output",
-									tagId: tag.id,
-									value,
-									timestamp: outputTimestamp,
-								});
-							},
-						},
+						recordContext(key, element.timestamp, emitted),
 						collector(emitted, element.timestamp),
 					);
 				} finally {
 					stateBackend.clearCurrentKey();
 				}
 				yield* emitted;
-				yield* fireDueTimers(
-					currentWatermark,
-					"event-time",
-					processor,
-					stateBackend,
-					timers,
-					timerQueue,
-					processingTimerQueue,
-					processingTimers,
-					processingTimerScheduler,
-					() => currentWatermark,
-				);
+				yield* fireDue(timers.currentWatermark, "event-time");
 			}
-			if (currentWatermark < Number.POSITIVE_INFINITY) {
-				currentWatermark = Number.POSITIVE_INFINITY;
-				yield* fireDueTimers(
-					currentWatermark,
-					"event-time",
-					processor,
-					stateBackend,
-					timers,
-					timerQueue,
-					processingTimerQueue,
-					processingTimers,
-					processingTimerScheduler,
-					() => currentWatermark,
-				);
-				yield { kind: "watermark", timestamp: currentWatermark };
+			if (timers.currentWatermark < Number.POSITIVE_INFINITY) {
+				yield* finishEventTime();
 			}
 		} catch (error) {
 			failing = true;
 			throw error;
 		} finally {
-			processingTimerScheduler.close();
+			timers.close();
 			stateBackend.clearCurrentKey();
 			if (!inputCompleted) {
 				closeAsyncIteratorWithoutWaiting(inputIterator);
@@ -574,16 +597,15 @@ export function keyedRichOperatorTransform<
 	};
 }
 
-type KeyedProcessInputEvent<I> =
-	| {
-			readonly kind: "input";
-			readonly result: IteratorResult<StreamElement<I>>;
-	  }
+/** One step of an operator input: the next element, the end, or a failure. */
+export type InputEvent<T> =
+	| { readonly kind: "input"; readonly result: IteratorResult<T> }
 	| { readonly kind: "error"; readonly error: unknown };
 
-function readKeyedProcessInput<I>(
-	iterator: AsyncIterator<StreamElement<I>>,
-): Promise<KeyedProcessInputEvent<I>> {
+/** Reads the next input element without rejecting, so it can race timers. */
+export function readInputEvent<T>(
+	iterator: AsyncIterator<T>,
+): Promise<InputEvent<T>> {
 	return Promise.resolve()
 		.then(() => iterator.next())
 		.then(
@@ -611,151 +633,28 @@ export function rescaleKeyedProcessState<K>(
 			"Keyed process rescaling requires state from every saved subtask",
 		);
 	}
-	const entries = new Map<
-		string,
-		{ readonly key: K; readonly values: Map<string, unknown> }
-	>();
-	const descriptorKinds = new Map<string, KeyedStateKind>();
-	const timers = new Map<string, TimerBucket<K>>();
-	const processingTimers = new Map<string, TimerBucket<K>>();
-	const additionalStates = new Map<number | undefined, unknown>();
-	let currentWatermark: number | undefined;
-
-	for (const [subtaskIndex, value] of states) {
-		validateSavedSubtaskIndex(subtaskIndex, oldParallelism);
-		const snapshot = readSnapshot<K>(value);
-		if (!snapshot) {
-			throw new Error(
-				"Keyed process rescaling requires a state snapshot for every saved subtask",
-			);
-		}
-		if ("additionalState" in snapshot) {
-			additionalStates.set(subtaskIndex, snapshot.additionalState);
-		}
-		if (currentWatermark === undefined) {
-			currentWatermark = snapshot.currentWatermark;
-		} else if (!Object.is(currentWatermark, snapshot.currentWatermark)) {
-			throw new Error("Keyed process subtasks have different saved watermarks");
-		}
-		for (const [name, kind] of snapshot.state.descriptorKinds) {
-			const previousKind = descriptorKinds.get(name);
-			if (previousKind !== undefined && previousKind !== kind) {
-				throw new Error(
-					`Keyed state ${name} has inconsistent descriptor kinds`,
-				);
-			}
-			descriptorKinds.set(name, kind);
-		}
-		for (const [token, entry] of snapshot.state.entries) {
-			validateKeyedStateOwner(
-				token,
-				entry.key,
-				subtaskIndex,
-				oldParallelism,
-				oldMaxParallelism,
-				oldKeyGroupHashAlgorithm,
-			);
-			entries.set(token, cloneCheckpointState(entry));
-		}
-		for (const [token, bucket] of cloneTimers(snapshot.timers)) {
-			validateKeyedStateOwner(
-				token,
-				bucket.key,
-				subtaskIndex,
-				oldParallelism,
-				oldMaxParallelism,
-				oldKeyGroupHashAlgorithm,
-			);
-			if (timers.has(token)) {
-				throw new Error(
-					`Keyed process timers contain duplicate key token ${token}`,
-				);
-			}
-			timers.set(token, bucket);
-		}
-		for (const [token, bucket] of cloneTimers(snapshot.processingTimers)) {
-			validateKeyedStateOwner(
-				token,
-				bucket.key,
-				subtaskIndex,
-				oldParallelism,
-				oldMaxParallelism,
-				oldKeyGroupHashAlgorithm,
-			);
-			if (processingTimers.has(token)) {
-				throw new Error(
-					`Keyed process timers contain duplicate key token ${token}`,
-				);
-			}
-			processingTimers.set(token, bucket);
-		}
-	}
-
-	const entryBuckets = Array.from(
-		{ length: newParallelism },
-		() =>
-			new Map<
-				string,
-				{ readonly key: K; readonly values: Map<string, unknown> }
-			>(),
+	const merged = mergeKeyedProcessSnapshots<K>(states, {
+		parallelism: oldParallelism,
+		maxParallelism: oldMaxParallelism,
+		hashAlgorithm: oldKeyGroupHashAlgorithm,
+	});
+	const newLayout: KeyGroupLayout = {
+		parallelism: newParallelism,
+		maxParallelism: newMaxParallelism,
+		hashAlgorithm: newKeyGroupHashAlgorithm,
+	};
+	const entryBuckets = partitionByKeyToken(merged.entries, newLayout);
+	const timerBuckets = partitionByKeyToken(merged.timers, newLayout);
+	const processingTimerBuckets = partitionByKeyToken(
+		merged.processingTimers,
+		newLayout,
 	);
-	const timerBuckets = Array.from(
-		{ length: newParallelism },
-		() => new Map<string, TimerBucket<K>>(),
+	const redistributedAdditionalState = rescaleKeyedAdditionalState(
+		merged.additionalStates,
+		oldParallelism,
+		newParallelism,
+		rescaleAdditionalState,
 	);
-	const processingTimerBuckets = Array.from(
-		{ length: newParallelism },
-		() => new Map<string, TimerBucket<K>>(),
-	);
-	for (const [token, entry] of entries) {
-		entryBuckets[
-			keyPartitionForToken(
-				token,
-				newParallelism,
-				newMaxParallelism,
-				newKeyGroupHashAlgorithm,
-			)
-		]?.set(token, entry);
-	}
-	for (const [token, bucket] of timers) {
-		timerBuckets[
-			keyPartitionForToken(
-				token,
-				newParallelism,
-				newMaxParallelism,
-				newKeyGroupHashAlgorithm,
-			)
-		]?.set(token, bucket);
-	}
-	for (const [token, bucket] of processingTimers) {
-		processingTimerBuckets[
-			keyPartitionForToken(
-				token,
-				newParallelism,
-				newMaxParallelism,
-				newKeyGroupHashAlgorithm,
-			)
-		]?.set(token, bucket);
-	}
-
-	let redistributedAdditionalState:
-		| ReadonlyMap<number | undefined, unknown>
-		| undefined;
-	if (additionalStates.size > 0) {
-		if (!rescaleAdditionalState) {
-			throw new Error("Keyed process additional state requires a rescaler");
-		}
-		redistributedAdditionalState = rescaleAdditionalState(
-			additionalStates,
-			oldParallelism,
-			newParallelism,
-		);
-		if (redistributedAdditionalState.size !== newParallelism) {
-			throw new Error(
-				"Keyed process additional state rescaler omitted a subtask",
-			);
-		}
-	}
 
 	const result = new Map<number | undefined, unknown>();
 	for (let index = 0; index < newParallelism; index += 1) {
@@ -765,17 +664,164 @@ export function rescaleKeyedProcessState<K>(
 			state: {
 				version: 1,
 				entries: entryBuckets[index]!,
-				descriptorKinds,
+				descriptorKinds: merged.descriptorKinds,
 			},
 			timers: timerBuckets[index]!,
 			processingTimers: processingTimerBuckets[index]!,
 			...(redistributedAdditionalState && {
 				additionalState: redistributedAdditionalState.get(subtaskIndex),
 			}),
-			currentWatermark: currentWatermark!,
+			currentWatermark: merged.currentWatermark!,
 		} satisfies KeyedProcessSnapshot<K>);
 	}
 	return result;
+}
+
+/** How keys were, or will be, spread across the subtasks of an operator. */
+interface KeyGroupLayout {
+	readonly parallelism: number;
+	readonly maxParallelism: number;
+	readonly hashAlgorithm: KeyGroupHashAlgorithm;
+}
+
+interface KeyedStateEntry<K> {
+	readonly key: K;
+	readonly values: Map<string, unknown>;
+}
+
+/** The keyed process state of every saved subtask, combined by key token. */
+interface MergedKeyedProcessState<K> {
+	readonly entries: Map<string, KeyedStateEntry<K>>;
+	readonly descriptorKinds: Map<string, KeyedStateKind>;
+	readonly timers: Map<string, TimerBucket<K>>;
+	readonly processingTimers: Map<string, TimerBucket<K>>;
+	readonly additionalStates: Map<number | undefined, unknown>;
+	currentWatermark: number | undefined;
+}
+
+/**
+ * Validates the saved snapshot of every subtask, checks that each key was
+ * saved by the subtask that owned it, and combines the snapshots.
+ */
+function mergeKeyedProcessSnapshots<K>(
+	states: ReadonlyMap<number | undefined, unknown>,
+	layout: KeyGroupLayout,
+): MergedKeyedProcessState<K> {
+	const merged: MergedKeyedProcessState<K> = {
+		entries: new Map(),
+		descriptorKinds: new Map(),
+		timers: new Map(),
+		processingTimers: new Map(),
+		additionalStates: new Map(),
+		currentWatermark: undefined,
+	};
+	for (const [subtaskIndex, value] of states) {
+		validateSavedSubtaskIndex(subtaskIndex, layout.parallelism);
+		const snapshot = readSnapshot<K>(value);
+		if (!snapshot) {
+			throw new Error(
+				"Keyed process rescaling requires a state snapshot for every saved subtask",
+			);
+		}
+		if ("additionalState" in snapshot) {
+			merged.additionalStates.set(subtaskIndex, snapshot.additionalState);
+		}
+		if (merged.currentWatermark === undefined) {
+			merged.currentWatermark = snapshot.currentWatermark;
+		} else if (!Object.is(merged.currentWatermark, snapshot.currentWatermark)) {
+			throw new Error("Keyed process subtasks have different saved watermarks");
+		}
+		for (const [name, kind] of snapshot.state.descriptorKinds) {
+			const previousKind = merged.descriptorKinds.get(name);
+			if (previousKind !== undefined && previousKind !== kind) {
+				throw new Error(
+					`Keyed state ${name} has inconsistent descriptor kinds`,
+				);
+			}
+			merged.descriptorKinds.set(name, kind);
+		}
+		const validateOwner = (token: string, key: K) =>
+			validateKeyedStateOwner(
+				token,
+				key,
+				subtaskIndex,
+				layout.parallelism,
+				layout.maxParallelism,
+				layout.hashAlgorithm,
+			);
+		for (const [token, entry] of snapshot.state.entries) {
+			validateOwner(token, entry.key);
+			merged.entries.set(token, cloneCheckpointState(entry));
+		}
+		mergeTimerBuckets(merged.timers, snapshot.timers, validateOwner);
+		mergeTimerBuckets(
+			merged.processingTimers,
+			snapshot.processingTimers,
+			validateOwner,
+		);
+	}
+	return merged;
+}
+
+function mergeTimerBuckets<K>(
+	target: Map<string, TimerBucket<K>>,
+	source: ReadonlyMap<string, TimerBucket<K>> | undefined,
+	validateOwner: (token: string, key: K) => void,
+): void {
+	for (const [token, bucket] of cloneTimers(source)) {
+		validateOwner(token, bucket.key);
+		if (target.has(token)) {
+			throw new Error(
+				`Keyed process timers contain duplicate key token ${token}`,
+			);
+		}
+		target.set(token, bucket);
+	}
+}
+
+/** Splits values by the subtask that owns each key token in `layout`. */
+function partitionByKeyToken<V>(
+	values: ReadonlyMap<string, V>,
+	layout: KeyGroupLayout,
+): Map<string, V>[] {
+	const partitions = Array.from(
+		{ length: layout.parallelism },
+		() => new Map<string, V>(),
+	);
+	for (const [token, value] of values) {
+		partitions[
+			keyPartitionForToken(
+				token,
+				layout.parallelism,
+				layout.maxParallelism,
+				layout.hashAlgorithm,
+			)
+		]?.set(token, value);
+	}
+	return partitions;
+}
+
+function rescaleKeyedAdditionalState(
+	additionalStates: ReadonlyMap<number | undefined, unknown>,
+	oldParallelism: number,
+	newParallelism: number,
+	rescaleAdditionalState: KeyedProcessAdditionalStateRescaler | undefined,
+): ReadonlyMap<number | undefined, unknown> | undefined {
+	if (additionalStates.size === 0) return undefined;
+	if (!rescaleAdditionalState) {
+		throw new Error("Keyed process additional state requires a rescaler");
+	}
+	const redistributed = rescaleAdditionalState(
+		additionalStates,
+		oldParallelism,
+		newParallelism,
+	);
+	if (redistributed.size !== newParallelism) {
+		throw new Error(
+			"Keyed process additional state rescaler omitted a subtask",
+		);
+	}
+	return redistributed;
 }
 
 function validateSavedSubtaskIndex(
@@ -818,165 +864,6 @@ function validateKeyedStateOwner<K>(
 	}
 }
 
-function createTimerService<K>(
-	key: K,
-	timers: Map<string, TimerBucket<K>>,
-	timerQueue: EventTimeTimerQueue,
-	processingTimerQueue: EventTimeTimerQueue,
-	processingTimers: Map<string, TimerBucket<K>>,
-	processingTimerScheduler: ProcessingTimeTimerScheduler,
-	getCurrentWatermark: () => number,
-): KeyedTimerService {
-	const token = keyedValueToken(key);
-	const stableKey = cloneCheckpointState(key);
-	return {
-		currentProcessingTime: () => Date.now(),
-		currentWatermark: getCurrentWatermark,
-		registerEventTimeTimer(timestamp) {
-			validateTimerTimestamp(timestamp);
-			let bucket = timers.get(token);
-			if (!bucket) {
-				bucket = { key: stableKey, timestamps: new Set() };
-				timers.set(token, bucket);
-			}
-			if (!bucket.timestamps.has(timestamp)) {
-				bucket.timestamps.add(timestamp);
-				timerQueue.push({ token, timestamp });
-			}
-		},
-		deleteEventTimeTimer(timestamp) {
-			validateTimerTimestamp(timestamp);
-			const bucket = timers.get(token);
-			bucket?.timestamps.delete(timestamp);
-			timerQueue.remove(token, timestamp);
-			if (bucket?.timestamps.size === 0) {
-				timers.delete(token);
-			}
-		},
-		registerProcessingTimeTimer(timestamp) {
-			validateTimerTimestamp(timestamp);
-			let bucket = processingTimers.get(token);
-			if (!bucket) {
-				bucket = { key: stableKey, timestamps: new Set() };
-				processingTimers.set(token, bucket);
-			}
-			if (!bucket.timestamps.has(timestamp)) {
-				bucket.timestamps.add(timestamp);
-				processingTimerQueue.push({ token, timestamp });
-				processingTimerScheduler.update();
-			}
-		},
-		deleteProcessingTimeTimer(timestamp) {
-			validateTimerTimestamp(timestamp);
-			const bucket = processingTimers.get(token);
-			if (bucket?.timestamps.delete(timestamp)) {
-				if (bucket.timestamps.size === 0) processingTimers.delete(token);
-				processingTimerQueue.remove(token, timestamp);
-				processingTimerScheduler.update();
-			}
-		},
-	};
-}
-
-async function* fireDueTimers<K, I, O>(
-	time: number,
-	timeDomain: "event-time" | "processing-time",
-	processor: KeyedProcessFunction<K, I, O>,
-	stateBackend: KeyedStateBackend<K>,
-	timers: Map<string, TimerBucket<K>>,
-	timerQueue: EventTimeTimerQueue,
-	processingTimerQueue: EventTimeTimerQueue,
-	processingTimers: Map<string, TimerBucket<K>>,
-	processingTimerScheduler: ProcessingTimeTimerScheduler,
-	getCurrentWatermark: () => number,
-): AsyncGenerator<StreamElement<O>, void, unknown> {
-	const fired = new Set<string>();
-	while (true) {
-		let next:
-			| { readonly token: string; readonly key: K; readonly timestamp: number }
-			| undefined;
-		if (timeDomain === "event-time") {
-			const candidate = timerQueue.peek();
-			if (!candidate || candidate.timestamp > time) return;
-			timerQueue.pop();
-			const bucket = timers.get(candidate.token)!;
-			next = {
-				token: candidate.token,
-				key: bucket.key,
-				timestamp: candidate.timestamp,
-			};
-		} else {
-			const candidate = processingTimerQueue.peek();
-			if (!candidate || candidate.timestamp > time) return;
-			processingTimerQueue.pop();
-			const bucket = processingTimers.get(candidate.token);
-			if (!bucket?.timestamps.has(candidate.timestamp)) continue;
-			next = {
-				token: candidate.token,
-				key: bucket.key,
-				timestamp: candidate.timestamp,
-			};
-		}
-
-		const firedKey = JSON.stringify([next.token, next.timestamp]);
-		if (fired.has(firedKey)) {
-			throw new Error(
-				`Keyed process function re-registered ${timeDomain} timer ${next.timestamp} ` +
-					"while that timer was firing",
-			);
-		}
-		fired.add(firedKey);
-		const domainTimers =
-			timeDomain === "event-time" ? timers : processingTimers;
-		const bucket = domainTimers.get(next.token);
-		bucket?.timestamps.delete(next.timestamp);
-		if (bucket?.timestamps.size === 0) {
-			domainTimers.delete(next.token);
-		}
-		if (timeDomain === "processing-time") processingTimerScheduler.update();
-
-		stateBackend.setCurrentKey(next.key);
-		const emitted: StreamElement<O>[] = [];
-		const timerService = createTimerService(
-			next.key,
-			timers,
-			timerQueue,
-			processingTimerQueue,
-			processingTimers,
-			processingTimerScheduler,
-			getCurrentWatermark,
-		);
-		try {
-			await processor.onTimer?.(
-				next.timestamp,
-				{
-					key: next.key,
-					timestamp: next.timestamp,
-					timeDomain,
-					currentWatermark: getCurrentWatermark(),
-					timerService: () => timerService,
-					output: <T>(
-						tag: OutputTag<T>,
-						value: T,
-						outputTimestamp = next.timestamp,
-					) => {
-						emitted.push({
-							kind: "side-output",
-							tagId: tag.id,
-							value,
-							timestamp: outputTimestamp,
-						});
-					},
-				},
-				collector(emitted, next.timestamp),
-			);
-		} finally {
-			stateBackend.clearCurrentKey();
-		}
-		yield* emitted;
-	}
-}
-
 function compareTimers(left: ScheduledTimer, right: ScheduledTimer): number {
 	return (
 		left.timestamp - right.timestamp ||
@@ -984,7 +871,8 @@ function compareTimers(left: ScheduledTimer, right: ScheduledTimer): number {
 	);
 }
 
-function collector<T>(
+/** Collects records; each inherits `timestamp` unless it passes its own. */
+export function collector<T>(
 	emitted: StreamElement<T>[],
 	timestamp: number | undefined,
 ): StreamCollector<T> {
@@ -992,6 +880,24 @@ function collector<T>(
 		collect(value, outputTimestamp = timestamp) {
 			emitted.push({ value, timestamp: outputTimestamp });
 		},
+	};
+}
+
+/**
+ * Collects side-output records; each inherits `timestamp` unless it passes
+ * its own.
+ */
+export function sideOutputCollector(
+	emitted: StreamElement<unknown>[],
+	timestamp: number | undefined,
+): <T>(tag: OutputTag<T>, value: T, outputTimestamp?: number) => void {
+	return (tag, value, outputTimestamp = timestamp) => {
+		emitted.push({
+			kind: "side-output",
+			tagId: tag.id,
+			value,
+			timestamp: outputTimestamp,
+		});
 	};
 }
 
@@ -1029,7 +935,7 @@ function readSnapshot<K>(value: unknown): KeyedProcessSnapshot<K> | undefined {
 	} as KeyedProcessSnapshot<K>;
 }
 
-function isValidWatermark(value: unknown): value is number {
+export function isValidWatermark(value: unknown): value is number {
 	return (
 		typeof value === "number" &&
 		!Number.isNaN(value) &&

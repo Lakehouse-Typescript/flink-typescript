@@ -133,14 +133,18 @@ function assertNonDecreasing(checkpointIds) {
  * still in flight: the save takes `holdMs`, so the checkpoint expires after
  * `timeoutMs` and fails the attempt.
  */
-async function runWithLateSave(inner, jobName, { timeoutMs, holdMs }) {
+async function runWithLateSave(
+	inner,
+	jobName,
+	{ intervalMs = 20, timeoutMs, holdMs },
+) {
 	const total = 150;
 	const record = { attempts: 0, barriers: [] };
 	const storage = slowSaveStorage(inner, record, 2n, holdMs);
 	const sink = transactionalSink(record);
 	const env = new StreamExecutionEnvironment()
 		.enableCheckpointing({
-			intervalMs: 20,
+			intervalMs,
 			storage,
 			checkpointTimeoutMs: timeoutMs,
 		})
@@ -220,7 +224,8 @@ test("a restart waits for a slow FileCheckpointStorage save of the failed attemp
 		const storage = await runWithLateSave(
 			new FileCheckpointStorage(directory),
 			"late-file-save-fencing",
-			{ timeoutMs: 400, holdMs: 1_200 },
+			// File saves sync to disk, which a busy machine slows down.
+			{ intervalMs: 50, timeoutMs: 1_000, holdMs: 2_500 },
 		);
 		const stored = await new FileCheckpointStorage(directory).load(
 			"late-file-save-fencing",

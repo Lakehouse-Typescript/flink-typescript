@@ -175,11 +175,10 @@ export class CheckpointTriggerCoordinator {
 	}
 
 	trigger(checkpointId: bigint): void {
-		if (this.closed) {
-			throw (
-				this.failure ?? new Error("Checkpoint trigger coordinator is closed")
-			);
-		}
+		// Worker 0 keeps triggering until its own attempt ends, so a trigger can
+		// reach a worker whose attempt already finished. There is nothing left
+		// to checkpoint, and failing here would fail a successful worker.
+		if (this.closed) return;
 		if (this.activeCheckpointId === checkpointId) return;
 		if (checkpointId !== this.nextCheckpointId) {
 			throw new Error(

@@ -89,7 +89,9 @@ test("checkpoint trigger failure and close reject waiters", async () => {
 	closed.close();
 	await assert.rejects(closedWaiter, /closed/u);
 	assert.throws(() => closed.subscribe(), /closed/u);
-	assert.throws(() => closed.trigger(1n), /closed/u);
+	// A trigger after close is a late broadcast, not a failure.
+	closed.trigger(1n);
+	assert.equal(closed.currentCheckpointId(), undefined);
 
 	const closing = new CheckpointTriggerCoordinator(0n, 1_000);
 	const closingCheckpointId = closing.requestCheckpoint();

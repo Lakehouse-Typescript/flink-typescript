@@ -187,7 +187,10 @@ export class WorkerGroupCoordinator {
 				this.receiveResult(state, message.payload);
 				return;
 			case "failed":
-				this.finish(toError(message.error));
+				// A worker's result is final once it completes. A late failure, for
+				// example from a message that arrived during its shutdown, must not
+				// fail a group whose other workers may still succeed.
+				if (state.result === undefined) this.finish(toError(message.error));
 		}
 	}
 

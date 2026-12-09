@@ -771,20 +771,20 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 					"Iceberg source worker has no assigned reader subtasks",
 				);
 			}
-			const workerRowLimit =
-				requestedLimit === undefined
-					? undefined
-					: divideIcebergRowLimit(
-							requestedLimit,
-							activeWorkerIndexes.length,
-							localLimitIndex,
-						);
-			if (workerRowLimit !== undefined && savedRows > workerRowLimit) {
+			if (requestedLimit !== undefined && savedRows > requestedLimit) {
 				throw new Error("Iceberg split checkpoint exceeds the scan row limit");
 			}
+			// Every worker restores every reader's state, so `savedRows` is the
+			// job-wide count. Split the rows still allowed across the workers.
 			const rowLimit: IcebergSharedRowLimit = {
 				remaining:
-					workerRowLimit === undefined ? undefined : workerRowLimit - savedRows,
+					requestedLimit === undefined
+						? undefined
+						: divideIcebergRowLimit(
+								requestedLimit - savedRows,
+								activeWorkerIndexes.length,
+								localLimitIndex,
+							),
 				stopController: new AbortController(),
 			};
 			if (rowLimit.remaining === 0n) {
@@ -831,6 +831,18 @@ export function icebergTableSource<T extends object, TOptions extends object>(
 			if (!table.iterateTaskGroups) {
 				throw new Error(
 					"Iceberg source parallelism requires a table with iterateTaskGroups()",
+				);
+			}
+			if (
+				activeWorkerIndexes.length > 1 &&
+				restoredStates.every((state) => state === undefined) &&
+				!hasPinnedIcebergSnapshot(scanOptions)
+			) {
+				// Each worker plans on its own table handle. Without an agreed
+				// snapshot, task group numbers can differ between workers.
+				throw new Error(
+					"Iceberg source readers on several workers require the snapshotId " +
+						"scan option so every worker plans the same task groups",
 				);
 			}
 
@@ -1196,6 +1208,11 @@ function icebergTaskGroupSnapshotId(
 		}
 	}
 	return found ?? null;
+}
+
+function hasPinnedIcebergSnapshot(options: object): boolean {
+	const snapshotId = (options as { readonly snapshotId?: unknown }).snapshotId;
+	return snapshotId !== undefined && snapshotId !== null;
 }
 
 function pinIcebergScanSnapshot<TOptions extends object>(

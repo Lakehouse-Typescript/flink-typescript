@@ -110,7 +110,17 @@ const rows = env.fromSource(
 The scan pins a snapshot and emits rows as groups make progress.
 `limit` caps the combined row count across readers. A checkpoint
 records the snapshot ID and completed groups so recovery can
-redistribute the remaining work.
+redistribute the remaining work. On recovery, the rows already
+emitted by every reader count against `limit`, and the rows still
+allowed are divided among the workers that run the readers.
+
+When the readers run on more than one [worker](workers.md), each
+worker plans task groups with its own table handle, and every worker
+must plan the same snapshot. Pass the `snapshotId` scan option for a
+fresh start, for example a snapshot ID the job submitter resolves once
+and hands to every worker. Without it the source throws instead of
+risking duplicate or missing rows. Recovery from a checkpoint reuses
+the checkpointed snapshot ID, so it needs no option.
 
 ## Follow new appends
 

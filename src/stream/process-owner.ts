@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { link, readFile, rename, rm } from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 import {
 	isAlreadyExists,
@@ -12,6 +13,8 @@ import {
 /** Contents of a lock or owner file. */
 export interface ProcessOwner {
 	readonly pid: number;
+	/** Host name of the machine that wrote the file; older files lack it. */
+	readonly host?: string;
 	/** Exact process start (`linux:<ticks since boot>`) where the OS reports it. */
 	readonly processStart?: string;
 	/** Approximate process start in epoch milliseconds. */
@@ -72,6 +75,7 @@ export function ownerFileContents(): string {
 	const identity = currentProcessIdentity();
 	return JSON.stringify({
 		pid: identity.pid,
+		host: hostname(),
 		...(identity.processStart !== undefined && {
 			processStart: identity.processStart,
 		}),
@@ -88,6 +92,7 @@ export function parseProcessOwner(contents: string): ProcessOwner {
 			if (typeof owner.pid === "number") {
 				return {
 					pid: owner.pid,
+					...(typeof owner.host === "string" && { host: owner.host }),
 					...(typeof owner.processStart === "string" && {
 						processStart: owner.processStart,
 					}),
@@ -107,9 +112,14 @@ export function parseProcessOwner(contents: string): ProcessOwner {
  * Reports whether the process that wrote an owner file still runs. A reused
  * PID is detected from the recorded start time; without one, a live PID is
  * assumed to be the owner.
+ *
+ * An owner on another host is always reported alive: a PID says nothing
+ * about processes elsewhere, so only an operator can tell that such an
+ * owner has stopped. Files without a host are judged as local.
  */
 export function isOwnerProcessAlive(owner: ProcessOwner): boolean {
 	if (!Number.isSafeInteger(owner.pid) || owner.pid < 1) return false;
+	if (owner.host !== undefined && owner.host !== hostname()) return true;
 	const self = currentProcessIdentity();
 	if (owner.pid === self.pid) return isSameProcessRun(owner, self);
 	if (!isProcessAlive(owner.pid)) return false;

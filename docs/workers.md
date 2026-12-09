@@ -11,6 +11,8 @@ On this page
 - [Run one writer per sink subtask](#run-one-writer-per-sink-subtask)
 - [Run a local worker group](#run-a-local-worker-group)
 - [Connect workers on separate hosts](#connect-workers-on-separate-hosts)
+- [Authenticate each worker](#authenticate-each-worker)
+- [Share checkpoint storage between hosts](#share-checkpoint-storage-between-hosts)
 
 | Where to run | API |
 | --- | --- |
@@ -239,14 +241,8 @@ const group = await startRemoteWorkerGroup(
 
 The relay's `group.endpoint` contains its address and registration
 token. Pass it as JSON through your deployment's secret configuration
-and supply each worker's configured ID. The relay limits simultaneous
-connections awaiting registration to `max(16, 2 × worker count)` by default;
-set `maxUnauthenticatedConnections` to choose another positive limit.
-Connections count toward this limit from the moment they are accepted,
-including while their TLS handshake runs, and handshakes that do not
-finish within 10 seconds are dropped. Set `tls.handshakeTimeout` to
-change that bound. After starting the worker processes, await
-`group.completion` on the coordinator.
+and supply each worker's configured ID. After starting the worker
+processes, await `group.completion` on the coordinator.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -268,6 +264,31 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 outside loopback. On a network that already authenticates and encrypts
 traffic, set `allowInsecure: true` to connect without TLS.
 
+A worker tries again when the relay refuses or resets its connection,
+or closes it before assigning the worker, for example while the relay
+is still starting. It waits between attempts, from 50 ms up to 2
+seconds, until `connectTimeoutMs` has passed since the call started. A
+relay that rejects the registration, for example for an unknown worker
+ID or a wrong token, fails the call at once.
+
+Until a connection registers a worker, it holds one of
+`maxUnauthenticatedConnections` waiting slots, `max(16, 2 × worker
+count)` by default. It takes the slot when the relay accepts it, before
+its TLS handshake. Handshakes that do not finish within 10 seconds are
+dropped; set `tls.handshakeTimeout` to change that bound. After the
+handshake, a connection has 5 seconds to send its registration. The
+relay does not turn new connections away when the slots are full:
+
+- When one address already holds half of the slots, the relay closes
+  that address's oldest waiting connection.
+- When every slot is taken, it closes the oldest waiting connection
+  from the address that holds the most.
+
+Clients that connect and stay silent therefore cannot keep a worker
+from registering, and clients at one address cannot push out workers
+connecting from another. A worker whose connection is closed this way
+tries again.
+
 The relay fails the group when a worker has not registered within
 `registrationTimeoutMs`, or when a connected worker sends nothing for
 `heartbeatTimeoutMs`. Both sides send a heartbeat every
@@ -281,6 +302,110 @@ Relays and workers speak worker network protocol version 2. Until a
 worker registers, both sides exchange only small JSON messages; the
 relay decodes structured job data only from registered workers.
 Upgrade relays and workers together: a relay rejects a worker on
-another protocol version with an error that names both versions, and
-a worker that reaches an older relay fails with an error that names
-the version it requires.
+another protocol version with an error that names both versions. An
+older relay closes the connection without a reason, so a worker that
+reaches one keeps trying until `connectTimeoutMs` and then fails with
+an error that lists why a relay closes a connection that way, including
+the protocol version the worker requires.
+
+When a relay rejects a registration, for example for a wrong token or
+a missed 5-second registration deadline, the worker's error gives the
+relay's reason. A connection that the relay closes to make room gets
+no reason; if workers then do not register in time, the group's error
+says how many waiting connections the relay closed.
+
+## Authenticate each worker
+
+By default every worker registers with the shared token in
+`group.endpoint`, so anyone who holds it can register as any worker ID.
+To give each worker its own secret, pass `workerTokens`, a map from
+worker ID to token. A listed worker registers only with its own token,
+never with the shared one, so one worker's token cannot register
+another. Workers that are not listed keep using the shared token; list
+every worker so that the shared token registers none of them. Each
+worker passes its own token as `token`, which overrides the token in
+the endpoint.
+
+To require TLS client certificates as well, set `requestCert` and
+`rejectUnauthorized` in the relay's `tls` options, with a `ca` that
+signs the workers' certificates:
+
+```ts
+import { readFileSync } from 'node:fs';
+import { startRemoteWorkerGroup } from 'flink-typescript/worker';
+
+const group = await startRemoteWorkerGroup(
+  [{ id: 'worker-a', slots: 2 }, { id: 'worker-b', slots: 2 }],
+  {
+    jobName: 'orders',
+    host: '0.0.0.0',
+    advertiseHost: 'coordinator.example.net',
+    workerTokens: {
+      'worker-a': process.env.WORKER_A_TOKEN!,
+      'worker-b': process.env.WORKER_B_TOKEN!,
+    },
+    tls: {
+      key: readFileSync('./coordinator-key.pem'),
+      cert: readFileSync('./coordinator-cert.pem'),
+      ca: readFileSync('./worker-ca.pem'),
+      requestCert: true,
+      rejectUnauthorized: true,
+    },
+  },
+);
+```
+
+Each worker then passes its own `token`, and its key and certificate
+in `tls`:
+
+```ts
+import { readFileSync } from 'node:fs';
+import {
+  runRemoteWorkerModule,
+  type RemoteWorkerEndpoint,
+} from 'flink-typescript/worker';
+
+const endpoint = JSON.parse(process.env.WORKER_ENDPOINT!) as RemoteWorkerEndpoint;
+
+await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
+  endpoint,
+  workerId: 'worker-a',
+  token: process.env.WORKER_A_TOKEN!,
+  tls: {
+    ca: readFileSync('./coordinator-ca.pem'),
+    key: readFileSync('./worker-a-key.pem'),
+    cert: readFileSync('./worker-a-cert.pem'),
+  },
+});
+```
+
+The relay accepts any certificate that the `ca` signed and does not
+match certificates to worker IDs; the tokens tie each connection to
+one worker. A worker without a certificate fails its TLS handshake. A
+worker whose certificate the relay does not accept sees the connection
+close and tries again until `connectTimeoutMs`.
+
+## Share checkpoint storage between hosts
+
+`FileCheckpointStorage` lets one process at a time save a job's
+checkpoints, through a `<job>.checkpoint.save-lock` file next to them,
+where `<job>` is the URL-encoded job name.
+The lock records the process ID and the host name of the machine that
+holds it. A save that finds the lock taken waits up to 60 seconds for
+it. A lock left by a process on the same host that has exited is
+removed right away.
+
+On storage that several hosts mount, such as NFS, a process cannot see
+whether a process on another host still runs, so it never removes a
+lock written on another host. If a process stops in the middle of a
+save, for example because its host fails, its lock stays until you
+remove it or a process on that host takes it over. A save that times out names the process and host that hold
+the lock: check that the process has stopped, then delete the lock
+file. The same holds for the files in the `<job>.checkpoint.chunks`
+directory: a save waits for another host's `.gc-lock`, and cleanup of
+unused chunks is skipped while another host's `.writer-*.lock` marker
+remains.
+
+Give every host that shares the storage its own host name. A lock
+written by an older version, which recorded no host name, is judged as
+if it came from the same host.

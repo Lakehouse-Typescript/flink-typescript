@@ -546,6 +546,11 @@ export class ExecutionAttempt {
 							tolerableCheckpointFailures:
 								checkpointOptions.tolerableCheckpointFailures,
 						}),
+						...(checkpointOptions.minPauseBetweenCheckpointsMs !==
+							undefined && {
+							minPauseBetweenCheckpointsMs:
+								checkpointOptions.minPauseBetweenCheckpointsMs,
+						}),
 						onCheckpointFailure: (failure) =>
 							this.handleCheckpointFailure(failure),
 					},

@@ -32,6 +32,11 @@ export interface CheckpointTriggerOptions {
 	/** Consecutive expired checkpoints tolerated before the job fails. */
 	readonly tolerableCheckpointFailures?: number;
 	/**
+	 * Least time from one checkpoint completing to the interval timer
+	 * triggering the next. Defaults to how long the last checkpoint took.
+	 */
+	readonly minPauseBetweenCheckpointsMs?: number;
+	/**
 	 * Called for each expired checkpoint before the coordinator moves on, or
 	 * before it fails when the failure is fatal. Use it to record metrics and
 	 * to abort the pending checkpoint in the checkpoint coordinator.
@@ -58,10 +63,26 @@ export class CheckpointExpiredError extends Error {
 export function validateCheckpointTriggerOptions(
 	options: Pick<
 		CheckpointTriggerOptions,
-		"checkpointTimeoutMs" | "tolerableCheckpointFailures"
+		| "checkpointTimeoutMs"
+		| "tolerableCheckpointFailures"
+		| "minPauseBetweenCheckpointsMs"
 	>,
 ): void {
-	const { checkpointTimeoutMs, tolerableCheckpointFailures } = options;
+	const {
+		checkpointTimeoutMs,
+		tolerableCheckpointFailures,
+		minPauseBetweenCheckpointsMs,
+	} = options;
+	if (
+		minPauseBetweenCheckpointsMs !== undefined &&
+		(!Number.isSafeInteger(minPauseBetweenCheckpointsMs) ||
+			minPauseBetweenCheckpointsMs < 0 ||
+			minPauseBetweenCheckpointsMs > 2_147_483_647)
+	) {
+		throw new RangeError(
+			"Checkpoint minPauseBetweenCheckpointsMs must be an integer from 0 to 2147483647",
+		);
+	}
 	if (
 		checkpointTimeoutMs !== undefined &&
 		(!Number.isSafeInteger(checkpointTimeoutMs) ||
@@ -107,6 +128,10 @@ export class CheckpointTriggerCoordinator {
 		| undefined;
 	private failedCheckpoints = 0;
 	private consecutiveFailures = 0;
+	private readonly minPauseMs: number | undefined;
+	private activatedAt = 0;
+	private lastCompletedAt = Number.NEGATIVE_INFINITY;
+	private lastDurationMs = 0;
 
 	constructor(
 		lastCompletedCheckpointId: bigint,
@@ -123,6 +148,7 @@ export class CheckpointTriggerCoordinator {
 			options.tolerableCheckpointFailures ??
 			DEFAULT_TOLERABLE_CHECKPOINT_FAILURES;
 		this.onCheckpointFailure = options.onCheckpointFailure;
+		this.minPauseMs = options.minPauseBetweenCheckpointsMs;
 	}
 
 	/** Checkpoints that expired since this coordinator started. */
@@ -140,6 +166,11 @@ export class CheckpointTriggerCoordinator {
 			return;
 		}
 		this.timer = setInterval(() => {
+			// Snapshots run on the event loop, so without a pause a checkpoint
+			// that takes longer than the interval would leave no time for
+			// records between checkpoints.
+			const pauseMs = this.minPauseMs ?? this.lastDurationMs;
+			if (performance.now() - this.lastCompletedAt < pauseMs) return;
 			try {
 				this.requestCheckpoint();
 			} catch {
@@ -219,6 +250,8 @@ export class CheckpointTriggerCoordinator {
 		if (this.activeCheckpointId === checkpointId) {
 			this.activeCheckpointId = undefined;
 			this.clearExpiry();
+			this.lastCompletedAt = performance.now();
+			this.lastDurationMs = this.lastCompletedAt - this.activatedAt;
 		}
 		if (checkpointId > this.lastCompletedCheckpointId) {
 			this.lastCompletedCheckpointId = checkpointId;
@@ -400,6 +433,7 @@ export class CheckpointTriggerCoordinator {
 
 	private activate(checkpointId: bigint): void {
 		this.activeCheckpointId = checkpointId;
+		this.activatedAt = performance.now();
 		for (const reader of this.readers) reader.notify();
 	}
 

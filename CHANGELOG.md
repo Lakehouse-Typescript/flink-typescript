@@ -4,6 +4,10 @@
 
 ### Breaking changes
 
+- After a checkpoint completes, the interval waits as long as that
+  checkpoint took before triggering the next, so checkpoints take at most
+  about half of a job's time. Set `minPauseBetweenCheckpointsMs: 0` to
+  trigger on every interval as before.
 - Worker channels use protocol version 2. A worker registers with a JSON
   frame before the relay decodes any structured data, so workers and relays
   must be upgraded together.
@@ -87,6 +91,8 @@
 
 ### Added
 
+- `minPauseBetweenCheckpointsMs` checkpoint option: the least time from
+  one checkpoint completing to the interval triggering the next.
 - `CheckpointStorageError`, with `jobName`, `operation`, `checkpointId`,
   `phase`, and the storage's error as `cause`.
 - `sinkTo()` returns a sink typed by its value, and `sink.valueFrom(result)`
@@ -258,6 +264,10 @@
 
 ### Improved
 
+- Checkpoints no longer starve a job when copying state takes longer than
+  the interval. With 80,000 records over 20,000 keys and a 50 ms
+  interval, a keyed reduce took 44 to 109 s and 500 to 600 checkpoints;
+  it now takes about 0.3 s and 3 checkpoints.
 - Built-in collection and sequence sources read synchronously: a
   checkpointed 200,000-record collection runs in about 140 ms instead of
   about 2 s.

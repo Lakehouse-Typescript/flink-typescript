@@ -180,6 +180,14 @@ export interface CheckpointOptions {
 	 * and the restart strategy restores the latest completed checkpoint.
 	 */
 	readonly tolerableCheckpointFailures?: number;
+	/**
+	 * Least time, in milliseconds, from one checkpoint completing to the
+	 * interval triggering the next. Snapshots copy state on the event loop,
+	 * so this bounds how much of a job's time checkpoints take. Defaults to
+	 * how long the previous checkpoint took, which keeps checkpoints to at
+	 * most about half the time; set 0 to trigger on every interval.
+	 */
+	readonly minPauseBetweenCheckpointsMs?: number;
 }
 
 /** The checkpoint storage call that failed. */

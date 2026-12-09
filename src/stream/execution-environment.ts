@@ -404,7 +404,8 @@ export class StreamExecutionEnvironment {
 	 * storage.
 	 *
 	 * @throws RangeError when `intervalMs` or `checkpointTimeoutMs` is not an
-	 * integer from 1 to 2147483647, or `tolerableCheckpointFailures` is not a
+	 * integer from 1 to 2147483647, `minPauseBetweenCheckpointsMs` is not an
+	 * integer from 0 to 2147483647, or `tolerableCheckpointFailures` is not a
 	 * non-negative integer.
 	 *
 	 * @example

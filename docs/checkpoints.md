@@ -8,6 +8,7 @@ On this page
 
 - [Enable checkpoints and retries](#enable-checkpoints-and-retries)
 - [Limit checkpoint duration](#limit-checkpoint-duration)
+- [Space out checkpoints](#space-out-checkpoints)
 - [Keep checkpoints in files](#keep-checkpoints-in-files)
 - [Restore from a savepoint](#restore-from-a-savepoint)
 - [Checkpoint a worker group](#checkpoint-a-worker-group)
@@ -17,6 +18,7 @@ On this page
 | Capture progress periodically | `env.enableCheckpointing(options)` |
 | Retry a failed execution | `env.setRestartStrategy(options)` |
 | Fail checkpoints that do not finish | `checkpointTimeoutMs` and `tolerableCheckpointFailures` options |
+| Leave time for records between checkpoints | `minPauseBetweenCheckpointsMs` option |
 | Save state from a completed job | `env.createSavepoint(path, jobName)` |
 | Save state while a job runs | `env.submit(jobName)`, then `job.triggerSavepoint(path)` |
 | Restore a job from a savepoint | `env.restoreFromSavepoint(path, options?)` |
@@ -79,6 +81,27 @@ object, fails with an error instead of finishing without records.
 For bounded jobs, the final watermark closes remaining event-time
 windows. Pending async results also drain before the terminal
 checkpoint, which captures the final output.
+
+## Space out checkpoints
+
+Operators copy their state into each checkpoint on the event loop, so
+records wait while a large state is copied. After a checkpoint
+completes, the interval timer does not trigger the next one until
+`minPauseBetweenCheckpointsMs` has passed. The default pause is as long
+as the previous checkpoint took, which keeps checkpoints to about half
+of the job's time at most, even when they take longer than the
+interval. Set a pause to keep a fixed share of time for records, or 0 to
+trigger on every interval as earlier releases did.
+
+```js
+env.enableCheckpointing({
+  intervalMs: 1_000,
+  minPauseBetweenCheckpointsMs: 5_000,
+});
+```
+
+The pause applies only to the interval. The final checkpoint of a
+bounded job and savepoints start without waiting.
 
 ## Limit checkpoint duration
 

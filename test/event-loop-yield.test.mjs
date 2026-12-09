@@ -8,7 +8,7 @@ import {
 // A source that never waits keeps the job busy without a break. These tests
 // stop such sources after this many records, so that a job that starves the
 // event loop fails with a clear error instead of running forever.
-const RECORD_LIMIT = 20_000_000;
+const RECORD_LIMIT = 2_000_000;
 
 function neverCancelled() {
 	return new Error(`Read ${RECORD_LIMIT} records without being cancelled`);
@@ -26,7 +26,7 @@ const unboundedSources = {
 };
 
 for (const [kind, generate] of Object.entries(unboundedSources)) {
-	test(`a timer can cancel a busy job with a ${kind} source that never waits`, async () => {
+	test(`a timer can cancel a busy job whose ${kind} source never waits`, async () => {
 		const environment = new StreamExecutionEnvironment();
 		let written = 0;
 		environment

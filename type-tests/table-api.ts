@@ -30,6 +30,11 @@ const sqlResult: Table<Record<string, unknown>> = tableEnvironment.sqlQuery(
 	"SELECT customerId, amount FROM purchases WHERE amount >= 10",
 );
 
+tableEnvironment.createTemporaryView("purchases", purchases, {
+	columns: ["customerId", "amount", "active"],
+});
+tableEnvironment.createTemporaryView("rawPurchases", purchases.toDataStream());
+
 selected.toDataStream().sinkTo(collectSink());
 table.toDataStream().sinkTo(collectSink());
 sqlResult.toDataStream().sinkTo(collectSink());

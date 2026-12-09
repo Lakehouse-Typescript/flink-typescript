@@ -94,7 +94,57 @@ console.log(orderRecords.map((record) => record.value));
 ```
 
 View names are resolved without case sensitivity. Column identifiers match
-the row property names, and SQL comparisons follow SQL null filtering rules.
-Use `from(name)` to build more Table API operations from a registered view,
-then call `toDataStream()` to attach the result to any DataStream sink or
+the row's own property names, and SQL comparisons follow SQL null filtering
+rules. Use `from(name)` to build more Table API operations from a registered
+view, then call `toDataStream()` to attach the result to any DataStream sink or
 operator.
+
+### Missing columns and view schemas
+
+Stream rows don't need to carry every column. A property missing from a row
+reads as SQL NULL: `IS NULL` is true, comparisons are unknown, so `WHERE`
+drops the row, and a projected missing column is `null` in the output row.
+
+```ts
+import {
+  collectSink,
+  StreamExecutionEnvironment,
+  TableEnvironment,
+} from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const tables = TableEnvironment.create(env);
+tables.createTemporaryView('Notes', env.fromElements<{
+  id: number;
+  note?: string;
+}>({ id: 1, note: 'x' }, { id: 2 }));
+
+tables.sqlQuery('SELECT id, note FROM Notes WHERE note IS NULL')
+  .toDataStream()
+  .sinkTo(collectSink());
+
+const result = await env.execute('sql-missing-notes');
+const noteRecords = result.sinks[0]?.value as readonly {
+  value: { id: number; note: string | null };
+  timestamp?: number;
+}[];
+console.log(noteRecords.map((record) => record.value));
+```
+
+```text
+[ { id: 2, note: null } ]
+```
+
+Without a schema, a misspelled column also reads as NULL. To catch typos, pass
+the view's columns when you register it. `sqlQuery()` then throws a
+`TableQueryError` with the column's position for any column outside the
+schema, before the job runs. Declared columns that a row lacks still read as
+NULL. Given an `orders` DataStream from the same environment:
+
+```ts
+tables.createTemporaryView('Orders', orders, {
+  columns: ['customerId', 'amount', 'coupon'],
+});
+tables.sqlQuery('SELECT customerId FROM Orders WHERE ammount > 10');
+// TableQueryError: Unknown column ammount at position 36
+```

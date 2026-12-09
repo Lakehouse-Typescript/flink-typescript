@@ -1134,3 +1134,179 @@ test("map state entriesWhere passes copies to the predicate on every backend", a
 		spill.cleanupExecution("entries-where-1");
 	});
 });
+
+/**
+ * Wraps spill storage to count the calls the runtime makes, by method name,
+ * and the items it passes to appends. With `append: false` it leaves out the
+ * optional append methods, as a custom storage might.
+ */
+function countingStorage(storage, { append = true } = {}) {
+	const calls = new Map();
+	let appendedItems = 0;
+	const count =
+		(name, call) =>
+		(...args) => {
+			calls.set(name, (calls.get(name) ?? 0) + 1);
+			if (name.endsWith("append")) appendedItems += args.at(-1).length;
+			return call(...args);
+		};
+	const methods = (target, names, prefix) =>
+		Object.fromEntries(
+			names
+				.filter((name) => append || name !== "append")
+				.map((name) => [
+					name,
+					count(`${prefix}${name}`, target[name].bind(target)),
+				]),
+		);
+	return {
+		storage: {
+			...methods(storage, ["read", "write", "delete", "append"], ""),
+			mapState: methods(
+				storage.mapState,
+				Object.keys(storage.mapState),
+				"map.",
+			),
+		},
+		calls,
+		appendedItems: () => appendedItems,
+		reset() {
+			calls.clear();
+			appendedItems = 0;
+		},
+	};
+}
+
+/**
+ * Adds to list state and to lists in map state for a few keys, the same way
+ * on each backend, and returns the state handles.
+ */
+function appendToLists(backends, reset, appendCount) {
+	const handles = backends.map((backend) => ({
+		backend,
+		items: backend.getListState(new ListStateDescriptor("items")),
+		buffers: backend.getMapState(new MapStateDescriptor("buffers")),
+	}));
+	for (const { backend, buffers } of handles) {
+		backend.setCurrentKey("user");
+		buffers.put("written", [{ at: -1 }]);
+		buffers.put("scalar", 1);
+	}
+	reset();
+	for (let index = 0; index < appendCount; index += 1) {
+		for (const { backend, items, buffers } of handles) {
+			backend.setCurrentKey(index % 2 === 0 ? "user" : ["other", index % 3]);
+			items.add({ index });
+			buffers.appendToList(index % 5, { index });
+			buffers.appendToList("written", index);
+		}
+	}
+	for (const { backend, items, buffers } of handles) {
+		backend.setCurrentKey("user");
+		items.addAll(["last", "batch"]);
+		items.addAll([]);
+		assert.throws(
+			() => buffers.appendToList("scalar", 2),
+			/MapState buffers list append requires array values/u,
+		);
+	}
+	return handles;
+}
+
+/** Checks that each backend reads back and checkpoints as the first one. */
+function assertSameLists(handles) {
+	for (const key of ["user", ["other", 0], ["other", 2]]) {
+		const [expected, ...actual] = handles.map(({ backend, items, buffers }) => {
+			backend.setCurrentKey(key);
+			return { items: items.get(), buffers: [...buffers.entries()] };
+		});
+		for (const state of actual) assert.deepEqual(state, expected);
+	}
+	const [expected, ...actual] = handles.map(({ backend }) =>
+		backend.snapshot(),
+	);
+	for (const snapshot of actual) assert.deepEqual(snapshot, expected);
+	return expected;
+}
+
+test("spilled list appends write only the new items and checkpoint like heap state", async () => {
+	await withTempDirectory(async (directory) => {
+		const spill = new FileSpillStateBackend({ directory });
+		const scope = {
+			jobName: "spill-appends",
+			executionId: "spill-appends-1",
+			operatorId: 1,
+			storeName: "keyed",
+		};
+		const counted = countingStorage(spill.createStateStorage(scope));
+		const spilled = new KeyedStateBackend(
+			undefined,
+			undefined,
+			counted.storage,
+		);
+		const heap = new KeyedStateBackend();
+		const appendCount = 1_000;
+		const handles = appendToLists([heap, spilled], counted.reset, appendCount);
+		// Each append hands storage only its new items and reads nothing back,
+		// so its cost does not grow with the list.
+		assert.deepEqual(
+			[...counted.calls].toSorted(([left], [right]) =>
+				left.localeCompare(right),
+			),
+			[
+				["append", appendCount + 1],
+				["map.append", appendCount * 2 + 1],
+			],
+		);
+		assert.equal(counted.appendedItems(), appendCount * 3 + 3);
+
+		// Spilled appends read back and checkpoint exactly as heap state does,
+		// and restored lists keep their items ahead of later appends.
+		const snapshot = assertSameLists(handles);
+		const restored = new KeyedStateBackend(
+			snapshot,
+			undefined,
+			spill.createStateStorage({ ...scope, storeName: "restored" }),
+		);
+		for (const backend of [heap, restored]) {
+			backend.setCurrentKey("user");
+			backend.getListState(new ListStateDescriptor("items")).add("after");
+			backend
+				.getMapState(new MapStateDescriptor("buffers"))
+				.appendToList("written", "after");
+		}
+		assert.deepEqual(restored.snapshot(), heap.snapshot());
+		spill.cleanupExecution(scope.executionId);
+	});
+});
+
+test("spill storage without append support adds to lists by rewriting them", async () => {
+	await withTempDirectory(async (directory) => {
+		const spill = new FileSpillStateBackend({ directory });
+		const counted = countingStorage(
+			spill.createStateStorage({
+				jobName: "spill-rewrites",
+				executionId: "spill-rewrites-1",
+				operatorId: 1,
+				storeName: "keyed",
+			}),
+			{ append: false },
+		);
+		const handles = appendToLists(
+			[
+				new KeyedStateBackend(),
+				new KeyedStateBackend(undefined, undefined, counted.storage),
+			],
+			counted.reset,
+			20,
+		);
+		assert.equal(counted.calls.has("append"), false);
+		// Each add writes the whole list, and each append reads and rewrites
+		// the whole map entry.
+		assert.equal(counted.calls.get("write"), 21);
+		assert.equal(counted.calls.get("map.get"), 41);
+		assert.equal(counted.calls.get("map.put"), 40);
+		assertSameLists(handles);
+		spill.cleanupExecution("spill-rewrites-1");
+	});
+});

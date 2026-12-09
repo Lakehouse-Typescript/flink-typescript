@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { readdirSync } from "node:fs";
+import fs, { readdirSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { deserialize, serialize } from "node:v8";
@@ -49,6 +50,19 @@ function filesUnderSync(directory) {
 		else files.push(path);
 	}
 	return files;
+}
+
+// A spill file holds a value in each frame: its serialized length in 6
+// bytes, then the serialized value.
+function readFirstFrame(bytes) {
+	return deserialize(bytes.subarray(6, 6 + bytes.readUIntLE(0, 6)));
+}
+
+function encodeFrame(value) {
+	const payload = serialize(value);
+	const header = Buffer.alloc(6);
+	header.writeUIntLE(payload.length, 0, 6);
+	return Buffer.concat([header, payload]);
 }
 
 async function withTempDirectory(run) {
@@ -267,14 +281,173 @@ test("file spill map metadata is rebuilt and malformed entries are rejected", as
 			(path) => path.endsWith(".bin") && path.includes(".map/"),
 		);
 		assert.ok(entryPath);
-		const saved = deserialize(await readFile(entryPath));
+		const saved = readFirstFrame(await readFile(entryPath));
 		await writeFile(
 			entryPath,
-			serialize({ ...saved, mapKeyToken: "different-token" }),
+			encodeFrame({ ...saved, mapKeyToken: "different-token" }),
 		);
 		assert.throws(
 			() => map.read("user", "invalid-token"),
 			/invalid key token/u,
 		);
+	});
+});
+
+function openSpillStorage(directory, name) {
+	return new FileSpillStateBackend({ directory }).createStateStorage({
+		jobName: name,
+		executionId: `${name}-1`,
+		operatorId: 1,
+		storeName: "state",
+	});
+}
+
+test("file spill appends extend stored arrays until a write replaces them", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-appends");
+		const map = storage.mapState;
+
+		storage.append("user", "list", [1]);
+		storage.append("user", "list", [2, 3]);
+		assert.deepEqual(storage.read("user", "list"), [1, 2, 3]);
+		storage.write("user", "list", ["replaced"]);
+		storage.append("user", "list", ["more"]);
+		assert.deepEqual(storage.read("user", "list"), ["replaced", "more"]);
+		storage.delete("user", "list");
+		assert.throws(() => storage.read("user", "list"), /ENOENT/u);
+		storage.write("user", "count", 1);
+		storage.append("user", "count", [2]);
+		assert.throws(
+			() => storage.read("user", "count"),
+			/appended to a value that is not an array/u,
+		);
+
+		assert.equal(map.append("user", "buffers", "new", "new", [1]), true);
+		assert.equal(map.append("user", "buffers", "new", "new", [2, 3]), true);
+		map.put("user", "buffers", "written", { key: "written", value: ["a"] });
+		assert.equal(
+			map.append("user", "buffers", "written", "written", ["b"]),
+			true,
+		);
+		assert.equal(
+			map.append("user", "buffers", "written", "written", ["c"]),
+			true,
+		);
+		map.put("user", "buffers", "scalar", { key: "scalar", value: 5 });
+		assert.equal(map.append("user", "buffers", "scalar", "scalar", [6]), false);
+		assert.equal(map.size("user", "buffers"), 3);
+		assert.deepEqual(
+			[...map.read("user", "buffers")],
+			[
+				["new", { key: "new", value: [1, 2, 3] }],
+				["written", { key: "written", value: ["a", "b", "c"] }],
+				["scalar", { key: "scalar", value: 5 }],
+			],
+		);
+		map.put("user", "buffers", "new", { key: "new", value: ["reset"] });
+		assert.deepEqual(map.get("user", "buffers", "new"), {
+			key: "new",
+			value: ["reset"],
+		});
+		assert.equal(map.delete("user", "buffers", "written"), true);
+		assert.equal(map.size("user", "buffers"), 2);
+		// Rebuilt metadata reads only the first frame of appended entries.
+		assert.equal(map.append("user", "buffers", "new", "new", ["again"]), true);
+		const countPath = (await filesUnder(directory)).find(
+			(path) => basename(path) === "_count",
+		);
+		await rm(countPath);
+		assert.equal(map.size("user", "buffers"), 2);
+		assert.deepEqual(map.get("user", "buffers", "new").value, [
+			"reset",
+			"again",
+		]);
+	});
+});
+
+test("file spill rejects truncated state files and colliding appends", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-truncated");
+		const map = storage.mapState;
+		storage.append("user", "list", [1]);
+		storage.append("user", "list", [2]);
+		const [listPath] = await filesUnder(directory).then((files) =>
+			files.filter((path) => path.endsWith(".bin") && !path.includes(".map")),
+		);
+		const listBytes = await readFile(listPath);
+		await writeFile(listPath, listBytes.subarray(0, listBytes.length - 1));
+		assert.throws(() => storage.read("user", "list"), /truncated/u);
+		await writeFile(listPath, listBytes.subarray(0, 3));
+		assert.throws(() => storage.read("user", "list"), /truncated/u);
+
+		map.append("user", "buffers", "window", "window", [1]);
+		const [entryPath] = await filesUnder(directory).then((files) =>
+			files.filter((path) => path.endsWith(".bin") && path.includes(".map/")),
+		);
+		const entryBytes = await readFile(entryPath);
+		await writeFile(entryPath, entryBytes.subarray(0, 10));
+		assert.throws(
+			() => map.append("user", "buffers", "window", "window", [2]),
+			/truncated/u,
+		);
+		await writeFile(
+			entryPath,
+			encodeFrame({ ...readFirstFrame(entryBytes), mapKeyToken: "other" }),
+		);
+		assert.throws(
+			() => map.append("user", "buffers", "window", "window", [2]),
+			/key token collision/u,
+		);
+		await writeFile(entryPath, encodeFrame({ mapKeyToken: "window" }));
+		assert.throws(
+			() => map.append("user", "buffers", "window", "window", [2]),
+			/MapState entry is invalid/u,
+		);
+	});
+});
+
+test("file spill appends read the same bytes however long the list is", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-append-reads");
+		const map = storage.mapState;
+		// Count the bytes the storage reads from its files, through the
+		// node:fs functions its module imports.
+		const original = { readSync: fs.readSync, readFileSync: fs.readFileSync };
+		let bytesRead = 0;
+		fs.readSync = (...args) => {
+			const count = original.readSync(...args);
+			bytesRead += count;
+			return count;
+		};
+		fs.readFileSync = (...args) => {
+			const bytes = original.readFileSync(...args);
+			bytesRead += bytes.length;
+			return bytes;
+		};
+		syncBuiltinESMExports();
+		const appendBatch = (first) => {
+			bytesRead = 0;
+			for (let index = first; index < first + 100; index += 1) {
+				storage.append("user", "list", [{ index }]);
+				map.append("user", "buffers", "window", "window", [{ index }]);
+			}
+			return bytesRead;
+		};
+		let early;
+		let late;
+		try {
+			appendBatch(0);
+			early = appendBatch(100);
+			for (let first = 200; first < 2_000; first += 100) appendBatch(first);
+			late = appendBatch(2_000);
+		} finally {
+			Object.assign(fs, original);
+			syncBuiltinESMExports();
+		}
+		// List appends read nothing; map appends read only the entry's key.
+		assert.ok(early > 0 && early < 100 * 200, `read ${early} bytes`);
+		assert.equal(late, early);
+		assert.equal(storage.read("user", "list").length, 2_100);
+		assert.equal(map.get("user", "buffers", "window").value.length, 2_100);
 	});
 });

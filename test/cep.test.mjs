@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { serialize } from "node:v8";
 import {
+	FileSpillStateBackend,
 	Pattern,
 	StreamExecutionEnvironment,
 	WatermarkStrategy,
 } from "../dist/index.js";
+import { createPatternProcessFunction } from "../dist/stream/cep.js";
+import {
+	KeyedStateBackend,
+	ValueStateDescriptor,
+} from "../dist/stream/managed-state.js";
 
 async function runPattern(
 	events,
@@ -430,4 +440,217 @@ test("CEP pattern builders validate names, conditions, and intervals", () => {
 		snapshot.stages.map((stage) => stage.name),
 		["start"],
 	);
+});
+
+/** Runs `run` and returns the serialized bytes of every value it cloned. */
+async function clonedBytes(run) {
+	const clone = globalThis.structuredClone;
+	let bytes = 0;
+	globalThis.structuredClone = (value, options) => {
+		bytes += serialize(value).byteLength;
+		return clone(value, options);
+	};
+	try {
+		await run();
+	} finally {
+		globalThis.structuredClone = clone;
+	}
+	return bytes;
+}
+
+test("CEP within buffers each record without copying the records already waiting", async (t) => {
+	const pattern = Pattern.begin("a")
+		.where((event) => event.kind === "a")
+		.next("b")
+		.where((event) => event.kind === "b")
+		.within(10);
+	// No watermark before the input ends, so every record waits in state
+	// until then.
+	const runBuffered = async (count, configure) => {
+		const env = new StreamExecutionEnvironment();
+		configure(env);
+		let matches = 0;
+		env
+			.fromSequence(0n, BigInt(count - 1))
+			.map((index) => ({
+				account: "a",
+				kind: index % 2n === 0n ? "a" : "b",
+				timestamp: Number(index),
+			}))
+			.assignTimestampsAndWatermarks(
+				(event) => event.timestamp,
+				WatermarkStrategy.forGenerator(() => ({
+					onEvent() {},
+					onPeriodicEmit() {},
+				})),
+			)
+			.keyBy((event) => event.account)
+			.match(pattern)
+			.select(() => 1)
+			.forEach(() => {
+				matches += 1;
+			});
+		await env.execute("cep-buffer-cost");
+		assert.equal(matches, count / 2);
+	};
+	const directory = await mkdtemp(join(tmpdir(), "cep-spill-"));
+	const backends = {
+		heap: () => {},
+		spill: (env) =>
+			env.setStateBackend(new FileSpillStateBackend({ directory })),
+	};
+	try {
+		for (const [name, configure] of Object.entries(backends)) {
+			await t.test(name, async () => {
+				const small = await clonedBytes(() => runBuffered(100, configure));
+				const large = await clonedBytes(() => runBuffered(400, configure));
+				// Four times the records copy about four times the bytes.
+				// Copying the whole buffer for each record makes it about
+				// sixteen.
+				assert.ok(
+					large / small < 8,
+					`100 records cloned ${small} bytes, 400 cloned ${large}`,
+				);
+			});
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+/**
+ * Runs a pattern's process function for key "a" directly on keyed state,
+ * so a test can put state of earlier layouts in place first.
+ */
+function patternHarness(pattern) {
+	const definition = pattern.compile();
+	const backend = new KeyedStateBackend();
+	const process = createPatternProcessFunction(definition);
+	process.open(backend);
+	backend.setCurrentKey("a");
+	const timers = [];
+	const matches = [];
+	const context = (timestamp, currentWatermark = 0) => ({
+		key: "a",
+		timestamp,
+		currentWatermark,
+		timeDomain: "event-time",
+		timerService: () => ({
+			registerEventTimeTimer: (timer) => timers.push(timer),
+		}),
+	});
+	const output = {
+		collect: (match) =>
+			matches.push(
+				Object.values(match).map((records) => records.map(({ id }) => id)),
+			),
+	};
+	return {
+		saved: backend.getState(new ValueStateDescriptor(definition.stateName)),
+		timers,
+		matches,
+		processElement: (value, timestamp) =>
+			process.processElement(value, context(timestamp), output),
+		onTimer: (timestamp) =>
+			process.onTimer(timestamp, context(timestamp), output),
+	};
+}
+
+test("CEP reads partial matches and waiting records saved in earlier layouts", async () => {
+	const startEnd = () =>
+		Pattern.begin("start")
+			.where(({ id }) => id.startsWith("start"))
+			.followedBy("end")
+			.where(({ id }) => id.startsWith("end"));
+
+	// The oldest layout is the array of partial matches.
+	const oldest = patternHarness(startEnd());
+	oldest.saved.update([
+		{
+			nextStage: 1,
+			events: { start: [{ id: "start" }] },
+			startedAt: undefined,
+			expiresAt: undefined,
+		},
+	]);
+	await oldest.processElement({ id: "end" });
+	assert.deepEqual(oldest.matches, [[["start"], ["end"]]]);
+	assert.equal(oldest.saved.value(), undefined);
+
+	// Version 1 kept waiting records with the partial matches. They match
+	// in timestamp and then arrival order, before records buffered since at
+	// the same timestamp, when their timers fire.
+	const pairs = patternHarness(
+		Pattern.begin("first")
+			.where(() => true)
+			.next("second")
+			.where(() => true)
+			.within(100),
+	);
+	pairs.saved.update({
+		kind: "cep",
+		version: 1,
+		partialMatches: [],
+		pendingEvents: [
+			{ timestamp: 5, sequence: 2n, value: { id: "b" } },
+			{ timestamp: 5, sequence: 1n, value: { id: "a" } },
+			{ timestamp: 3, sequence: 3n, value: { id: "c" } },
+		],
+		nextSequence: 4n,
+	});
+	await pairs.processElement({ id: "d" }, 5);
+	assert.deepEqual(pairs.timers, [5]);
+	await pairs.onTimer(3);
+	await pairs.onTimer(5);
+	assert.deepEqual(pairs.matches, [
+		[["c"], ["a"]],
+		[["a"], ["b"]],
+		[["b"], ["d"]],
+	]);
+	assert.deepEqual(pairs.saved.value(), {
+		kind: "cep",
+		version: 2,
+		partialMatches: [
+			{
+				nextStage: 1,
+				events: { first: [{ id: "d" }] },
+				startedAt: 5,
+				expiresAt: 105,
+			},
+		],
+	});
+
+	// An unbounded pattern moves them too, and its timers match them.
+	const unbounded = patternHarness(startEnd());
+	unbounded.saved.update({
+		kind: "cep",
+		version: 1,
+		partialMatches: [],
+		pendingEvents: [{ timestamp: 7, sequence: 0n, value: { id: "start" } }],
+		nextSequence: 1n,
+	});
+	await unbounded.processElement({ id: "other" }, 8);
+	await unbounded.onTimer(7);
+	await unbounded.processElement({ id: "end" }, 9);
+	assert.deepEqual(unbounded.matches, [[["start"], ["end"]]]);
+
+	for (const invalid of [
+		"state",
+		{ version: 2 },
+		{ kind: "cep", version: 3, partialMatches: [] },
+		{
+			kind: "cep",
+			version: 1,
+			partialMatches: [],
+			pendingEvents: [],
+			nextSequence: -1n,
+		},
+	]) {
+		const harness = patternHarness(startEnd());
+		harness.saved.update(invalid);
+		await assert.rejects(
+			harness.processElement({ id: "start" }),
+			/Invalid CEP checkpoint state/,
+		);
+	}
 });

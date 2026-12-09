@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as cepJob from "./fixtures/savepoints/cep-job.mjs";
 import {
 	buildJob,
 	jobName,
@@ -108,4 +109,42 @@ test("a parallelism-2 savepoint from an earlier build restores rescaled to 3", a
 
 test("a parallelism-2 savepoint from an earlier build restores rescaled to 1", async () => {
 	assertRestoredState(await restoreFixture(1), 1);
+});
+
+// Restores test/fixtures/savepoints/cep-p1.savepoint, written by an earlier
+// build whose CEP operator kept each key's partial matches and the records
+// waiting for the watermark in one value state. The restored job must
+// continue those matches, match the waiting records in event-time order
+// with the records it reads next, and expire matches on time. The expected
+// matches are hard-coded; see cep-job.mjs for the records.
+test("a CEP savepoint from an earlier build restores partial matches and waiting records", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "savepoint-compat-"));
+	try {
+		const path = join(directory, "cep-p1.savepoint");
+		await copyFile(
+			fileURLToPath(
+				new URL("./fixtures/savepoints/cep-p1.savepoint", import.meta.url),
+			),
+			path,
+		);
+		const { environment } = cepJob.buildJob(cepJob.laterEvents);
+		environment.restoreFromSavepoint(path);
+		const values = cepJob.sinkValues(await environment.execute(cepJob.jobName));
+		// In event-time order. y-start-1's match expired at 140, before y-end-1.
+		assert.deepEqual(values.bounded, [
+			["z-start", "z-middle", "z-end"],
+			["x-start-1", "x-middle-1", "x-end-1"],
+			["x-start-2", "x-middle-2", "x-end-1"],
+			["y-start-2", "y-middle-2", "y-end-1"],
+		]);
+		// In arrival order; z matched before the savepoint.
+		assert.deepEqual(values.unbounded, [
+			["x-start-1", "x-end-1"],
+			["x-start-2", "x-end-1"],
+			["y-start-1", "y-end-1"],
+			["y-start-2", "y-end-1"],
+		]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
 });

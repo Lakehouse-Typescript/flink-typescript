@@ -8,6 +8,9 @@ import type {
 	StreamCheckpointBarrier,
 	StreamElement,
 	StreamRecord,
+	StreamSideOutput,
+	StreamWatermark,
+	StreamWatermarkStatus,
 } from "./types.js";
 import {
 	isStreamCheckpointBarrier,
@@ -21,9 +24,13 @@ import {
 } from "./watermarks.js";
 import type { WatermarkGenerator, WatermarkOutput } from "./watermarks.js";
 import { watermarkAlignmentParticipantId } from "./watermark-alignment.js";
+import type { WatermarkAlignmentRuntime } from "./watermark-alignment.js";
 import { validateParallelism } from "./local-exchange.js";
 
 const DEFAULT_SPLIT_KEY = "0";
+const TIMER_TICK = Symbol("watermark-timer-tick");
+
+type SplitStatus = "active" | "idle";
 
 interface WatermarkSplitSnapshot {
 	readonly splitId?: string;
@@ -41,636 +48,914 @@ interface WatermarkGeneratorSnapshot {
 }
 
 interface WatermarkSplitState {
+	readonly key: string;
 	readonly splitId: string | undefined;
 	sourceOperatorId: number | undefined;
 	sourceSubtaskIndex: number | undefined;
 	readonly generator: WatermarkGenerator<unknown> | undefined;
 	maximumTimestamp: number | undefined;
 	currentWatermark: number;
-	status: "active" | "idle";
+	status: SplitStatus;
 	lastActivityAt: number;
 	paused: boolean;
 }
 
+/**
+ * Generate watermarks per source split and combine them into one subtask
+ * output: the minimum over active splits, or idle when no split is active.
+ */
 export function generateSplitAwareWatermarks<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	context: SourceContext,
 	strategy: WatermarkStrategy,
 	nodeId: number,
 ): AsyncIterable<StreamElement<T>> {
-	return (async function* () {
-		const stateKey = checkpointStateKey(
-			"operator",
-			nodeId,
-			context.subtaskIndex,
-		);
-		const restored = readWatermarkGeneratorSnapshot(
-			context.restoredState.get(stateKey),
-		);
-		let currentWatermark =
-			restored?.currentWatermark ?? Number.NEGATIVE_INFINITY;
-		const splitStates = new Map<string, WatermarkSplitState>();
-		const idleTimeoutMs = strategy.idleTimeoutMs;
-		const alignmentParticipantId = strategy.watermarkAlignment
-			? watermarkAlignmentParticipantId(nodeId, context.subtaskIndex)
-			: undefined;
-		if (alignmentParticipantId && !context.watermarkAlignment) {
-			throw new Error("Watermark alignment coordinator is unavailable");
+	return new SplitAwareWatermarkGenerator<T>(context, strategy, nodeId).run(
+		input,
+	);
+}
+
+/**
+ * Split watermark states keyed by split identity. The active split count and
+ * the minimum active watermark are maintained incrementally, so processing a
+ * record never scans every split.
+ */
+class SplitStateTable {
+	private readonly states = new Map<string, WatermarkSplitState>();
+	private activeCount = 0;
+	private routableCount = 0;
+	private timestampedCount = 0;
+	/** Minimum watermark over active splits, valid unless `minimumStale`. */
+	private minimumWatermark = Number.POSITIVE_INFINITY;
+	/** Number of active splits whose watermark equals `minimumWatermark`. */
+	private minimumCount = 0;
+	private minimumStale = false;
+
+	get size(): number {
+		return this.states.size;
+	}
+
+	get hasActive(): boolean {
+		return this.activeCount > 0;
+	}
+
+	/** Whether any split can be paused through source reader control. */
+	get hasRoutable(): boolean {
+		return this.routableCount > 0;
+	}
+
+	get hasTimestamped(): boolean {
+		return this.timestampedCount > 0;
+	}
+
+	get(key: string): WatermarkSplitState | undefined {
+		return this.states.get(key);
+	}
+
+	values(): IterableIterator<WatermarkSplitState> {
+		return this.states.values();
+	}
+
+	add(state: WatermarkSplitState): void {
+		this.states.set(state.key, state);
+		if (isRoutableSplit(state)) this.routableCount += 1;
+		if (state.maximumTimestamp !== undefined) this.timestampedCount += 1;
+		if (state.status === "active") this.enterActive(state.currentWatermark);
+	}
+
+	delete(key: string): boolean {
+		const state = this.states.get(key);
+		if (!state) return false;
+		this.states.delete(key);
+		if (isRoutableSplit(state)) this.routableCount -= 1;
+		if (state.maximumTimestamp !== undefined) this.timestampedCount -= 1;
+		if (state.status === "active") this.leaveActive(state.currentWatermark);
+		return true;
+	}
+
+	/** Change a split status; returns whether it changed. */
+	setStatus(state: WatermarkSplitState, status: SplitStatus): boolean {
+		if (state.status === status) return false;
+		const wasActive = state.status === "active";
+		state.status = status;
+		if (wasActive) this.leaveActive(state.currentWatermark);
+		else if (status === "active") this.enterActive(state.currentWatermark);
+		return true;
+	}
+
+	setWatermark(state: WatermarkSplitState, watermark: number): void {
+		if (state.status !== "active") {
+			state.currentWatermark = watermark;
+			return;
 		}
+		this.leaveActive(state.currentWatermark);
+		state.currentWatermark = watermark;
+		this.enterActive(watermark);
+	}
 
-		const intervalMs =
-			context.autoWatermarkIntervalMs ??
-			(idleTimeoutMs === undefined ? 0 : 200);
-		const emitOnEvent =
-			strategy.kind === "bounded" &&
-			context.autoWatermarkIntervalMs === undefined &&
-			idleTimeoutMs === undefined;
-		let nextPeriodicEmissionAt =
-			intervalMs > 0 ? Date.now() + intervalMs : Number.POSITIVE_INFINITY;
-		let nextAlignmentPollAt = strategy.watermarkAlignment
-			? Date.now() + strategy.watermarkAlignment.updateIntervalMs
-			: Number.POSITIVE_INFINITY;
-		let outputStatus: "active" | "idle" = "active";
-		let defaultSplitObserved =
-			restored?.splitStates.has(DEFAULT_SPLIT_KEY) ?? false;
-		let explicitSplitMode = [...(restored?.splitStates.values() ?? [])].some(
-			({ splitId }) => splitId !== undefined,
-		);
+	setMaximumTimestamp(state: WatermarkSplitState, timestamp: number): void {
+		if (state.maximumTimestamp === undefined) this.timestampedCount += 1;
+		state.maximumTimestamp = timestamp;
+	}
 
-		const createSplitState = (
-			splitId: string | undefined,
-			saved?: WatermarkSplitSnapshot,
-		): WatermarkSplitState => ({
-			splitId,
-			sourceOperatorId: saved?.sourceOperatorId,
-			sourceSubtaskIndex: saved?.sourceSubtaskIndex,
-			generator: strategy.createWatermarkGenerator(),
-			maximumTimestamp: saved?.maximumTimestamp,
-			currentWatermark: saved?.currentWatermark ?? Number.NEGATIVE_INFINITY,
-			status: "active",
-			lastActivityAt: Date.now(),
-			paused: false,
-		});
-		for (const saved of restored?.splitStates.values() ?? []) {
-			splitStates.set(
-				splitStateKey(
-					saved.splitId,
-					saved.sourceOperatorId,
-					saved.sourceSubtaskIndex,
-				),
-				createSplitState(saved.splitId, saved),
+	setRoute(
+		state: WatermarkSplitState,
+		sourceOperatorId: number | undefined,
+		sourceSubtaskIndex: number | undefined,
+	): void {
+		const wasRoutable = isRoutableSplit(state);
+		state.sourceOperatorId = sourceOperatorId;
+		state.sourceSubtaskIndex = sourceSubtaskIndex;
+		if (!wasRoutable && isRoutableSplit(state)) this.routableCount += 1;
+	}
+
+	minimumActiveWatermark(): number | undefined {
+		if (this.activeCount === 0) return undefined;
+		if (this.minimumStale) this.recomputeMinimum();
+		return this.minimumWatermark;
+	}
+
+	private enterActive(watermark: number): void {
+		this.activeCount += 1;
+		if (this.minimumStale) return;
+		if (watermark < this.minimumWatermark) {
+			this.minimumWatermark = watermark;
+			this.minimumCount = 1;
+		} else if (watermark === this.minimumWatermark) {
+			this.minimumCount += 1;
+		}
+	}
+
+	private leaveActive(watermark: number): void {
+		this.activeCount -= 1;
+		if (this.activeCount === 0) {
+			this.minimumWatermark = Number.POSITIVE_INFINITY;
+			this.minimumCount = 0;
+			this.minimumStale = false;
+			return;
+		}
+		if (this.minimumStale || watermark !== this.minimumWatermark) return;
+		this.minimumCount -= 1;
+		if (this.minimumCount === 0) this.minimumStale = true;
+	}
+
+	private recomputeMinimum(): void {
+		let minimum = Number.POSITIVE_INFINITY;
+		let count = 0;
+		for (const state of this.states.values()) {
+			if (state.status !== "active") continue;
+			if (state.currentWatermark < minimum) {
+				minimum = state.currentWatermark;
+				count = 1;
+			} else if (state.currentWatermark === minimum) {
+				count += 1;
+			}
+		}
+		this.minimumWatermark = minimum;
+		this.minimumCount = count;
+		this.minimumStale = false;
+	}
+}
+
+/** One watermark generator subtask registered with the alignment runtime. */
+class SplitAlignmentParticipant {
+	constructor(
+		private readonly runtime: WatermarkAlignmentRuntime,
+		private readonly participantId: string,
+		private readonly signal: AbortSignal,
+	) {}
+
+	reportWatermark(watermark: number): void | Promise<void> {
+		return this.runtime.reportWatermark(this.participantId, watermark);
+	}
+
+	reportStatus(status: SplitStatus): void | Promise<void> {
+		return this.runtime.reportStatus(this.participantId, status);
+	}
+
+	finish(): void | Promise<void> {
+		return this.runtime.finish(this.participantId);
+	}
+
+	waitUntilAllowed(): Promise<void> {
+		return this.runtime.waitUntilAllowed(this.participantId, this.signal);
+	}
+
+	alignmentState() {
+		return this.runtime.getAlignmentState(this.participantId, this.signal);
+	}
+}
+
+interface SplitPauseGroup {
+	readonly sourceOperatorId: number;
+	readonly sourceSubtaskIndex: number;
+	readonly splitsToPause: string[];
+	readonly splitsToResume: string[];
+	readonly updates: WatermarkSplitState[];
+}
+
+class SplitAwareWatermarkGenerator<T> {
+	private readonly splits = new SplitStateTable();
+	private stateKey!: string;
+	private idleTimeoutMs: number | undefined;
+	private intervalMs = 0;
+	private emitOnEvent = false;
+	private alignment: SplitAlignmentParticipant | undefined;
+	private currentWatermark = Number.NEGATIVE_INFINITY;
+	private outputStatus: SplitStatus = "active";
+	private nextPeriodicEmissionAt = Number.POSITIVE_INFINITY;
+	private nextAlignmentPollAt = Number.POSITIVE_INFINITY;
+	/** Lower bound of the next idleness deadline; exact when not stale. */
+	private nextIdleCheckAt = Number.POSITIVE_INFINITY;
+	private idleCheckStale = true;
+	private defaultSplitObserved = false;
+	private explicitSplitMode = false;
+	private terminalCheckpoint: StreamCheckpointBarrier | undefined;
+	private callbackState: WatermarkSplitState | undefined;
+	private callbackEmissions = 0;
+	private cachedSplitId: string | undefined;
+	private cachedOperatorId: number | undefined;
+	private cachedSubtaskIndex: number | undefined;
+	private cachedState: WatermarkSplitState | undefined;
+	private readonly watermarkOutput: WatermarkOutput = {
+		emitWatermark: (timestamp) => {
+			this.callbackEmissions += this.applySplitWatermark(
+				this.requireCallbackState(),
+				timestamp,
 			);
-		}
-		if (
-			splitStates.size === 0 &&
-			(idleTimeoutMs !== undefined || strategy.kind === "custom")
-		) {
-			splitStates.set(DEFAULT_SPLIT_KEY, createSplitState(undefined));
-		}
+		},
+		markActive: () => {
+			const state = this.requireCallbackState();
+			if (state.status !== "idle") return;
+			this.setSplitStatus(state, "active");
+			state.lastActivityAt = Date.now();
+			this.callbackEmissions += 1;
+		},
+		markIdle: () => {
+			const state = this.requireCallbackState();
+			if (state.status !== "active") return;
+			this.setSplitStatus(state, "idle");
+			this.callbackEmissions += 1;
+		},
+	};
 
-		const stateFor = (
-			splitId: string | undefined,
-			sourceOperatorId?: number,
-			sourceSubtaskIndex?: number,
-		): WatermarkSplitState => {
-			if (splitId !== undefined) {
-				if (typeof splitId !== "string" || splitId.length === 0) {
-					throw new TypeError("Source split IDs must be non-empty strings");
-				}
-				if (
-					(sourceOperatorId === undefined) !==
-						(sourceSubtaskIndex === undefined) ||
-					(sourceOperatorId !== undefined &&
-						(!Number.isSafeInteger(sourceOperatorId) ||
-							sourceOperatorId < 1)) ||
-					(sourceSubtaskIndex !== undefined &&
-						(!Number.isSafeInteger(sourceSubtaskIndex) ||
-							sourceSubtaskIndex < 0))
-				) {
-					throw new TypeError("Source split control metadata is invalid");
-				}
-				if (!explicitSplitMode) {
-					explicitSplitMode = true;
-					if (!defaultSplitObserved) splitStates.delete(DEFAULT_SPLIT_KEY);
-				}
-			} else {
-				defaultSplitObserved = true;
-			}
-			const key = splitStateKey(splitId, sourceOperatorId, sourceSubtaskIndex);
-			let state = splitStates.get(key);
-			if (!state) {
-				state = createSplitState(splitId);
-				state.sourceOperatorId = sourceOperatorId;
-				state.sourceSubtaskIndex = sourceSubtaskIndex;
-				splitStates.set(key, state);
-			} else if (
-				sourceOperatorId !== undefined &&
-				state.sourceOperatorId === undefined
-			) {
-				state.sourceOperatorId = sourceOperatorId;
-				state.sourceSubtaskIndex = sourceSubtaskIndex;
-			}
-			return state;
-		};
+	constructor(
+		private readonly context: SourceContext,
+		private readonly strategy: WatermarkStrategy,
+		private readonly nodeId: number,
+	) {}
 
-		let callbackOutput: StreamElement<T>[] | undefined;
-		let callbackSplitState: WatermarkSplitState | undefined;
-		let terminalCheckpoint: StreamCheckpointBarrier | undefined;
-		const watermarkOutput: WatermarkOutput = {
-			emitWatermark(timestamp) {
-				const state = requireOutputState();
-				const emissions = requireOutputEmissions();
-				assertWatermarkTimestamp(timestamp);
-				if (timestamp <= state.currentWatermark) return;
-				if (state.status === "idle") {
-					state.status = "active";
-					emissions.push(watermarkStatusElement("active"));
-				}
-				state.currentWatermark = timestamp;
-				state.lastActivityAt = Date.now();
-				emissions.push(watermarkElement(timestamp));
-			},
-			markActive() {
-				const state = requireOutputState();
-				if (state.status === "idle") {
-					state.status = "active";
-					state.lastActivityAt = Date.now();
-					requireOutputEmissions().push(watermarkStatusElement("active"));
-				}
-			},
-			markIdle() {
-				const state = requireOutputState();
-				if (state.status === "active") {
-					state.status = "idle";
-					requireOutputEmissions().push(watermarkStatusElement("idle"));
-				}
-			},
-		};
-
-		async function* reconcileOutputStatus(): AsyncGenerator<StreamElement<T>> {
-			const nextStatus = [...splitStates.values()].some(
-				(state) => state.status === "active",
-			)
-				? "active"
-				: "idle";
-			if (nextStatus === outputStatus) return;
-			outputStatus = nextStatus;
-			if (alignmentParticipantId) {
-				await context.watermarkAlignment!.reportStatus(
-					alignmentParticipantId,
-					nextStatus,
-				);
-			}
-			yield watermarkStatusElement(nextStatus);
-			await updateSplitPauseState();
-		}
-
-		async function* reconcileOutputWatermark(): AsyncGenerator<
-			StreamElement<T>
-		> {
-			let hasActiveSplit = false;
-			let nextWatermark = Number.POSITIVE_INFINITY;
-			for (const state of splitStates.values()) {
-				if (state.status !== "active") continue;
-				hasActiveSplit = true;
-				nextWatermark = Math.min(nextWatermark, state.currentWatermark);
-			}
-			if (!hasActiveSplit || nextWatermark <= currentWatermark) return;
-			currentWatermark = nextWatermark;
-			if (alignmentParticipantId) {
-				await context.watermarkAlignment!.reportWatermark(
-					alignmentParticipantId,
-					currentWatermark,
-				);
-			}
-			yield watermarkElement(currentWatermark);
-			if (alignmentParticipantId) {
-				await waitForAlignmentProgress();
-			}
-		}
-
-		function hasRoutableSplitState(): boolean {
-			return [...splitStates.values()].some(
-				(state) =>
-					state.splitId !== undefined &&
-					state.sourceOperatorId !== undefined &&
-					state.sourceSubtaskIndex !== undefined,
-			);
-		}
-
-		async function waitForAlignmentProgress(): Promise<void> {
-			if (hasRoutableSplitState() && context.sourceReaderControl) {
-				await updateSplitPauseState();
-			} else {
-				await context.watermarkAlignment!.waitUntilAllowed(
-					alignmentParticipantId!,
-					context.signal,
-				);
-			}
-		}
-
-		async function updateSplitPauseState(): Promise<void> {
-			if (
-				!alignmentParticipantId ||
-				!context.watermarkAlignment ||
-				!context.sourceReaderControl ||
-				!hasRoutableSplitState()
-			)
-				return;
-			const alignment = await context.watermarkAlignment.getAlignmentState(
-				alignmentParticipantId,
-				context.signal,
-			);
-			const grouped = new Map<
-				string,
-				{
-					readonly sourceOperatorId: number;
-					readonly sourceSubtaskIndex: number;
-					readonly splitsToPause: string[];
-					readonly splitsToResume: string[];
-					readonly updates: Array<{
-						readonly state: WatermarkSplitState;
-						readonly paused: boolean;
-					}>;
-				}
-			>();
-			for (const state of splitStates.values()) {
-				if (
-					state.splitId === undefined ||
-					state.sourceOperatorId === undefined ||
-					state.sourceSubtaskIndex === undefined
-				)
-					continue;
-				const alignedWatermark = alignment.alignedWatermark;
-				const shouldPause =
-					state.status === "active" &&
-					alignedWatermark !== undefined &&
-					Number.isSafeInteger(alignedWatermark) &&
-					Number.isSafeInteger(state.currentWatermark) &&
-					BigInt(state.currentWatermark) - BigInt(alignedWatermark) >
-						BigInt(alignment.maxAllowedDriftMs);
-				if (shouldPause === state.paused) continue;
-				const key = `${state.sourceOperatorId}:${state.sourceSubtaskIndex}`;
-				let group = grouped.get(key);
-				if (!group) {
-					group = {
-						sourceOperatorId: state.sourceOperatorId,
-						sourceSubtaskIndex: state.sourceSubtaskIndex,
-						splitsToPause: [],
-						splitsToResume: [],
-						updates: [],
-					};
-					grouped.set(key, group);
-				}
-				(shouldPause ? group.splitsToPause : group.splitsToResume).push(
-					state.splitId,
-				);
-				group.updates.push({ state, paused: shouldPause });
-			}
-			for (const group of grouped.values()) {
-				await context.sourceReaderControl.pauseOrResumeSplits(
-					group.sourceOperatorId,
-					group.sourceSubtaskIndex,
-					group.splitsToPause,
-					group.splitsToResume,
-					context.signal,
-				);
-				for (const update of group.updates) {
-					update.state.paused = update.paused;
-					if (!update.paused) update.state.lastActivityAt = Date.now();
-				}
-			}
-		}
-
-		async function* publishGeneratorEmissions(
-			emissions: readonly StreamElement<T>[],
-		): AsyncGenerator<StreamElement<T>> {
-			for (const emission of emissions) {
-				if (isStreamWatermarkStatus(emission)) {
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-				} else if (isStreamWatermark(emission)) {
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-				}
-				await updateSplitPauseState();
-			}
-		}
-
-		async function* invokeWatermarkGenerator(
-			state: WatermarkSplitState,
-			callback: (output: WatermarkOutput) => void,
-		): AsyncGenerator<StreamElement<T>> {
-			const emissions: StreamElement<T>[] = [];
-			let callbackError: unknown;
-			let callbackFailed = false;
-			callbackOutput = emissions;
-			callbackSplitState = state;
-			try {
-				callback(watermarkOutput);
-			} catch (error) {
-				callbackFailed = true;
-				callbackError = error;
-			} finally {
-				callbackOutput = undefined;
-				callbackSplitState = undefined;
-			}
-			if (callbackFailed) throw callbackError;
-			yield* publishGeneratorEmissions(emissions);
-		}
-
-		function snapshotState(): WatermarkGeneratorSnapshot {
-			return {
-				currentWatermark,
-				splits: [...splitStates.values()].map(
-					({
-						splitId,
-						sourceOperatorId,
-						sourceSubtaskIndex,
-						maximumTimestamp,
-						currentWatermark: splitWatermark,
-					}) => ({
-						...(splitId !== undefined && { splitId }),
-						...(sourceOperatorId !== undefined && { sourceOperatorId }),
-						...(sourceSubtaskIndex !== undefined && { sourceSubtaskIndex }),
-						...(maximumTimestamp !== undefined && { maximumTimestamp }),
-						currentWatermark: splitWatermark,
-					}),
-				),
-			};
-		}
-
-		if (
-			alignmentParticipantId &&
-			currentWatermark !== Number.NEGATIVE_INFINITY
-		) {
-			await context.watermarkAlignment!.reportWatermark(
-				alignmentParticipantId,
-				currentWatermark,
-			);
-		}
-
-		const iterator = withAbort(input, context.signal)[Symbol.asyncIterator]();
+	async *run(
+		input: AsyncIterable<StreamElement<T>>,
+	): AsyncGenerator<StreamElement<T>> {
+		await this.initialize();
+		const iterator = withAbort(input, this.context.signal)[
+			Symbol.asyncIterator
+		]();
 		let nextInput = Promise.resolve(iterator.next());
-		let inputCompleted = false;
 		try {
-			while (!inputCompleted) {
-				const now = Date.now();
-				let idleAt = Number.POSITIVE_INFINITY;
-				if (idleTimeoutMs !== undefined) {
-					for (const state of splitStates.values()) {
-						if (state.status === "active" && !state.paused) {
-							idleAt = Math.min(idleAt, state.lastActivityAt + idleTimeoutMs);
-						}
-					}
+			while (true) {
+				const event = await this.nextEvent(nextInput);
+				if (event === TIMER_TICK) {
+					yield* this.onTimer(Date.now());
+					continue;
 				}
-				const untilIdle =
-					idleAt === Number.POSITIVE_INFINITY
-						? Number.POSITIVE_INFINITY
-						: Math.max(0, idleAt - now);
-				const periodicEmissionEnabled =
-					intervalMs > 0 &&
-					strategy.kind !== "none" &&
-					(strategy.kind === "custom" ||
-						[...splitStates.values()].some(
-							(state) => state.maximumTimestamp !== undefined,
-						));
-				const watermarkInterval = periodicEmissionEnabled
-					? Math.max(0, nextPeriodicEmissionAt - now)
-					: Number.POSITIVE_INFINITY;
-				const alignmentInterval = strategy.watermarkAlignment
-					? Math.max(0, nextAlignmentPollAt - now)
-					: Number.POSITIVE_INFINITY;
-				const waitMs = Math.min(
-					untilIdle,
-					watermarkInterval,
-					alignmentInterval,
-				);
-				let result: IteratorResult<StreamElement<T>>;
-
-				if (Number.isFinite(waitMs)) {
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					const event = await Promise.race([
-						nextInput.then((next) => ({ kind: "input" as const, next })),
-						new Promise<{ kind: "timer" }>((resolve) => {
-							timer = setTimeout(
-								() => resolve({ kind: "timer" }),
-								Math.max(1, waitMs),
-							);
-						}),
-					]).finally(() => {
-						if (timer !== undefined) clearTimeout(timer);
-					});
-					if (event.kind === "timer") {
-						const tickAt = Date.now();
-						if (periodicEmissionEnabled && tickAt >= nextPeriodicEmissionAt) {
-							nextPeriodicEmissionAt = tickAt + intervalMs;
-							for (const state of splitStates.values()) {
-								if (state.paused) continue;
-								if (strategy.kind === "custom" && state.generator) {
-									yield* invokeWatermarkGenerator(state, (output) =>
-										state.generator!.onPeriodicEmit(output),
-									);
-								} else if (
-									strategy.kind === "bounded" &&
-									state.maximumTimestamp !== undefined
-								) {
-									const candidate = boundedOutOfOrdernessWatermark(
-										state.maximumTimestamp,
-										strategy.maxOutOfOrdernessMs,
-									);
-									if (candidate > state.currentWatermark) {
-										yield* invokeWatermarkGenerator(state, (output) =>
-											output.emitWatermark(candidate),
-										);
-									}
-								}
-							}
-						}
-						if (strategy.watermarkAlignment && tickAt >= nextAlignmentPollAt) {
-							nextAlignmentPollAt =
-								tickAt + strategy.watermarkAlignment.updateIntervalMs;
-							await waitForAlignmentProgress();
-						} else if (alignmentParticipantId && !hasRoutableSplitState()) {
-							await context.watermarkAlignment!.waitUntilAllowed(
-								alignmentParticipantId,
-								context.signal,
-							);
-						}
-						if (idleTimeoutMs !== undefined) {
-							for (const state of splitStates.values()) {
-								if (
-									state.status === "active" &&
-									!state.paused &&
-									tickAt - state.lastActivityAt >= idleTimeoutMs
-								) {
-									yield* invokeWatermarkGenerator(state, (output) =>
-										output.markIdle(),
-									);
-								}
-							}
-						}
-						continue;
-					}
-					result = event.next;
-				} else {
-					result = await nextInput;
-				}
-
-				if (result.done) {
-					inputCompleted = true;
-					break;
-				}
-				const element = result.value;
-				if (isStreamCheckpointBarrier(element)) {
-					if (element.isTerminal) {
-						terminalCheckpoint = element;
-					} else {
-						yield withCheckpointState(element, stateKey, snapshotState());
-					}
-				} else if (isStreamSideOutput(element)) {
-					const state = stateFor(undefined);
-					state.lastActivityAt = Date.now();
-					if (state.status === "idle") {
-						state.status = "active";
-					}
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-					yield element;
-				} else if (isStreamWatermarkStatus(element)) {
-					const state = stateFor(
-						element.sourceSplitId,
-						element.sourceOperatorId,
-						element.sourceSubtaskIndex,
-					);
-					state.status = element.status;
-					if (element.status === "active") state.lastActivityAt = Date.now();
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-					if (alignmentParticipantId && hasRoutableSplitState()) {
-						await updateSplitPauseState();
-					}
-				} else if (isStreamWatermark(element)) {
-					assertWatermarkTimestamp(element.timestamp);
-					const state = stateFor(
-						element.sourceSplitId,
-						element.sourceOperatorId,
-						element.sourceSubtaskIndex,
-					);
-					if (element.timestamp > state.currentWatermark) {
-						state.currentWatermark = element.timestamp;
-					}
-					state.status = "active";
-					state.lastActivityAt = Date.now();
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-					if (alignmentParticipantId && hasRoutableSplitState()) {
-						await updateSplitPauseState();
-					}
-				} else {
-					const sourceSplitId =
-						"sourceSplitId" in element ? element.sourceSplitId : undefined;
-					const sourceOperatorId =
-						"sourceOperatorId" in element
-							? element.sourceOperatorId
-							: undefined;
-					const sourceSubtaskIndex =
-						"sourceSubtaskIndex" in element
-							? element.sourceSubtaskIndex
-							: undefined;
-					const state = stateFor(
-						sourceSplitId,
-						sourceOperatorId,
-						sourceSubtaskIndex,
-					);
-					state.lastActivityAt = Date.now();
-					if (state.status === "idle") {
-						state.status = "active";
-					}
-					yield* reconcileOutputStatus();
-					yield* reconcileOutputWatermark();
-					const timestamp = element.timestamp;
-					if (timestamp === undefined) {
-						if (strategy.kind !== "none") {
-							throw new Error(
-								"Watermark generation requires assigned event timestamps",
-							);
-						}
-						yield withoutSourceSplitId(element);
-					} else {
-						assertEventTimestamp(timestamp);
-						if (strategy.kind === "bounded") {
-							const isFirstTimestamp = state.maximumTimestamp === undefined;
-							state.maximumTimestamp =
-								state.maximumTimestamp === undefined
-									? timestamp
-									: Math.max(state.maximumTimestamp, timestamp);
-							if (isFirstTimestamp && intervalMs > 0) {
-								nextPeriodicEmissionAt = Date.now() + intervalMs;
-							}
-						}
-						yield withoutSourceSplitId(element);
-						if (strategy.kind === "custom" && state.generator) {
-							yield* invokeWatermarkGenerator(state, (output) =>
-								state.generator!.onEvent(element.value, timestamp, output),
-							);
-						} else if (emitOnEvent) {
-							const candidate = boundedOutOfOrdernessWatermark(
-								state.maximumTimestamp ?? timestamp,
-								strategy.maxOutOfOrdernessMs,
-							);
-							if (candidate > state.currentWatermark) {
-								yield* invokeWatermarkGenerator(state, (output) =>
-									output.emitWatermark(candidate),
-								);
-							}
-						}
-					}
-					if (alignmentParticipantId) await waitForAlignmentProgress();
-				}
+				if (event.done) break;
+				const element = event.value;
+				if ("kind" in element) yield* this.onControlElement(element);
+				else yield* this.onRecord(element);
 				nextInput = Promise.resolve(iterator.next());
 			}
 		} finally {
 			await iterator.return?.();
 		}
-		if (isOutputIdle()) {
-			outputStatus = "active";
-			if (alignmentParticipantId) {
-				await context.watermarkAlignment!.reportStatus(
-					alignmentParticipantId,
-					"active",
+		yield* this.finish();
+	}
+
+	private async initialize(): Promise<void> {
+		const { context, strategy } = this;
+		this.stateKey = checkpointStateKey(
+			"operator",
+			this.nodeId,
+			context.subtaskIndex,
+		);
+		const restored = readWatermarkGeneratorSnapshot(
+			context.restoredState.get(this.stateKey),
+		);
+		this.currentWatermark =
+			restored?.currentWatermark ?? Number.NEGATIVE_INFINITY;
+		const idleTimeoutMs = strategy.idleTimeoutMs;
+		this.idleTimeoutMs = idleTimeoutMs;
+		if (strategy.watermarkAlignment) {
+			if (!context.watermarkAlignment) {
+				throw new Error("Watermark alignment coordinator is unavailable");
+			}
+			this.alignment = new SplitAlignmentParticipant(
+				context.watermarkAlignment,
+				watermarkAlignmentParticipantId(this.nodeId, context.subtaskIndex),
+				context.signal,
+			);
+		}
+		this.intervalMs =
+			context.autoWatermarkIntervalMs ??
+			(idleTimeoutMs === undefined ? 0 : 200);
+		this.emitOnEvent =
+			strategy.kind === "bounded" &&
+			context.autoWatermarkIntervalMs === undefined &&
+			idleTimeoutMs === undefined;
+		if (this.intervalMs > 0) {
+			this.nextPeriodicEmissionAt = Date.now() + this.intervalMs;
+		}
+		if (strategy.watermarkAlignment) {
+			this.nextAlignmentPollAt =
+				Date.now() + strategy.watermarkAlignment.updateIntervalMs;
+		}
+		this.restoreSplitStates(restored?.splitStates);
+		if (this.alignment && this.currentWatermark !== Number.NEGATIVE_INFINITY) {
+			await this.alignment.reportWatermark(this.currentWatermark);
+		}
+	}
+
+	private restoreSplitStates(
+		saved: ReadonlyMap<string, WatermarkSplitSnapshot> | undefined,
+	): void {
+		this.defaultSplitObserved = saved?.has(DEFAULT_SPLIT_KEY) ?? false;
+		for (const split of saved?.values() ?? []) {
+			if (split.splitId !== undefined) this.explicitSplitMode = true;
+			this.addSplitState(
+				split.splitId,
+				split.sourceOperatorId,
+				split.sourceSubtaskIndex,
+				split,
+			);
+		}
+		if (
+			this.splits.size === 0 &&
+			(this.idleTimeoutMs !== undefined || this.strategy.kind === "custom")
+		) {
+			this.addSplitState(undefined, undefined, undefined);
+		}
+	}
+
+	/** Wait for the next input element or for the earliest timer deadline. */
+	private async nextEvent(
+		nextInput: Promise<IteratorResult<StreamElement<T>>>,
+	): Promise<IteratorResult<StreamElement<T>> | typeof TIMER_TICK> {
+		const deadline = this.nextDeadline();
+		if (deadline === Number.POSITIVE_INFINITY) return nextInput;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				nextInput,
+				new Promise<typeof TIMER_TICK>((resolve) => {
+					timer = setTimeout(
+						resolve,
+						Math.max(1, deadline - Date.now()),
+						TIMER_TICK,
+					);
+				}),
+			]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
+	}
+
+	private nextDeadline(): number {
+		let deadline = this.idleDeadline();
+		if (
+			this.periodicEmissionEnabled() &&
+			this.nextPeriodicEmissionAt < deadline
+		) {
+			deadline = this.nextPeriodicEmissionAt;
+		}
+		if (
+			this.strategy.watermarkAlignment &&
+			this.nextAlignmentPollAt < deadline
+		) {
+			deadline = this.nextAlignmentPollAt;
+		}
+		return deadline;
+	}
+
+	/**
+	 * Earliest time an active split could become idle. Record activity only
+	 * moves deadlines later, so a cached value stays a safe lower bound: the
+	 * timer may wake early, and the tick recomputes it exactly.
+	 */
+	private idleDeadline(): number {
+		const idleTimeoutMs = this.idleTimeoutMs;
+		if (idleTimeoutMs === undefined) return Number.POSITIVE_INFINITY;
+		if (this.idleCheckStale) {
+			let deadline = Number.POSITIVE_INFINITY;
+			for (const state of this.splits.values()) {
+				if (state.status === "active" && !state.paused) {
+					deadline = Math.min(deadline, state.lastActivityAt + idleTimeoutMs);
+				}
+			}
+			this.nextIdleCheckAt = deadline;
+			this.idleCheckStale = false;
+		}
+		return this.nextIdleCheckAt;
+	}
+
+	private periodicEmissionEnabled(): boolean {
+		return (
+			this.intervalMs > 0 &&
+			this.strategy.kind !== "none" &&
+			(this.strategy.kind === "custom" || this.splits.hasTimestamped)
+		);
+	}
+
+	private async *onTimer(tickAt: number): AsyncGenerator<StreamElement<T>> {
+		if (
+			this.periodicEmissionEnabled() &&
+			tickAt >= this.nextPeriodicEmissionAt
+		) {
+			this.nextPeriodicEmissionAt = tickAt + this.intervalMs;
+			yield* this.emitPeriodicWatermarks();
+		}
+		const alignmentConfig = this.strategy.watermarkAlignment;
+		if (alignmentConfig && tickAt >= this.nextAlignmentPollAt) {
+			this.nextAlignmentPollAt = tickAt + alignmentConfig.updateIntervalMs;
+			await this.waitForAlignmentProgress();
+		} else if (this.alignment && !this.splits.hasRoutable) {
+			await this.alignment.waitUntilAllowed();
+		}
+		if (this.idleTimeoutMs !== undefined) {
+			yield* this.markIdleSplits(tickAt, this.idleTimeoutMs);
+		}
+	}
+
+	private async *emitPeriodicWatermarks(): AsyncGenerator<StreamElement<T>> {
+		for (const state of this.splits.values()) {
+			if (state.paused) continue;
+			if (this.strategy.kind === "custom" && state.generator) {
+				yield* this.invokeGenerator(state, true);
+			} else if (
+				this.strategy.kind === "bounded" &&
+				state.maximumTimestamp !== undefined
+			) {
+				const candidate = boundedOutOfOrdernessWatermark(
+					state.maximumTimestamp,
+					this.strategy.maxOutOfOrdernessMs,
+				);
+				if (candidate > state.currentWatermark) {
+					yield* this.emitSplitWatermark(state, candidate);
+				}
+			}
+		}
+	}
+
+	private async *markIdleSplits(
+		tickAt: number,
+		idleTimeoutMs: number,
+	): AsyncGenerator<StreamElement<T>> {
+		for (const state of this.splits.values()) {
+			if (
+				state.status === "active" &&
+				!state.paused &&
+				tickAt - state.lastActivityAt >= idleTimeoutMs
+			) {
+				this.setSplitStatus(state, "idle");
+				yield* this.publishEmissions(1);
+			}
+		}
+		this.idleCheckStale = true;
+	}
+
+	private async *onControlElement(
+		element:
+			| StreamWatermark
+			| StreamWatermarkStatus
+			| StreamCheckpointBarrier
+			| StreamSideOutput,
+	): AsyncGenerator<StreamElement<T>> {
+		if (isStreamCheckpointBarrier(element)) {
+			if (element.isTerminal) {
+				this.terminalCheckpoint = element;
+			} else {
+				yield withCheckpointState(element, this.stateKey, this.snapshot());
+			}
+		} else if (isStreamSideOutput(element)) {
+			yield* this.onSideOutput(element);
+		} else if (isStreamWatermarkStatus(element)) {
+			yield* this.onSplitStatus(element);
+		} else if (isStreamWatermark(element)) {
+			yield* this.onSplitWatermark(element);
+		} else {
+			yield* this.onRecord(element as StreamRecord<T>);
+		}
+	}
+
+	private async *onSideOutput(
+		element: StreamSideOutput,
+	): AsyncGenerator<StreamElement<T>> {
+		const state = this.stateFor(undefined);
+		state.lastActivityAt = Date.now();
+		if (state.status === "idle") this.setSplitStatus(state, "active");
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+		yield element;
+	}
+
+	private async *onSplitStatus(
+		element: StreamWatermarkStatus,
+	): AsyncGenerator<StreamElement<T>> {
+		const state = this.stateFor(
+			element.sourceSplitId,
+			element.sourceOperatorId,
+			element.sourceSubtaskIndex,
+		);
+		this.setSplitStatus(state, element.status);
+		if (element.status === "active") state.lastActivityAt = Date.now();
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+		if (this.alignment && this.splits.hasRoutable) {
+			await this.updateSplitPauseState();
+		}
+	}
+
+	private async *onSplitWatermark(
+		element: StreamWatermark,
+	): AsyncGenerator<StreamElement<T>> {
+		assertWatermarkTimestamp(element.timestamp);
+		const state = this.stateFor(
+			element.sourceSplitId,
+			element.sourceOperatorId,
+			element.sourceSubtaskIndex,
+		);
+		if (element.timestamp > state.currentWatermark) {
+			this.splits.setWatermark(state, element.timestamp);
+		}
+		this.setSplitStatus(state, "active");
+		state.lastActivityAt = Date.now();
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+		if (this.alignment && this.splits.hasRoutable) {
+			await this.updateSplitPauseState();
+		}
+	}
+
+	private async *onRecord(
+		element: StreamRecord<T>,
+	): AsyncGenerator<StreamElement<T>> {
+		const state = this.stateFor(
+			element.sourceSplitId,
+			element.sourceOperatorId,
+			element.sourceSubtaskIndex,
+		);
+		state.lastActivityAt = Date.now();
+		if (state.status === "idle") this.setSplitStatus(state, "active");
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+		const timestamp = element.timestamp;
+		if (timestamp === undefined) {
+			if (this.strategy.kind !== "none") {
+				throw new Error(
+					"Watermark generation requires assigned event timestamps",
 				);
 			}
+			yield withoutSourceSplitId(element);
+		} else {
+			assertEventTimestamp(timestamp);
+			if (this.strategy.kind === "bounded") {
+				this.observeTimestamp(state, timestamp);
+			}
+			yield withoutSourceSplitId(element);
+			if (this.strategy.kind === "custom" && state.generator) {
+				yield* this.invokeGenerator(state, false, element.value, timestamp);
+			} else if (this.emitOnEvent) {
+				const candidate = boundedOutOfOrdernessWatermark(
+					state.maximumTimestamp ?? timestamp,
+					this.strategy.maxOutOfOrdernessMs,
+				);
+				if (candidate > state.currentWatermark) {
+					yield* this.emitSplitWatermark(state, candidate);
+				}
+			}
+		}
+		if (this.alignment) await this.waitForAlignmentProgress();
+	}
+
+	private observeTimestamp(state: WatermarkSplitState, timestamp: number) {
+		const isFirstTimestamp = state.maximumTimestamp === undefined;
+		this.splits.setMaximumTimestamp(
+			state,
+			isFirstTimestamp
+				? timestamp
+				: Math.max(state.maximumTimestamp!, timestamp),
+		);
+		if (isFirstTimestamp && this.intervalMs > 0) {
+			this.nextPeriodicEmissionAt = Date.now() + this.intervalMs;
+		}
+	}
+
+	private outputNeedsReconcile(): boolean {
+		if ((this.splits.hasActive ? "active" : "idle") !== this.outputStatus) {
+			return true;
+		}
+		const minimum = this.splits.minimumActiveWatermark();
+		return minimum !== undefined && minimum > this.currentWatermark;
+	}
+
+	private async *reconcileOutput(): AsyncGenerator<StreamElement<T>> {
+		yield* this.reconcileOutputStatus();
+		yield* this.reconcileOutputWatermark();
+	}
+
+	private async *reconcileOutputStatus(): AsyncGenerator<StreamElement<T>> {
+		const nextStatus = this.splits.hasActive ? "active" : "idle";
+		if (nextStatus === this.outputStatus) return;
+		this.outputStatus = nextStatus;
+		if (this.alignment) await this.alignment.reportStatus(nextStatus);
+		yield watermarkStatusElement(nextStatus);
+		await this.updateSplitPauseState();
+	}
+
+	private async *reconcileOutputWatermark(): AsyncGenerator<StreamElement<T>> {
+		const nextWatermark = this.splits.minimumActiveWatermark();
+		if (nextWatermark === undefined || nextWatermark <= this.currentWatermark) {
+			return;
+		}
+		this.currentWatermark = nextWatermark;
+		if (this.alignment) await this.alignment.reportWatermark(nextWatermark);
+		yield watermarkElement(nextWatermark);
+		if (this.alignment) await this.waitForAlignmentProgress();
+	}
+
+	/** Advance one split watermark; returns the number of emitted changes. */
+	private applySplitWatermark(
+		state: WatermarkSplitState,
+		timestamp: number,
+	): number {
+		assertWatermarkTimestamp(timestamp);
+		if (timestamp <= state.currentWatermark) return 0;
+		let emissions = 1;
+		if (state.status === "idle") {
+			this.setSplitStatus(state, "active");
+			emissions += 1;
+		}
+		this.splits.setWatermark(state, timestamp);
+		state.lastActivityAt = Date.now();
+		return emissions;
+	}
+
+	private async *emitSplitWatermark(
+		state: WatermarkSplitState,
+		timestamp: number,
+	): AsyncGenerator<StreamElement<T>> {
+		yield* this.publishEmissions(this.applySplitWatermark(state, timestamp));
+	}
+
+	private async *invokeGenerator(
+		state: WatermarkSplitState,
+		periodic: boolean,
+		value?: unknown,
+		timestamp = 0,
+	): AsyncGenerator<StreamElement<T>> {
+		let callbackError: unknown;
+		let callbackFailed = false;
+		let emissions = 0;
+		this.callbackState = state;
+		this.callbackEmissions = 0;
+		try {
+			if (periodic) state.generator!.onPeriodicEmit(this.watermarkOutput);
+			else state.generator!.onEvent(value, timestamp, this.watermarkOutput);
+		} catch (error) {
+			callbackFailed = true;
+			callbackError = error;
+		} finally {
+			emissions = this.callbackEmissions;
+			this.callbackState = undefined;
+		}
+		if (callbackFailed) throw callbackError;
+		yield* this.publishEmissions(emissions);
+	}
+
+	/** Publish each split watermark or status change a split emitted. */
+	private async *publishEmissions(
+		emissions: number,
+	): AsyncGenerator<StreamElement<T>> {
+		for (let index = 0; index < emissions; index += 1) {
+			if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+			await this.updateSplitPauseState();
+		}
+	}
+
+	private requireCallbackState(): WatermarkSplitState {
+		if (!this.callbackState) {
+			throw new Error(
+				"Watermark output is only available during generator callbacks",
+			);
+		}
+		return this.callbackState;
+	}
+
+	private async waitForAlignmentProgress(): Promise<void> {
+		if (this.splits.hasRoutable && this.context.sourceReaderControl) {
+			await this.updateSplitPauseState();
+		} else {
+			await this.alignment!.waitUntilAllowed();
+		}
+	}
+
+	/** Pause splits that drift beyond the alignment window; resume the rest. */
+	private async updateSplitPauseState(): Promise<void> {
+		const readerControl = this.context.sourceReaderControl;
+		if (!this.alignment || !readerControl || !this.splits.hasRoutable) return;
+		const alignment = await this.alignment.alignmentState();
+		const groups = new Map<string, SplitPauseGroup>();
+		for (const state of this.splits.values()) {
+			if (!isRoutableSplit(state)) continue;
+			const alignedWatermark = alignment.alignedWatermark;
+			const shouldPause =
+				state.status === "active" &&
+				alignedWatermark !== undefined &&
+				Number.isSafeInteger(alignedWatermark) &&
+				Number.isSafeInteger(state.currentWatermark) &&
+				BigInt(state.currentWatermark) - BigInt(alignedWatermark) >
+					BigInt(alignment.maxAllowedDriftMs);
+			if (shouldPause === state.paused) continue;
+			const group = pauseGroupFor(groups, state);
+			(shouldPause ? group.splitsToPause : group.splitsToResume).push(
+				state.splitId!,
+			);
+			group.updates.push(state);
+		}
+		for (const group of groups.values()) {
+			await readerControl.pauseOrResumeSplits(
+				group.sourceOperatorId,
+				group.sourceSubtaskIndex,
+				group.splitsToPause,
+				group.splitsToResume,
+				this.context.signal,
+			);
+			for (const state of group.updates) {
+				state.paused = !state.paused;
+				if (!state.paused) {
+					state.lastActivityAt = Date.now();
+					this.idleCheckStale = true;
+				}
+			}
+		}
+	}
+
+	private async *finish(): AsyncGenerator<StreamElement<T>> {
+		if (this.outputStatus === "idle") {
+			this.outputStatus = "active";
+			if (this.alignment) await this.alignment.reportStatus("active");
 			yield watermarkStatusElement("active");
 		}
-		if (currentWatermark < Number.POSITIVE_INFINITY) {
-			currentWatermark = Number.POSITIVE_INFINITY;
+		if (this.currentWatermark < Number.POSITIVE_INFINITY) {
+			this.currentWatermark = Number.POSITIVE_INFINITY;
 			yield watermarkElement(Number.POSITIVE_INFINITY);
 		}
-		if (alignmentParticipantId) {
-			await context.watermarkAlignment!.finish(alignmentParticipantId);
+		if (this.alignment) await this.alignment.finish();
+		if (this.terminalCheckpoint) {
+			yield withCheckpointState(
+				this.terminalCheckpoint,
+				this.stateKey,
+				this.snapshot(),
+			);
 		}
-		if (terminalCheckpoint) {
-			yield withCheckpointState(terminalCheckpoint, stateKey, snapshotState());
-		}
+	}
 
-		function requireOutputState(): WatermarkSplitState {
-			if (!callbackSplitState) {
-				throw new Error(
-					"Watermark output is only available during generator callbacks",
-				);
+	private snapshot(): WatermarkGeneratorSnapshot {
+		const splits: WatermarkSplitSnapshot[] = [];
+		for (const state of this.splits.values()) {
+			splits.push({
+				...(state.splitId !== undefined && { splitId: state.splitId }),
+				...(state.sourceOperatorId !== undefined && {
+					sourceOperatorId: state.sourceOperatorId,
+				}),
+				...(state.sourceSubtaskIndex !== undefined && {
+					sourceSubtaskIndex: state.sourceSubtaskIndex,
+				}),
+				...(state.maximumTimestamp !== undefined && {
+					maximumTimestamp: state.maximumTimestamp,
+				}),
+				currentWatermark: state.currentWatermark,
+			});
+		}
+		return { currentWatermark: this.currentWatermark, splits };
+	}
+
+	private setSplitStatus(state: WatermarkSplitState, status: SplitStatus) {
+		if (this.splits.setStatus(state, status) && status === "active") {
+			this.idleCheckStale = true;
+		}
+	}
+
+	private stateFor(
+		splitId: string | undefined,
+		sourceOperatorId?: number,
+		sourceSubtaskIndex?: number,
+	): WatermarkSplitState {
+		const cached = this.cachedState;
+		if (
+			cached &&
+			splitId === this.cachedSplitId &&
+			sourceOperatorId === this.cachedOperatorId &&
+			sourceSubtaskIndex === this.cachedSubtaskIndex
+		) {
+			return cached;
+		}
+		if (splitId !== undefined) {
+			validateSplitMetadata(splitId, sourceOperatorId, sourceSubtaskIndex);
+			if (!this.explicitSplitMode) {
+				this.explicitSplitMode = true;
+				if (!this.defaultSplitObserved)
+					this.deleteSplitState(DEFAULT_SPLIT_KEY);
 			}
-			return callbackSplitState;
+		} else {
+			this.defaultSplitObserved = true;
 		}
+		const key = splitStateKey(splitId, sourceOperatorId, sourceSubtaskIndex);
+		let state = this.splits.get(key);
+		if (!state) {
+			state = this.addSplitState(splitId, sourceOperatorId, sourceSubtaskIndex);
+		} else if (
+			sourceOperatorId !== undefined &&
+			state.sourceOperatorId === undefined
+		) {
+			this.splits.setRoute(state, sourceOperatorId, sourceSubtaskIndex);
+		}
+		this.cachedSplitId = splitId;
+		this.cachedOperatorId = sourceOperatorId;
+		this.cachedSubtaskIndex = sourceSubtaskIndex;
+		this.cachedState = state;
+		return state;
+	}
 
-		function isOutputIdle(): boolean {
-			return outputStatus === "idle";
-		}
+	private addSplitState(
+		splitId: string | undefined,
+		sourceOperatorId: number | undefined,
+		sourceSubtaskIndex: number | undefined,
+		saved?: WatermarkSplitSnapshot,
+	): WatermarkSplitState {
+		const state: WatermarkSplitState = {
+			key: splitStateKey(splitId, sourceOperatorId, sourceSubtaskIndex),
+			splitId,
+			sourceOperatorId,
+			sourceSubtaskIndex,
+			generator: this.strategy.createWatermarkGenerator(),
+			maximumTimestamp: saved?.maximumTimestamp,
+			currentWatermark: saved?.currentWatermark ?? Number.NEGATIVE_INFINITY,
+			status: "active",
+			lastActivityAt: Date.now(),
+			paused: false,
+		};
+		this.splits.add(state);
+		this.idleCheckStale = true;
+		return state;
+	}
 
-		function requireOutputEmissions(): StreamElement<T>[] {
-			return callbackOutput!;
-		}
-	})();
+	private deleteSplitState(key: string): boolean {
+		this.cachedState = undefined;
+		return this.splits.delete(key);
+	}
+}
+
+function pauseGroupFor(
+	groups: Map<string, SplitPauseGroup>,
+	state: WatermarkSplitState,
+): SplitPauseGroup {
+	const key = `${state.sourceOperatorId}:${state.sourceSubtaskIndex}`;
+	let group = groups.get(key);
+	if (!group) {
+		group = {
+			sourceOperatorId: state.sourceOperatorId!,
+			sourceSubtaskIndex: state.sourceSubtaskIndex!,
+			splitsToPause: [],
+			splitsToResume: [],
+			updates: [],
+		};
+		groups.set(key, group);
+	}
+	return group;
+}
+
+function isRoutableSplit(state: WatermarkSplitState): boolean {
+	return (
+		state.splitId !== undefined &&
+		state.sourceOperatorId !== undefined &&
+		state.sourceSubtaskIndex !== undefined
+	);
+}
+
+function validateSplitMetadata(
+	splitId: string,
+	sourceOperatorId: number | undefined,
+	sourceSubtaskIndex: number | undefined,
+): void {
+	if (typeof splitId !== "string" || splitId.length === 0) {
+		throw new TypeError("Source split IDs must be non-empty strings");
+	}
+	if (
+		(sourceOperatorId === undefined) !== (sourceSubtaskIndex === undefined) ||
+		(sourceOperatorId !== undefined &&
+			(!Number.isSafeInteger(sourceOperatorId) || sourceOperatorId < 1)) ||
+		(sourceSubtaskIndex !== undefined &&
+			(!Number.isSafeInteger(sourceSubtaskIndex) || sourceSubtaskIndex < 0))
+	) {
+		throw new TypeError("Source split control metadata is invalid");
+	}
 }
 
 export function rescaleWatermarkGeneratorState(

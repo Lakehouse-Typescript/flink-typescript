@@ -188,6 +188,51 @@ test("keyed shuffles attach the routed key on every path", async () => {
 	assert.equal(watermark.kind, "watermark");
 });
 
+test("routed keys stay off record copies but follow broadcast copies", async () => {
+	const signal = new AbortController().signal;
+	const [routed] = await collect(
+		keyedShuffle(
+			plainInput([row({ key: "a" })]),
+			1,
+			(value) => value.key,
+			signal,
+			1,
+			true,
+		)[0],
+	);
+	assert.deepEqual(routed, row({ key: "a" }));
+	assert.deepEqual(Object.keys(routed), ["value", "timestamp"]);
+	assert.deepEqual(readRoutedKey({ ...routed, value: "mapped" }), {
+		found: false,
+		key: undefined,
+	});
+	assert.deepEqual(readRoutedKey(structuredClone(routed)), {
+		found: false,
+		key: undefined,
+	});
+
+	const copies = (
+		await Promise.all(
+			partitionStream(
+				plainInput([routed, row("untagged")]),
+				{ kind: "broadcast" },
+				1,
+				2,
+				signal,
+			).map(collect),
+		)
+	).flat();
+	assert.equal(copies.length, 4);
+	for (const copy of copies) {
+		const tagged = copy.value !== "untagged";
+		if (tagged) assert.notEqual(copy, routed);
+		assert.deepEqual(
+			readRoutedKey(copy),
+			tagged ? { found: true, key: "a" } : { found: false, key: undefined },
+		);
+	}
+});
+
 /** Records from two producer subtasks of operator 5, tagged as such. */
 function producerRecords(count) {
 	return [0, 1].map((subtaskIndex) =>

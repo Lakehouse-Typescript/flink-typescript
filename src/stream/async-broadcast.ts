@@ -4,6 +4,7 @@ import {
 	isAbortSafeForRead,
 } from "./async-iterable.js";
 import { copyProducerSubtask } from "./producer-subtask.js";
+import { copyRoutedKey } from "./routed-key.js";
 import type { MaybePromise } from "./types.js";
 import { isPromiseLike } from "./types.js";
 
@@ -221,5 +222,6 @@ function cloneStreamElement<T>(element: T): T {
 	) as T & object;
 	// Forward partitioning routes by the producer subtask, so the copy keeps it.
 	copyProducerSubtask(element, clone);
+	copyRoutedKey(element, clone);
 	return clone;
 }

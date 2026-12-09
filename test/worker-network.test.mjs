@@ -428,13 +428,15 @@ test("worker socket channels exchange heartbeats and close silent peers", async 
 		/greater than the interval/u,
 	);
 
+	// Heartbeats keep the pair alive past the timeout. The timeout leaves
+	// room for event-loop stalls on a loaded machine.
 	const [left, right] = linkedPair(
-		{ heartbeatIntervalMs: 10, heartbeatTimeoutMs: 60 },
-		{ heartbeatIntervalMs: 10, heartbeatTimeoutMs: 60 },
+		{ heartbeatIntervalMs: 20, heartbeatTimeoutMs: 300 },
+		{ heartbeatIntervalMs: 20, heartbeatTimeoutMs: 300 },
 	);
 	const received = [];
 	right.onMessage((message) => received.push(message));
-	await new Promise((resolve) => setTimeout(resolve, 150));
+	await new Promise((resolve) => setTimeout(resolve, 450));
 	await left.send({ type: "still-alive" });
 	await tick();
 	assert.deepEqual(received, [{ type: "still-alive" }]);

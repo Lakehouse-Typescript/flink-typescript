@@ -1,8 +1,11 @@
+import { SOURCE_SPLIT_FINISHED_STATUS } from "./async-iterable.js";
 import { validateParallelism } from "./local-exchange.js";
 import { cloneCheckpointState } from "./checkpoint-storage.js";
 import type {
 	CheckpointableStreamSource,
+	MaybePromise,
 	ParallelCheckpointableStreamSource,
+	SourceContext,
 	SourceReaderContext,
 	SourceReaderEvent,
 	SourceReaderInfo,
@@ -10,15 +13,83 @@ import type {
 	SplitStreamSource,
 	StreamInput,
 	StreamSourceReader,
+	StreamSplitEnumerator,
 } from "./types.js";
-import type { WorkerSourceReaderAction } from "./worker-exchange.js";
-import type { WorkerRuntimeContext } from "./worker-exchange.js";
+import type {
+	WorkerRuntimeContext,
+	WorkerSourceEnumeratorAction,
+	WorkerSourceReaderAction,
+} from "./worker-exchange.js";
+
+/**
+ * Optional enumerator method for splits that were assigned before a checkpoint
+ * but are missing from the receiving reader's snapshot. On restore the runtime
+ * calls it before `start()`, once per original reader. An enumerator without
+ * it gets the splits assigned to the same reader again.
+ */
+export interface SplitEnumeratorWithSplitsBack<SplitT> {
+	addSplitsBack?(
+		splits: readonly SplitT[],
+		subtaskIndex: number,
+	): MaybePromise<void>;
+}
+
+/**
+ * Reader event that announces a split finished: the reader emits no more
+ * events for it, so watermark generation stops waiting for its progress.
+ * Readers yield it from `read()` after the split's last event.
+ */
+export interface SourceSplitFinishedEvent {
+	readonly kind: "split-finished";
+	readonly splitId: string;
+}
+
+/** Events a split source reader may emit from `read()`. */
+export type SplitSourceReaderEvent<T> =
+	| SourceReaderEvent<T>
+	| SourceSplitFinishedEvent;
+
+interface ReturnedSplit {
+	readonly subtaskIndex: number;
+	readonly split: unknown;
+}
+
+/** An assignment the enumerator made before its snapshot that a reader had not acknowledged. */
+interface InFlightAssignment extends ReturnedSplit {
+	readonly sequence: number;
+}
 
 interface SplitSourceCheckpoint {
 	readonly version: 1;
 	readonly readerState: readonly unknown[];
+	/** Sequence of the last enumerator action applied before the reader snapshot. */
+	readonly appliedAction?: number;
+	/** Subtask 0: enumerator snapshot, taken before any reader snapshot. */
 	readonly enumeratorState?: unknown;
+	/** Subtask 0: assignments not yet acknowledged at the enumerator snapshot. */
+	readonly assignmentsInFlight?: readonly InFlightAssignment[];
+	/** Subtask 0: in-flight splits that a rescale handed back to the enumerator. */
+	readonly returnedSplits?: readonly ReturnedSplit[];
 }
+
+type EnumeratorSnapshotFields = Pick<
+	SplitSourceCheckpoint,
+	"enumeratorState" | "assignmentsInFlight"
+>;
+
+/** Actions an enumerator sends to a reader, in the order it sends them. */
+type SplitReaderAction =
+	| { readonly kind: "assign"; readonly split: unknown }
+	| { readonly kind: "no-more" }
+	| { readonly kind: "event"; readonly event: unknown };
+
+type SplitEnumerator<SplitT, EnumeratorState, SourceEventT> =
+	StreamSplitEnumerator<SplitT, EnumeratorState, SourceEventT> &
+		SplitEnumeratorWithSplitsBack<SplitT>;
+
+/** Runtime messages carried as source events between workers. */
+const SPLIT_ACTION_KEY = "__flinkTsSplitAction";
+const SPLIT_BARRIER_KEY = "__flinkTsSplitBarrier";
 
 /** Adapt a split source to the checkpointed reader contract used by the graph. */
 export function toParallelCheckpointableSource<
@@ -29,7 +100,7 @@ export function toParallelCheckpointableSource<
 >(
 	source: SplitStreamSource<T, SplitT, EnumeratorState, SourceEventT>,
 ): ParallelCheckpointableStreamSource<T> {
-	const adapted: ParallelCheckpointableStreamSource<T> = {
+	return {
 		supportsRestore: true,
 		snapshotState: () => undefined,
 		restoreState: () => {},
@@ -43,450 +114,885 @@ export function toParallelCheckpointableSource<
 						context,
 					)
 				: rescaleSplitSourceStates(oldParallelism, newParallelism, states),
-		async createSubtaskSources(parallelism, context, restoredStates) {
-			validateParallelism(parallelism);
-			if (restoredStates.length !== parallelism) {
-				throw new Error(
-					"Split source requires restored state for every source reader",
-				);
-			}
+		createSubtaskSources: async (parallelism, context, restoredStates) =>
+			new SplitSourceSubtasks(
+				source,
+				parallelism,
+				context,
+				restoredStates,
+			).create(),
+	};
+}
 
-			const runtime = context.workerRuntime;
-			const sourceId = context.operatorId;
-			if (sourceId === undefined) {
-				throw new Error("Split source requires its graph operator ID");
+/**
+ * Applies enumerator actions to one reader in sequence order. A snapshot
+ * pauses it so the reader state and the applied sequence agree.
+ */
+class SplitReaderInbox<SplitT, SourceEventT> {
+	/** Highest sequence applied; lower sequences were applied before it. */
+	applied = 0;
+	private queued = 0;
+	private readonly early = new Map<
+		number,
+		{
+			readonly action: SplitReaderAction;
+			readonly resolve: () => void;
+			readonly reject: (error: unknown) => void;
+		}
+	>();
+	private tail: Promise<void> = Promise.resolve();
+	private current: Promise<void> | undefined;
+	private paused = false;
+	private resumed: Promise<void> = Promise.resolve();
+	private release: () => void = () => {};
+
+	constructor(
+		private readonly reader: StreamSourceReader<unknown, SplitT, SourceEventT>,
+	) {}
+
+	receive(sequence: number, action: SplitReaderAction): Promise<void> {
+		if (sequence <= this.queued || this.early.has(sequence)) {
+			return Promise.reject(
+				new Error(`Split source action ${sequence} was delivered twice`),
+			);
+		}
+		return new Promise<void>((resolve, reject) => {
+			this.early.set(sequence, { action, resolve, reject });
+			for (
+				let next = this.early.get(this.queued + 1);
+				next;
+				next = this.early.get(this.queued + 1)
+			) {
+				this.queued += 1;
+				this.early.delete(this.queued);
+				this.enqueue(next.action, this.queued).then(next.resolve, next.reject);
 			}
-			const ownsEnumerator = !runtime || runtime.workerIndex === 0;
-			const restoredEnumeratorState = readSplitSourceCheckpoint(
-				restoredStates[0],
-				0,
-			)?.enumeratorState as EnumeratorState | undefined;
-			const enumerator = ownsEnumerator
-				? await source.createEnumerator(context, restoredEnumeratorState)
-				: undefined;
-			const registeredReaders = new Map<number, SourceReaderInfo>();
-			const registerReader = async (
-				subtaskIndex: number,
-				readerInfo: SourceReaderInfo,
-			) => {
-				validateSubtaskIndex(subtaskIndex, parallelism);
-				const previous = registeredReaders.get(subtaskIndex);
-				if (previous?.workerId === readerInfo.workerId) return;
-				registeredReaders.set(subtaskIndex, readerInfo);
+		});
+	}
+
+	/** Apply an action that carries no sequence, after queued actions. */
+	receiveUnsequenced(action: SplitReaderAction): Promise<void> {
+		return this.enqueue(action, undefined);
+	}
+
+	/** Wait for the action being applied, then hold the rest until `resume()`. */
+	async pause(): Promise<void> {
+		if (!this.paused) {
+			this.paused = true;
+			this.resumed = new Promise((resolve) => {
+				this.release = resolve;
+			});
+		}
+		await this.current?.catch(() => {});
+	}
+
+	resume(): void {
+		this.paused = false;
+		this.release();
+	}
+
+	private enqueue(
+		action: SplitReaderAction,
+		sequence: number | undefined,
+	): Promise<void> {
+		const run = this.tail.then(async () => {
+			while (this.paused) await this.resumed;
+			const applying = Promise.resolve().then(() =>
+				applyReaderAction(this.reader, action),
+			);
+			this.current = applying;
+			try {
+				await applying;
+				if (sequence !== undefined) this.applied = sequence;
+			} finally {
+				this.current = undefined;
+			}
+		});
+		this.tail = run.catch(() => {});
+		return run;
+	}
+}
+
+/**
+ * Enumerator-side queue for one reader. Every action gets a sequence number.
+ * After an enumerator snapshot, the valve holds new actions until the reader
+ * takes its own snapshot for that checkpoint.
+ */
+class SplitReaderOutbox {
+	private nextSequence = 1;
+	private readonly unacknowledged = new Map<number, SplitReaderAction>();
+	private held:
+		| { readonly sequence: number; readonly action: SplitReaderAction }[]
+		| undefined;
+	private heldFor: bigint | undefined;
+	private finished = false;
+	private failure: { readonly error: unknown } | undefined;
+
+	constructor(
+		readonly subtaskIndex: number,
+		private readonly transmit: (
+			sequence: number,
+			action: SplitReaderAction,
+		) => Promise<void>,
+	) {}
+
+	send(action: SplitReaderAction): Promise<void> {
+		if (this.failure) return Promise.reject(this.failure.error);
+		const sequence = this.nextSequence++;
+		this.unacknowledged.set(sequence, action);
+		if (this.held) {
+			this.held.push({ sequence, action });
+			return Promise.resolve();
+		}
+		return this.dispatch(sequence, action);
+	}
+
+	/** Assignments sent but not acknowledged, cloned for a checkpoint. */
+	inFlightAssignments(): InFlightAssignment[] {
+		const assignments: InFlightAssignment[] = [];
+		for (const [sequence, action] of this.unacknowledged) {
+			if (action.kind === "assign") {
+				assignments.push({
+					subtaskIndex: this.subtaskIndex,
+					sequence,
+					split: cloneCheckpointState(action.split),
+				});
+			}
+		}
+		return assignments;
+	}
+
+	/** Hold later actions until the reader passes `checkpointId`. */
+	closeValve(checkpointId: bigint): void {
+		if (this.finished) return;
+		this.held ??= [];
+		this.heldFor = checkpointId;
+	}
+
+	/** The reader reached `checkpointId`; deliver held actions after its snapshot. */
+	openValve(checkpointId: bigint): void {
+		if (this.failure) throw this.failure.error;
+		if (this.heldFor === undefined || this.heldFor > checkpointId) return;
+		this.flush();
+	}
+
+	finish(): void {
+		this.finished = true;
+		this.flush();
+	}
+
+	private flush(): void {
+		const held = this.held ?? [];
+		this.held = undefined;
+		this.heldFor = undefined;
+		for (const { sequence, action } of held) {
+			// The reader applies these after its snapshot, so do not wait here.
+			this.dispatch(sequence, action).catch((error: unknown) => {
+				this.failure ??= { error };
+			});
+		}
+	}
+
+	private async dispatch(
+		sequence: number,
+		action: SplitReaderAction,
+	): Promise<void> {
+		await this.transmit(sequence, action);
+		this.unacknowledged.delete(sequence);
+	}
+}
+
+/** One enumerator snapshot and the assignments it could not see in reader snapshots. */
+interface EnumeratorCheckpoint {
+	readonly checkpointId: bigint;
+	readonly enumeratorState: Promise<unknown>;
+	readonly assignmentsInFlight: readonly InFlightAssignment[];
+}
+
+/**
+ * Orders enumerator and reader snapshots like Flink's source coordinator: the
+ * first reader to reach a checkpoint snapshots the enumerator, records
+ * unacknowledged assignments, and closes every reader's valve.
+ */
+class SplitEnumeratorCoordinator<SplitT, EnumeratorState, SourceEventT> {
+	private readonly checkpoints = new Map<bigint, EnumeratorCheckpoint>();
+	private latestCheckpointId: bigint | undefined;
+
+	constructor(
+		private readonly enumerator: SplitEnumerator<
+			SplitT,
+			EnumeratorState,
+			SourceEventT
+		>,
+		private readonly context: SourceContext,
+		readonly outboxes: ReadonlyMap<number, SplitReaderOutbox>,
+	) {}
+
+	/** Reader `subtaskIndex` reached `checkpointId` and is about to snapshot. */
+	barrier(
+		subtaskIndex: number,
+		checkpointId: bigint,
+	): EnumeratorCheckpoint | undefined {
+		const checkpoint = this.begin(checkpointId);
+		this.outboxes.get(subtaskIndex)?.openValve(checkpointId);
+		return checkpoint;
+	}
+
+	/** Enumerator fields of subtask 0's snapshot. */
+	async snapshot(
+		checkpoint: EnumeratorCheckpoint | undefined,
+		checkpointId: bigint | undefined,
+	): Promise<EnumeratorSnapshotFields> {
+		if (!checkpoint) {
+			return {
+				enumeratorState: await this.enumerator.snapshotState(
+					this.context,
+					checkpointId,
+				),
+			};
+		}
+		this.checkpoints.delete(checkpoint.checkpointId);
+		return {
+			enumeratorState: await checkpoint.enumeratorState,
+			...(checkpoint.assignmentsInFlight.length > 0 && {
+				assignmentsInFlight: checkpoint.assignmentsInFlight,
+			}),
+		};
+	}
+
+	readerFinished(subtaskIndex: number): void {
+		this.outboxes.get(subtaskIndex)?.finish();
+	}
+
+	private begin(checkpointId: bigint): EnumeratorCheckpoint | undefined {
+		const existing = this.checkpoints.get(checkpointId);
+		if (
+			existing ||
+			(this.latestCheckpointId !== undefined &&
+				checkpointId <= this.latestCheckpointId)
+		) {
+			// A late barrier for an older checkpoint has nothing left to order.
+			return existing;
+		}
+		this.checkpoints.clear();
+		this.latestCheckpointId = checkpointId;
+		const assignmentsInFlight: InFlightAssignment[] = [];
+		for (const outbox of this.outboxes.values()) {
+			assignmentsInFlight.push(...outbox.inFlightAssignments());
+			outbox.closeValve(checkpointId);
+		}
+		const checkpoint: EnumeratorCheckpoint = {
+			checkpointId,
+			assignmentsInFlight,
+			enumeratorState: snapshotNow(() =>
+				this.enumerator.snapshotState(this.context, checkpointId),
+			),
+		};
+		this.checkpoints.set(checkpointId, checkpoint);
+		return checkpoint;
+	}
+}
+
+/** Services a reader subtask needs from the split source that created it. */
+interface SplitReaderHost<SplitT, EnumeratorState, SourceEventT> {
+	readonly enumerator:
+		| SplitEnumerator<SplitT, EnumeratorState, SourceEventT>
+		| undefined;
+	readerBarrier(
+		subtaskIndex: number,
+		checkpointId: bigint,
+	): Promise<EnumeratorCheckpoint | undefined>;
+	enumeratorSnapshot(
+		checkpoint: EnumeratorCheckpoint | undefined,
+		checkpointId: bigint | undefined,
+	): Promise<EnumeratorSnapshotFields>;
+	reportReaderFinished(subtaskIndex: number): Promise<void>;
+}
+
+/** One reader created on this worker and the source subtask that drives it. */
+class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
+	readonly inbox: SplitReaderInbox<SplitT, SourceEventT>;
+	unregisterRemoteHandler: (() => void) | undefined;
+	unregisterControl: (() => void) | undefined;
+	private closed = false;
+
+	constructor(
+		readonly subtaskIndex: number,
+		readonly reader: StreamSourceReader<T, SplitT, SourceEventT>,
+		readonly context: SourceReaderContext<SourceEventT>,
+		private readonly host: SplitReaderHost<
+			SplitT,
+			EnumeratorState,
+			SourceEventT
+		>,
+	) {
+		this.inbox = new SplitReaderInbox(reader);
+	}
+
+	/** Handle an action relayed from the enumerator on worker 0. */
+	async receiveRemoteAction(action: WorkerSourceReaderAction): Promise<void> {
+		if (action.kind === "pause-resume") {
+			return pauseOrResumeSplits(
+				this.reader,
+				action.splitsToPause,
+				action.splitsToResume,
+			);
+		}
+		const sequenced =
+			action.kind === "event" ? readSequencedAction(action.event) : undefined;
+		return sequenced
+			? this.inbox.receive(sequenced.sequence, sequenced.action)
+			: this.inbox.receiveUnsequenced(action);
+	}
+
+	async snapshot(checkpointId: bigint | undefined): Promise<unknown> {
+		await this.inbox.pause();
+		try {
+			const checkpoint =
+				checkpointId === undefined
+					? undefined
+					: await this.host.readerBarrier(this.subtaskIndex, checkpointId);
+			const readerState = await this.reader.snapshotState(
+				this.context,
+				checkpointId,
+			);
+			const appliedAction = this.inbox.applied;
+			const enumeratorFields =
+				this.subtaskIndex === 0
+					? await this.host.enumeratorSnapshot(checkpoint, checkpointId)
+					: undefined;
+			return {
+				version: 1,
+				readerState,
+				...(appliedAction > 0 && { appliedAction }),
+				...enumeratorFields,
+			} satisfies SplitSourceCheckpoint;
+		} finally {
+			this.inbox.resume();
+		}
+	}
+
+	/** Release a reader whose source subtask never started. */
+	async discard(): Promise<void> {
+		this.unregisterRemoteHandler?.();
+		this.unregisterControl?.();
+		await this.reader.close?.(this.context);
+	}
+
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		try {
+			this.unregisterRemoteHandler?.();
+			this.unregisterControl?.();
+			await this.reader.close?.(this.context);
+		} finally {
+			await this.host.reportReaderFinished(this.subtaskIndex);
+		}
+	}
+
+	toSource(): CheckpointableStreamSource<T> {
+		const { reader } = this;
+		const enumerator =
+			this.subtaskIndex === 0 ? this.host.enumerator : undefined;
+		return {
+			supportsRestore: true,
+			checkpointMode: "request",
+			openWithCheckpoints: async () => {
+				let input: StreamInput<SourceReaderEvent<T>>;
 				try {
-					await enumerator?.addReader?.(subtaskIndex);
+					input = await reader.read(this.context);
 				} catch (error) {
-					if (previous) registeredReaders.set(subtaskIndex, previous);
-					else registeredReaders.delete(subtaskIndex);
+					await this.close();
 					throw error;
 				}
-			};
-			const localSubtasks = new Set(
-				runtime?.schedule
-					? runtime.schedule.tasks
-							.filter(
-								(task) =>
-									task.kind === "operator" &&
-									task.id === context.operatorId &&
-									task.workerId === runtime.workerId,
-							)
-							.map((task) => task.subtaskIndex)
-					: Array.from({ length: parallelism }, (_, index) => index),
+				return splitReaderEvents(
+					input as StreamInput<SplitSourceReaderEvent<T>>,
+				);
+			},
+			snapshotState: (_sourceContext, checkpointId) =>
+				this.snapshot(checkpointId),
+			...(reader.notifyCheckpointComplete !== undefined ||
+			enumerator?.notifyCheckpointComplete !== undefined
+				? {
+						notifyCheckpointComplete: async (checkpointId: bigint) => {
+							await reader.notifyCheckpointComplete?.(checkpointId);
+							await enumerator?.notifyCheckpointComplete?.(checkpointId);
+						},
+					}
+				: {}),
+			...(reader.notifyCheckpointAborted !== undefined ||
+			enumerator?.notifyCheckpointAborted !== undefined
+				? {
+						notifyCheckpointAborted: async (checkpointId: bigint) => {
+							await reader.notifyCheckpointAborted?.(checkpointId);
+							await enumerator?.notifyCheckpointAborted?.(checkpointId);
+						},
+					}
+				: {}),
+			close: () => this.close(),
+			restoreState: () => {},
+		};
+	}
+}
+
+/** Creates the readers of one worker and, on worker 0, runs the enumerator. */
+class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
+	implements SplitReaderHost<SplitT, EnumeratorState, SourceEventT>
+{
+	enumerator:
+		| SplitEnumerator<SplitT, EnumeratorState, SourceEventT>
+		| undefined;
+	private coordinator:
+		| SplitEnumeratorCoordinator<SplitT, EnumeratorState, SourceEventT>
+		| undefined;
+	private readonly runtime: WorkerRuntimeContext | undefined;
+	private readonly sourceId: number;
+	private readonly readers = new Map<
+		number,
+		SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT>
+	>();
+	private readonly registeredReaders = new Map<number, SourceReaderInfo>();
+	private readonly finishedSubtasks = new Set<number>();
+	private enumeratorStartCompleted = false;
+	private enumeratorClosed = false;
+	private unregisterEnumerator: (() => void) | undefined;
+	private unregisterReaderFinished: (() => void) | undefined;
+	private releaseEnumeratorRequests!: () => void;
+	private readonly enumeratorStarted = new Promise<void>((resolve) => {
+		this.releaseEnumeratorRequests = resolve;
+	});
+
+	constructor(
+		private readonly source: SplitStreamSource<
+			T,
+			SplitT,
+			EnumeratorState,
+			SourceEventT
+		>,
+		private readonly parallelism: number,
+		private readonly context: SourceContext,
+		private readonly restoredStates: readonly unknown[],
+	) {
+		validateParallelism(parallelism);
+		if (restoredStates.length !== parallelism) {
+			throw new Error(
+				"Split source requires restored state for every source reader",
 			);
-			const readers = new Map<
-				number,
-				{
-					readonly reader: StreamSourceReader<T, SplitT, SourceEventT>;
-					readonly context: SourceReaderContext<SourceEventT>;
-					readonly unregisterRemoteHandler?: () => void;
-					readonly unregisterControl?: () => void;
-				}
-			>();
+		}
+		if (context.operatorId === undefined) {
+			throw new Error("Split source requires its graph operator ID");
+		}
+		this.runtime = context.workerRuntime;
+		this.sourceId = context.operatorId;
+	}
 
-			const readerContext = (
-				subtaskIndex: number,
-			): SourceReaderContext<SourceEventT> => ({
-				...context,
-				subtaskIndex,
-				currentParallelism: () => parallelism,
-				requestSplit: async () => {
-					if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
-						await runtime.exchange.requestSourceSplit(
-							sourceId,
-							subtaskIndex,
-							context.signal,
-							runtime.workerId,
-						);
-						return;
-					}
-					if (!enumerator?.handleSplitRequest) {
-						throw new Error(
-							"The source split enumerator cannot handle split requests",
-						);
-					}
-					await enumerator.handleSplitRequest(
-						subtaskIndex,
-						runtime?.workerId ?? "local",
-					);
-				},
-				sendSourceEventToCoordinator: async (event) => {
-					if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
-						await runtime.exchange.sendSourceEventToEnumerator(
-							sourceId,
-							subtaskIndex,
-							event,
-							context.signal,
-						);
-						return;
-					}
-					await enumerator?.handleSourceEvent?.(
-						subtaskIndex,
-						structuredClone(event),
-					);
-				},
-			});
+	/** Whether this worker relays reader calls to the enumerator on worker 0. */
+	private get remoteFromEnumerator(): boolean {
+		return (
+			this.runtime !== undefined &&
+			this.runtime.workerCount > 1 &&
+			this.runtime.workerIndex !== 0
+		);
+	}
 
-			try {
-				for (const subtaskIndex of localSubtasks) {
-					const readerContextForSubtask = readerContext(subtaskIndex);
-					const reader = await source.createReader(readerContextForSubtask);
-					const target: {
-						readonly reader: StreamSourceReader<T, SplitT, SourceEventT>;
-						readonly context: SourceReaderContext<SourceEventT>;
-						unregisterRemoteHandler?: () => void;
-						unregisterControl?: () => void;
-					} = { reader, context: readerContextForSubtask };
-					readers.set(subtaskIndex, target);
-					await reader.restoreState(
-						(readSplitSourceCheckpoint(
-							restoredStates[subtaskIndex],
-							subtaskIndex,
-						)?.readerState as readonly SplitT[] | undefined) ?? [],
-						readerContextForSubtask,
-					);
-					if (context.sourceReaderControl) {
-						target.unregisterControl =
-							context.sourceReaderControl.registerReader(
-								sourceId,
-								subtaskIndex,
-								async (splitsToPause, splitsToResume) => {
-									if (!reader.pauseOrResumeSplits) {
-										throw new Error(
-											"Source reader must implement pauseOrResumeSplits for split watermark alignment",
-										);
-									}
-									await reader.pauseOrResumeSplits(
-										splitsToPause,
-										splitsToResume,
-									);
-								},
-							);
-					}
-					if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
-						target.unregisterRemoteHandler =
-							runtime.exchange.registerSourceReader(
-								sourceId,
-								subtaskIndex,
-								async (action) => applySplitAction(reader, action),
-							);
-						await runtime.exchange.registerSourceReaderAtEnumerator(
-							sourceId,
-							subtaskIndex,
-							runtime.workerId,
-							context.signal,
-						);
-					}
-				}
-			} catch (error) {
-				await closeReaders(readers.values());
-				await Promise.resolve()
-					.then(() => enumerator?.close?.(context))
-					.catch(() => {});
-				throw error;
+	async create(): Promise<CheckpointableStreamSource<T>[]> {
+		const ownsEnumerator = !this.runtime || this.runtime.workerIndex === 0;
+		const restoredEnumeratorState = readSplitSourceCheckpoint(
+			this.restoredStates[0],
+			0,
+		)?.enumeratorState as EnumeratorState | undefined;
+		this.enumerator = ownsEnumerator
+			? ((await this.source.createEnumerator(
+					this.context,
+					restoredEnumeratorState,
+				)) as SplitEnumerator<SplitT, EnumeratorState, SourceEventT>)
+			: undefined;
+		try {
+			for (const subtaskIndex of this.localSubtasks()) {
+				await this.createReader(subtaskIndex);
 			}
+		} catch (error) {
+			await closeReaders(this.readers.values());
+			await Promise.resolve()
+				.then(() => this.enumerator?.close?.(this.context))
+				.catch(() => {});
+			throw error;
+		}
+		try {
+			if (this.enumerator) await this.startEnumerator(this.enumerator);
+			await Promise.all(
+				[...this.readers.values()].map(({ reader, context }) =>
+					reader.start?.(context),
+				),
+			);
+		} catch (error) {
+			this.releaseEnumeratorRequests();
+			await closeReaders(this.readers.values());
+			this.unregisterEnumerator?.();
+			this.unregisterReaderFinished?.();
+			await this.enumerator?.close?.(this.context);
+			throw error;
+		}
+		return Array.from(
+			{ length: this.parallelism },
+			(_, subtaskIndex) =>
+				this.readers.get(subtaskIndex)?.toSource() ??
+				emptyCheckpointableSource<T>(),
+		);
+	}
 
-			let unregisterEnumerator: (() => void) | undefined;
-			let unregisterReaderFinished: (() => void) | undefined;
-			let releaseEnumeratorRequests!: () => void;
-			const enumeratorStarted = new Promise<void>((resolve) => {
-				releaseEnumeratorRequests = resolve;
-			});
-			const finishedSubtasks = new Set<number>();
-			let enumeratorStartCompleted = false;
-			let enumeratorClosed = false;
-			const closeEnumeratorIfComplete = async () => {
-				if (
-					!enumerator ||
-					enumeratorClosed ||
-					!enumeratorStartCompleted ||
-					finishedSubtasks.size < parallelism
-				)
-					return;
-				enumeratorClosed = true;
-				unregisterEnumerator?.();
-				unregisterReaderFinished?.();
-				await enumerator.close?.(context);
-			};
-			const markReaderFinished = async (subtaskIndex: number) => {
-				validateSubtaskIndex(subtaskIndex, parallelism);
-				finishedSubtasks.add(subtaskIndex);
-				await closeEnumeratorIfComplete();
-			};
-			const reportReaderFinished = async (subtaskIndex: number) => {
-				if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
-					await runtime.exchange.reportSourceReaderFinished(
+	async readerBarrier(
+		subtaskIndex: number,
+		checkpointId: bigint,
+	): Promise<EnumeratorCheckpoint | undefined> {
+		if (this.coordinator) {
+			return this.coordinator.barrier(subtaskIndex, checkpointId);
+		}
+		if (this.remoteFromEnumerator) {
+			await this.runtime!.exchange.sendSourceEventToEnumerator(
+				this.sourceId,
+				subtaskIndex,
+				{ [SPLIT_BARRIER_KEY]: checkpointId },
+				this.context.signal,
+			);
+		}
+		return undefined;
+	}
+
+	async enumeratorSnapshot(
+		checkpoint: EnumeratorCheckpoint | undefined,
+		checkpointId: bigint | undefined,
+	): Promise<EnumeratorSnapshotFields> {
+		return this.coordinator
+			? this.coordinator.snapshot(checkpoint, checkpointId)
+			: {};
+	}
+
+	async reportReaderFinished(subtaskIndex: number): Promise<void> {
+		if (this.remoteFromEnumerator) {
+			await this.runtime!.exchange.reportSourceReaderFinished(
+				this.sourceId,
+				subtaskIndex,
+			);
+		} else {
+			await this.markReaderFinished(subtaskIndex);
+		}
+	}
+
+	private localSubtasks(): Iterable<number> {
+		const runtime = this.runtime;
+		return new Set(
+			runtime?.schedule
+				? runtime.schedule.tasks
+						.filter(
+							(task) =>
+								task.kind === "operator" &&
+								task.id === this.sourceId &&
+								task.workerId === runtime.workerId,
+						)
+						.map((task) => task.subtaskIndex)
+				: Array.from({ length: this.parallelism }, (_, index) => index),
+		);
+	}
+
+	private async createReader(subtaskIndex: number): Promise<void> {
+		const readerContext = this.readerContext(subtaskIndex);
+		const reader = await this.source.createReader(readerContext);
+		const subtask = new SplitReaderSubtask(
+			subtaskIndex,
+			reader,
+			readerContext,
+			this,
+		);
+		this.readers.set(subtaskIndex, subtask);
+		await reader.restoreState(
+			(readSplitSourceCheckpoint(
+				this.restoredStates[subtaskIndex],
+				subtaskIndex,
+			)?.readerState as readonly SplitT[] | undefined) ?? [],
+			readerContext,
+		);
+		if (this.context.sourceReaderControl) {
+			subtask.unregisterControl =
+				this.context.sourceReaderControl.registerReader(
+					this.sourceId,
+					subtaskIndex,
+					(splitsToPause, splitsToResume) =>
+						pauseOrResumeSplits(reader, splitsToPause, splitsToResume),
+				);
+		}
+		if (this.remoteFromEnumerator) {
+			const runtime = this.runtime!;
+			subtask.unregisterRemoteHandler = runtime.exchange.registerSourceReader(
+				this.sourceId,
+				subtaskIndex,
+				(action) => subtask.receiveRemoteAction(action),
+			);
+			await runtime.exchange.registerSourceReaderAtEnumerator(
+				this.sourceId,
+				subtaskIndex,
+				runtime.workerId,
+				this.context.signal,
+			);
+		}
+	}
+
+	private readerContext(
+		subtaskIndex: number,
+	): SourceReaderContext<SourceEventT> {
+		const { runtime, sourceId, context } = this;
+		return {
+			...context,
+			subtaskIndex,
+			currentParallelism: () => this.parallelism,
+			requestSplit: async () => {
+				if (this.remoteFromEnumerator) {
+					await runtime!.exchange.requestSourceSplit(
 						sourceId,
 						subtaskIndex,
+						context.signal,
+						runtime!.workerId,
 					);
-				} else {
-					await markReaderFinished(subtaskIndex);
+					return;
 				}
-			};
-			try {
-				if (enumerator) {
-					const enumeratorContext: SplitEnumeratorContext<
-						SplitT,
-						SourceEventT
-					> = {
-						...context,
-						parallelism,
-						currentParallelism: () => parallelism,
-						registeredReaders: () => new Map(registeredReaders),
-						assignSplit: async (subtaskIndex, split) => {
-							validateSubtaskIndex(subtaskIndex, parallelism);
-							const target = readers.get(subtaskIndex);
-							if (target) {
-								await target.reader.addSplits([split]);
-								return;
-							}
-							if (!runtime || runtime.workerCount < 2) {
-								throw new Error(
-									`Source reader ${subtaskIndex} is not available`,
-								);
-							}
-							const targetWorker = workerIndexForSubtask(
-								runtime,
-								sourceId,
-								subtaskIndex,
-							);
-							await runtime.exchange.assignSourceSplit(
-								sourceId,
-								targetWorker,
-								subtaskIndex,
-								{ kind: "assign", split },
-								context.signal,
-							);
-						},
-						signalNoMoreSplits: async (subtaskIndex) => {
-							validateSubtaskIndex(subtaskIndex, parallelism);
-							const target = readers.get(subtaskIndex);
-							if (target) {
-								await target.reader.notifyNoMoreSplits?.();
-								return;
-							}
-							if (!runtime || runtime.workerCount < 2) {
-								throw new Error(
-									`Source reader ${subtaskIndex} is not available`,
-								);
-							}
-							const targetWorker = workerIndexForSubtask(
-								runtime,
-								sourceId,
-								subtaskIndex,
-							);
-							await runtime.exchange.assignSourceSplit(
-								sourceId,
-								targetWorker,
-								subtaskIndex,
-								{ kind: "no-more" },
-								context.signal,
-							);
-						},
-						sendEventToSourceReader: async (subtaskIndex, event) => {
-							validateSubtaskIndex(subtaskIndex, parallelism);
-							const target = readers.get(subtaskIndex);
-							if (target) {
-								await target.reader.handleSourceEvent?.(structuredClone(event));
-								return;
-							}
-							if (!runtime || runtime.workerCount < 2) {
-								throw new Error(
-									`Source reader ${subtaskIndex} is not available`,
-								);
-							}
-							const targetWorker = workerIndexForSubtask(
-								runtime,
-								sourceId,
-								subtaskIndex,
-							);
-							await runtime.exchange.sendSourceEventToReader(
-								sourceId,
-								targetWorker,
-								subtaskIndex,
-								event,
-								context.signal,
-							);
-						},
-					};
-					if (runtime && runtime.workerCount > 1) {
-						unregisterEnumerator = runtime.exchange.registerSourceEnumerator(
-							sourceId,
-							async (subtaskIndex, action) => {
-								await enumeratorStarted;
-								if (action.kind === "reader-registered") {
-									await registerReader(subtaskIndex, {
-										subtaskIndex,
-										workerId: action.workerId,
-									});
-								} else if (action.kind === "split-request") {
-									if (!enumerator.handleSplitRequest) {
-										throw new Error(
-											"The source split enumerator cannot handle split requests",
-										);
-									}
-									await enumerator.handleSplitRequest(
-										subtaskIndex,
-										action.requesterWorkerId,
-									);
-								} else if (action.kind === "reader-control") {
-									if (!context.sourceReaderControl) {
-										throw new Error(
-											"Source reader control runtime is unavailable",
-										);
-									}
-									await context.sourceReaderControl.pauseOrResumeSplits(
-										sourceId,
-										subtaskIndex,
-										action.splitsToPause,
-										action.splitsToResume,
-										context.signal,
-									);
-								} else {
-									await enumerator.handleSourceEvent?.(
-										subtaskIndex,
-										action.event as SourceEventT,
-									);
-								}
-							},
-						);
-						unregisterReaderFinished =
-							runtime.exchange.registerSourceReaderFinished(
-								sourceId,
-								async (subtaskIndex) => {
-									await enumeratorStarted;
-									await markReaderFinished(subtaskIndex);
-								},
-							);
-					}
-					await enumerator.start(enumeratorContext);
-					enumeratorStartCompleted = true;
-					releaseEnumeratorRequests();
-					for (const subtaskIndex of readers.keys()) {
-						await registerReader(subtaskIndex, {
-							subtaskIndex,
-							workerId: runtime?.workerId ?? "local",
-						});
-					}
-					await closeEnumeratorIfComplete();
+				if (!this.enumerator?.handleSplitRequest) {
+					throw new Error(
+						"The source split enumerator cannot handle split requests",
+					);
 				}
-				await Promise.all(
-					[...readers.values()].map(({ reader, context: readerCtx }) =>
-						reader.start?.(readerCtx),
+				await this.enumerator.handleSplitRequest(
+					subtaskIndex,
+					runtime?.workerId ?? "local",
+				);
+			},
+			sendSourceEventToCoordinator: async (event) => {
+				if (this.remoteFromEnumerator) {
+					await runtime!.exchange.sendSourceEventToEnumerator(
+						sourceId,
+						subtaskIndex,
+						event,
+						context.signal,
+					);
+					return;
+				}
+				await this.enumerator?.handleSourceEvent?.(
+					subtaskIndex,
+					structuredClone(event),
+				);
+			},
+		};
+	}
+
+	private async startEnumerator(
+		enumerator: SplitEnumerator<SplitT, EnumeratorState, SourceEventT>,
+	): Promise<void> {
+		const runtime = this.runtime;
+		this.coordinator = new SplitEnumeratorCoordinator(
+			enumerator,
+			this.context,
+			this.createOutboxes(),
+		);
+		const enumeratorContext = this.enumeratorContext();
+		if (runtime && runtime.workerCount > 1) {
+			this.unregisterEnumerator = runtime.exchange.registerSourceEnumerator(
+				this.sourceId,
+				async (subtaskIndex, action) => {
+					await this.enumeratorStarted;
+					await this.handleRemoteReaderAction(subtaskIndex, action);
+				},
+			);
+			this.unregisterReaderFinished =
+				runtime.exchange.registerSourceReaderFinished(
+					this.sourceId,
+					async (subtaskIndex) => {
+						await this.enumeratorStarted;
+						await this.markReaderFinished(subtaskIndex);
+					},
+				);
+		}
+		await this.returnRestoredSplits(enumerator, enumeratorContext);
+		await enumerator.start(enumeratorContext);
+		this.enumeratorStartCompleted = true;
+		this.releaseEnumeratorRequests();
+		for (const subtaskIndex of this.readers.keys()) {
+			await this.registerReader(subtaskIndex, {
+				subtaskIndex,
+				workerId: runtime?.workerId ?? "local",
+			});
+		}
+		await this.closeEnumeratorIfComplete();
+	}
+
+	/** Give splits that no reader checkpoint contains back to the enumerator. */
+	private async returnRestoredSplits(
+		enumerator: SplitEnumerator<SplitT, EnumeratorState, SourceEventT>,
+		enumeratorContext: SplitEnumeratorContext<SplitT, SourceEventT>,
+	): Promise<void> {
+		const returned = restoredReturnedSplits(
+			this.restoredStates,
+			this.parallelism,
+		);
+		for (const [subtaskIndex, splits] of returned) {
+			if (enumerator.addSplitsBack) {
+				await enumerator.addSplitsBack(splits as SplitT[], subtaskIndex);
+			} else {
+				for (const split of splits) {
+					await enumeratorContext.assignSplit(subtaskIndex, split as SplitT);
+				}
+			}
+		}
+	}
+
+	private createOutboxes(): Map<number, SplitReaderOutbox> {
+		const { runtime, sourceId } = this;
+		const outboxes = new Map<number, SplitReaderOutbox>();
+		for (
+			let subtaskIndex = 0;
+			subtaskIndex < this.parallelism;
+			subtaskIndex++
+		) {
+			const local = this.readers.get(subtaskIndex);
+			if (local) {
+				outboxes.set(
+					subtaskIndex,
+					new SplitReaderOutbox(subtaskIndex, (sequence, action) =>
+						local.inbox.receive(sequence, action),
 					),
 				);
-			} catch (error) {
-				releaseEnumeratorRequests();
-				await closeReaders(readers.values());
-				unregisterEnumerator?.();
-				unregisterReaderFinished?.();
-				await enumerator?.close?.(context);
-				throw error;
+			} else if (runtime && runtime.workerCount > 1) {
+				outboxes.set(
+					subtaskIndex,
+					new SplitReaderOutbox(subtaskIndex, async (sequence, action) =>
+						runtime.exchange.assignSourceSplit(
+							sourceId,
+							workerIndexForSubtask(runtime, sourceId, subtaskIndex),
+							subtaskIndex,
+							{
+								kind: "event",
+								event: { [SPLIT_ACTION_KEY]: { sequence, action } },
+							},
+							this.context.signal,
+						),
+					),
+				);
 			}
+		}
+		return outboxes;
+	}
 
-			return Array.from({ length: parallelism }, (_, subtaskIndex) => {
-				const target = readers.get(subtaskIndex);
-				if (!target) {
-					return emptyCheckpointableSource<T>();
-				}
-				const { reader, context: readerCtx } = target;
-				let readerClosed = false;
-				const closeReader = async () => {
-					if (readerClosed) return;
-					readerClosed = true;
-					try {
-						target.unregisterRemoteHandler?.();
-						target.unregisterControl?.();
-						await reader.close?.(readerCtx);
-					} finally {
-						await reportReaderFinished(subtaskIndex);
-					}
-				};
-				const sourceReaderSource: CheckpointableStreamSource<T> = {
-					supportsRestore: true,
-					checkpointMode: "request",
-					openWithCheckpoints: async () => {
-						let input: StreamInput<SourceReaderEvent<T>>;
-						try {
-							input = await reader.read(readerCtx);
-						} catch (error) {
-							await closeReader();
-							throw error;
-						}
-						return (async function* () {
-							for await (const event of toAsyncIterable(input)) {
-								yield event;
-							}
-						})();
-					},
-					snapshotState: async (_sourceContext, checkpointId) => {
-						const readerState = await reader.snapshotState(
-							readerCtx,
-							checkpointId,
-						);
-						return {
-							version: 1,
-							readerState,
-							...(subtaskIndex === 0 &&
-								enumerator && {
-									enumeratorState: await enumerator.snapshotState(
-										context,
-										checkpointId,
-									),
-								}),
-						} satisfies SplitSourceCheckpoint;
-					},
-					...(reader.notifyCheckpointComplete !== undefined ||
-					(subtaskIndex === 0 &&
-						enumerator?.notifyCheckpointComplete !== undefined)
-						? {
-								notifyCheckpointComplete: async (checkpointId: bigint) => {
-									await reader.notifyCheckpointComplete?.(checkpointId);
-									if (subtaskIndex === 0) {
-										await enumerator?.notifyCheckpointComplete?.(checkpointId);
-									}
-								},
-							}
-						: {}),
-					...(reader.notifyCheckpointAborted !== undefined ||
-					(subtaskIndex === 0 &&
-						enumerator?.notifyCheckpointAborted !== undefined)
-						? {
-								notifyCheckpointAborted: async (checkpointId: bigint) => {
-									await reader.notifyCheckpointAborted?.(checkpointId);
-									if (subtaskIndex === 0) {
-										await enumerator?.notifyCheckpointAborted?.(checkpointId);
-									}
-								},
-							}
-						: {}),
-					close: () => closeReader(),
-					restoreState: () => {},
-				};
-				return sourceReaderSource;
+	private enumeratorContext(): SplitEnumeratorContext<SplitT, SourceEventT> {
+		return {
+			...this.context,
+			parallelism: this.parallelism,
+			currentParallelism: () => this.parallelism,
+			registeredReaders: () => new Map(this.registeredReaders),
+			assignSplit: (subtaskIndex, split) =>
+				this.sendToReader(subtaskIndex, { kind: "assign", split }),
+			signalNoMoreSplits: (subtaskIndex) =>
+				this.sendToReader(subtaskIndex, { kind: "no-more" }),
+			sendEventToSourceReader: (subtaskIndex, event) =>
+				this.sendToReader(subtaskIndex, {
+					kind: "event",
+					event: structuredClone(event),
+				}),
+		};
+	}
+
+	private async sendToReader(
+		subtaskIndex: number,
+		action: SplitReaderAction,
+	): Promise<void> {
+		validateSubtaskIndex(subtaskIndex, this.parallelism);
+		const outbox = this.coordinator?.outboxes.get(subtaskIndex);
+		if (!outbox) {
+			throw new Error(`Source reader ${subtaskIndex} is not available`);
+		}
+		await outbox.send(action);
+	}
+
+	private async handleRemoteReaderAction(
+		subtaskIndex: number,
+		action: WorkerSourceEnumeratorAction,
+	): Promise<void> {
+		const enumerator = this.enumerator!;
+		if (action.kind === "reader-registered") {
+			await this.registerReader(subtaskIndex, {
+				subtaskIndex,
+				workerId: action.workerId,
 			});
-		},
-	};
-	return adapted;
+		} else if (action.kind === "split-request") {
+			if (!enumerator.handleSplitRequest) {
+				throw new Error(
+					"The source split enumerator cannot handle split requests",
+				);
+			}
+			await enumerator.handleSplitRequest(
+				subtaskIndex,
+				action.requesterWorkerId,
+			);
+		} else if (action.kind === "reader-control") {
+			if (!this.context.sourceReaderControl) {
+				throw new Error("Source reader control runtime is unavailable");
+			}
+			await this.context.sourceReaderControl.pauseOrResumeSplits(
+				this.sourceId,
+				subtaskIndex,
+				action.splitsToPause,
+				action.splitsToResume,
+				this.context.signal,
+			);
+		} else {
+			const checkpointId = readBarrierCheckpointId(action.event);
+			if (checkpointId === undefined) {
+				await enumerator.handleSourceEvent?.(
+					subtaskIndex,
+					action.event as SourceEventT,
+				);
+			} else {
+				validateSubtaskIndex(subtaskIndex, this.parallelism);
+				this.coordinator!.barrier(subtaskIndex, checkpointId);
+			}
+		}
+	}
+
+	private async registerReader(
+		subtaskIndex: number,
+		readerInfo: SourceReaderInfo,
+	): Promise<void> {
+		validateSubtaskIndex(subtaskIndex, this.parallelism);
+		const previous = this.registeredReaders.get(subtaskIndex);
+		if (previous?.workerId === readerInfo.workerId) return;
+		this.registeredReaders.set(subtaskIndex, readerInfo);
+		try {
+			await this.enumerator?.addReader?.(subtaskIndex);
+		} catch (error) {
+			if (previous) this.registeredReaders.set(subtaskIndex, previous);
+			else this.registeredReaders.delete(subtaskIndex);
+			throw error;
+		}
+	}
+
+	private async markReaderFinished(subtaskIndex: number): Promise<void> {
+		validateSubtaskIndex(subtaskIndex, this.parallelism);
+		this.finishedSubtasks.add(subtaskIndex);
+		this.coordinator?.readerFinished(subtaskIndex);
+		await this.closeEnumeratorIfComplete();
+	}
+
+	private async closeEnumeratorIfComplete(): Promise<void> {
+		if (
+			!this.enumerator ||
+			this.enumeratorClosed ||
+			!this.enumeratorStartCompleted ||
+			this.finishedSubtasks.size < this.parallelism
+		)
+			return;
+		this.enumeratorClosed = true;
+		this.unregisterEnumerator?.();
+		this.unregisterReaderFinished?.();
+		await this.enumerator.close?.(this.context);
+	}
 }
 
 export function isSplitStreamSource<T>(
@@ -502,7 +1008,11 @@ export function isSplitStreamSource<T>(
 	);
 }
 
-/** Redistribute split-reader snapshots round-robin and retain enumerator state. */
+/**
+ * Redistribute split-reader snapshots round-robin and retain enumerator state.
+ * Assignments that were in flight at the checkpoint are handed back to the
+ * enumerator on restore.
+ */
 export function rescaleSplitSourceStates(
 	oldParallelism: number,
 	newParallelism: number,
@@ -554,6 +1064,12 @@ export function rescaleSplitSourceStates(
 		firstSnapshot,
 		"enumeratorState",
 	);
+	const returnedSplits = [...returnedSplitsOf(snapshots)].map(
+		({ subtaskIndex, split }) => ({
+			subtaskIndex: subtaskIndex % newParallelism,
+			split: cloneCheckpointState(split),
+		}),
+	);
 	return new Map(
 		Array.from({ length: newParallelism }, (_, subtaskIndex) => [
 			newParallelism === 1 ? undefined : subtaskIndex,
@@ -566,9 +1082,44 @@ export function rescaleSplitSourceStates(
 							firstSnapshot.enumeratorState,
 						),
 					}),
+				...(subtaskIndex === 0 &&
+					returnedSplits.length > 0 && { returnedSplits }),
 			} satisfies SplitSourceCheckpoint,
 		]),
 	);
+}
+
+/** Splits that the checkpointed readers did not receive, grouped by reader. */
+function restoredReturnedSplits(
+	restoredStates: readonly unknown[],
+	parallelism: number,
+): Map<number, unknown[]> {
+	const snapshots = restoredStates.map((state, subtaskIndex) =>
+		readSplitSourceCheckpoint(state, subtaskIndex),
+	);
+	const returned = new Map<number, unknown[]>();
+	for (const { subtaskIndex, split } of returnedSplitsOf(snapshots)) {
+		const target = subtaskIndex % parallelism;
+		const splits = returned.get(target);
+		if (splits) splits.push(split);
+		else returned.set(target, [split]);
+	}
+	return returned;
+}
+
+/**
+ * Rescaled returned splits, then in-flight assignments that the receiving
+ * reader had not applied when it took its snapshot.
+ */
+function* returnedSplitsOf(
+	snapshots: readonly (SplitSourceCheckpoint | undefined)[],
+): Iterable<ReturnedSplit> {
+	const coordinator = snapshots[0];
+	yield* coordinator?.returnedSplits ?? [];
+	for (const assignment of coordinator?.assignmentsInFlight ?? []) {
+		const applied = snapshots[assignment.subtaskIndex]?.appliedAction ?? 0;
+		if (assignment.sequence > applied) yield assignment;
+	}
 }
 
 function readSplitSourceCheckpoint(
@@ -583,11 +1134,38 @@ function readSplitSourceCheckpoint(
 		value.version !== 1 ||
 		!("readerState" in value) ||
 		!Array.isArray(value.readerState) ||
-		(subtaskIndex !== 0 && "enumeratorState" in value)
+		("appliedAction" in value && !isSequence(value.appliedAction, 0)) ||
+		(subtaskIndex !== 0 &&
+			("enumeratorState" in value ||
+				"assignmentsInFlight" in value ||
+				"returnedSplits" in value)) ||
+		("assignmentsInFlight" in value &&
+			!isReturnedSplitArray(value.assignmentsInFlight, true)) ||
+		("returnedSplits" in value &&
+			!isReturnedSplitArray(value.returnedSplits, false))
 	) {
 		throw new Error(`Invalid split source state for reader ${subtaskIndex}`);
 	}
 	return value as SplitSourceCheckpoint;
+}
+
+function isReturnedSplitArray(value: unknown, sequenced: boolean): boolean {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			(entry: unknown) =>
+				typeof entry === "object" &&
+				entry !== null &&
+				"split" in entry &&
+				"subtaskIndex" in entry &&
+				isSequence(entry.subtaskIndex, 0) &&
+				(!sequenced || ("sequence" in entry && isSequence(entry.sequence, 1))),
+		)
+	);
+}
+
+function isSequence(value: unknown, minimum: number): value is number {
+	return Number.isSafeInteger(value) && (value as number) >= minimum;
 }
 
 function validateSubtaskIndex(subtaskIndex: number, parallelism: number): void {
@@ -600,27 +1178,87 @@ function validateSubtaskIndex(subtaskIndex: number, parallelism: number): void {
 	}
 }
 
-async function applySplitAction<T, SplitT, SourceEventT>(
-	reader: StreamSourceReader<T, SplitT, SourceEventT>,
-	action: WorkerSourceReaderAction,
+/** Call a snapshot method now and keep a cloned copy of its result. */
+function snapshotNow(snapshot: () => unknown): Promise<unknown> {
+	let state: Promise<unknown>;
+	try {
+		state = Promise.resolve(snapshot()).then(cloneCheckpointState);
+	} catch (error) {
+		state = Promise.reject(error);
+	}
+	// Subtask 0's snapshot reports a failure; other readers do not wait for it.
+	state.catch(() => {});
+	return state;
+}
+
+async function applyReaderAction<SplitT, SourceEventT>(
+	reader: StreamSourceReader<unknown, SplitT, SourceEventT>,
+	action: SplitReaderAction,
 ): Promise<void> {
 	if (action.kind === "assign") {
 		await reader.addSplits([action.split as SplitT]);
 	} else if (action.kind === "no-more") {
 		await reader.notifyNoMoreSplits?.();
-	} else if (action.kind === "pause-resume") {
-		if (!reader.pauseOrResumeSplits) {
-			throw new Error(
-				"Source reader must implement pauseOrResumeSplits for split watermark alignment",
-			);
-		}
-		await reader.pauseOrResumeSplits(
-			action.splitsToPause,
-			action.splitsToResume,
-		);
 	} else {
 		await reader.handleSourceEvent?.(action.event as SourceEventT);
 	}
+}
+
+async function pauseOrResumeSplits<SplitT, SourceEventT>(
+	reader: StreamSourceReader<unknown, SplitT, SourceEventT>,
+	splitsToPause: readonly string[],
+	splitsToResume: readonly string[],
+): Promise<void> {
+	if (!reader.pauseOrResumeSplits) {
+		throw new Error(
+			"Source reader must implement pauseOrResumeSplits for split watermark alignment",
+		);
+	}
+	await reader.pauseOrResumeSplits(splitsToPause, splitsToResume);
+}
+
+function readSequencedAction(
+	event: unknown,
+):
+	| { readonly sequence: number; readonly action: SplitReaderAction }
+	| undefined {
+	if (!event || typeof event !== "object" || !(SPLIT_ACTION_KEY in event)) {
+		return undefined;
+	}
+	const envelope: unknown = event[SPLIT_ACTION_KEY];
+	if (
+		!envelope ||
+		typeof envelope !== "object" ||
+		!("sequence" in envelope) ||
+		!isSequence(envelope.sequence, 1) ||
+		!("action" in envelope) ||
+		!isSplitReaderAction(envelope.action)
+	) {
+		throw new Error("Invalid split source action from the enumerator");
+	}
+	return { sequence: envelope.sequence, action: envelope.action };
+}
+
+function isSplitReaderAction(value: unknown): value is SplitReaderAction {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"kind" in value &&
+		((value.kind === "assign" && "split" in value) ||
+			value.kind === "no-more" ||
+			(value.kind === "event" && "event" in value))
+	);
+}
+
+function readBarrierCheckpointId(event: unknown): bigint | undefined {
+	if (!event || typeof event !== "object" || !(SPLIT_BARRIER_KEY in event)) {
+		return undefined;
+	}
+	const checkpointId: unknown = event[SPLIT_BARRIER_KEY];
+	if (typeof checkpointId !== "bigint") {
+		throw new Error("Invalid split source reader barrier");
+	}
+	return checkpointId;
 }
 
 function workerIndexForSubtask(
@@ -648,28 +1286,10 @@ function workerIndexForSubtask(
 	return workerIndex;
 }
 
-async function closeReaders<T, SplitT, SourceEventT>(
-	readers: Iterable<{
-		readonly reader: StreamSourceReader<T, SplitT, SourceEventT>;
-		readonly context: SourceReaderContext<SourceEventT>;
-		readonly unregisterRemoteHandler?: () => void;
-		readonly unregisterControl?: () => void;
-	}>,
+async function closeReaders(
+	readers: Iterable<{ discard(): Promise<void> }>,
 ): Promise<void> {
-	await Promise.allSettled(
-		[...readers].map(
-			async ({
-				reader,
-				context,
-				unregisterRemoteHandler,
-				unregisterControl,
-			}) => {
-				unregisterRemoteHandler?.();
-				unregisterControl?.();
-				await reader.close?.(context);
-			},
-		),
-	);
+	await Promise.allSettled([...readers].map((reader) => reader.discard()));
 }
 
 function emptyCheckpointableSource<T>(): CheckpointableStreamSource<T> {
@@ -678,6 +1298,29 @@ function emptyCheckpointableSource<T>(): CheckpointableStreamSource<T> {
 		open: () => [],
 		snapshotState: () => undefined,
 		restoreState: () => {},
+	};
+}
+
+/** Translate reader events, carrying finished splits as split status events. */
+async function* splitReaderEvents<T>(
+	input: StreamInput<SplitSourceReaderEvent<T>>,
+): AsyncGenerator<SourceReaderEvent<T>> {
+	for await (const event of toAsyncIterable(input)) {
+		yield event.kind === "split-finished" ? splitFinishedEvent(event) : event;
+	}
+}
+
+/** Carry a finished split through the source as a split status event. */
+function splitFinishedEvent<T>(
+	event: SourceSplitFinishedEvent,
+): SourceReaderEvent<T> {
+	if (typeof event.splitId !== "string" || event.splitId.length === 0) {
+		throw new TypeError("Finished source split IDs must be non-empty strings");
+	}
+	return {
+		kind: "watermark-status",
+		status: SOURCE_SPLIT_FINISHED_STATUS as "idle",
+		splitId: event.splitId,
 	};
 }
 

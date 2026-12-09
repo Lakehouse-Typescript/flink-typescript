@@ -191,6 +191,8 @@ test("split source adapter creates, checkpoints, controls, and closes a reader",
 	assert.deepEqual(await readerSource.snapshotState(sourceContext, 3n), {
 		version: 1,
 		readerState: [{ id: "first" }, { id: "requested" }],
+		// The reader applied the enumerator's three actions before its snapshot.
+		appliedAction: 3,
 		enumeratorState: { offset: 22 },
 	});
 	await readerSource.notifyCheckpointComplete(3n);

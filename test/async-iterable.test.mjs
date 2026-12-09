@@ -175,6 +175,60 @@ test("abort helpers resolve, reject, and mark safe reads", async () => {
 	assert.equal(isAbortSafeForRead(input), true);
 });
 
+/** Run `body` and return the rejections that no handler observed. */
+async function unhandledRejectionsDuring(body) {
+	const unhandled = [];
+	const record = (reason) => unhandled.push(reason);
+	process.on("unhandledRejection", record);
+	try {
+		await body();
+		// Let late read rejections settle and unhandled ones be reported.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		await new Promise((resolve) => setImmediate(resolve));
+	} finally {
+		process.off("unhandledRejection", record);
+	}
+	return unhandled;
+}
+
+function lateRejection(message) {
+	return new Promise((_resolve, reject) => {
+		setTimeout(() => reject(new Error(message)), 1);
+	});
+}
+
+test("abort helpers observe reads that reject after an abort", async () => {
+	const unhandled = await unhandledRejectionsDuring(async () => {
+		const aborted = new AbortController();
+		aborted.abort(new Error("stopped as the read began"));
+		assert.throws(
+			() => awaitWithAbort(lateRejection("late read failure"), aborted.signal),
+			/stopped as the read began/u,
+		);
+
+		// The read itself aborts the signal before withAbort can await it.
+		const controller = new AbortController();
+		const input = {
+			[Symbol.asyncIterator]() {
+				return {
+					next() {
+						controller.abort(new Error("aborted by the read"));
+						return lateRejection("late iterator failure");
+					},
+				};
+			},
+		};
+		await assert.rejects(
+			collect(withAbort(input, controller.signal)),
+			/aborted by the read/u,
+		);
+	});
+	assert.deepEqual(
+		unhandled.map((reason) => reason.message),
+		[],
+	);
+});
+
 test("withAbort completes normally without closing a completed iterator", async () => {
 	let closed = 0;
 	const input = {

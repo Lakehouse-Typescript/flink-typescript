@@ -159,14 +159,47 @@ split. An active status event can register a split before its first record.
 Implement `pauseOrResumeSplits()` for per-split
 [watermark alignment](windows.md#align-source-watermarks).
 
+When a split has no more events, yield a `split-finished` event for it from
+`read()`. Watermark generation then drops the split from the combined
+watermark and from its checkpointed state. Without this event, a finished
+split holds back event time until the reader ends.
+
+```ts
+async *read() {
+	for (const row of rows) {
+		yield { kind: "record", value: row, splitId: "file-a" };
+	}
+	yield { kind: "split-finished", splitId: "file-a" };
+}
+```
+
 The runtime passes the checkpoint ID to snapshot callbacks when taking a
 checkpoint. Sources, readers, and enumerators can use
 `notifyCheckpointComplete()`, `notifyCheckpointAborted()`, and `close()`
 for lifecycle work. With checkpointing enabled, a reader closes after its
 final source barrier is processed.
 
+Checkpoints keep each split with exactly one owner:
+
+- When the first reader reaches a checkpoint, the runtime snapshots the
+  enumerator. This happens before any reader snapshot for that checkpoint.
+- A reader receives assignments, `signalNoMoreSplits()`, and custom events
+  sent after that enumerator snapshot only after the reader's own snapshot.
+  For a reader that has not reached the checkpoint yet, these calls resolve
+  when the runtime queues the action.
+- The checkpoint stores assignments that were sent before the enumerator
+  snapshot but that the reader had not applied when it took its snapshot.
+
+On restore, the runtime calls the enumerator's optional
+`addSplitsBack(splits, subtaskIndex)` method before `start()`. The splits are
+those stored assignments, grouped by the reader they were sent to. Add them
+back to pending work. If the enumerator has no `addSplitsBack()`, the runtime
+assigns the splits to the same reader again before `start()`.
+
 On rescale, saved split states are assigned round-robin unless the source
-implements `rescaleSubtaskStates()`. In a worker group, worker 0 hosts the
-enumerator and reader subtask 0. Split assignments and custom events are
+implements `rescaleSubtaskStates()`. The default rescale also returns stored
+in-flight assignments to the enumerator through `addSplitsBack()`, with
+reader indexes taken modulo the new parallelism. In a worker group, worker 0
+hosts the enumerator and reader subtask 0. Split assignments and custom events are
 acknowledged after the receiver handles them. Use structured-cloneable
 values for event payloads. [Worker groups](workers.md#run-a-local-worker-group)

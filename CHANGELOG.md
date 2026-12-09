@@ -23,6 +23,23 @@
 - Worker groups no longer restart individual workers. A failed group
   reports its original error. When the job set a restart strategy, the
   error says restart strategies are not supported in worker groups yet.
+- `WatermarkStrategy` takes the element type it applies to, and
+  `assignTimestampsAndWatermarks()`, `withWatermarks()`, and `fromSource()`
+  check it against the stream. A variable annotated as a bare
+  `WatermarkStrategy` that holds a typed strategy needs a type argument.
+- Value, list, and map state descriptors are invariant in their types, so a
+  `MapStateDescriptor<string, number>` no longer widens to one of
+  `number | string`.
+- `TimeWindowedStream.setParallelism()` returns a new stream instead of
+  changing the one it is called on. Use the stream it returns.
+- Keyed and window aggregations (`reduce()`, `sum()`, `min()`, `max()`,
+  `aggregate()`, and count windows) emit a copy of their result, so changing
+  the emitted record downstream no longer changes the stored state. A result
+  that is a class instance arrives as plain data, and a result holding a
+  function fails to copy.
+- A pending savepoint in a worker group fails when worker 0 completes,
+  instead of waiting for the rest of the group.
+- A remote worker connection must register within 5 seconds.
 
 ### Added
 
@@ -43,12 +60,49 @@
   emit typed `SourceSplitFinishedEvent`s.
 - `createTemporaryView()` takes `columns`, so queries that name unknown
   columns fail when they are planned.
-- `AnyMapStateDescriptor` and `AnyListStateDescriptor`, which `broadcast()`
-  and `applyToKeyedState()` now accept, so typed descriptors such as
-  `MapStateDescriptor<string, Rule>` compile.
+- `AnyMapStateDescriptor`, `AnyListStateDescriptor`, and
+  `AnyValueStateDescriptor`, which `broadcast()` and `applyToKeyedState()`
+  accept, so typed descriptors such as `MapStateDescriptor<string, Rule>`
+  compile.
+- Remote relays take `workerTokens`, so each worker registers with its own
+  token, and workers take a `token` option. Mutual TLS is documented and
+  tested.
+- Remote workers retry a refused or reset registration with backoff until
+  `connectTimeoutMs`.
+- Kafka sources fail when KafkaJS reports a consumer crash it will not
+  restart from, and seek back to their read position after a restart.
+  `KafkaConsumerClient` can report crashes with `on('consumer.crash')`.
 
 ### Fixed
 
+- `setParallelism()` after `assignTimestampsAndWatermarks()` now applies to
+  the timestamp assigner as well as the watermark generator. Before, one
+  assigner merged every partition, and parallel event-time jobs silently
+  dropped records as late.
+- Checkpointed worker groups with more than one exchange no longer fail with
+  "conflicting state": union checkpoints compare saved states by value.
+- A worker group finishes, and commits its final checkpoint, whatever order
+  its workers finish in. Before, it could hang when worker 0 finished first.
+- An operator or sink that ignores the abort signal no longer blocks
+  recovery or `cancel()`. After 6 seconds the job stops waiting and names
+  the stuck operator.
+- A checkpoint trigger after a job stops, or a failure from a worker that
+  already finished, no longer fails a successful worker group.
+- A job stuck on a checkpoint fails when the checkpoint expires instead of
+  letting the process exit with the job unsettled.
+- A window, list append, join, or split checkpoint with hundreds of
+  thousands of values no longer overflows the call stack.
+- `sink.valueFrom()` rejects a result from another environment's job.
+- Idle connections to a remote relay can no longer lock workers out:
+  waiting connections have a deadline and a per-address cap, and the oldest
+  is closed to make room. A refused worker's error says why.
+- A checkpoint lock held by a process on another host is never removed as
+  stale, and a save that times out names the lock's holder.
+- Bounded Iceberg table scans at parallelism 1 checkpoint between task
+  groups instead of only at the end. The sources that still checkpoint
+  only at the end are documented, with the timeout settings they need.
+- A fresh-start Iceberg sink recovers its first checkpoint after old
+  snapshots expire, as long as the staged snapshots' parents remain.
 - Keyed `connect().keyBy().process()` jobs with checkpointing no longer fail
   with a duplicate barrier when a source finishes during a checkpoint.
 - Each source emits one barrier per checkpoint, and aborted checkpoints
@@ -92,6 +146,12 @@
   one that shows its output, failing when the output differs.
 - CI also runs the tests on macOS and Windows, and Dependabot keeps npm and
   GitHub Actions dependencies current.
+- `npm run check:types` compiles the API type tests against the published
+  declaration files, and `prepublishOnly` runs the full check.
+- Setting parallelism on a keyed operator explains how to do it on the
+  `KeyedStream` instead.
+- Without `onCommitError`, Kafka offset-commit failures are logged once per
+  run of failures rather than on every checkpoint.
 
 ## 0.1.0
 

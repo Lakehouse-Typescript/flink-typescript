@@ -1,5 +1,6 @@
 import {
 	asMaybeAsyncIterable,
+	DETACHED_CLEANUP_GRACE_MS,
 	markAbortSafe,
 	mergeStreamElements,
 	STREAM_FAST_NEXT_ABORT_NEUTRAL,
@@ -1523,7 +1524,9 @@ class UncheckpointedSourceIterator<T> {
 	private async close(returnIterator: boolean): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
-		if (returnIterator) await returnSourceIterator(this.iterator);
+		if (returnIterator) {
+			await returnSourceIterator(this.iterator, this.read.context.signal);
+		}
 		await closeSourceRead(this.read);
 	}
 }
@@ -1619,7 +1622,7 @@ class SourceCheckpointSession<T> {
 		iterator?: Iterator<unknown> | AsyncIterator<unknown>,
 	): Promise<void> {
 		this.triggerReader?.close(error);
-		await returnSourceIterator(iterator);
+		await returnSourceIterator(iterator, this.read.context.signal);
 		this.unregisterCheckpointListener?.();
 		await closeSourceRead(this.read).catch(() => {});
 	}
@@ -1630,7 +1633,9 @@ class SourceCheckpointSession<T> {
 		sourceFinished: boolean,
 	): Promise<void> {
 		this.triggerReader?.close();
-		if (!sourceFinished) await returnSourceIterator(iterator);
+		if (!sourceFinished) {
+			await returnSourceIterator(iterator, this.read.context.signal);
+		}
 		this.unregisterCheckpointListener?.();
 		await closeSourceRead(this.read);
 	}
@@ -2411,14 +2416,44 @@ function prefetchSourceValue<T>(
 	);
 }
 
+/**
+ * Closes a source iterator, but stops waiting for the close once the job has
+ * been aborted for the cleanup grace period. An async generator paused on an
+ * await queues its return() behind that await, which may never finish; the
+ * close then keeps running in the background.
+ */
 async function returnSourceIterator(
 	iterator: Iterator<unknown> | AsyncIterator<unknown> | undefined,
+	signal: AbortSignal,
+	graceMs = DETACHED_CLEANUP_GRACE_MS,
 ): Promise<void> {
+	let closing: unknown;
 	try {
-		await iterator?.return?.();
+		closing = iterator?.return?.();
 	} catch {
 		// Preserve the original source or execution failure.
+		return;
 	}
+	if (!isPromiseLike(closing)) return;
+	// A failed close keeps the original source or execution failure.
+	const closed = Promise.resolve(closing).then(
+		() => undefined,
+		() => undefined,
+	);
+	await new Promise<void>((resolve) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const startGrace = () => {
+			timer = setTimeout(finish, graceMs);
+		};
+		const finish = () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", startGrace);
+			resolve();
+		};
+		void closed.then(finish);
+		if (signal.aborted) startGrace();
+		else signal.addEventListener("abort", startGrace, { once: true });
+	});
 }
 
 /** Copies source state for a checkpoint; primitive states need no copy. */

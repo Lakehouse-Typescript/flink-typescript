@@ -437,192 +437,275 @@ export function asyncWaitTransform<IN, OUT>(
 		) {
 			throw new Error("Parallel async functions must be created by a factory");
 		}
-
-		const operatorId = getOperatorId();
-		const stateKey = checkpointStateKey(
-			"operator",
-			operatorId,
-			context.subtaskIndex,
-		);
-		const restoredAsyncState = readAsyncWaitOperatorState<IN>(
-			context.restoredState.get(stateKey),
-		);
-		const stateBackend = new OperatorStateBackend(
-			restoredAsyncState.functionState,
-			context.createStateValueStorage?.(
-				operatorId,
-				context.subtaskIndex,
-				"operator-state",
-			),
-		);
-		const asyncFunction = createFunction();
-		const retryStrategy = options.retryStrategy;
-		const retryPredicate = retryStrategy?.getRetryPredicate();
-		if (retryStrategy && !retryPredicate) {
-			throw new TypeError(
-				"Async retry strategy must provide a retry predicate",
-			);
-		}
-		if (retryPredicate) validateAsyncRetryPredicate(retryPredicate);
-		const runtimeContext = createOperatorRuntimeContext(
-			context,
-			operatorId,
+		const run = createAsyncWaitRun(
+			createFunction,
+			getOperatorId(),
 			operatorName,
-			stateBackend,
+			options,
+			input,
+			context,
 		);
-		const iterator = input[Symbol.asyncIterator]();
-		const requests = new Map<number, AsyncRequestHandle<OUT>>();
-		const slots = new Map<number, AsyncRequestSlot<IN, OUT>>();
-		const events = new AsyncWaitEventQueue<AsyncWaitEvent<IN, OUT>>();
-		let nextInput: Promise<AsyncWaitInputEvent<IN>> | undefined;
-		let inputEnded = false;
-		let iteratorEnded = false;
-		let fence: StreamElement<IN> | undefined;
-		let nextSequence = 0;
-		let opened = false;
 		let failing = false;
-
-		const enqueueRequest = (record: StreamRecord<IN>) => {
-			const sequence = nextSequence++;
-			const slot: AsyncRequestSlot<IN, OUT> = {
-				sequence,
-				record,
-				outcome: undefined,
-			};
-			slots.set(sequence, slot);
-			const request = startRequest(
-				asyncFunction,
-				record.value,
-				sequence,
-				options.timeoutMs,
-				retryStrategy,
-				retryPredicate,
-			);
-			requests.set(sequence, request);
-			void request.promise.then((event) => events.push(event));
-		};
-
 		try {
-			opened = true;
-			await asyncFunction.open?.(runtimeContext);
-			for (const record of restoredAsyncState.pendingRecords) {
-				enqueueRequest(record);
+			await run.asyncFunction.open?.(run.runtimeContext);
+			for (const record of run.restoredRecords) {
+				enqueueAsyncRequest(run, record);
 			}
 
 			while (true) {
 				context.signal.throwIfAborted();
-				if (fence !== undefined && slots.size === 0) {
-					const control = fence;
-					fence = undefined;
-					yield isStreamCheckpointBarrier(control)
-						? withCheckpointState(control, stateKey, {
-								kind: "async-wait",
-								version: 1,
-								functionState: stateBackend.snapshot(),
-								pendingRecords: [],
-							} satisfies AsyncWaitOperatorSnapshot<IN>)
-						: (control as StreamElement<OUT>);
+				if (run.fence !== undefined && run.slots.size === 0) {
+					yield releaseAsyncWaitFence(run);
 					continue;
 				}
 				if (
-					fence === undefined &&
-					!inputEnded &&
-					nextInput === undefined &&
-					slots.size < options.capacity
+					run.fence === undefined &&
+					!run.inputEnded &&
+					run.nextInput === undefined &&
+					run.slots.size < options.capacity
 				) {
-					nextInput = readNext(iterator);
-					void nextInput.then((event) => events.push(event));
+					const nextInput = readNext(run.iterator);
+					run.nextInput = nextInput;
+					void nextInput.then((event) => run.events.push(event));
 				}
-				if (inputEnded && slots.size === 0) {
+				if (run.inputEnded && run.slots.size === 0) {
 					return;
 				}
 
-				const event = await events.take(context.signal);
-
+				const event = await run.events.take(context.signal);
 				if (event.kind === "input-error") {
 					throw event.error;
 				}
 				if (event.kind === "input") {
-					nextInput = undefined;
-					if (event.result.done) {
-						inputEnded = true;
-						iteratorEnded = true;
-						for (const request of requests.values()) {
-							request.finishRetries();
-						}
-						continue;
-					}
-					const element = event.result.value;
-					if (isStreamCheckpointBarrier(element)) {
-						if (element.isTerminal) {
-							fence = element;
-							continue;
-						}
-						yield withCheckpointState(element, stateKey, {
-							kind: "async-wait",
-							version: 1,
-							functionState: stateBackend.snapshot(),
-							pendingRecords: [...slots.values()].map(({ record }) => record),
-						} satisfies AsyncWaitOperatorSnapshot<IN>);
-						continue;
-					}
-					if (isStreamControlElement(element)) {
-						fence = element;
-						continue;
-					}
-
-					const record = element as StreamRecord<IN>;
-					enqueueRequest(record);
+					const output = acceptAsyncWaitInput(run, event.result);
+					if (output) yield output;
 					continue;
 				}
-
-				requests.delete(event.sequence);
-				const slot = slots.get(event.sequence);
-				if (!slot) throw new Error("Async wait completed an unknown request");
-				slot.outcome = event.outcome;
-
-				if (outputMode === "ordered") {
-					while (true) {
-						const ready = slots.values().next().value as
-							| AsyncRequestSlot<IN, OUT>
-							| undefined;
-						if (ready?.outcome === undefined) break;
-						slots.delete(ready.sequence);
-						yield* emitOutcome(ready);
-					}
-				} else {
-					slots.delete(event.sequence);
-					yield* emitOutcome(slot);
-				}
+				yield* completeAsyncRequest(run, event, outputMode);
 			}
 		} catch (error) {
 			failing = true;
 			throw error;
 		} finally {
-			const closeReason = context.signal.aborted
-				? (context.signal.reason ?? new Error("Stream execution aborted"))
-				: new Error("Async wait operator closed");
-			for (const request of requests.values()) {
-				request.cancel(closeReason);
-			}
-			if (!iteratorEnded) closeAsyncIteratorWithoutWaiting(iterator);
-			if (opened) {
-				await closeUserFunction(() => asyncFunction.close?.(), failing);
-			}
+			await closeAsyncWaitRun(run, context.signal, failing);
 		}
 	};
+}
 
-	function* emitOutcome(
-		slot: AsyncRequestSlot<IN, OUT>,
-	): Generator<StreamElement<OUT>, void, unknown> {
-		const outcome = slot.outcome!;
-		if (outcome.status === "failed") {
-			throw outcome.error;
-		}
-		for (const value of outcome.values) {
-			yield { value, timestamp: slot.record.timestamp };
-		}
+/** State of one async wait operator run, from open to close. */
+interface AsyncWaitRun<IN, OUT> {
+	readonly options: AsyncWaitOptions<OUT>;
+	readonly stateKey: string;
+	readonly stateBackend: OperatorStateBackend;
+	readonly asyncFunction: AsyncFunction<IN, OUT>;
+	readonly runtimeContext: ReturnType<typeof createOperatorRuntimeContext>;
+	readonly retryStrategy: AsyncRetryStrategy<OUT> | undefined;
+	readonly retryPredicate: AsyncRetryPredicate<OUT> | undefined;
+	/** Requests still in flight at the restored checkpoint. */
+	readonly restoredRecords: readonly StreamRecord<IN>[];
+	readonly iterator: AsyncIterator<StreamElement<IN>>;
+	readonly requests: Map<number, AsyncRequestHandle<OUT>>;
+	/** Requests by sequence number, in arrival order. */
+	readonly slots: Map<number, AsyncRequestSlot<IN, OUT>>;
+	readonly events: AsyncWaitEventQueue<AsyncWaitEvent<IN, OUT>>;
+	nextInput: Promise<AsyncWaitInputEvent<IN>> | undefined;
+	inputEnded: boolean;
+	iteratorEnded: boolean;
+	/** A control element waiting for every earlier request to finish. */
+	fence: StreamElement<IN> | undefined;
+	nextSequence: number;
+}
+
+function createAsyncWaitRun<IN, OUT>(
+	createFunction: () => AsyncFunction<IN, OUT>,
+	operatorId: number,
+	operatorName: string,
+	options: AsyncWaitOptions<OUT>,
+	input: AsyncIterable<StreamElement<IN>>,
+	context: SourceContext,
+): AsyncWaitRun<IN, OUT> {
+	const stateKey = checkpointStateKey(
+		"operator",
+		operatorId,
+		context.subtaskIndex,
+	);
+	const restoredAsyncState = readAsyncWaitOperatorState<IN>(
+		context.restoredState.get(stateKey),
+	);
+	const stateBackend = new OperatorStateBackend(
+		restoredAsyncState.functionState,
+		context.createStateValueStorage?.(
+			operatorId,
+			context.subtaskIndex,
+			"operator-state",
+		),
+	);
+	const asyncFunction = createFunction();
+	const retryStrategy = options.retryStrategy;
+	const retryPredicate = retryStrategy?.getRetryPredicate();
+	if (retryStrategy && !retryPredicate) {
+		throw new TypeError("Async retry strategy must provide a retry predicate");
 	}
+	if (retryPredicate) validateAsyncRetryPredicate(retryPredicate);
+	const runtimeContext = createOperatorRuntimeContext(
+		context,
+		operatorId,
+		operatorName,
+		stateBackend,
+	);
+	return {
+		options,
+		stateKey,
+		stateBackend,
+		asyncFunction,
+		runtimeContext,
+		retryStrategy,
+		retryPredicate,
+		restoredRecords: restoredAsyncState.pendingRecords,
+		iterator: input[Symbol.asyncIterator](),
+		requests: new Map(),
+		slots: new Map(),
+		events: new AsyncWaitEventQueue(),
+		nextInput: undefined,
+		inputEnded: false,
+		iteratorEnded: false,
+		fence: undefined,
+		nextSequence: 0,
+	};
+}
+
+function enqueueAsyncRequest<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	record: StreamRecord<IN>,
+): void {
+	const sequence = run.nextSequence++;
+	run.slots.set(sequence, { sequence, record, outcome: undefined });
+	const request = startRequest(
+		run.asyncFunction,
+		record.value,
+		sequence,
+		run.options.timeoutMs,
+		run.retryStrategy,
+		run.retryPredicate,
+	);
+	run.requests.set(sequence, request);
+	void request.promise.then((event) => run.events.push(event));
+}
+
+function asyncWaitSnapshot<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	pendingRecords: readonly StreamRecord<IN>[],
+): AsyncWaitOperatorSnapshot<IN> {
+	return {
+		kind: "async-wait",
+		version: 1,
+		functionState: run.stateBackend.snapshot(),
+		pendingRecords,
+	};
+}
+
+/** Emit the fenced control element once every earlier request finished. */
+function releaseAsyncWaitFence<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+): StreamElement<OUT> {
+	const control = run.fence!;
+	run.fence = undefined;
+	return isStreamCheckpointBarrier(control)
+		? withCheckpointState(control, run.stateKey, asyncWaitSnapshot(run, []))
+		: (control as StreamElement<OUT>);
+}
+
+/**
+ * Handle one element read from the input. Returns an element to emit
+ * immediately, which only happens for a non-terminal checkpoint barrier.
+ */
+function acceptAsyncWaitInput<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	result: IteratorResult<StreamElement<IN>>,
+): StreamElement<OUT> | undefined {
+	run.nextInput = undefined;
+	if (result.done) {
+		run.inputEnded = true;
+		run.iteratorEnded = true;
+		for (const request of run.requests.values()) {
+			request.finishRetries();
+		}
+		return undefined;
+	}
+	const element = result.value;
+	if (isStreamCheckpointBarrier(element)) {
+		if (element.isTerminal) {
+			run.fence = element;
+			return undefined;
+		}
+		return withCheckpointState(
+			element,
+			run.stateKey,
+			asyncWaitSnapshot(
+				run,
+				[...run.slots.values()].map(({ record }) => record),
+			),
+		);
+	}
+	if (isStreamControlElement(element)) {
+		run.fence = element;
+		return undefined;
+	}
+	enqueueAsyncRequest(run, element as StreamRecord<IN>);
+	return undefined;
+}
+
+/** Record a finished request and emit every result that may now be output. */
+function* completeAsyncRequest<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	event: AsyncRequestEvent<OUT>,
+	outputMode: "ordered" | "unordered",
+): Generator<StreamElement<OUT>, void, unknown> {
+	run.requests.delete(event.sequence);
+	const slot = run.slots.get(event.sequence);
+	if (!slot) throw new Error("Async wait completed an unknown request");
+	slot.outcome = event.outcome;
+
+	if (outputMode !== "ordered") {
+		run.slots.delete(event.sequence);
+		yield* emitOutcome(slot);
+		return;
+	}
+	while (true) {
+		const ready = run.slots.values().next().value as
+			| AsyncRequestSlot<IN, OUT>
+			| undefined;
+		if (ready?.outcome === undefined) break;
+		run.slots.delete(ready.sequence);
+		yield* emitOutcome(ready);
+	}
+}
+
+function* emitOutcome<IN, OUT>(
+	slot: AsyncRequestSlot<IN, OUT>,
+): Generator<StreamElement<OUT>, void, unknown> {
+	const outcome = slot.outcome!;
+	if (outcome.status === "failed") {
+		throw outcome.error;
+	}
+	for (const value of outcome.values) {
+		yield { value, timestamp: slot.record.timestamp };
+	}
+}
+
+async function closeAsyncWaitRun<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	signal: AbortSignal,
+	failing: boolean,
+): Promise<void> {
+	const closeReason = signal.aborted
+		? (signal.reason ?? new Error("Stream execution aborted"))
+		: new Error("Async wait operator closed");
+	for (const request of run.requests.values()) {
+		request.cancel(closeReason);
+	}
+	if (!run.iteratorEnded) closeAsyncIteratorWithoutWaiting(run.iterator);
+	await closeUserFunction(() => run.asyncFunction.close?.(), failing);
 }
 
 function readAsyncWaitOperatorState<IN>(

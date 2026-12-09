@@ -317,7 +317,11 @@ test("checkpointed sink stages plain-data row snapshots at every batch size", as
 	const temporaryRoot = await mkdtemp(
 		join(tmpdir(), "iceberg-sink-row-shape-test-"),
 	);
-	const stageRows = async (rowCount, checkpointingEnabled) => {
+	const stageRows = async (
+		rowCount,
+		checkpointingEnabled,
+		writerParallelism,
+	) => {
 		const table = createLocalTable();
 		const appended = [];
 		const transaction = table.transaction.bind(table);
@@ -339,9 +343,13 @@ test("checkpointed sink stages plain-data row snapshots at every batch size", as
 			);
 		const sink = icebergCheckpointedAppendSink(table, {
 			jobId: "row-shape",
-			sinkId: `rows-${rowCount}-${checkpointingEnabled}`,
+			sinkId: `rows-${rowCount}-${checkpointingEnabled}-${writerParallelism}`,
 			checkpointEveryRecords: 2,
-			temporaryDirectory: join(temporaryRoot, `${rowCount}`),
+			writerParallelism,
+			temporaryDirectory: join(
+				temporaryRoot,
+				`${rowCount}-${writerParallelism}`,
+			),
 		});
 		const context = sinkContext({ checkpointingEnabled });
 		await sink.restoreState(context);
@@ -368,12 +376,19 @@ test("checkpointed sink stages plain-data row snapshots at every batch size", as
 	};
 
 	try {
-		for (const [rowCount, checkpointingEnabled] of [
-			[1, true],
-			[3, true],
-			[3, false],
+		// In memory, spilled, spilled across writers, and without checkpoints.
+		for (const [rowCount, checkpointingEnabled, writerParallelism] of [
+			[1, true, 1],
+			[2, true, 2],
+			[3, true, 1],
+			[3, true, 2],
+			[3, false, 1],
 		]) {
-			const appended = await stageRows(rowCount, checkpointingEnabled);
+			const appended = await stageRows(
+				rowCount,
+				checkpointingEnabled,
+				writerParallelism,
+			);
 			assert.equal(appended.length, rowCount);
 			for (const row of appended) {
 				assert.equal(Object.getPrototypeOf(row), Object.prototype);

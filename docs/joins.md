@@ -70,9 +70,13 @@ available when it is processed. Records and rule updates can arrive
 in either order.
 
 ```ts
-import { MapStateDescriptor } from 'flink-typescript';
+import { type DataStream, MapStateDescriptor } from 'flink-typescript';
 
+type Event = { ruleId: string; payload: string };
 type Rule = { id: string; label: string };
+declare const events: DataStream<Event>;
+declare const ruleUpdates: DataStream<Rule>;
+
 const rules = new MapStateDescriptor<string, Rule>('rules');
 
 const labeled = events.connect(ruleUpdates.broadcast(rules))
@@ -144,7 +148,12 @@ and sink with this code to match purchases and updates in
 one-minute windows. Keep the final `env.execute()` call.
 
 ```ts
-import { TumblingEventTimeWindows } from 'flink-typescript';
+import { type DataStream, TumblingEventTimeWindows } from 'flink-typescript';
+
+type Purchase = { id: string; customerId: string; occurredAt: number };
+type Update = { customerId: string; segment: string; occurredAt: number };
+declare const purchases: DataStream<Purchase>;
+declare const updates: DataStream<Update>;
 
 const matches = purchases.join(updates)
   .where((purchase) => purchase.customerId)

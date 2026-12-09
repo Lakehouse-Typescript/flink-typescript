@@ -146,10 +146,11 @@ const totals = env.fromElements(
   }));
 
 totals.forEach(({ amount }) => console.log(amount));
-totals.getSideOutput(latePurchases).sinkTo(collectSink(), 'Late purchases');
+const late = totals.getSideOutput(latePurchases)
+  .sinkTo(collectSink(), 'Late purchases');
 
-const { sinks } = await env.execute('late-purchases');
-console.log('Too late:', sinks[1].value.map(({ value }) => value.amount));
+const result = await env.execute('late-purchases');
+console.log('Too late:', late.valueFrom(result).map(({ value }) => value.amount));
 ```
 
 The first window emits at a total of 12. The purchase at `2_000` raises
@@ -157,9 +158,9 @@ it to 46 within the five seconds of allowed lateness. By the time
 the purchase at `3_000` arrives, the watermark has passed cleanup.
 
 ```text
-0 12
-0 46
-60000 18
+12
+46
+18
 Too late: [ 3 ]
 ```
 
@@ -216,12 +217,13 @@ const summaries = purchases.keyBy((purchase) => purchase.customerId)
     },
   });
 
-summaries.sinkTo(collectSink(), 'Window totals');
-summaries.getSideOutput(windowCounts).sinkTo(collectSink(), 'Window counts');
+const totalsSink = summaries.sinkTo(collectSink(), 'Window totals');
+const countsSink = summaries.getSideOutput(windowCounts)
+  .sinkTo(collectSink(), 'Window counts');
 
-const { sinks } = await env.execute('purchase-window-details');
-console.log(sinks[0].value.map(({ value }) => value));
-console.log(sinks[1].value.map(({ value }) => value));
+const result = await env.execute('purchase-window-details');
+console.log(totalsSink.valueFrom(result).map(({ value }) => value));
+console.log(countsSink.valueFrom(result).map(({ value }) => value));
 ```
 
 The first sink contains totals by window, and the second contains the count
@@ -232,10 +234,7 @@ for each window.
   { customerId: 'a', windowStart: 0, total: 46 },
   { customerId: 'a', windowStart: 60000, total: 10 }
 ]
-[
-  { customerId: 'a', count: 2 },
-  { customerId: 'a', count: 1 }
-]
+[ { customerId: 'a', count: 2 }, { customerId: 'a', count: 1 } ]
 ```
 
 `ProcessWindowFunction` receives the key, a `ProcessWindowContext`, the

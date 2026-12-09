@@ -88,13 +88,19 @@ source logs a warning with `console.warn`.
 The sink creates one KafkaJS producer per writer, batches messages by topic,
 and flushes buffered messages before acknowledging a checkpoint barrier.
 
+Given an `orders` stream of order objects, this example writes each
+order as JSON keyed by its customer.
+
 ```ts
 import { Kafka } from 'kafkajs';
-import { kafkaSink } from 'flink-typescript';
+import { type DataStream, kafkaSink } from 'flink-typescript';
+
+type Order = { customerId: string; amount: number };
+declare const orders: DataStream<Order>;
 
 const kafka = new Kafka({ brokers: ['localhost:9092'] });
 
-const orderSink = kafkaSink({
+const orderSink = kafkaSink<Order>({
   createProducer: () => kafka.producer(),
   topic: 'orders-enriched',
   batchSize: 100,

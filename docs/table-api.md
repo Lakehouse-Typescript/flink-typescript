@@ -25,7 +25,7 @@ const purchases = tables.fromDataStream(env.fromElements(
   { customerId: 'a', amount: 0, kind: 'view' },
 ));
 
-purchases
+const sink = purchases
   .where((purchase) => purchase.kind === 'purchase')
   .select((purchase) => ({
     customer: purchase.customerId,
@@ -35,18 +35,12 @@ purchases
   .sinkTo(collectSink());
 
 const result = await env.execute('table-projection');
-const projectedRecords = result.sinks[0]?.value as readonly {
-  value: { customer: string; total: number };
-  timestamp?: number;
-}[];
+const projectedRecords = sink.valueFrom(result);
 console.log(projectedRecords.map((record) => record.value));
 ```
 
 ```text
-[
-  { customer: 'a', total: 12 },
-  { customer: 'b', total: 20 }
-]
+[ { customer: 'a', total: 12 }, { customer: 'b', total: 20 } ]
 ```
 
 `selectColumns('customerId', 'amount')` keeps named fields with their original
@@ -75,17 +69,14 @@ tables.createTemporaryView('Orders', env.fromElements(
   { customerId: 'b', amount: 34 },
 ));
 
-tables.sqlQuery(`
+const sink = tables.sqlQuery(`
   SELECT customerId AS customer, amount
   FROM Orders
   WHERE amount >= 20
 `).toDataStream().sinkTo(collectSink());
 
 const result = await env.execute('sql-orders');
-const orderRecords = result.sinks[0]?.value as readonly {
-  value: { customer: string; amount: number };
-  timestamp?: number;
-}[];
+const orderRecords = sink.valueFrom(result);
 console.log(orderRecords.map((record) => record.value));
 ```
 
@@ -119,15 +110,12 @@ tables.createTemporaryView('Notes', env.fromElements<{
   note?: string;
 }>({ id: 1, note: 'x' }, { id: 2 }));
 
-tables.sqlQuery('SELECT id, note FROM Notes WHERE note IS NULL')
+const sink = tables.sqlQuery('SELECT id, note FROM Notes WHERE note IS NULL')
   .toDataStream()
   .sinkTo(collectSink());
 
 const result = await env.execute('sql-missing-notes');
-const noteRecords = result.sinks[0]?.value as readonly {
-  value: { id: number; note: string | null };
-  timestamp?: number;
-}[];
+const noteRecords = sink.valueFrom(result);
 console.log(noteRecords.map((record) => record.value));
 ```
 

@@ -63,19 +63,19 @@ try {
 
   const read = new StreamExecutionEnvironment();
   read.fromSource(icebergTableSource(await table.refresh()))
-    .forEach((row) => console.log(row.customer_id, row.amount));
+    .forEach((row) => console.log(row));
   await read.execute('read-purchases');
 } finally {
   await rm(directory, { recursive: true, force: true });
 }
 ```
 
-Run `node iceberg-purchases.mjs`. It prints the customer and amount
-for both purchases.
+Run `node iceberg-purchases.mjs`. It prints the row for each
+purchase, with its customer and amount.
 
 ```text
-a 12
-b 34
+{ customer_id: 'a', amount: 12 }
+{ customer_id: 'b', amount: 34 }
 ```
 
 `table.refresh()` opens the latest published table metadata for the
@@ -145,9 +145,11 @@ future appends until you press Ctrl+C. The adapter passes the job's
 cancellation signal through to `LocalTable.refresh({ signal })`.
 
 ```ts
+import type { LocalTable } from 'iceberg-typescript/table';
 import { StreamExecutionEnvironment } from 'flink-typescript';
 import { icebergTableContinuousAppendSource } from 'flink-typescript/iceberg';
 
+declare const table: LocalTable;
 const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
 const stop = new AbortController();
 const sourceTable = {

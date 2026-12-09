@@ -24,12 +24,12 @@ import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';
 
 const env = new StreamExecutionEnvironment();
 
-env.fromElements(1, 2, 3)
+const doubled = env.fromElements(1, 2, 3)
   .map((value) => value * 2)
   .sinkTo(collectSink(), 'Doubled values');
 
 const result = await env.execute('double-values');
-console.log(result.sinks[0].value.map((record) => record.value));
+console.log(doubled.valueFrom(result).map((record) => record.value));
 ```
 
 ```text
@@ -80,8 +80,11 @@ Use a source that saves its read position to [resume from a checkpoint](checkpoi
 | An external destination | `sinkTo(sink)` with a `StreamSink` or an [Iceberg sink](iceberg.md#choose-a-sink) |
 
 Call `env.executionPlan()` to inspect the graph before running it.
-After execution, `result.sinks` contains each executed sink's name and
-return value. A `forEach()` sink reports how many records it handled.
+`sinkTo()` returns the sink, and `sink.valueFrom(result)` reads what it
+returned once the job finishes, typed by the sink. A sink created from a
+factory, such as one with several writers, returns one value per writer.
+`result.sinks` also lists every executed sink's id, name, and value. A
+`forEach()` sink reports how many records it handled.
 
 ## Enrich records with async I/O
 

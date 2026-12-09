@@ -1126,8 +1126,7 @@ test("parallelizable transforms shuffle records across subtasks", async () => {
 				yield { ...record, value: record.value * 2 };
 			}
 		},
-		2,
-		true,
+		{ parallelism: 2, parallelizable: true },
 	);
 	builder.addSink(transformId, { async write() {} }, "sink");
 	const graph = builder.executionGraph();
@@ -1181,10 +1180,11 @@ test("graph applies rescale partitioning and reports the edge in its plan", asyn
 				};
 			}
 		},
-		4,
-		true,
-		undefined,
-		{ kind: "rescale" },
+		{
+			parallelism: 4,
+			parallelizable: true,
+			inputPartitioner: { kind: "rescale" },
+		},
 	);
 	builder.addSink(transformId, { async write() {} }, "sink");
 	assert.equal(
@@ -1225,10 +1225,7 @@ test("single-subtask operators partition local inputs before merging", async () 
 		async function* (input) {
 			yield* input;
 		},
-		1,
-		false,
-		undefined,
-		{ kind: "global" },
+		{ inputPartitioner: { kind: "global" } },
 	);
 	builder.addSink(transformId, { async write() {} }, "sink");
 	const graph = builder.executionGraph();
@@ -1263,11 +1260,7 @@ test("parallel transforms can manage their own input and output metrics", async 
 		async function* (input) {
 			yield* input;
 		},
-		2,
-		true,
-		undefined,
-		undefined,
-		true,
+		{ parallelism: 2, parallelizable: true, manualIoMetrics: true },
 	);
 	builder.addSink(transformId, { async write() {} }, "sink");
 	const node = builder
@@ -1297,12 +1290,14 @@ test("two-input graph nodes preserve keyed and partitioned edge metadata", async
 			for await (const record of rightInput)
 				yield { ...record, value: `R:${record.value.value}` };
 		},
-		2,
-		(states) => states,
-		[
-			{ kind: "partition", partitioner: { kind: "rebalance" } },
-			{ kind: "keyed", keySelector: (value) => value.key },
-		],
+		{
+			parallelism: 2,
+			rescaleState: (states) => states,
+			inputDistributions: [
+				{ kind: "partition", partitioner: { kind: "rebalance" } },
+				{ kind: "keyed", keySelector: (value) => value.key },
+			],
+		},
 	);
 	builder.setMaxParallelism(combined, 8);
 	builder.setParallelism(combined, 2);
@@ -1354,9 +1349,7 @@ test("single-subtask two-input nodes handle broadcast and empty worker placement
 			for await (const record of leftInput) yield record;
 			for await (const record of rightInput) yield record;
 		},
-		1,
-		undefined,
-		[{ kind: "partition" }, { kind: "broadcast" }],
+		{ inputDistributions: [{ kind: "partition" }, { kind: "broadcast" }] },
 	);
 	broadcastBuilder.addSink(combined, { async write() {} }, "sink");
 	const broadcastGraph = broadcastBuilder.executionGraph();
@@ -1378,12 +1371,12 @@ test("single-subtask two-input nodes handle broadcast and empty worker placement
 		[emptyLeft, emptyRight],
 		"unplaced-combined",
 		(inputs) => inputs[0],
-		1,
-		undefined,
-		[
-			{ kind: "keyed", keySelector: (value) => value },
-			{ kind: "partition", partitioner: { kind: "rebalance" } },
-		],
+		{
+			inputDistributions: [
+				{ kind: "keyed", keySelector: (value) => value },
+				{ kind: "partition", partitioner: { kind: "rebalance" } },
+			],
+		},
 	);
 	emptyBuilder.addSink(emptyCombined, { async write() {} }, "sink");
 	const emptyNode = emptyBuilder
@@ -1446,9 +1439,10 @@ test("parallel two-input graphs rebalance inputs without an explicit partitioner
 			for await (const record of rightInput)
 				yield { ...record, value: `R:${record.value}` };
 		},
-		2,
-		undefined,
-		[{ kind: "partition" }, { kind: "partition" }],
+		{
+			parallelism: 2,
+			inputDistributions: [{ kind: "partition" }, { kind: "partition" }],
+		},
 	);
 	builder.addSink(combined, { async write() {} }, "combined");
 	const graph = builder.executionGraph();

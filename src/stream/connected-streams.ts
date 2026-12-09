@@ -95,9 +95,12 @@ export class ConnectedStreams<IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			undefined,
-			connectedInputDistributions(this.firstStream, this.secondStream),
+			{
+				inputDistributions: connectedInputDistributions(
+					this.firstStream,
+					this.secondStream,
+				),
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -132,9 +135,12 @@ export class ConnectedStreams<IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			undefined,
-			connectedInputDistributions(this.firstStream, this.secondStream),
+			{
+				inputDistributions: connectedInputDistributions(
+					this.firstStream,
+					this.secondStream,
+				),
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -167,10 +173,14 @@ export class ConnectedStreams<IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			rescaleCoProcessState,
-			connectedInputDistributions(this.firstStream, this.secondStream),
-			"emit",
+			{
+				rescaleState: rescaleCoProcessState,
+				inputDistributions: connectedInputDistributions(
+					this.firstStream,
+					this.secondStream,
+				),
+				sideOutputMode: "emit",
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -236,12 +246,12 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			undefined,
-			keyedConnectedInputDistributions(
-				this.firstKeySelector,
-				this.secondKeySelector,
-			),
+			{
+				inputDistributions: keyedConnectedInputDistributions(
+					this.firstKeySelector,
+					this.secondKeySelector,
+				),
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -276,12 +286,12 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			undefined,
-			keyedConnectedInputDistributions(
-				this.firstKeySelector,
-				this.secondKeySelector,
-			),
+			{
+				inputDistributions: keyedConnectedInputDistributions(
+					this.firstKeySelector,
+					this.secondKeySelector,
+				),
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -323,32 +333,33 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 				name,
 				!isFactory,
 			),
-			1,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedProcessSnapshots<K>(
+			{
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
-					undefined,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					_context,
+					oldMaxParallelism,
+					newMaxParallelism,
+					oldHash,
+					newHash,
+				) =>
+					rescaleKeyedProcessSnapshots<K>(
+						states,
+						oldParallelism,
+						newParallelism,
+						undefined,
+						oldMaxParallelism ?? oldParallelism,
+						newMaxParallelism ?? newParallelism,
+						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputDistributions: keyedConnectedInputDistributions(
+					this.firstKeySelector,
+					this.secondKeySelector,
 				),
-			keyedConnectedInputDistributions(
-				this.firstKeySelector,
-				this.secondKeySelector,
-			),
-			"emit",
+				sideOutputMode: "emit",
+			},
 		);
 		return this.firstStream.environment.stream<OUT>(nodeId);
 	}
@@ -399,19 +410,20 @@ export class BroadcastConnectedStreams<IN1, IN2> {
 				),
 				!isFactory,
 			),
-			1,
-			(states, oldParallelism, newParallelism) =>
-				rescaleOperatorState(states, oldParallelism, newParallelism),
-			[
-				{
-					kind: "partition",
-					...(this.regularStream.inputPartitioner && {
-						partitioner: this.regularStream.inputPartitioner,
-					}),
-				},
-				{ kind: "broadcast" },
-			],
-			"emit",
+			{
+				rescaleState: (states, oldParallelism, newParallelism) =>
+					rescaleOperatorState(states, oldParallelism, newParallelism),
+				inputDistributions: [
+					{
+						kind: "partition",
+						...(this.regularStream.inputPartitioner && {
+							partitioner: this.regularStream.inputPartitioner,
+						}),
+					},
+					{ kind: "broadcast" },
+				],
+				sideOutputMode: "emit",
+			},
 		);
 		return this.regularStream.environment.stream<OUT>(nodeId);
 	}
@@ -485,34 +497,36 @@ export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 				),
 				!isFactory,
 			),
-			this.parallelism,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedBroadcastProcessState<K>(
+			{
+				parallelism: this.parallelism,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
-			[
-				{
-					kind: "keyed",
-					keySelector: (value) => this.keySelector(value as IN1),
-				},
-				{ kind: "broadcast" },
-			],
-			"emit",
+					_context,
+					oldMaxParallelism,
+					newMaxParallelism,
+					oldHash,
+					newHash,
+				) =>
+					rescaleKeyedBroadcastProcessState<K>(
+						states,
+						oldParallelism,
+						newParallelism,
+						oldMaxParallelism ?? oldParallelism,
+						newMaxParallelism ?? newParallelism,
+						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputDistributions: [
+					{
+						kind: "keyed",
+						keySelector: (value) => this.keySelector(value as IN1),
+					},
+					{ kind: "broadcast" },
+				],
+				sideOutputMode: "emit",
+			},
 		);
 		return this.keyedStream.environment.stream<OUT>(nodeId);
 	}

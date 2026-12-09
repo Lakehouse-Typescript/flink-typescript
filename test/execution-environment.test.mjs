@@ -2038,9 +2038,7 @@ test("savepoint restoration handles unsupported and invalid operator rescalers",
 			async function* (input) {
 				yield* input;
 			},
-			1,
-			true,
-			rescaleState,
+			{ parallelizable: true, rescaleState },
 		);
 		environment.graph.setUid(nodeId, "custom-state");
 		environment.graph.markNodeKeyedStateful(nodeId);

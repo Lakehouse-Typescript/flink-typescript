@@ -203,22 +203,15 @@ async function collect(input) {
 function graphOutputTags(consumerPartitioner) {
 	const builder = new StreamGraphBuilder();
 	const sourceId = builder.addSource("source", () => []);
-	const mapId = builder.addTransform(
-		sourceId,
-		"map",
-		(input) => input,
-		2,
-		true,
-	);
-	const consumerId = builder.addTransform(
-		mapId,
-		"consumer",
-		(input) => input,
-		2,
-		true,
-		undefined,
-		consumerPartitioner,
-	);
+	const mapId = builder.addTransform(sourceId, "map", (input) => input, {
+		parallelism: 2,
+		parallelizable: true,
+	});
+	const consumerId = builder.addTransform(mapId, "consumer", (input) => input, {
+		parallelism: 2,
+		parallelizable: true,
+		inputPartitioner: consumerPartitioner,
+	});
 	builder.addSink(consumerId, { async write() {} }, "sink");
 	const node = builder
 		.executionGraph()

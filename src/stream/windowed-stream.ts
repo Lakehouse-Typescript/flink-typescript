@@ -310,29 +310,30 @@ export class CountWindowedStream<K, T> {
 						);
 					},
 				),
-			parallelism,
-			false,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedCountWindowState<K, T>(
+			{
+				parallelism,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
-			this.input.inputPartitioner,
-			true,
+					_context,
+					oldMaxParallelism,
+					newMaxParallelism,
+					oldHash,
+					newHash,
+				) =>
+					rescaleKeyedCountWindowState<K, T>(
+						states,
+						oldParallelism,
+						newParallelism,
+						oldMaxParallelism ?? oldParallelism,
+						newMaxParallelism ?? newParallelism,
+						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputPartitioner: this.input.inputPartitioner,
+				manualIoMetrics: true,
+			},
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<OUT>(nodeId);
@@ -363,9 +364,6 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		},
 		private parallelism = 1,
 		private readonly timeDomain: WindowTimeDomain = "event-time",
-		// Still accepted from callers, but no longer needed: records are handled
-		// synchronously whenever the key selector and callbacks return values.
-		_selectorIsSynchronous = false,
 	) {}
 
 	setParallelism<NEXT_PARALLELISM extends number>(
@@ -676,35 +674,32 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					true,
 					true,
 				),
-			parallelism,
-			false,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleWindowState<K, ACC>(
+			{
+				parallelism,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
-					timeDomain === "processing-time",
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
-			this.input.inputPartitioner,
-			true,
-			undefined,
-			undefined,
-			undefined,
-			false,
-			"emit",
+					_context,
+					oldMaxParallelism,
+					newMaxParallelism,
+					oldHash,
+					newHash,
+				) =>
+					rescaleWindowState<K, ACC>(
+						states,
+						oldParallelism,
+						newParallelism,
+						timeDomain === "processing-time",
+						oldMaxParallelism ?? oldParallelism,
+						newMaxParallelism ?? newParallelism,
+						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputPartitioner: this.input.inputPartitioner,
+				manualIoMetrics: true,
+				sideOutputMode: "emit",
+			},
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<OUT>(nodeId);

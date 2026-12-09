@@ -40,11 +40,10 @@ import {
 import { StreamGraphBuilder } from "./graph.js";
 import type {
 	StreamExecutionPlan,
-	StreamInputDistribution,
 	StreamSinkRegistration,
 	StreamNode,
-	StreamNodeStateRescaler,
-	StreamSideOutputMode,
+	TransformNodeOptions,
+	TwoInputTransformNodeOptions,
 } from "./graph.js";
 import {
 	partitionStream,
@@ -611,38 +610,9 @@ export class StreamExecutionEnvironment {
 			input: AsyncIterable<StreamElement<T>>,
 			context: SourceContext,
 		) => AsyncIterable<StreamElement<U>>,
-		parallelism = 1,
-		parallelizable = false,
-		rescaleState?: StreamNodeStateRescaler,
-		inputPartitioner?: StreamEdgePartitioner,
-		manualIoMetrics = false,
-		watermarkAlignment?: import("./watermarks.js").WatermarkAlignmentConfig,
-		processElement?: (
-			element: StreamElement<T>,
-			context: SourceContext,
-		) => import("./types.js").MaybePromise<StreamElement<U> | undefined>,
-		processElementInPlace?: (
-			element: StreamRecord<T>,
-			context: SourceContext,
-		) => import("./types.js").MaybePromise<void>,
-		processElementInPlaceSync = false,
-		sideOutputMode: StreamSideOutputMode = "drop",
+		options?: TransformNodeOptions<T, U>,
 	): number {
-		return this.graph.addTransform(
-			inputId,
-			name,
-			transform,
-			parallelism,
-			parallelizable,
-			rescaleState,
-			inputPartitioner,
-			manualIoMetrics,
-			watermarkAlignment,
-			processElement,
-			processElementInPlace,
-			processElementInPlaceSync,
-			sideOutputMode,
-		);
+		return this.graph.addTransform(inputId, name, transform, options);
 	}
 
 	addTwoInputTransform<T1, T2, U>(
@@ -655,23 +625,9 @@ export class StreamExecutionEnvironment {
 			],
 			context: SourceContext,
 		) => AsyncIterable<StreamElement<U>>,
-		parallelism = 1,
-		rescaleState?: StreamNodeStateRescaler,
-		inputDistributions?: readonly [
-			StreamInputDistribution,
-			StreamInputDistribution,
-		],
-		sideOutputMode: StreamSideOutputMode = "drop",
+		options?: TwoInputTransformNodeOptions,
 	): number {
-		return this.graph.addTwoInputTransform(
-			inputIds,
-			name,
-			transform,
-			parallelism,
-			rescaleState,
-			inputDistributions,
-			sideOutputMode,
-		);
+		return this.graph.addTwoInputTransform(inputIds, name, transform, options);
 	}
 
 	setNodeParallelism(nodeId: number, parallelism: number): void {

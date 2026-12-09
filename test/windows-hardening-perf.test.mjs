@@ -8,7 +8,7 @@ function harness(build) {
 	const registrations = [];
 	const environment = {
 		nextNodeId: 2,
-		addTransform(parentNodeId, name, transform, parallelism) {
+		addTransform(_parentNodeId, name, transform, { parallelism = 1 } = {}) {
 			registrations.push({ name, transform, parallelism });
 			return this.nextNodeId++;
 		},

@@ -42,12 +42,14 @@ function harness() {
 			parentNodeId,
 			name,
 			transform,
-			parallelism,
-			parallelizable,
-			rescaleState,
-			inputPartitioner,
-			keyedStateful,
-			watermarkAlignment,
+			{
+				parallelism = 1,
+				parallelizable = false,
+				rescaleState,
+				inputPartitioner,
+				manualIoMetrics = false,
+				watermarkAlignment,
+			} = {},
 		) {
 			registrations.push({
 				kind: "single",
@@ -57,7 +59,7 @@ function harness() {
 				parallelizable,
 				rescaleState,
 				inputPartitioner,
-				keyedStateful,
+				manualIoMetrics,
 				watermarkAlignment,
 				transform: (input, ...args) =>
 					transform(asAsyncIterable(input), ...args),
@@ -68,9 +70,7 @@ function harness() {
 			inputIds,
 			name,
 			transform,
-			parallelism,
-			rescaleState,
-			inputDistributions,
+			{ parallelism = 1, rescaleState, inputDistributions } = {},
 		) {
 			registrations.push({
 				kind: "two",

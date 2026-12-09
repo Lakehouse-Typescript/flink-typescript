@@ -23,9 +23,7 @@ function twoInputHarness(build) {
 			inputNodeIds,
 			name,
 			transform,
-			parallelism,
-			rescaleState,
-			inputDistributions,
+			{ parallelism = 1, rescaleState, inputDistributions } = {},
 		) {
 			registrations.push({
 				inputNodeIds,

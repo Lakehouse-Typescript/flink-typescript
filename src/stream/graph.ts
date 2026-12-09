@@ -97,6 +97,56 @@ export type StreamInputPartitioning =
 
 export type StreamSideOutputMode = "drop" | "emit" | "accept";
 
+/** How a one-input transform node runs. Every field is optional. */
+export interface TransformNodeOptions<T, U> {
+	/** Subtasks that run the node. Defaults to 1. */
+	readonly parallelism?: number | undefined;
+	/**
+	 * Whether the runtime may run one copy of the transform per subtask.
+	 * Operators that partition their own input leave it false.
+	 */
+	readonly parallelizable?: boolean | undefined;
+	/** Redistributes the node's checkpoint state when parallelism changes. */
+	readonly rescaleState?: StreamNodeStateRescaler | undefined;
+	/** How records reach the node's subtasks. */
+	readonly inputPartitioner?: StreamEdgePartitioner | undefined;
+	/** Whether the transform records its own input and output metrics. */
+	readonly manualIoMetrics?: boolean | undefined;
+	readonly watermarkAlignment?: WatermarkAlignmentConfig | undefined;
+	/** A per-element form of the transform that fused pipelines call directly. */
+	readonly processElement?:
+		| ((
+				element: StreamElement<T>,
+				context: SourceContext,
+		  ) => MaybePromise<StreamElement<U> | undefined>)
+		| undefined;
+	/** Rewrites a record's value in place instead of allocating a new record. */
+	readonly processElementInPlace?:
+		| ((element: StreamRecord<T>, context: SourceContext) => MaybePromise<void>)
+		| undefined;
+	/** Whether `processElementInPlace` never returns a promise. */
+	readonly processElementInPlaceSync?: boolean | undefined;
+	/** What the node does with side outputs. Defaults to "drop". */
+	readonly sideOutputMode?: StreamSideOutputMode | undefined;
+}
+
+/** How a two-input transform node runs. Every field is optional. */
+export interface TwoInputTransformNodeOptions {
+	/** Subtasks that run the node. Defaults to 1. */
+	readonly parallelism?: number | undefined;
+	/** Redistributes the node's checkpoint state when parallelism changes. */
+	readonly rescaleState?: StreamNodeStateRescaler | undefined;
+	/**
+	 * How each input reaches the subtasks. Defaults to partitioning the first
+	 * input and broadcasting the second.
+	 */
+	readonly inputDistributions?:
+		| readonly [StreamInputDistribution, StreamInputDistribution]
+		| undefined;
+	/** What the node does with side outputs. Defaults to "drop". */
+	readonly sideOutputMode?: StreamSideOutputMode | undefined;
+}
+
 export interface StreamNode {
 	readonly id: number;
 	readonly name: string;
@@ -333,23 +383,20 @@ export class StreamGraphBuilder {
 			input: AsyncIterable<StreamElement<T>>,
 			context: SourceContext,
 		) => AsyncIterable<StreamElement<U>>,
-		parallelism = 1,
-		parallelizable = false,
-		rescaleState?: StreamNodeStateRescaler,
-		inputPartitioner?: StreamEdgePartitioner,
-		manualIoMetrics = false,
-		watermarkAlignment?: WatermarkAlignmentConfig,
-		processElement?: (
-			element: StreamElement<T>,
-			context: SourceContext,
-		) => MaybePromise<StreamElement<U> | undefined>,
-		processElementInPlace?: (
-			element: StreamRecord<T>,
-			context: SourceContext,
-		) => MaybePromise<void>,
-		processElementInPlaceSync = false,
-		sideOutputMode: StreamSideOutputMode = "drop",
+		options: TransformNodeOptions<T, U> = {},
 	): number {
+		const {
+			parallelism = 1,
+			parallelizable = false,
+			rescaleState,
+			inputPartitioner,
+			manualIoMetrics = false,
+			watermarkAlignment,
+			processElement,
+			processElementInPlace,
+			processElementInPlaceSync = false,
+			sideOutputMode = "drop",
+		} = options;
 		validateParallelism(parallelism);
 		const id = this.nextNodeId++;
 		const nodeParallelism = {
@@ -433,14 +480,14 @@ export class StreamGraphBuilder {
 			],
 			context: SourceContext,
 		) => AsyncIterable<StreamElement<U>>,
-		parallelism = 1,
-		rescaleState?: StreamNodeStateRescaler,
-		inputDistributions: readonly [
-			StreamInputDistribution,
-			StreamInputDistribution,
-		] = [{ kind: "partition" }, { kind: "broadcast" }],
-		sideOutputMode: StreamSideOutputMode = "drop",
+		options: TwoInputTransformNodeOptions = {},
 	): number {
+		const {
+			parallelism = 1,
+			rescaleState,
+			inputDistributions = [{ kind: "partition" }, { kind: "broadcast" }],
+			sideOutputMode = "drop",
+		} = options;
 		validateParallelism(parallelism);
 		const id = this.nextNodeId++;
 		const nodeParallelism = {

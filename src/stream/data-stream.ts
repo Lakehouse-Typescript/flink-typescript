@@ -259,14 +259,12 @@ export class DataStream<T> {
 			this.nodeId,
 			name,
 			(input) => transformAsyncIterable(input, processElement),
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
-			false,
-			undefined,
-			processElement,
-			processElementInPlace,
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processElementInPlace,
+			},
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -283,15 +281,13 @@ export class DataStream<T> {
 			this.nodeId,
 			name,
 			(input) => transformAsyncIterable(input, processElement),
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
-			false,
-			undefined,
-			processElement,
-			processElementInPlace,
-			true,
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processElementInPlace,
+				processElementInPlaceSync: true,
+			},
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -315,17 +311,18 @@ export class DataStream<T> {
 					});
 				},
 			),
-			1,
-			true,
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
-			this.inputPartitioner,
+			{
+				parallelizable: true,
+				rescaleState: (states, oldParallelism, newParallelism, context) =>
+					rescaleRichOperatorState(
+						createFunction,
+						states,
+						oldParallelism,
+						newParallelism,
+						context,
+					),
+				inputPartitioner: this.inputPartitioner,
+			},
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -347,10 +344,7 @@ export class DataStream<T> {
 					}
 				}
 			},
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
+			{ parallelizable: true, inputPartitioner: this.inputPartitioner },
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -374,17 +368,18 @@ export class DataStream<T> {
 					}
 				},
 			),
-			1,
-			true,
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
-			this.inputPartitioner,
+			{
+				parallelizable: true,
+				rescaleState: (states, oldParallelism, newParallelism, context) =>
+					rescaleRichOperatorState(
+						createFunction,
+						states,
+						oldParallelism,
+						newParallelism,
+						context,
+					),
+				inputPartitioner: this.inputPartitioner,
+			},
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -404,10 +399,7 @@ export class DataStream<T> {
 					}
 					return accepted ? element : undefined;
 				}),
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
+			{ parallelizable: true, inputPartitioner: this.inputPartitioner },
 		);
 		return this.environment.stream<T>(nodeId);
 	}
@@ -443,29 +435,30 @@ export class DataStream<T> {
 				{ ...options },
 				!isFactory,
 			),
-			1,
-			true,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				context,
-				_oldMax,
-				newMax,
-				_oldHash,
-				newHash,
-			) =>
-				rescaleAsyncWaitState<T>(
-					createFunction,
+			{
+				parallelizable: true,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
 					context,
-					undefined,
-					newMax ?? newParallelism,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
-			this.inputPartitioner,
+					_oldMax,
+					newMax,
+					_oldHash,
+					newHash,
+				) =>
+					rescaleAsyncWaitState<T>(
+						createFunction,
+						states,
+						oldParallelism,
+						newParallelism,
+						context,
+						undefined,
+						newMax ?? newParallelism,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputPartitioner: this.inputPartitioner,
+			},
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -488,26 +481,27 @@ export class DataStream<T> {
 					}
 				},
 			),
-			1,
-			true,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				context,
-				_oldMax,
-				newMax,
-				_oldHash,
-				newHash,
-			) =>
-				rescaleRichOperatorState(
-					createFunction,
+			{
+				parallelizable: true,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
 					context,
-				),
-			this.inputPartitioner,
+					_oldMax,
+					newMax,
+					_oldHash,
+					newHash,
+				) =>
+					rescaleRichOperatorState(
+						createFunction,
+						states,
+						oldParallelism,
+						newParallelism,
+						context,
+					),
+				inputPartitioner: this.inputPartitioner,
+			},
 		);
 		return this.environment.stream<T>(nodeId);
 	}
@@ -536,32 +530,28 @@ export class DataStream<T> {
 			this.nodeId,
 			name,
 			processFunctionTransform(createProcessor, () => nodeId, name, !isFactory),
-			1,
-			true,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				context,
-				_oldMax,
-				newMax,
-				_oldHash,
-				newHash,
-			) =>
-				rescaleRichOperatorState(
-					createProcessor,
+			{
+				parallelizable: true,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
 					context,
-				),
-			this.inputPartitioner,
-			false,
-			undefined,
-			undefined,
-			undefined,
-			false,
-			"emit",
+					_oldMax,
+					newMax,
+					_oldHash,
+					newHash,
+				) =>
+					rescaleRichOperatorState(
+						createProcessor,
+						states,
+						oldParallelism,
+						newParallelism,
+						context,
+					),
+				inputPartitioner: this.inputPartitioner,
+				sideOutputMode: "emit",
+			},
 		);
 		return this.environment.stream<OUT>(nodeId);
 	}
@@ -596,14 +586,12 @@ export class DataStream<T> {
 			this.nodeId,
 			name,
 			(input) => transformAsyncIterable(input, processElement),
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
-			false,
-			undefined,
-			processElement,
-			processElementInPlace,
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processElementInPlace,
+			},
 		);
 		return this.environment.stream<T>(
 			nodeId,
@@ -637,15 +625,13 @@ export class DataStream<T> {
 			this.nodeId,
 			name,
 			(input) => transformAsyncIterable(input, processElement),
-			1,
-			true,
-			undefined,
-			this.inputPartitioner,
-			false,
-			undefined,
-			processElement,
-			processElementInPlace,
-			true,
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processElementInPlace,
+				processElementInPlaceSync: true,
+			},
 		);
 		return this.environment.stream<T>(
 			nodeId,
@@ -665,12 +651,12 @@ export class DataStream<T> {
 			name,
 			(input, context) =>
 				generateSplitAwareWatermarks(input, context, strategy, nodeId),
-			1,
-			true,
-			rescaleWatermarkGeneratorState,
-			this.inputPartitioner,
-			false,
-			strategy.watermarkAlignment,
+			{
+				parallelizable: true,
+				rescaleState: rescaleWatermarkGeneratorState,
+				inputPartitioner: this.inputPartitioner,
+				watermarkAlignment: strategy.watermarkAlignment,
+			},
 		);
 		return this.environment.stream<T>(
 			nodeId,
@@ -696,7 +682,7 @@ export class DataStream<T> {
 	}
 
 	keyBySync<K>(selector: (value: T) => K): KeyedStream<K, T> {
-		return new KeyedStream(this, selector, true);
+		return new KeyedStream(this, selector);
 	}
 
 	match(pattern: Pattern<T>, name?: string): PatternStream<T> {
@@ -827,16 +813,7 @@ export class DataStream<T> {
 					}
 				}
 			},
-			1,
-			false,
-			undefined,
-			this.inputPartitioner,
-			false,
-			undefined,
-			undefined,
-			undefined,
-			false,
-			"accept",
+			{ inputPartitioner: this.inputPartitioner, sideOutputMode: "accept" },
 		);
 		return this.environment.stream<U>(nodeId);
 	}
@@ -903,7 +880,6 @@ export class KeyedStream<K, T> {
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
-		private readonly selectorIsSynchronous = false,
 	) {}
 
 	keyBy<K2>(selector: (value: T) => MaybePromise<K2>): KeyedStream<K2, T> {
@@ -911,7 +887,7 @@ export class KeyedStream<K, T> {
 	}
 
 	keyBySync<K2>(selector: (value: T) => K2): KeyedStream<K2, T> {
-		return new KeyedStream(this.input, selector, true).setParallelism(
+		return new KeyedStream(this.input, selector).setParallelism(
 			this.parallelism,
 		);
 	}
@@ -1297,29 +1273,30 @@ export class KeyedStream<K, T> {
 						});
 					},
 				),
-			parallelism,
-			false,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedReduceState<K, T>(
+			{
+				parallelism,
+				rescaleState: (
 					states,
 					oldParallelism,
 					newParallelism,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
-			this.input.inputPartitioner,
-			true,
+					_context,
+					oldMaxParallelism,
+					newMaxParallelism,
+					oldHash,
+					newHash,
+				) =>
+					rescaleKeyedReduceState<K, T>(
+						states,
+						oldParallelism,
+						newParallelism,
+						oldMaxParallelism ?? oldParallelism,
+						newMaxParallelism ?? newParallelism,
+						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+					),
+				inputPartitioner: this.input.inputPartitioner,
+				manualIoMetrics: true,
+			},
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<T>(nodeId);
@@ -1521,11 +1498,12 @@ export class KeyedStream<K, T> {
 							() => nodeId,
 						),
 				),
-			parallelism,
-			false,
-			rescaleState,
-			this.input.inputPartitioner,
-			true,
+			{
+				parallelism,
+				rescaleState,
+				inputPartitioner: this.input.inputPartitioner,
+				manualIoMetrics: true,
+			},
 		);
 		if (keyedStateful) {
 			this.input.environment.markNodeKeyedStateful(nodeId);
@@ -1577,16 +1555,13 @@ export class KeyedStream<K, T> {
 						)(taskInput, context);
 					},
 				),
-			parallelism,
-			false,
-			rescaleKeyedNodeState,
-			this.input.inputPartitioner,
-			true,
-			undefined,
-			undefined,
-			undefined,
-			false,
-			"emit",
+			{
+				parallelism,
+				rescaleState: rescaleKeyedNodeState,
+				inputPartitioner: this.input.inputPartitioner,
+				manualIoMetrics: true,
+				sideOutputMode: "emit",
+			},
 		);
 		this.input.environment.markNodeKeyedStateful(nodeId);
 		return this.input.environment.stream<O>(nodeId);
@@ -1612,7 +1587,6 @@ export class KeyedStream<K, T> {
 			undefined,
 			this.parallelism,
 			"event-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1626,7 +1600,6 @@ export class KeyedStream<K, T> {
 			{ kind: "global", descriptor: "global" },
 			this.parallelism,
 			"event-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1643,7 +1616,6 @@ export class KeyedStream<K, T> {
 			undefined,
 			this.parallelism,
 			"processing-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1667,7 +1639,6 @@ export class KeyedStream<K, T> {
 			},
 			this.parallelism,
 			"event-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1691,7 +1662,6 @@ export class KeyedStream<K, T> {
 			},
 			this.parallelism,
 			"processing-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1710,7 +1680,6 @@ export class KeyedStream<K, T> {
 			sessionWindowAssigner(gap),
 			this.parallelism,
 			"event-time",
-			this.selectorIsSynchronous,
 		);
 	}
 
@@ -1729,7 +1698,6 @@ export class KeyedStream<K, T> {
 			sessionWindowAssigner(gap),
 			this.parallelism,
 			"processing-time",
-			this.selectorIsSynchronous,
 		);
 	}
 

@@ -10,10 +10,12 @@ function harness(build) {
 			parentNodeId,
 			name,
 			transform,
-			parallelism,
-			parallelizable,
-			rescaleState,
-			inputPartitioner,
+			{
+				parallelism = 1,
+				parallelizable = false,
+				rescaleState,
+				inputPartitioner,
+			} = {},
 		) {
 			registrations.push({
 				parentNodeId,

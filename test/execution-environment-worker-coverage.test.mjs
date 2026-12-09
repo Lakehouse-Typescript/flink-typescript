@@ -885,12 +885,13 @@ test("distributed keyed two-input operators use worker exchanges", async () => {
 				for await (const record of first) yield record;
 				for await (const record of second) yield record;
 			},
-			2,
-			undefined,
-			[
-				{ kind: "keyed", keySelector: (value) => value.key },
-				{ kind: "keyed", keySelector: (value) => value.key },
-			],
+			{
+				parallelism: 2,
+				inputDistributions: [
+					{ kind: "keyed", keySelector: (value) => value.key },
+					{ kind: "keyed", keySelector: (value) => value.key },
+				],
+			},
 		);
 		environment.stream(operatorId).sinkTo(collectSink());
 		return environment;

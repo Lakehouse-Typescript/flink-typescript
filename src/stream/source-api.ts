@@ -3,7 +3,6 @@ import { validateParallelism } from "./local-exchange.js";
 import { cloneCheckpointState } from "./checkpoint-storage.js";
 import type {
 	CheckpointableStreamSource,
-	MaybePromise,
 	ParallelCheckpointableStreamSource,
 	SourceContext,
 	SourceReaderContext,
@@ -21,33 +20,12 @@ import type {
 	WorkerSourceReaderAction,
 } from "./worker-exchange.js";
 
-/**
- * Optional enumerator method for splits that were assigned before a checkpoint
- * but are missing from the receiving reader's snapshot. On restore the runtime
- * calls it before `start()`, once per original reader. An enumerator without
- * it gets the splits assigned to the same reader again.
- */
-export interface SplitEnumeratorWithSplitsBack<SplitT> {
-	addSplitsBack?(
-		splits: readonly SplitT[],
-		subtaskIndex: number,
-	): MaybePromise<void>;
-}
+import type {
+	SourceSplitFinishedEvent,
+	SplitSourceReaderEvent,
+} from "./types.js";
 
-/**
- * Reader event that announces a split finished: the reader emits no more
- * events for it, so watermark generation stops waiting for its progress.
- * Readers yield it from `read()` after the split's last event.
- */
-export interface SourceSplitFinishedEvent {
-	readonly kind: "split-finished";
-	readonly splitId: string;
-}
-
-/** Events a split source reader may emit from `read()`. */
-export type SplitSourceReaderEvent<T> =
-	| SourceReaderEvent<T>
-	| SourceSplitFinishedEvent;
+export type { SourceSplitFinishedEvent, SplitSourceReaderEvent };
 
 interface ReturnedSplit {
 	readonly subtaskIndex: number;
@@ -84,8 +62,7 @@ type SplitReaderAction =
 	| { readonly kind: "event"; readonly event: unknown };
 
 type SplitEnumerator<SplitT, EnumeratorState, SourceEventT> =
-	StreamSplitEnumerator<SplitT, EnumeratorState, SourceEventT> &
-		SplitEnumeratorWithSplitsBack<SplitT>;
+	StreamSplitEnumerator<SplitT, EnumeratorState, SourceEventT>;
 
 /** Runtime messages carried as source events between workers. */
 const SPLIT_ACTION_KEY = "__flinkTsSplitAction";
@@ -499,16 +476,14 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			supportsRestore: true,
 			checkpointMode: "request",
 			openWithCheckpoints: async () => {
-				let input: StreamInput<SourceReaderEvent<T>>;
+				let input: StreamInput<SplitSourceReaderEvent<T>>;
 				try {
 					input = await reader.read(this.context);
 				} catch (error) {
 					await this.close();
 					throw error;
 				}
-				return splitReaderEvents(
-					input as StreamInput<SplitSourceReaderEvent<T>>,
-				);
+				return splitReaderEvents(input);
 			},
 			snapshotState: (_sourceContext, checkpointId) =>
 				this.snapshot(checkpointId),

@@ -191,6 +191,21 @@ export type SourceReaderEvent<T> =
 			readonly splitId?: string;
 	  };
 
+/**
+ * Reader event that announces a split finished: the reader emits no more
+ * events for it, so watermark generation stops waiting for its progress.
+ * Split readers yield it from `read()` after the split's last event.
+ */
+export interface SourceSplitFinishedEvent {
+	readonly kind: "split-finished";
+	readonly splitId: string;
+}
+
+/** Events a split source reader may emit from `read()`. */
+export type SplitSourceReaderEvent<T> =
+	| SourceReaderEvent<T>
+	| SourceSplitFinishedEvent;
+
 export type StreamSourceEvent<T> =
 	| SourceReaderEvent<T>
 	/** Report a safe source position for the execution checkpoint trigger. */
@@ -278,8 +293,8 @@ export interface StreamSourceReader<T, SplitT, SourceEventT = unknown> {
 	read(
 		context: SourceReaderContext<SourceEventT>,
 	):
-		| StreamInput<SourceReaderEvent<T>>
-		| Promise<StreamInput<SourceReaderEvent<T>>>;
+		| StreamInput<SplitSourceReaderEvent<T>>
+		| Promise<StreamInput<SplitSourceReaderEvent<T>>>;
 	snapshotState(
 		context: SourceReaderContext<SourceEventT>,
 		checkpointId?: bigint,
@@ -331,6 +346,16 @@ export interface StreamSplitEnumerator<
 	handleSourceEvent?(
 		subtaskIndex: number,
 		event: SourceEventT,
+	): MaybePromise<void>;
+	/**
+	 * Takes back splits that were assigned before a checkpoint but are missing
+	 * from the receiving reader's snapshot. On restore the runtime calls it
+	 * before `start()`, once per original reader. Without it, the splits are
+	 * assigned to the same reader again.
+	 */
+	addSplitsBack?(
+		splits: readonly SplitT[],
+		subtaskIndex: number,
 	): MaybePromise<void>;
 	snapshotState(
 		context: SourceContext,

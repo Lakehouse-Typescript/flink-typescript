@@ -233,6 +233,15 @@ error and the other workers are cancelled. Restart strategies are not
 supported inside worker groups yet; resubmit the group, from a
 savepoint or checkpoint if you keep one.
 
+A worker's error reaches `completion` with what can cross between
+processes: its `name`, `message`, and `stack`, its `cause` chain, and
+its own enumerable properties, such as `code`, that can be
+structured-cloned. Properties that cannot, such as functions, are left
+out. The class does not cross, so the error arrives as an `Error`;
+check its `name` or `code` rather than `instanceof`. When a remote
+worker's error does not fit a message frame, the worker sends it again
+without its cause and properties, and then without its stack.
+
 `cancel(reason)` asks every worker to stop. A worker that has not
 stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
 further `killTimeoutMs`. `completion` then rejects with the reason and
@@ -266,6 +275,7 @@ const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
 | `heartbeatIntervalMs` | 5 s | remote relays and workers |
 | `heartbeatTimeoutMs` | 30 s, or twice `heartbeatIntervalMs` if longer | remote relays and workers |
 | `connectTimeoutMs` | 30 s | remote workers |
+| `maxFrameBytes` | 64 MiB | remote relays |
 
 ## Connect workers on separate hosts
 
@@ -317,6 +327,19 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 `runRemoteWorkerModule()` refuses a plaintext connection to a relay
 outside loopback. On a network that already authenticates and encrypts
 traffic, set `allowInsecure: true` to connect without TLS.
+
+Every message between the relay and a worker must fit in
+`maxFrameBytes`, 64 MiB by default; workers take the limit from
+`group.endpoint`. Exchanges split record batches to fit, but a single
+record must fit in one message. So must a checkpoint's state where it
+crosses between workers: a checkpoint barrier carries the state
+snapshots of the operators it has passed, and a sink on another worker
+sends the barrier to worker 0 when it acknowledges the checkpoint.
+When a record or a checkpoint's state does not fit, the job fails with
+a `RangeError` that gives its size and the limit. For a checkpoint, the
+error names the checkpoint and its largest states, with the operator
+that each belongs to. Raise `maxFrameBytes` in the
+`startRemoteWorkerGroup()` options to allow larger messages.
 
 A worker tries again when the relay refuses or resets its connection,
 or closes it before assigning the worker, for example while the relay

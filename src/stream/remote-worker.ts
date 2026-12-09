@@ -42,9 +42,15 @@ import type {
 	WorkerNetworkEnvelope,
 	WorkerRegistrationEnvelope,
 } from "./worker-protocol.js";
-import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+import {
+	describeWorkerError,
+	reducedWorkerErrors,
+	resolveTimeoutMs,
+	startTimeout,
+} from "./worker-protocol.js";
 import {
 	WORKER_NETWORK_PROTOCOL_VERSION,
+	WorkerFrameSizeError,
 	WorkerSocketChannel,
 } from "./worker-network.js";
 
@@ -960,10 +966,10 @@ class RemoteWorkerSession {
 			failure = error;
 			hasFailure = true;
 			try {
-				await this.channel.send({
+				await this.sendError(error, (described) => ({
 					type: "failed",
-					error: describeWorkerError(error),
-				});
+					error: described,
+				}));
 			} catch {
 				// The coordinator may have closed the connection after cancellation.
 			}
@@ -1022,21 +1028,22 @@ class RemoteWorkerSession {
 		const { workerIndex, workerCount } = assigned;
 		const { requestTimeoutMs } = this.settings;
 		const send = (message: WorkerNetworkEnvelope) => this.channel.send(message);
+		const describeStateKey = (stateKey: string) =>
+			operatorNameForStateKey(this.taskSchedule, stateKey);
+		// The channel encodes each batch once, when it sends it, and rejects a
+		// batch that does not fit a frame before writing it. The exchange
+		// client then splits the batch, so it does not measure it first.
 		const exchange = new WorkerExchangeClient(
 			workerIndex,
 			workerCount,
-			{
-				maxFrameBytes: this.options.endpoint.maxFrameBytes,
-				measure: (message) => serialize(message).byteLength,
-				send,
-			},
-			{ requestTimeoutMs },
+			{ maxFrameBytes: this.options.endpoint.maxFrameBytes, send },
+			{ requestTimeoutMs, describeStateKey },
 		);
 		const checkpoints = new WorkerCheckpointClient(
 			workerIndex,
 			workerCount,
 			{ send },
-			{ requestTimeoutMs },
+			{ requestTimeoutMs, describeStateKey },
 		);
 		this.exchange = exchange;
 		this.checkpoints = checkpoints;
@@ -1133,19 +1140,12 @@ class RemoteWorkerSession {
 			.then(
 				(path) =>
 					this.channel.send({ type: "savepoint-completed", requestId, path }),
-				(cause) => {
-					const error = describeWorkerError(cause);
-					// Retry without the stack if the full error does not fit a frame.
-					return this.channel
-						.send({ type: "savepoint-failed", requestId, error })
-						.catch(() =>
-							this.channel.send({
-								type: "savepoint-failed",
-								requestId,
-								error: { name: error.name, message: error.message },
-							}),
-						);
-				},
+				(cause) =>
+					this.sendError(cause, (error) => ({
+						type: "savepoint-failed",
+						requestId,
+						error,
+					})),
 			)
 			.catch(() => {});
 	}
@@ -1167,10 +1167,33 @@ class RemoteWorkerSession {
 		if (this.workerFailure) return;
 		const error = asError(cause);
 		this.workerFailure = error;
-		void this.channel
-			.send({ type: "failed", error: describeWorkerError(error) })
-			.catch(() => {});
+		void this.sendError(error, (described) => ({
+			type: "failed",
+			error: described,
+		})).catch(() => {});
 		this.runningJob?.cancel(error);
+	}
+
+	/**
+	 * Report an error to the relay. When the full description does not fit
+	 * a frame, send it again without its cause and properties, then without
+	 * its stack as well.
+	 */
+	private async sendError(
+		error: unknown,
+		message: (described: WorkerError) => WorkerNetworkEnvelope,
+	): Promise<void> {
+		const described = describeWorkerError(error);
+		const attempts = [described, ...reducedWorkerErrors(described)];
+		for (const [index, attempt] of attempts.entries()) {
+			try {
+				await this.channel.send(message(attempt));
+				return;
+			} catch (failure) {
+				const last = index === attempts.length - 1;
+				if (last || !(failure instanceof WorkerFrameSizeError)) throw failure;
+			}
+		}
 	}
 
 	private handleClose(error: Error): void {
@@ -1644,15 +1667,20 @@ function isLoopbackHost(host: string): boolean {
 	);
 }
 
-function describeWorkerError(error: unknown): WorkerError {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			...(error.stack && { stack: error.stack }),
-		};
-	}
-	return { name: "Error", message: String(error) };
+/**
+ * The name of the operator whose checkpoint state is stored under
+ * `stateKey`, such as `operator:3:0`, from the worker's task schedule.
+ */
+function operatorNameForStateKey(
+	schedule: StreamTaskSchedule | undefined,
+	stateKey: string,
+): string | undefined {
+	const match = /^(?:source|operator):(\d+)(?::\d+)?$/u.exec(stateKey);
+	if (!match || !schedule) return undefined;
+	const id = Number(match[1]);
+	return schedule.tasks.find(
+		(task) => task.kind === "operator" && task.id === id,
+	)?.name;
 }
 
 function asError(error: unknown): Error {

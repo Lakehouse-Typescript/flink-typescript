@@ -4,7 +4,16 @@ import type {
 	WatermarkAlignmentRuntime,
 	WatermarkAlignmentState,
 } from "./watermark-alignment.js";
-import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+import {
+	oversizedCheckpointError,
+	WorkerFrameSizeError,
+} from "./worker-network.js";
+import {
+	describeWorkerError,
+	resolveTimeoutMs,
+	restoreWorkerError,
+	startTimeout,
+} from "./worker-protocol.js";
 
 const defaultRequestTimeoutMs = 300_000;
 
@@ -120,6 +129,18 @@ export interface WorkerCheckpointError {
 	readonly message: string;
 	/** The error's stack trace, when it had one. */
 	readonly stack?: string;
+	/**
+	 * The error's `cause`: another described error, or a value that crosses
+	 * as a structured clone.
+	 */
+	readonly cause?:
+		| { readonly error: WorkerCheckpointError }
+		| { readonly value: unknown };
+	/**
+	 * The error's own enumerable properties, such as `code`, that can be
+	 * structured-cloned.
+	 */
+	readonly properties?: Readonly<Record<string, unknown>>;
 }
 
 /** Carries a checkpoint client's messages to the group coordinator. */
@@ -135,6 +156,11 @@ export interface WorkerCheckpointClientOptions {
 	 * reply within this many milliseconds. Defaults to five minutes.
 	 */
 	readonly requestTimeoutMs?: number;
+	/**
+	 * @internal Names the operator behind a checkpoint state key, such as
+	 * `operator:3:0`, for errors about checkpoint state that is too large.
+	 */
+	readonly describeStateKey?: (stateKey: string) => string | undefined;
 }
 
 /**
@@ -284,6 +310,9 @@ type WorkerCheckpointRequest =
 export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 	private sequence = 0;
 	private readonly requestTimeoutMs: number;
+	private readonly describeStateKey:
+		| ((stateKey: string) => string | undefined)
+		| undefined;
 	private closed = false;
 	private failure: Error | undefined;
 	private readonly pendingCalls = new Map<string, PendingCall>();
@@ -365,6 +394,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			defaultRequestTimeoutMs,
 			"Worker checkpoint request timeout",
 		);
+		this.describeStateKey = options.describeStateKey;
 		if (!Number.isSafeInteger(workerCount) || workerCount < 1) {
 			throw new RangeError("Worker count must be a positive safe integer");
 		}
@@ -496,13 +526,14 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			await this.acknowledger(checkpointSinkId, barrier, committable);
 			return;
 		}
-		const response = await this.request(
+		const response = await this.requestWithBarrier(
 			{
 				type: "checkpoint-ack-request",
 				checkpointSinkId,
 				barrier,
 				committable,
 			},
+			`the acknowledgement from sink ${checkpointSinkId}`,
 			signal,
 		);
 		if (response.type !== "checkpoint-ack-result") {
@@ -510,7 +541,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid checkpoint acknowledgement response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 	}
 
 	registerAcknowledger(
@@ -560,20 +591,23 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (ownerWorkerIndex < 0 || ownerWorkerIndex >= this.workerCount) {
 			throw new RangeError("Sink commit owner is outside the worker group");
 		}
-		const response = await this.request({
-			type: "checkpoint-commit-request",
-			ownerWorkerIndex,
-			sinkId,
-			barrier,
-			committable,
-			...(hasPendingCheckpointCommit !== undefined && {
-				hasPendingCheckpointCommit,
-			}),
-		});
+		const response = await this.requestWithBarrier(
+			{
+				type: "checkpoint-commit-request",
+				ownerWorkerIndex,
+				sinkId,
+				barrier,
+				committable,
+				...(hasPendingCheckpointCommit !== undefined && {
+					hasPendingCheckpointCommit,
+				}),
+			},
+			`the commit request for sink ${sinkId} to worker ${ownerWorkerIndex}`,
+		);
 		if (response.type !== "checkpoint-commit-result") {
 			throw new Error("Worker received an invalid sink commit response");
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 		return response.state;
 	}
 
@@ -687,7 +721,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid watermark alignment wait response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 	}
 
 	/**
@@ -717,7 +751,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				"Worker received an invalid watermark alignment state response",
 			);
 		}
-		if (response.error) throw toError(response.error);
+		if (response.error) throw restoreWorkerError(response.error);
 		if (!response.state) {
 			throw new Error(
 				"Worker received an empty watermark alignment state response",
@@ -863,7 +897,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				message.committable,
 			);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "checkpoint-ack-result",
@@ -888,7 +922,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				message.hasPendingCheckpointCommit,
 			);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "checkpoint-commit-result",
@@ -934,7 +968,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		let error: WorkerCheckpointError | undefined;
 		const controller = new AbortController();
 		if (this.pendingWatermarkAlignmentWaits.has(message.requestId)) {
-			error = describeError(
+			error = describeWorkerError(
 				new Error("Duplicate watermark alignment wait request"),
 			);
 		} else {
@@ -948,7 +982,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 					controller.signal,
 				);
 			} catch (cause) {
-				error = describeError(cause);
+				error = describeWorkerError(cause);
 			} finally {
 				this.pendingWatermarkAlignmentWaits.delete(message.requestId);
 			}
@@ -977,7 +1011,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			const handler = await this.waitForWatermarkAlignmentHandler();
 			state = await handler.getAlignmentState(message.participantId);
 		} catch (cause) {
-			error = describeError(cause);
+			error = describeWorkerError(cause);
 		}
 		await this.transport.send({
 			type: "watermark-alignment-state-result",
@@ -1005,6 +1039,30 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			committable,
 			hasPendingCheckpointCommit,
 		);
+	}
+
+	/**
+	 * Send a request that carries a checkpoint barrier, and explain a
+	 * barrier whose state does not fit a frame.
+	 */
+	private async requestWithBarrier(
+		message: WorkerCheckpointRequest & {
+			readonly barrier: StreamCheckpointBarrier;
+		},
+		route: string,
+		signal?: AbortSignal,
+	): Promise<WorkerCheckpointMessage> {
+		try {
+			return await this.request(message, signal);
+		} catch (error) {
+			if (!(error instanceof WorkerFrameSizeError)) throw error;
+			throw oversizedCheckpointError(
+				error,
+				message.barrier,
+				route,
+				this.describeStateKey,
+			);
+		}
 	}
 
 	private async request(
@@ -1167,24 +1225,6 @@ export function isWorkerCheckpointMessage(
 		default:
 			return false;
 	}
-}
-
-export function describeError(error: unknown): WorkerCheckpointError {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			...(error.stack && { stack: error.stack }),
-		};
-	}
-	return { name: "Error", message: String(error) };
-}
-
-function toError(value: WorkerCheckpointError): Error {
-	const error = new Error(value.message);
-	error.name = value.name;
-	if (value.stack) error.stack = value.stack;
-	return error;
 }
 
 function asError(error: unknown): Error {

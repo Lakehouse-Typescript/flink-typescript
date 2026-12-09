@@ -1,12 +1,171 @@
+import { serialize } from "node:v8";
 import type { StreamExecutionPlan } from "./graph.js";
-import type { WorkerCheckpointMessage } from "./worker-checkpoint.js";
+import type {
+	WorkerCheckpointError,
+	WorkerCheckpointMessage,
+} from "./worker-checkpoint.js";
 import type { WorkerExchangeMessage } from "./worker-exchange.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 
-export interface WorkerError {
-	readonly name: string;
-	readonly message: string;
-	readonly stack?: string;
+/** An error sent between processes; see {@link describeWorkerError}. */
+export type WorkerError = WorkerCheckpointError;
+
+/** Causes nested deeper than this are left out of a described error. */
+const maxDescribedCauseDepth = 16;
+/** Fields of a described error that are not copied from its properties. */
+const describedErrorFields = new Set(["name", "message", "stack", "cause"]);
+
+/**
+ * Describe an error for another process. Class identity cannot cross, but
+ * the name, message, and stack do, and so does the `cause` chain: an error
+ * cause is described in turn, and any other cause crosses as a structured
+ * clone. Own enumerable properties, such as `code`, cross when they are
+ * structured-cloneable; others are left out.
+ */
+export function describeWorkerError(error: unknown): WorkerError {
+	return describeError(error, 0, new Set());
+}
+
+function describeError(
+	error: unknown,
+	depth: number,
+	described: Set<unknown>,
+): WorkerError {
+	if (!(error instanceof Error)) {
+		return { name: "Error", message: String(error) };
+	}
+	described.add(error);
+	const stack = error.stack;
+	const cause = describeCause(error, depth, described);
+	const properties = cloneableProperties(error);
+	return {
+		name: String(error.name),
+		message: String(error.message),
+		...(typeof stack === "string" && stack && { stack }),
+		...(cause && { cause }),
+		...(properties && { properties }),
+	};
+}
+
+function describeCause(
+	error: Error,
+	depth: number,
+	described: Set<unknown>,
+): WorkerError["cause"] {
+	const cause: unknown = error.cause;
+	if (
+		cause === undefined ||
+		depth >= maxDescribedCauseDepth ||
+		described.has(cause)
+	) {
+		return undefined;
+	}
+	if (cause instanceof Error) {
+		return { error: describeError(cause, depth + 1, described) };
+	}
+	return isStructuredCloneable(cause) ? { value: cause } : undefined;
+}
+
+function cloneableProperties(
+	error: Error,
+): Record<string, unknown> | undefined {
+	let properties: Record<string, unknown> | undefined;
+	for (const key of Object.keys(error)) {
+		if (describedErrorFields.has(key)) continue;
+		let value: unknown;
+		try {
+			value = (error as unknown as Record<string, unknown>)[key];
+		} catch {
+			continue;
+		}
+		if (!isStructuredCloneable(value)) continue;
+		properties ??= Object.create(null) as Record<string, unknown>;
+		properties[key] = value;
+	}
+	return properties;
+}
+
+function isStructuredCloneable(value: unknown): boolean {
+	if (typeof value === "function" || typeof value === "symbol") return false;
+	if (typeof value !== "object" || value === null) return true;
+	try {
+		serialize(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Rebuild an error that {@link describeWorkerError} described in another
+ * process. The result is an `Error` with the original name, message,
+ * stack, `cause` chain, and properties.
+ */
+export function restoreWorkerError(value: WorkerError): Error {
+	return restoreError(value, 0);
+}
+
+function restoreError(value: unknown, depth: number): Error {
+	if (!isObject(value)) return new Error(String(value));
+	const described = value as Partial<WorkerError>;
+	const cause =
+		depth < maxDescribedCauseDepth && restoreCause(described.cause, depth);
+	const error = new Error(
+		String(described.message),
+		cause ? { cause: cause.value } : undefined,
+	);
+	Object.defineProperty(error, "name", {
+		value: String(described.name ?? "Error"),
+		writable: true,
+		configurable: true,
+	});
+	if (typeof described.stack === "string") error.stack = described.stack;
+	if (isObject(described.properties)) {
+		for (const [key, item] of Object.entries(described.properties)) {
+			if (describedErrorFields.has(key)) continue;
+			Object.defineProperty(error, key, {
+				value: item,
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		}
+	}
+	return error;
+}
+
+function restoreCause(
+	cause: unknown,
+	depth: number,
+): { readonly value: unknown } | undefined {
+	if (!isObject(cause)) return undefined;
+	if ("error" in cause) return { value: restoreError(cause.error, depth + 1) };
+	if ("value" in cause) return { value: cause.value };
+	return undefined;
+}
+
+function isObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Smaller descriptions of `error` to send when the full one does not fit a
+ * message frame: first without its cause and properties, then without its
+ * stack as well.
+ */
+export function reducedWorkerErrors(error: WorkerError): WorkerError[] {
+	const reduced: WorkerError[] = [];
+	if (error.cause !== undefined || error.properties !== undefined) {
+		reduced.push({
+			name: error.name,
+			message: error.message,
+			...(error.stack !== undefined && { stack: error.stack }),
+		});
+	}
+	if (error.stack !== undefined) {
+		reduced.push({ name: error.name, message: error.message });
+	}
+	return reduced;
 }
 
 export type WorkerMessage =

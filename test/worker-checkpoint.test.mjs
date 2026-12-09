@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-	describeError,
 	isWorkerCheckpointMessage,
 	WorkerCheckpointClient,
 } from "../dist/stream/worker-checkpoint.js";
+import { describeWorkerError } from "../dist/stream/worker-protocol.js";
 
 const barrier = { kind: "checkpoint", checkpointId: 4n, states: new Map() };
 const snapshot = {
@@ -61,7 +61,10 @@ test("checkpoint clients queue snapshots, lifecycle notifications, and recovery 
 	);
 	assert.equal(isWorkerCheckpointMessage({ type: "unknown" }), false);
 	assert.equal(isWorkerCheckpointMessage(undefined), false);
-	assert.deepEqual(describeError("plain"), { name: "Error", message: "plain" });
+	assert.deepEqual(describeWorkerError("plain"), {
+		name: "Error",
+		message: "plain",
+	});
 
 	await client.publishSnapshot(snapshot);
 	await client.broadcastTrigger(1n);

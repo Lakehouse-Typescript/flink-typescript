@@ -10,7 +10,6 @@ import type {
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
 import type {
 	WorkerControlMessage,
-	WorkerError,
 	WorkerGroupOutboundMessage,
 	WorkerMessage,
 } from "./worker-protocol.js";
@@ -18,6 +17,7 @@ import {
 	WORKER_SETTINGS_ENV,
 	type WorkerProcessSettings,
 	resolveTimeoutMs,
+	restoreWorkerError,
 	startTimeout,
 } from "./worker-protocol.js";
 import {
@@ -214,14 +214,17 @@ export class RunningWorkerJob {
 				}
 				return;
 			case "failed":
-				this.finish(toError(message.error));
+				this.finish(restoreWorkerError(message.error));
 				return;
 			case "savepoint-completed":
 				this.pendingSavepoints.get(message.requestId)?.resolve(message.path);
 				this.pendingSavepoints.delete(message.requestId);
 				return;
 			case "savepoint-failed":
-				this.rejectSavepoint(message.requestId, toError(message.error));
+				this.rejectSavepoint(
+					message.requestId,
+					restoreWorkerError(message.error),
+				);
 		}
 	}
 
@@ -644,11 +647,4 @@ function describeReason(reason: unknown): string {
 
 function asError(error: unknown): Error {
 	return error instanceof Error ? error : new Error(String(error));
-}
-
-function toError(value: WorkerError): Error {
-	const error = new Error(value.message);
-	error.name = value.name;
-	if (value.stack) error.stack = value.stack;
-	return error;
 }

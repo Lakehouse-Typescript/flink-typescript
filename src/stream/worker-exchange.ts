@@ -1,7 +1,11 @@
 import { mergeStreamElements } from "./async-iterable.js";
-import type { StreamElement } from "./types.js";
+import { isStreamCheckpointBarrier, type StreamElement } from "./types.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { WorkerCheckpointRuntime } from "./worker-checkpoint.js";
+import {
+	oversizedCheckpointError,
+	WorkerFrameSizeError,
+} from "./worker-network.js";
 import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
 
 export const MAX_WORKER_EXCHANGE_BATCH_SIZE = 1_024;
@@ -120,7 +124,13 @@ export interface WorkerExchangeTransport {
 	 * not fit fails with a `RangeError`.
 	 */
 	readonly maxFrameBytes?: number;
-	/** Return the encoded size of a message in bytes, for `maxFrameBytes`. */
+	/**
+	 * Return the encoded size of a message in bytes, for `maxFrameBytes`.
+	 * The client measures each batch before sending it, so a transport that
+	 * encodes on send encodes a batch twice. The built-in remote worker
+	 * transport does not measure: it rejects a message that does not fit
+	 * before writing it, and the client then splits the batch.
+	 */
 	measure?(message: WorkerExchangeMessage): number;
 }
 
@@ -137,6 +147,11 @@ export interface WorkerExchangeClientOptions {
 	 * backpressure can legitimately delay them; disabled by default.
 	 */
 	readonly deliveryTimeoutMs?: number;
+	/**
+	 * @internal Names the operator behind a checkpoint state key, such as
+	 * `operator:3:0`, for errors about checkpoint state that is too large.
+	 */
+	readonly describeStateKey?: (stateKey: string) => string | undefined;
 }
 
 /** Default reply deadline for request/reply relay calls between workers. */
@@ -537,6 +552,9 @@ export class WorkerExchangeClient {
 	private readonly endedOutputs = new Set<string>();
 	private readonly activeExchanges = new Set<Promise<void>>();
 	private readonly exchangeFailures: unknown[] = [];
+	private readonly describeStateKey:
+		| ((stateKey: string) => string | undefined)
+		| undefined;
 	private closed = false;
 
 	/**
@@ -557,6 +575,7 @@ export class WorkerExchangeClient {
 	) {
 		validateWorkerCount(workerCount);
 		validateWorkerIndex(workerIndex, workerCount, "Worker index");
+		this.describeStateKey = options.describeStateKey;
 		this.requestTimeoutMs = resolveTimeoutMs(
 			options.requestTimeoutMs,
 			DEFAULT_WORKER_REQUEST_TIMEOUT_MS,
@@ -960,7 +979,7 @@ export class WorkerExchangeClient {
 				new Error("Cannot publish after ending an exchange input"),
 			);
 		}
-		return this.publish(
+		const published = this.publish(
 			exchangeId,
 			sourceSubtask,
 			targetWorker,
@@ -970,6 +989,11 @@ export class WorkerExchangeClient {
 				element: element as StreamElement<unknown>,
 			},
 		);
+		return targetWorker === this.workerIndex
+			? published
+			: published.catch((error: unknown) => {
+					throw this.explainOversizedElement(error, element, targetWorker);
+				});
 	}
 
 	/**
@@ -1422,12 +1446,22 @@ export class WorkerExchangeClient {
 		targetSubtask: number,
 		elements: readonly StreamElement<T>[],
 	): Promise<void> {
+		const batch: ExchangePayload = {
+			kind: "batch",
+			elements: elements as readonly StreamElement<unknown>[],
+		};
+		if (targetWorker === this.workerIndex) {
+			await this.publish(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				batch,
+			);
+			return;
+		}
 		const { maxFrameBytes, measure } = this.transport;
-		if (
-			targetWorker !== this.workerIndex &&
-			maxFrameBytes !== undefined &&
-			measure !== undefined
-		) {
+		if (maxFrameBytes !== undefined && measure !== undefined) {
 			const message: WorkerExchangeMessage = {
 				type: "exchange-publish",
 				deliveryId: Number.MAX_SAFE_INTEGER,
@@ -1436,53 +1470,131 @@ export class WorkerExchangeClient {
 				targetWorker,
 				exchangeId,
 				targetSubtask,
-				payload: {
-					kind: "batch",
-					elements: elements as readonly StreamElement<unknown>[],
-				},
+				payload: batch,
 			};
-			if (measure(message) > maxFrameBytes) {
-				if (elements.length === 1) {
-					const elementMessage: WorkerExchangeMessage = {
-						...message,
-						payload: { kind: "element", element: elements[0]! },
-					};
-					if (measure(elementMessage) <= maxFrameBytes) {
-						await this.publish(
-							exchangeId,
-							sourceSubtask,
-							targetWorker,
-							targetSubtask,
-							elementMessage.payload,
-						);
-						return;
-					}
-					throw new RangeError(
-						`Worker exchange record exceeds the ${maxFrameBytes}-byte frame limit`,
-					);
-				}
-				const midpoint = Math.floor(elements.length / 2);
-				await this.publishBatchWithinFrame(
+			const bytes = measure(message);
+			if (bytes > maxFrameBytes) {
+				await this.publishOversizedBatch(
 					exchangeId,
 					sourceSubtask,
 					targetWorker,
 					targetSubtask,
-					elements.slice(0, midpoint),
-				);
-				await this.publishBatchWithinFrame(
-					exchangeId,
-					sourceSubtask,
-					targetWorker,
-					targetSubtask,
-					elements.slice(midpoint),
+					elements,
 				);
 				return;
 			}
 		}
-		await this.publish(exchangeId, sourceSubtask, targetWorker, targetSubtask, {
-			kind: "batch",
-			elements: elements as readonly StreamElement<unknown>[],
-		});
+		// Without `measure`, the transport encodes the batch once, on send, and
+		// rejects it before writing anything when it does not fit.
+		try {
+			await this.publish(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				batch,
+			);
+		} catch (error) {
+			if (!(error instanceof WorkerFrameSizeError)) throw error;
+			await this.publishOversizedBatch(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				elements,
+			);
+		}
+	}
+
+	/**
+	 * Splits a batch that does not fit a frame. A single record is sent on
+	 * its own, which encodes slightly smaller, or fails with a `RangeError`.
+	 */
+	private async publishOversizedBatch<T>(
+		exchangeId: string,
+		sourceSubtask: number,
+		targetWorker: number,
+		targetSubtask: number,
+		elements: readonly StreamElement<T>[],
+	): Promise<void> {
+		if (elements.length > 1) {
+			const midpoint = Math.floor(elements.length / 2);
+			await this.publishBatchWithinFrame(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				elements.slice(0, midpoint),
+			);
+			await this.publishBatchWithinFrame(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				elements.slice(midpoint),
+			);
+			return;
+		}
+		const element = elements[0]! as StreamElement<unknown>;
+		const { maxFrameBytes, measure } = this.transport;
+		if (maxFrameBytes !== undefined && measure !== undefined) {
+			const bytes = measure({
+				type: "exchange-publish",
+				deliveryId: Number.MAX_SAFE_INTEGER,
+				sourceWorker: this.workerIndex,
+				sourceSubtask,
+				targetWorker,
+				exchangeId,
+				targetSubtask,
+				payload: { kind: "element", element },
+			});
+			if (bytes > maxFrameBytes) {
+				throw this.explainOversizedElement(
+					new WorkerFrameSizeError(bytes, maxFrameBytes),
+					element,
+					targetWorker,
+				);
+			}
+		}
+		try {
+			await this.publish(
+				exchangeId,
+				sourceSubtask,
+				targetWorker,
+				targetSubtask,
+				{ kind: "element", element },
+			);
+		} catch (error) {
+			throw this.explainOversizedElement(error, element, targetWorker);
+		}
+	}
+
+	/**
+	 * Explains an element that does not fit a frame: for a checkpoint
+	 * barrier, which carries the checkpoint's state, the checkpoint and its
+	 * largest states. Returns other errors unchanged.
+	 */
+	private explainOversizedElement(
+		error: unknown,
+		element: StreamElement<unknown>,
+		targetWorker: number,
+	): unknown {
+		if (!(error instanceof WorkerFrameSizeError)) return error;
+		if (isStreamCheckpointBarrier(element)) {
+			return oversizedCheckpointError(
+				error,
+				element,
+				`the barrier to worker ${targetWorker}`,
+				this.describeStateKey,
+			);
+		}
+		return new RangeError(
+			`Worker exchange record is ${error.messageBytes} bytes, over the ` +
+				`${error.maxFrameBytes}-byte frame limit for records sent to another ` +
+				"worker. Raise maxFrameBytes in the startRemoteWorkerGroup() options " +
+				"to send larger records.",
+			{ cause: error },
+		);
 	}
 
 	private async *readProducerChannel<T>(

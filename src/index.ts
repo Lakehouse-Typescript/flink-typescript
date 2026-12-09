@@ -13,6 +13,7 @@ export {
 export type { TimestampAssigner } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
+export type { TemporaryViewOptions } from "./stream/table-api.js";
 export { TableQueryError } from "./stream/table-sql.js";
 export {
 	FileCheckpointStorage,
@@ -197,6 +198,7 @@ export type {
 	KafkaHeaderValue,
 	KafkaMessage,
 	KafkaOffset,
+	KafkaOffsetCommitFailure,
 	KafkaProducerClient,
 	KafkaProducerFactory,
 	KafkaSinkOptions,

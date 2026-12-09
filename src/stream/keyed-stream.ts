@@ -712,6 +712,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			{
 				parallelism,
+				partitionsInputByKey: true,
 				rescaleState,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,

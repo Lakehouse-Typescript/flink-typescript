@@ -167,10 +167,21 @@ tie-breaking.
 The environment factory may accept a `WorkerRuntimeContext` with worker
 identity, exchange and checkpoint clients, and the worker-slot schedule
 when available. Operator, source, and sink contexts also expose
-`workerRuntime`. Collection sources and Iceberg table scans distribute
-readers across worker slots. Exchanges apply backpressure across
-processes, and keyed and broadcast inputs can cross worker boundaries.
+`workerRuntime`. Collection sources, `fromSequence()`, split sources,
+and Iceberg table scans distribute readers across worker slots. Exchanges
+apply backpressure across processes, and keyed and broadcast inputs can
+cross worker boundaries. A keyed operator may have fewer subtasks than
+the group has workers: a worker that runs none of them still sends its
+records to the workers that do.
 [Group checkpoint setup](checkpoints.md#checkpoint-a-worker-group)
+
+A source that cannot split runs as one reader, on the worker that the
+scheduler gives its single subtask, and exchanges carry its records to
+the other workers. Such sources are `fromSource()` with a function or
+a `CheckpointableStreamSource`, `fromAsyncIterable()`, and
+`kafkaSource()`. Their parallelism stays 1. To read in parallel across
+workers, use `fromCollection()`, `fromSequence()`, or a
+`SplitStreamSource`, whose readers each run in their own slot.
 
 ## Scheduling limits
 
@@ -241,6 +252,13 @@ out. The class does not cross, so the error arrives as an `Error`;
 check its `name` or `code` rather than `instanceof`. When a remote
 worker's error does not fit a message frame, the worker sends it again
 without its cause and properties, and then without its stack.
+
+A failure also crosses exchanges in the same form: a subtask on another
+worker that reads from a failed operator throws a copy of the
+operator's error. That worker, and the operator's own worker, may then
+fail with the copy or with an error of their own that wraps it, and
+either may report first. The group reports the error where the failure
+began, the first one that an exchange carried between workers.
 
 `cancel(reason)` asks every worker to stop. A worker that has not
 stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a

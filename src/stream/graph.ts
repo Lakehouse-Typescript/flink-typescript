@@ -120,6 +120,13 @@ export interface TransformNodeOptions<T, U> {
 	 * Operators that partition their own input leave it false.
 	 */
 	readonly parallelizable?: boolean | undefined;
+	/**
+	 * Whether the transform partitions its input by key across the workers
+	 * of a group itself, as keyed operators do. It then runs on every worker,
+	 * including one that runs none of its subtasks, so that the worker's
+	 * records and end of input reach the keyed exchange.
+	 */
+	readonly partitionsInputByKey?: boolean | undefined;
 	/** Redistributes the node's checkpoint state when parallelism changes. */
 	readonly rescaleState?: StateRescaler | undefined;
 	/** How records reach the node's subtasks. */
@@ -312,14 +319,16 @@ export class StreamGraphBuilder {
 	addSource<T>(name: string, source: StreamSource<T>): number {
 		const id = this.nextNodeId++;
 		const splitSource = isSplitStreamSource<T>(source);
-		const parallelSource =
-			splitSource || isParallelCheckpointableStreamSource(source);
-		const parallelCheckpointableSource = splitSource
+		const parallelCheckpointableSource:
+			| ParallelCheckpointableStreamSource<T>
+			| undefined = splitSource
 			? toParallelCheckpointableSource(source)
-			: (source as ParallelCheckpointableStreamSource<T>);
-		const rescaleSubtaskStates = parallelSource
-			? parallelCheckpointableSource.rescaleSubtaskStates
-			: undefined;
+			: isParallelCheckpointableStreamSource(source)
+				? source
+				: undefined;
+		const parallelSource = parallelCheckpointableSource !== undefined;
+		const rescaleSubtaskStates =
+			parallelCheckpointableSource?.rescaleSubtaskStates;
 		const nodeParallelism = {
 			value: 1,
 			maxParallelism: defaultMaxParallelism(1),
@@ -376,13 +385,16 @@ export class StreamGraphBuilder {
 				}
 				const useDistributedReaders =
 					(operatorContext.workerRuntime?.workerCount ?? 1) > 1;
+				// A source without subtask readers runs at parallelism 1. In a
+				// worker group it reads on the one worker that runs subtask 0.
 				if (
-					(!parallelSource || !splitSource) &&
-					nodeParallelism.value === 1 &&
-					!useDistributedReaders &&
-					!operatorContext.restoredState.has(
-						checkpointStateKey("source", id, 0),
-					)
+					!parallelCheckpointableSource ||
+					(!splitSource &&
+						nodeParallelism.value === 1 &&
+						!useDistributedReaders &&
+						!operatorContext.restoredState.has(
+							checkpointStateKey("source", id, 0),
+						))
 				) {
 					const sourceContext = withSubtaskMetricGroup(
 						operatorContext,
@@ -429,6 +441,7 @@ export class StreamGraphBuilder {
 		const {
 			parallelism = 1,
 			parallelizable = false,
+			partitionsInputByKey = false,
 			rescaleState,
 			inputPartitioner,
 			manualIoMetrics = false,
@@ -497,6 +510,7 @@ export class StreamGraphBuilder {
 						inputId,
 						nodeParallelism,
 						parallelizable,
+						partitionsInputByKey,
 						inputPartitioner,
 						manualIoMetrics,
 						transform,
@@ -955,14 +969,20 @@ export class StreamGraphBuilder {
 				: transformed;
 		};
 		if (!spec.parallelizable || parallelism === 1) {
-			const subtaskInput =
-				distributed || spec.inputPartitioner
-					? (mergeStreamElements(partitionInput()) as AsyncIterable<
-							StreamElement<T>
-						>)
-					: input;
-			if (distributed && localSubtasks.length === 0) {
-				return mergeStreamElements([]);
+			let subtaskInput = input;
+			if (distributed) {
+				const subtaskInputs = partitionInput();
+				if (localSubtasks.length === 0 && !spec.partitionsInputByKey) {
+					return mergeStreamElements([]);
+				}
+				// Merge only the inputs of this worker's subtasks. The input of a
+				// subtask on another worker ends only when the whole exchange
+				// does, so merging it would hold back every checkpoint barrier.
+				subtaskInput = mergeStreamElements(
+					localSubtasks.map((subtaskIndex) => subtaskInputs[subtaskIndex]!),
+				);
+			} else if (spec.inputPartitioner) {
+				subtaskInput = mergeStreamElements(partitionInput());
 			}
 			return runSubtask(
 				subtaskInput,
@@ -1098,6 +1118,7 @@ interface OneInputTransformSpec<T, U> {
 	readonly inputId: number;
 	readonly nodeParallelism: NodeParallelismSetting;
 	readonly parallelizable: boolean;
+	readonly partitionsInputByKey: boolean;
 	readonly inputPartitioner: StreamEdgePartitioner | undefined;
 	readonly manualIoMetrics: boolean;
 	readonly transform: (

@@ -45,7 +45,8 @@ at 1, and calling `setParallelism()` with any other value on the source stream
 throws. One KafkaJS consumer reads every assigned partition. Set
 `partitionsConsumedConcurrently` to let that consumer process several
 partitions concurrently, and give downstream operators their own parallelism
-to spread the work.
+to spread the work. In a [worker group](workers.md#run-a-local-worker-group),
+the reader runs on one worker and exchanges carry its records to the others.
 
 Source state records the next offset for each topic partition. The source uses
 bounded buffering, controlled with `maxBufferedRecords`.

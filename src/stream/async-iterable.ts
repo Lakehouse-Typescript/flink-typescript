@@ -405,26 +405,42 @@ export function awaitWithAbort<T>(
 		signal.throwIfAborted();
 	}
 	return new Promise<T>((resolve, reject) => {
-		let settled = false;
-		const cleanup = () => signal.removeEventListener("abort", onAbort);
-		const resolveOnce = (result: T): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			resolve(result);
-		};
-		const rejectOnce = (error: unknown): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			reject(error);
-		};
+		const waiters = abortWaitersOf(signal);
 		const onAbort = () => {
-			rejectOnce(signal.reason ?? new Error("Stream execution aborted"));
+			waiters.delete(onAbort);
+			reject(signal.reason ?? new Error("Stream execution aborted"));
 		};
-		Promise.resolve(value).then(resolveOnce, rejectOnce);
-		signal.addEventListener("abort", onAbort, { once: true });
+		waiters.add(onAbort);
+		Promise.resolve(value).then(
+			(result) => {
+				waiters.delete(onAbort);
+				resolve(result);
+			},
+			(error: unknown) => {
+				waiters.delete(onAbort);
+				reject(error);
+			},
+		);
 	});
+}
+
+// Adding and removing an abort listener for every read costs more than the
+// read, so the reads that wait on a signal share one listener.
+const abortWaiters = new WeakMap<AbortSignal, Set<() => void>>();
+
+function abortWaitersOf(signal: AbortSignal): Set<() => void> {
+	const existing = abortWaiters.get(signal);
+	if (existing) return existing;
+	const waiters = new Set<() => void>();
+	abortWaiters.set(signal, waiters);
+	signal.addEventListener(
+		"abort",
+		() => {
+			for (const onAbort of waiters) onAbort();
+		},
+		{ once: true },
+	);
+	return waiters;
 }
 
 function observeRejection(value: unknown): void {

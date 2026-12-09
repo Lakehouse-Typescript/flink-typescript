@@ -55,6 +55,16 @@
 - A pending savepoint in a worker group fails when worker 0 completes,
   instead of waiting for the rest of the group.
 - A remote worker connection must register within 5 seconds.
+- Checkpoint storage failures reject `execute()`, `createSavepoint()`, and
+  savepoint restores with a `CheckpointStorageError` that names the job,
+  the operation, and the checkpoint; the storage's own error is its
+  `cause`. Damaged checkpoint files still fail with
+  `InvalidCheckpointFileError`.
+- `KafkaConsumerClient.on()` also takes `'consumer.group_join'`, and the
+  payload's `error` and `restart` are optional. A custom consumer typed for
+  `'consumer.crash'` alone needs the wider signature; KafkaJS consumers fit.
+- Checkpoint IDs keep increasing when a job restarts within one
+  `execute()`, instead of starting again.
 - A SQL `WHERE` comparison between values of different types, or with a
   value that is not a scalar such as a `Date`, fails the job with a
   `TableQueryError` for every operator. Before, `=` and `<>` silently
@@ -77,6 +87,8 @@
 
 ### Added
 
+- `CheckpointStorageError`, with `jobName`, `operation`, `checkpointId`,
+  `phase`, and the storage's error as `cause`.
 - `sinkTo()` returns a sink typed by its value, and `sink.valueFrom(result)`
   reads that value after the job. `SinkFactoryValue<T>` describes the value
   of a sink with one writer per subtask.
@@ -135,6 +147,22 @@
 - An operator or sink that ignores the abort signal no longer blocks
   recovery or `cancel()`. After 6 seconds the job stops waiting and names
   the stuck operator.
+- A restart no longer races the failed attempt. The failed attempt starts
+  no checkpoint save or sink commit after it fails, and the restart waits
+  for saves already in flight before it loads storage. Before, a late save
+  could move custom storage back to an older checkpoint after the restart
+  had loaded it, duplicating or losing records, and `FileCheckpointStorage`
+  failed the restart with "conflicting state".
+- A failed attempt's sources close before the restart opens them again.
+  Before, a failing `prepareCheckpoint()` left the source open for good,
+  and behind a parallel exchange the source closed only after the restart
+  had reopened it.
+- A checkpointed source that waits for records keeps emitting barriers.
+  Before, a checkpoint requested while the source waited at a barrier could
+  expire and fail the job.
+- The Kafka source seeks its partitions back to the next unread offsets
+  after a consumer group rebalance. Before, a rebalance before the first
+  offset commit made KafkaJS skip to the latest offset.
 - Two-input keyed operators (interval and window joins, `coGroup()`,
   `KeyedCoProcessFunction`, and keyed broadcast) at parallelism 1 used the
   key of an earlier `keyBy()` when a keyed operator such as `filter()` came
@@ -235,6 +263,10 @@
   about 2 s.
 - Count windows append without `Array#shift`, window state is cloned once
   per barrier, and split watermarks aggregate incrementally.
+- Checkpointed sources with asynchronous reads share one wait per
+  checkpoint request and copy simple source state without
+  `structuredClone`: about 4 times faster per record (200,000 records,
+  2,128 ms before, 454 ms after).
 - Remote worker groups encode each exchange batch once instead of twice
   (about 10% less time in an exchange-bound job).
 - Keyed state builds key tokens without `JSON.stringify`; the token format,

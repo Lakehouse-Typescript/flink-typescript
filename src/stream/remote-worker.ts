@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
 	connect as connectTcp,
 	createServer as createTcpServer,
@@ -1583,10 +1583,14 @@ function rejectRemoteWorker(channel: RemoteChannel, reason: string): void {
 	channel.closeGracefully(new Error(reason));
 }
 
+/**
+ * Compares a token in constant time. Both sides are hashed first, so the
+ * comparison takes as long whatever the received token's length, and the
+ * time does not reveal the expected token's length.
+ */
 function matchesSecret(received: string, expected: string): boolean {
-	const left = Buffer.from(received);
-	const right = Buffer.from(expected);
-	return left.byteLength === right.byteLength && timingSafeEqual(left, right);
+	const digest = (value: string) => createHash("sha256").update(value).digest();
+	return timingSafeEqual(digest(received), digest(expected));
 }
 
 function isWorkerClientMessage(

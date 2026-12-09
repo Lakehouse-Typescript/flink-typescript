@@ -388,6 +388,28 @@ test("worker-group savepoint replies and endpoint failures settle pending RPCs",
 	await assert.rejects(endpointFailure.completion, /closed/u);
 });
 
+test("worker groups reject savepoint replies from workers that were not asked", async () => {
+	for (const reply of [
+		{ type: "savepoint-completed", requestId: "group-1", path: "/tmp/forged" },
+		{
+			type: "savepoint-failed",
+			requestId: "group-1",
+			error: { name: "Error", message: "forged failure" },
+		},
+	]) {
+		const coordinator = new WorkerGroupCoordinator(workers);
+		endpoints(coordinator);
+		coordinator.receive(0, { type: "ready" });
+		coordinator.receive(1, { type: "ready" });
+		const savepoint = coordinator.triggerSavepoint("/tmp/requested");
+		coordinator.receive(1, reply);
+		const protocolError =
+			/Worker 1 answered a savepoint request sent to worker 0/u;
+		await assert.rejects(savepoint, protocolError);
+		await assert.rejects(coordinator.completion, protocolError);
+	}
+});
+
 test("worker group completion rejects a savepoint that is still pending", async () => {
 	const coordinator = new WorkerGroupCoordinator(workers);
 	endpoints(coordinator);

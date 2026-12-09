@@ -190,10 +190,22 @@ export class WorkerGroupCoordinator {
 				this.receivePlan(workerIndex, state, message);
 				return;
 			case "savepoint-completed":
-				this.pendingSavepoints.get(message.requestId)?.resolve(message.path);
-				this.pendingSavepoints.delete(message.requestId);
-				return;
 			case "savepoint-failed":
+				// Savepoints are requested from worker 0 only, so a reply from
+				// another worker breaks the protocol.
+				if (workerIndex !== 0) {
+					this.finish(
+						new Error(
+							`Worker ${workerIndex} answered a savepoint request sent to worker 0`,
+						),
+					);
+					return;
+				}
+				if (message.type === "savepoint-completed") {
+					this.pendingSavepoints.get(message.requestId)?.resolve(message.path);
+					this.pendingSavepoints.delete(message.requestId);
+					return;
+				}
 				this.rejectSavepoint(
 					message.requestId,
 					restoreWorkerError(message.error),

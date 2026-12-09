@@ -39,3 +39,27 @@ test("results without a known environment match sinks by id and name", async () 
 	assert.equal(renamed.id, collected.id);
 	assert.throws(() => renamed.valueFrom(cloned), /Sink Renamed has no value/u);
 });
+
+test("forEach sinks return the number of records each writer handled", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const numbers = environment.fromElements(1, 2, 3, 4, 5);
+	const single = numbers.forEach(() => {});
+	const keyedSingle = numbers
+		.keyBy((value) => value % 2)
+		.forEach(() => {}, "keyed single");
+	const keyedParallel = numbers
+		.keyBy((value) => value % 2)
+		.setParallelism(2)
+		.forEach(() => {}, "keyed parallel");
+
+	const result = await environment.execute("for-each-counts");
+	assert.equal(single.valueFrom(result), 5);
+	assert.equal(keyedSingle.valueFrom(result), 5);
+	const counts = keyedParallel.valueFrom(result);
+	assert.ok(Array.isArray(counts));
+	assert.equal(counts.length, 2);
+	assert.equal(
+		counts.reduce((total, count) => total + count, 0),
+		5,
+	);
+});

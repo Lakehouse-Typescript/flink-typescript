@@ -62,6 +62,7 @@ import type {
 	KeyedRichMapFunction,
 	RichFilterFunction,
 	RichFlatMapFunction,
+	RichFunction,
 	RichMapFunction,
 } from "./rich-functions.js";
 import {
@@ -553,9 +554,15 @@ export class DataStream<T> {
 	}
 
 	/**
-	 * Returns a stream of the records for which `predicate` returns true. The
-	 * default operator name is `"Filter"`.
+	 * Returns a stream of the records for which `predicate` returns true. A
+	 * type guard narrows the stream's type. The default operator name is
+	 * `"Filter"`.
 	 */
+	filter<S extends T>(
+		predicate: (value: T) => value is S,
+		name?: string,
+	): DataStream<S>;
+	filter(predicate: StreamPredicate<T>, name?: string): DataStream<T>;
 	filter(predicate: StreamPredicate<T>, name = "Filter"): DataStream<T> {
 		const nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
@@ -651,9 +658,20 @@ export class DataStream<T> {
 
 	/**
 	 * Like `filter()`, with a rich function created for each subtask on each
-	 * execution attempt, as in `mapRich()`. The default operator name is
+	 * execution attempt, as in `mapRich()`. A `filter` that is a type guard
+	 * narrows the stream's type. The default operator name is
 	 * `"Rich Filter"`.
 	 */
+	filterRich<S extends T>(
+		createFunction: () => RichFunction & {
+			filter: (value: T) => value is S;
+		},
+		name?: string,
+	): DataStream<S>;
+	filterRich(
+		createFunction: () => RichFilterFunction<T>,
+		name?: string,
+	): DataStream<T>;
 	filterRich(
 		createFunction: () => RichFilterFunction<T>,
 		name = "Rich Filter",
@@ -1232,7 +1250,7 @@ export class DataStream<T> {
 			context: SinkContext,
 		) => MaybePromise<void>,
 		name = "For Each Sink",
-	): DataStreamSink<T> {
+	): DataStreamSink<T, number> {
 		return this.sinkTo(
 			{
 				name,
@@ -1338,9 +1356,14 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 
 	/**
 	 * Like `DataStream.filter()`, run at this stream's parallelism with the
-	 * records partitioned by key. The default operator name is
-	 * `"Keyed Filter"`.
+	 * records partitioned by key. A type guard narrows the result's type. The
+	 * default operator name is `"Keyed Filter"`.
 	 */
+	filter<S extends T>(
+		predicate: (value: T) => value is S,
+		name?: string,
+	): DataStream<S>;
+	filter(predicate: StreamPredicate<T>, name?: string): DataStream<T>;
 	filter(predicate: StreamPredicate<T>, name = "Keyed Filter"): DataStream<T> {
 		// Records stay synchronous while the predicate is, as in DataStream.filter.
 		return this.transform(name, (input) =>
@@ -1402,9 +1425,20 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	}
 
 	/**
-	 * Like `mapRich()`, for a rich filter function with keyed state. The
-	 * default operator name is `"Keyed Rich Filter"`.
+	 * Like `mapRich()`, for a rich filter function with keyed state. A
+	 * `filter` that is a type guard narrows the result's type. The default
+	 * operator name is `"Keyed Rich Filter"`.
 	 */
+	filterRich<S extends T>(
+		createFunction: () => KeyedRichFunction<K> & {
+			filter: (value: T) => value is S;
+		},
+		name?: string,
+	): DataStream<S>;
+	filterRich(
+		createFunction: () => KeyedRichFilterFunction<K, T>,
+		name?: string,
+	): DataStream<T>;
 	filterRich(
 		createFunction: () => KeyedRichFilterFunction<K, T>,
 		name = "Keyed Rich Filter",
@@ -1629,8 +1663,9 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * Writes the stream to a sink that calls `consume` for each record, with
 	 * its timestamp and the sink context, and waits for it. The sink has one
 	 * writer per subtask at this stream's parallelism, with the records
-	 * partitioned by key. Its value is the number of records each writer
-	 * handled. The default sink name is `"Keyed For Each Sink"`.
+	 * partitioned by key. Its value is the number of records the writer
+	 * handled at parallelism 1, or each writer's count in subtask order above
+	 * it. The default sink name is `"Keyed For Each Sink"`.
 	 */
 	forEach(
 		consume: (
@@ -1639,7 +1674,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			context: SinkContext,
 		) => MaybePromise<void>,
 		name = "Keyed For Each Sink",
-	): DataStreamSink<T> {
+	): DataStreamSink<T, SinkFactoryValue<number>> {
 		return this.sinkTo(
 			{
 				name,
@@ -1862,7 +1897,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * Emits a running total per key of a stream of numbers, as `reduce()`
 	 * does. The default operator name is `"Keyed Sum"`.
 	 */
-	sum(this: KeyedStream<K, number>, name?: string): DataStream<T>;
+	sum(this: KeyedStream<K, number, PARALLELISM>, name?: string): DataStream<T>;
 	/**
 	 * Emits a running total per key of the number `selector` reads from each
 	 * record: a key's first record as it is, then `update(record, total)` for
@@ -1891,7 +1926,9 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * `"Keyed Min"`.
 	 */
 	min(
-		this: T extends KeyedComparableValue ? KeyedStream<K, T> : never,
+		this: T extends KeyedComparableValue
+			? KeyedStream<K, T, PARALLELISM>
+			: never,
 		name?: string,
 	): DataStream<T>;
 	/**
@@ -1925,7 +1962,9 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * `"Keyed Max"`.
 	 */
 	max(
-		this: T extends KeyedComparableValue ? KeyedStream<K, T> : never,
+		this: T extends KeyedComparableValue
+			? KeyedStream<K, T, PARALLELISM>
+			: never,
 		name?: string,
 	): DataStream<T>;
 	/**
@@ -2474,12 +2513,17 @@ export function recordResultEnvironment(
 }
 
 /**
- * A sink in the job graph, returned by `sinkTo()` and `forEach()`. `TValue`
- * is the type of the value the sink returns, which `valueFrom()` reads after
- * the job.
+ * A sink in the job graph, returned by `sinkTo()` and `forEach()`. `T` is
+ * the type of the records it writes, and `TValue` the type of the value the
+ * sink returns, which `valueFrom()` reads after the job.
  */
-// biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
 export class DataStreamSink<T = unknown, TValue = unknown> {
+	/**
+	 * Type marker only; never set at runtime. It makes a sink of `T` records
+	 * assignable only to sinks of `T` or a wider type.
+	 */
+	declare readonly __recordType?: () => T;
+
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		/** The sink's ID, unique in its environment and counted from 1. */

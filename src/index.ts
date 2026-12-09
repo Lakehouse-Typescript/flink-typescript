@@ -10,6 +10,7 @@ export {
 	KeyedStream,
 	TimeWindowedStream,
 } from "./stream/data-stream.js";
+export type { TimestampAssigner } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
 export { TableQueryError } from "./stream/table-sql.js";

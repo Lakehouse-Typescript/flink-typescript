@@ -104,6 +104,16 @@ export {
 } from "./state-rescaling.js";
 export { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 
+/**
+ * Extracts an event timestamp from a record. `previousTimestamp` is the
+ * timestamp the record already carries, such as one set by its source, or
+ * `undefined` when it has none.
+ */
+export type TimestampAssigner<T> = (
+	value: T,
+	previousTimestamp: number | undefined,
+) => MaybePromise<number | Date>;
+
 export class DataStream<T> {
 	constructor(
 		readonly environment: StreamExecutionEnvironment,
@@ -553,14 +563,14 @@ export class DataStream<T> {
 	}
 
 	assignTimestamps(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
 		const processElement = (
 			element: StreamElement<T>,
 		): MaybePromise<StreamElement<T>> => {
 			if (isStreamControlElement(element)) return element;
-			const assigned = assigner(element.value);
+			const assigned = assigner(element.value, element.timestamp);
 			const assign = (value: number | Date) =>
 				recordElement({
 					...element,
@@ -571,7 +581,7 @@ export class DataStream<T> {
 		const processElementInPlace = (
 			element: StreamRecord<T>,
 		): MaybePromise<void> => {
-			const assigned = assigner(element.value);
+			const assigned = assigner(element.value, element.timestamp);
 			const assign = (value: number | Date): void => {
 				(element as { timestamp: number | undefined }).timestamp =
 					timestampMilliseconds(value);
@@ -600,19 +610,24 @@ export class DataStream<T> {
 	}
 
 	assignTimestampsSync(
-		assigner: (value: T) => number | Date,
+		assigner: (
+			value: T,
+			previousTimestamp: number | undefined,
+		) => number | Date,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
 		const processElement = (element: StreamElement<T>): StreamElement<T> => {
 			if (isStreamControlElement(element)) return element;
 			return recordElement({
 				...element,
-				timestamp: timestampMilliseconds(assigner(element.value)),
+				timestamp: timestampMilliseconds(
+					assigner(element.value, element.timestamp),
+				),
 			});
 		};
 		const processElementInPlace = (element: StreamRecord<T>): void => {
 			(element as { timestamp: number | undefined }).timestamp =
-				timestampMilliseconds(assigner(element.value));
+				timestampMilliseconds(assigner(element.value, element.timestamp));
 		};
 		const nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
@@ -662,7 +677,7 @@ export class DataStream<T> {
 	}
 
 	assignTimestampsAndWatermarks(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		strategy: WatermarkStrategy,
 		name = "Timestamps and Watermarks",
 	): DataStream<T> {
@@ -1089,7 +1104,7 @@ export class KeyedStream<K, T> {
 	}
 
 	assignTimestamps(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		name = "Keyed Timestamp Assigner",
 	): DataStream<T> {
 		return this.transform(name, async function* (input) {
@@ -1098,7 +1113,7 @@ export class KeyedStream<K, T> {
 					yield element;
 					continue;
 				}
-				const assigned = assigner(element.value);
+				const assigned = assigner(element.value, element.timestamp);
 				const timestamp = timestampMilliseconds(
 					isPromiseLike(assigned) ? await assigned : assigned,
 				);
@@ -1123,7 +1138,7 @@ export class KeyedStream<K, T> {
 	}
 
 	assignTimestampsAndWatermarks(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		strategy: WatermarkStrategy,
 		name = "Keyed Timestamps and Watermarks",
 	): DataStream<T> {

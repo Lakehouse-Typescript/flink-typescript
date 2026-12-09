@@ -521,22 +521,25 @@ export class StreamExecutionEnvironment {
 			strategyOrName instanceof WatermarkStrategy ? strategyOrName : undefined;
 		const sourceName =
 			strategyOrName instanceof WatermarkStrategy ? name : strategyOrName;
-		if (strategy && strategy.kind !== "none" && !strategy.timestampAssigner) {
-			throw new Error(
-				"A source watermark strategy requires a timestamp assigner",
-			);
-		}
 		const sourceNodeId = this.graph.addSource(sourceName, source);
 		const sourceStream = this.stream<T>(
 			sourceNodeId,
 			strategy ? [sourceNodeId] : [],
 		);
-		if (!strategy?.timestampAssigner) return sourceStream;
-		return sourceStream.assignTimestampsAndWatermarks(
-			(event) => strategy.timestampAssigner!(event),
-			strategy,
-			`${sourceName} Timestamps and Watermarks`,
-		);
+		if (!strategy) return sourceStream;
+		const operatorName = `${sourceName} Timestamps and Watermarks`;
+		const assigner = strategy.timestampAssigner;
+		if (assigner) {
+			return sourceStream.assignTimestampsAndWatermarks(
+				(event, previousTimestamp) => assigner(event, previousTimestamp),
+				strategy,
+				operatorName,
+			);
+		}
+		// Without an assigner, records keep the timestamps their source set.
+		return strategy.kind === "none"
+			? sourceStream
+			: sourceStream.withWatermarks(strategy, `${operatorName} Generator`);
 	}
 
 	fromCheckpointableSource<T>(

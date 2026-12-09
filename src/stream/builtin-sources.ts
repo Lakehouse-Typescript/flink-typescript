@@ -131,7 +131,7 @@ function sequenceSubtaskSource(
 				nextValue = range.from;
 				completed = [];
 			}
-			return (async function* () {
+			return (function* () {
 				while (nextValue <= range.to) {
 					const value = nextValue;
 					nextValue += 1n;
@@ -459,7 +459,7 @@ function collectionSourceReader<T>(
 				completed = [];
 			}
 			const start = position;
-			return (async function* () {
+			return (function* () {
 				let index = 0;
 				for (const value of values) {
 					const currentIndex = index;

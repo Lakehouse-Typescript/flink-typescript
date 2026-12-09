@@ -49,7 +49,10 @@ console.log(result.sinks[0].value.map((record) => record.value));
 
 Pass a factory to open fresh input on each execution attempt. Its
 `SourceContext` includes the job name, cancellation signal, and subtask
-information when available. A slow sink can make upstream stages wait.
+information when available. A one-shot input, such as a generator object
+passed to `fromAsyncIterable()` or `fromCollection()`, can be read only
+once. If a restart or a second `execute()` would read it again, the job
+fails with an error that names the fix instead of finishing without records. A slow sink can make upstream stages wait.
 When a job fails or is cancelled, it waits up to five seconds for sources
 to close (their `finally` blocks) before it settles or restarts. A source
 whose pending read ignores the cancellation signal keeps closing in the

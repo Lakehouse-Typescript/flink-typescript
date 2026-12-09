@@ -10,7 +10,11 @@ import {
 } from "./async-iterable.js";
 import type { StreamFastNextIterator } from "./async-iterable.js";
 import { DataStream, DataStreamSink } from "./data-stream.js";
-import { collectionSource, sequenceSource } from "./builtin-sources.js";
+import {
+	asyncIterableSource,
+	collectionSource,
+	sequenceSource,
+} from "./builtin-sources.js";
 import {
 	checkpointToSavepoint,
 	executionGraphSignature,
@@ -546,7 +550,8 @@ export class StreamExecutionEnvironment {
 		source: AsyncIterable<T> | ((context: SourceContext) => AsyncIterable<T>),
 		name = "Async Iterable Source",
 	): DataStream<T> {
-		const create = typeof source === "function" ? source : () => source;
+		const create =
+			typeof source === "function" ? source : asyncIterableSource(source);
 		return this.fromSource(create, name);
 	}
 

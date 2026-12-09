@@ -60,6 +60,14 @@ set the stream timestamp to `end - 1`. Use a process-window function to
 include the key or window bounds in an output. When a finite source ends,
 its final watermark closes the remaining event-time windows.
 
+`assignTimestampsAndWatermarks()` adds a timestamp assigner and a
+watermark generator. `setParallelism(n)` on the stream it returns sets
+both, and also the source when you pass the strategy to `fromSource()`.
+Give them the parallelism of their input so each generator reads one
+upstream partition in order. A generator that reads several merged
+partitions follows the fastest one, so a slower partition's records can
+arrive behind the watermark and count as late.
+
 ## Choose a window
 
 Durations are in milliseconds.

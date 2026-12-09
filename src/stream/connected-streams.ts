@@ -48,6 +48,7 @@ function connectedInputDistributions<IN1, IN2>(
 }
 
 export class ConnectedStreams<IN1, IN2> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly firstStream: DataStream<IN1>,
 		readonly secondStream: DataStream<IN2>,
@@ -203,6 +204,7 @@ function keyedConnectedInputDistributions<K, IN1, IN2>(
 }
 
 export class KeyedConnectedStreams<K, IN1, IN2> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly firstStream: DataStream<IN1>,
 		readonly secondStream: DataStream<IN2>,
@@ -366,6 +368,7 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 }
 
 export class BroadcastConnectedStreams<IN1, IN2> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly regularStream: DataStream<IN1>,
 		readonly broadcastStream: BroadcastStream<IN2>,
@@ -432,6 +435,7 @@ export class BroadcastConnectedStreams<IN1, IN2> {
 export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 	private readonly parallelism: number;
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly keyedStream: DataStream<IN1>,
 		readonly broadcastStream: BroadcastStream<IN2>,

@@ -78,6 +78,7 @@ export interface SavepointRestoreOptions {
 }
 
 export class RunningStreamJob {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly completion: Promise<StreamExecutionResult>,
 		private readonly cancellation: AbortController,
@@ -195,6 +196,7 @@ export class StreamExecutionEnvironment {
 		return this.fromSource(create, name);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	stream<T>(
 		nodeId: number,
 		parallelismTargets: readonly number[] = [],
@@ -202,6 +204,7 @@ export class StreamExecutionEnvironment {
 		return new DataStream<T>(this, nodeId, undefined, parallelismTargets);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	addTransform<T, U>(
 		inputId: number,
 		name: string,
@@ -214,6 +217,7 @@ export class StreamExecutionEnvironment {
 		return this.graph.addTransform(inputId, name, transform, options);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	addTwoInputTransform<T1, T2, U>(
 		inputIds: readonly [number, number],
 		name: string,
@@ -229,30 +233,37 @@ export class StreamExecutionEnvironment {
 		return this.graph.addTwoInputTransform(inputIds, name, transform, options);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	setNodeParallelism(nodeId: number, parallelism: number): void {
 		this.graph.setParallelism(nodeId, parallelism);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	setNodeMaxParallelism(nodeId: number, maxParallelism: number): void {
 		this.graph.setMaxParallelism(nodeId, maxParallelism);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	markNodeKeyedStateful(nodeId: number): void {
 		this.graph.markNodeKeyedStateful(nodeId);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	setSinkParallelism(sinkId: number, parallelism: number): void {
 		this.graph.setSinkParallelism(sinkId, parallelism);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	setNodeUid(nodeId: number, uid: string): void {
 		this.graph.setUid(nodeId, uid);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	addUnion(inputIds: readonly number[], name: string): number {
 		return this.graph.addUnion(inputIds, name);
 	}
 
+	/** @internal Builds the job graph for the stream API. */
 	registerSink<T, TValue>(
 		nodeId: number,
 		sink: StreamSink<T, unknown> | StreamSinkFactory<T, unknown>,

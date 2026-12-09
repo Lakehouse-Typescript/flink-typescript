@@ -236,6 +236,7 @@ async function* runCountWindowTask<K, T, OUT>(
 }
 
 export class CountWindowedStream<K, T> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
@@ -354,6 +355,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 	private latenessMs = 0;
 	private lateOutputTag: OutputTag<T> | undefined;
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: ((value: T) => MaybePromise<K>) | undefined,

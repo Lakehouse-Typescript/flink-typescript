@@ -127,11 +127,12 @@ export type TimestampAssigner<T> = (
 ) => MaybePromise<number | Date>;
 
 export class DataStream<T> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
-		readonly environment: StreamExecutionEnvironment,
-		readonly nodeId: number,
-		readonly inputPartitioner?: StreamEdgePartitioner,
-		readonly parallelismTargets: readonly number[] = [],
+		/** @internal */ readonly environment: StreamExecutionEnvironment,
+		/** @internal */ readonly nodeId: number,
+		/** @internal */ readonly inputPartitioner?: StreamEdgePartitioner,
+		/** @internal */ readonly parallelismTargets: readonly number[] = [],
 	) {}
 
 	setParallelism(parallelism: number): this {
@@ -905,6 +906,7 @@ export class DataStream<T> {
 export class KeyedStream<K, T> {
 	private parallelism = 1;
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
@@ -1783,6 +1785,7 @@ export class KeyedStream<K, T> {
 export class BroadcastStream<T> extends DataStream<T> {
 	readonly stateDescriptors: readonly AnyMapStateDescriptor[];
 
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		stream: DataStream<T>,
 		stateDescriptors: readonly AnyMapStateDescriptor[],
@@ -1819,6 +1822,7 @@ export function recordResultEnvironment(
 
 // biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
 export class DataStreamSink<T = unknown, TValue = unknown> {
+	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		readonly id: number,
 		readonly nodeId: number,

@@ -99,6 +99,12 @@
 - An operator or sink that ignores the abort signal no longer blocks
   recovery or `cancel()`. After 6 seconds the job stops waiting and names
   the stuck operator.
+- A job whose source never waits on I/O no longer holds the event loop until
+  it finishes. Sinks give timers a turn every 5 ms, so periodic checkpoints
+  are taken, processing-time timers and heartbeats fire, and `cancel()` or
+  an abort signal stops an unbounded job. Before, a 1M-record job with a
+  20 ms checkpoint interval saved only its final checkpoint, and an
+  unbounded job could not be cancelled.
 - A checkpoint trigger after a job stops, or a failure from a worker that
   already finished, no longer fails a successful worker group.
 - A job stuck on a checkpoint fails when the checkpoint expires instead of
@@ -164,6 +170,9 @@
   about 2 s.
 - Count windows append without `Array#shift`, window state is cloned once
   per barrier, and split watermarks aggregate incrementally.
+- `flatMap()` and `flatMapRich()`, keyed or not, await only results and
+  items that are promises: a 200,000-record `flatMap()` returning one-element
+  arrays runs in about two thirds of the time.
 - No function in the source is longer than 150 lines, and the source has no
   import cycles. Operator fusion, the per-attempt runtime, worker-group
   checkpoints, and the source runtime have their own modules.

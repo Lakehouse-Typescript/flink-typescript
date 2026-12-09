@@ -1479,32 +1479,87 @@ function distributeOperatorStateValues(
 	return valuesBySubtask;
 }
 
+/**
+ * Returns the string that identifies a key in keyed state, key-group
+ * routing, checkpoints, and savepoints. Tokens are persisted and compared
+ * across processes, so their format must never change: equal keys must
+ * keep producing the same token as every earlier build.
+ */
 export function keyedValueToken(value: unknown): string {
+	const token = primitiveKeyToken(value);
+	if (token !== undefined) return token;
+	if (Array.isArray(value)) {
+		const arrayToken = primitiveArrayKeyToken(value);
+		if (arrayToken !== undefined) return arrayToken;
+	}
+	return encodeKey(value, undefined);
+}
+
+/**
+ * Matches the characters `JSON.stringify` escapes in a string: control
+ * characters, quotes, backslashes, and surrogates, which it escapes when
+ * unpaired. Paired surrogates also match and take the slow path.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: these are the characters JSON escapes.
+const jsonEscapedCharacter = /[\u0000-\u001f"\\\ud800-\udfff]/;
+
+/** `JSON.stringify(value)` for a string, without the call when nothing needs escaping. */
+function quoteKeyString(value: string): string {
+	return jsonEscapedCharacter.test(value)
+		? JSON.stringify(value)
+		: `"${value}"`;
+}
+
+/** The token of a primitive key, or `undefined` for any other value. */
+function primitiveKeyToken(value: unknown): string | undefined {
 	if (value === null) return "null";
 	switch (typeof value) {
+		case "string":
+			return jsonEscapedCharacter.test(value)
+				? `string:${JSON.stringify(value)}`
+				: `string:"${value}"`;
+		case "number":
+			return numberKeyToken(value);
 		case "undefined":
 			return "undefined";
 		case "boolean":
-			return `boolean:${value}`;
-		case "string":
-			return `string:${JSON.stringify(value)}`;
+			return value ? "boolean:true" : "boolean:false";
 		case "bigint":
 			return `bigint:${value.toString()}`;
-		case "number":
-			if (Number.isNaN(value)) return "number:NaN";
-			if (value === Number.POSITIVE_INFINITY) return "number:+Infinity";
-			if (value === Number.NEGATIVE_INFINITY) return "number:-Infinity";
-			if (Object.is(value, -0)) return "number:-0";
-			if (
-				Number.isSafeInteger(value) &&
-				value >= 0 &&
-				value < SMALL_INTEGER_KEY_TOKENS.length
-			) {
-				return SMALL_INTEGER_KEY_TOKENS[value]!;
-			}
-			return `number:${value}`;
 	}
-	return encodeKey(value, new Set());
+	return undefined;
+}
+
+function numberKeyToken(value: number): string {
+	if (
+		value > 0 &&
+		value < SMALL_INTEGER_KEY_TOKENS.length &&
+		Number.isInteger(value)
+	) {
+		return SMALL_INTEGER_KEY_TOKENS[value]!;
+	}
+	if (value === 0) return Object.is(value, -0) ? "number:-0" : "number:0";
+	if (Number.isNaN(value)) return "number:NaN";
+	if (value === Number.POSITIVE_INFINITY) return "number:+Infinity";
+	return `number:${value}`;
+}
+
+/**
+ * The token of an array of primitives, such as a tuple key, built without
+ * the general encoder. Returns `undefined` when an item is not a primitive.
+ */
+function primitiveArrayKeyToken(value: readonly unknown[]): string | undefined {
+	let token = "array:[";
+	for (let index = 0; index < value.length; index += 1) {
+		const item = value[index];
+		// The general encoder maps the array, which skips holes and leaves
+		// them empty in the joined token.
+		const itemToken =
+			item === undefined && !(index in value) ? "" : primitiveKeyToken(item);
+		if (itemToken === undefined) return undefined;
+		token += index === 0 ? itemToken : `,${itemToken}`;
+	}
+	return `${token}]`;
 }
 
 export function isKeyedStateSnapshot<K>(
@@ -1582,70 +1637,55 @@ function validateOperatorStateSubtaskIndex(
 	}
 }
 
-type EncodableKey =
-	| null
-	| undefined
-	| boolean
-	| string
-	| bigint
-	| number
-	| symbol
-	| object
-	| ((...args: never[]) => unknown);
-
-function encodeKey(value: unknown, ancestors: Set<object>): string {
-	const key = value as EncodableKey;
-	if (key === null) {
-		return "null";
+/**
+ * Encodes any supported key. `ancestors` holds the objects that enclose
+ * `value`, to reject cycles. It is created only when the encoder descends
+ * from an object into another object, so keys whose objects hold only
+ * primitives need no set.
+ */
+function encodeKey(value: unknown, ancestors: Set<object> | undefined): string {
+	const token = primitiveKeyToken(value);
+	if (token !== undefined) return token;
+	if (typeof value !== "object") {
+		throw new TypeError("Stream keys must be deterministic cloneable values");
 	}
-	switch (typeof key) {
-		case "undefined":
-			return "undefined";
-		case "boolean":
-			return `boolean:${key}`;
-		case "string":
-			return `string:${JSON.stringify(key)}`;
-		case "bigint":
-			return `bigint:${key.toString()}`;
-		case "number":
-			if (Number.isNaN(key)) return "number:NaN";
-			if (key === Number.POSITIVE_INFINITY) return "number:+Infinity";
-			if (key === Number.NEGATIVE_INFINITY) return "number:-Infinity";
-			if (Object.is(key, -0)) return "number:-0";
-			return `number:${key}`;
-		case "symbol":
-		case "function":
-			throw new TypeError("Stream keys must be deterministic cloneable values");
-		case "object":
-			return encodeObjectKey(key, ancestors);
-	}
+	return encodeObjectKey(value as object, ancestors);
 }
 
-function encodeObjectKey(value: object, ancestors: Set<object>): string {
-	if (ancestors.has(value)) {
+function encodeObjectKey(
+	value: object,
+	ancestors: Set<object> | undefined,
+): string {
+	if (ancestors?.has(value)) {
 		throw new TypeError("Stream keys must not contain cycles");
 	}
 	if (value instanceof Date) {
 		return `date:${Number.isNaN(value.getTime()) ? "invalid" : value.toISOString()}`;
 	}
-	ancestors.add(value);
+	let path = ancestors;
+	let entered = false;
+	const encodeItem = (item: unknown): string => {
+		const token = primitiveKeyToken(item);
+		if (token !== undefined) return token;
+		if (!entered) {
+			path ??= new Set();
+			path.add(value);
+			entered = true;
+		}
+		return encodeKey(item, path);
+	};
 	try {
 		if (Array.isArray(value)) {
-			return `array:[${value.map((item) => encodeKey(item, ancestors)).join(",")}]`;
+			return `array:[${value.map(encodeItem).join(",")}]`;
 		}
 		if (value instanceof Map) {
 			const entries = [...value]
-				.map(
-					([key, item]) =>
-						`${encodeKey(key, ancestors)}=>${encodeKey(item, ancestors)}`,
-				)
+				.map(([key, item]) => `${encodeItem(key)}=>${encodeItem(item)}`)
 				.sort();
 			return `map:{${entries.join(",")}}`;
 		}
 		if (value instanceof Set) {
-			const entries = [...value]
-				.map((item) => encodeKey(item, ancestors))
-				.sort();
+			const entries = [...value].map(encodeItem).sort();
 			return `set:{${entries.join(",")}}`;
 		}
 		const prototype = Object.getPrototypeOf(value);
@@ -1654,14 +1694,15 @@ function encodeObjectKey(value: object, ancestors: Set<object>): string {
 				"Stream object keys must be plain objects or supported collections",
 			);
 		}
-		const entries = Object.keys(value)
-			.sort()
-			.map(
-				(key) =>
-					`${JSON.stringify(key)}:${encodeKey((value as Record<string, unknown>)[key], ancestors)}`,
-			);
-		return `object:{${entries.join(",")}}`;
+		const names = Object.keys(value).sort();
+		let token = "object:{";
+		for (let index = 0; index < names.length; index += 1) {
+			const name = names[index]!;
+			const item = encodeItem((value as Record<string, unknown>)[name]);
+			token += `${index === 0 ? "" : ","}${quoteKeyString(name)}:${item}`;
+		}
+		return `${token}}`;
 	} finally {
-		ancestors.delete(value);
+		if (entered) path!.delete(value);
 	}
 }

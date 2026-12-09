@@ -138,6 +138,10 @@
 - `Table.selectColumns()` copies a column named `__proto__` as data instead
   of replacing the output row's prototype, and reads only a row's own
   properties. A `Table` cannot wrap a stream of another environment.
+- A worker group accepts savepoint replies only from worker 0, which it
+  asked; a reply from another worker fails the group. The relay compares
+  registration tokens by their SHA-256 digests, so timing no longer reveals
+  a token's length.
 - Loading a checkpoint whose every stored copy is damaged fails with
   `InvalidCheckpointFileError`, with each copy's error in its `cause`,
   instead of a bare `AggregateError`.

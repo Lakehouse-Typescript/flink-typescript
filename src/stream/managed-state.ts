@@ -1,4 +1,7 @@
-import { cloneCheckpointState } from "./checkpoint-storage.js";
+import {
+	cloneCheckpointState,
+	isImmutableCheckpointValue,
+} from "./checkpoint-storage.js";
 import { isDeepStrictEqual } from "node:util";
 import { MetricRegistry } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";
@@ -397,14 +400,19 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
 		return {
 			value: () => {
-				const values = this.valuesForCurrentKey(false);
+				const active = this.requireActiveKey();
+				const values = this.entries.get(active.token)?.values;
 				if (!values?.has(descriptor.name)) {
 					return descriptor.defaultValue === undefined
 						? undefined
 						: cloneCheckpointState(descriptor.defaultValue);
 				}
 				return cloneCheckpointState(
-					this.currentStateValue(descriptor.name) as T,
+					this.readStateValue(
+						active.token,
+						descriptor.name,
+						values.get(descriptor.name),
+					) as T,
 				);
 			},
 			update: (value) => {
@@ -427,7 +435,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		return {
 			get: () => {
 				const stored = this.currentStateValue(descriptor.name);
-				return stored === undefined ? [] : cloneCheckpointState(stored as T[]);
+				return stored === undefined ? [] : copyStateList(stored as T[]);
 			},
 			add: (value) => {
 				const stored = this.currentStateValue(descriptor.name);
@@ -474,12 +482,14 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			entriesWhere: (predicate: (key: UK, value: UV) => boolean) =>
 				this.iterateMapEntries(readMap(false), predicate),
 			keys: () =>
-				cloneCheckpointState(
+				copyStateList(
 					[...(readMap(false)?.values() ?? [])].map(({ key }) => key),
+					true,
 				),
 			values: () =>
-				cloneCheckpointState(
+				copyStateList(
 					[...(readMap(false)?.values() ?? [])].map(({ value }) => value),
+					true,
 				),
 			clear: () => this.clearValue(descriptor.name),
 		};
@@ -677,22 +687,28 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	snapshot(): KeyedStateSnapshot<K> {
+		// Keys and values are stored as copies that share no objects, so copying
+		// each one alone gives the same snapshot as cloning them all at once,
+		// and skips the ones that are immutable.
 		const entries = new Map<string, KeyedStateEntry<K>>();
 		for (const [token, entry] of this.entries) {
 			const values = new Map<string, unknown>();
 			for (const [name, value] of entry.values) {
-				values.set(name, this.readStateValue(token, name, value));
+				values.set(
+					name,
+					cloneCheckpointState(this.readStateValue(token, name, value)),
+				);
 			}
 			entries.set(token, {
-				key: entry.key,
+				key: cloneCheckpointState(entry.key),
 				values,
 			});
 		}
-		return cloneCheckpointState({
+		return {
 			version: 1 as const,
 			entries,
-			descriptorKinds: this.descriptorKinds,
-		});
+			descriptorKinds: new Map(this.descriptorKinds),
+		};
 	}
 
 	private registerDescriptor(name: string, kind: KeyedStateKind): void {
@@ -812,6 +828,18 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			this.entries.delete(active.token);
 		}
 	}
+}
+
+/**
+ * Copies stored values for a caller, so changes to the copy cannot reach
+ * state. Primitives cannot change, so a list of them only needs a new array,
+ * and a list that is already new (`fresh`) needs no copy at all.
+ */
+function copyStateList<T>(values: T[], fresh = false): T[] {
+	if (!Array.isArray(values) || !values.every(isImmutableCheckpointValue)) {
+		return cloneCheckpointState(values);
+	}
+	return fresh ? values : values.slice();
 }
 
 export function appendMapListValue<K, T>(

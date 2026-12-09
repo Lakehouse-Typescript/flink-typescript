@@ -147,3 +147,62 @@ test("uses a fallback when an aborted broadcast signal has no reason", async () 
 	await assert.rejects(reader.next(), /Stream execution aborted/u);
 	await assert.rejects(broadcast.finish(), /Stream execution aborted/u);
 });
+
+test("gives each subscriber its own exact copy of a record", async () => {
+	class Row {
+		constructor(value) {
+			this.value = value;
+		}
+	}
+	const symbol = Symbol("tag");
+	const plain = { value: { shared: true }, timestamp: 1 };
+	const records = [
+		plain,
+		new Row(2),
+		Object.freeze({ value: 3, timestamp: 3 }),
+		Object.defineProperty({ value: 4 }, "hidden", { value: "h" }),
+		Object.defineProperty({ value: 5 }, "computed", {
+			get: () => "got",
+			enumerable: true,
+		}),
+		Object.defineProperty({ value: 6 }, "fixed", {
+			value: "f",
+			enumerable: true,
+			writable: true,
+		}),
+		{ value: 7, [symbol]: "s" },
+	];
+	const control = { kind: "watermark", timestamp: 8 };
+	const broadcast = new AsyncBroadcast(
+		asAsyncIterable([...records, control]),
+		3,
+		new AbortController().signal,
+	);
+	const outputs = await Promise.all(
+		[broadcast.subscribe(), broadcast.subscribe(), broadcast.subscribe()].map(
+			collect,
+		),
+	);
+	await broadcast.finish();
+	const describe = (record) =>
+		Reflect.ownKeys(record).map((key) => [
+			key,
+			Reflect.getOwnPropertyDescriptor(record, key),
+		]);
+	for (const [index, record] of records.entries()) {
+		const copies = outputs.map((output) => output[index]);
+		assert.equal(new Set(copies).size, 3);
+		for (const copy of copies) {
+			assert.equal(Object.getPrototypeOf(copy), Object.getPrototypeOf(record));
+			assert.deepEqual(describe(copy), describe(record));
+		}
+	}
+	// Copies are shallow, and controls are shared.
+	assert.ok(outputs.every((output) => output[0].value === plain.value));
+	assert.ok(outputs.every((output) => output.at(-1) === control));
+	outputs[0][0].timestamp = 9;
+	assert.deepEqual(
+		outputs.map((output) => output[0].timestamp),
+		[9, 1, 1],
+	);
+});

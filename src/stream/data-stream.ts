@@ -921,18 +921,20 @@ export class KeyedStream<K, T> {
 	}
 
 	map<U>(mapper: StreamTransform<T, U>, name = "Keyed Map"): DataStream<U> {
-		return this.transform<U>(name, async function* (input) {
-			for await (const element of input) {
-				if (isStreamControlElement(element)) {
-					yield element;
-					continue;
-				}
-				yield recordElement({
-					...element,
-					value: await mapper(element.value),
-				});
-			}
-		});
+		const processElement = (
+			element: StreamElement<T>,
+		): MaybePromise<StreamElement<U>> => {
+			if (isStreamControlElement(element)) return element as StreamElement<U>;
+			const mapped = mapper(element.value);
+			const createRecord = (value: U) => recordElement({ ...element, value });
+			return isPromiseLike(mapped)
+				? Promise.resolve(mapped).then(createRecord)
+				: createRecord(mapped);
+		};
+		// Records stay synchronous while the mapper is, as in DataStream.map.
+		return this.transform<U>(name, (input) =>
+			transformAsyncIterable(input, processElement),
+		);
 	}
 
 	flatMap<U>(
@@ -945,8 +947,17 @@ export class KeyedStream<K, T> {
 					yield element;
 					continue;
 				}
-				const values = await mapper(element.value);
-				for await (const value of values) {
+				const mapped = mapper(element.value);
+				const values = isPromiseLike(mapped) ? await mapped : mapped;
+				if (!Array.isArray(values)) {
+					for await (const value of values) {
+						yield recordElement({ ...element, value });
+					}
+					continue;
+				}
+				// As `for await` would, but without its awaits for plain values.
+				for (const item of values as readonly MaybePromise<U>[]) {
+					const value = isPromiseLike(item) ? await item : item;
 					yield recordElement({ ...element, value });
 				}
 			}
@@ -954,16 +965,19 @@ export class KeyedStream<K, T> {
 	}
 
 	filter(predicate: StreamPredicate<T>, name = "Keyed Filter"): DataStream<T> {
-		return this.transform(name, async function* (input) {
-			for await (const element of input) {
-				if (
-					isStreamControlElement(element) ||
-					(await predicate(element.value))
-				) {
-					yield element;
+		// Records stay synchronous while the predicate is, as in DataStream.filter.
+		return this.transform(name, (input) =>
+			transformAsyncIterable(input, (element) => {
+				if (isStreamControlElement(element)) return element;
+				const accepted = predicate(element.value);
+				if (isPromiseLike(accepted)) {
+					return Promise.resolve(accepted).then((shouldEmit) =>
+						shouldEmit ? element : undefined,
+					);
 				}
-			}
-		});
+				return accepted ? element : undefined;
+			}),
+		);
 	}
 
 	mapRich<U>(

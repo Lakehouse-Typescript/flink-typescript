@@ -490,6 +490,37 @@ test("checkpoint coordinator writes one snapshot per checkpoint without sink com
 	assert.deepEqual(storage.saves.slice(3), ["1/1", "1/0"]);
 });
 
+test("committing sinks cannot change the state a checkpoint stores", async () => {
+	const storage = new MemoryCheckpointStorage();
+	const completed = [];
+	const committing = sink(1, "sink:committing", async (checkpoint) => {
+		checkpoint.states.get("operator:1").values.push("changed by sink");
+	});
+	const coordinator = new CheckpointCoordinator(
+		"sink-isolation",
+		"graph-v1",
+		storage,
+		[committing],
+		undefined,
+		(snapshot) => completed.push(snapshot),
+	);
+	await coordinator.acknowledge(
+		committing,
+		barrier(1, new Map([["operator:1", { values: ["saved"] }]])),
+		"txn-1",
+		context(),
+	);
+	assert.deepEqual(
+		(await storage.load("sink-isolation")).states.get("operator:1"),
+		{ values: ["saved"] },
+	);
+	assert.equal(completed.length, 1);
+	assert.equal(completed[0].checkpointId, 1n);
+	assert.deepEqual(completed[0].states.get("operator:1"), {
+		values: ["saved"],
+	});
+});
+
 test("checkpoint coordinator releases stored state and reloads it for finished tasks", async () => {
 	const storage = recordingStorage();
 	const first = sink(1, "sink:first");

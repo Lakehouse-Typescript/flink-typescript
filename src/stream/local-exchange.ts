@@ -20,6 +20,7 @@ import type {
 import { AsyncBroadcast, readWithAbort } from "./async-broadcast.js";
 import { keyedValueToken } from "./managed-state.js";
 import { producerSubtaskOf, setProducerSubtask } from "./producer-subtask.js";
+import { hasRoutedKey, routedKeyOf, withRoutedKey } from "./routed-key.js";
 import { MAX_WORKER_EXCHANGE_BATCH_SIZE } from "./worker-exchange.js";
 import type { MaybePromise, StreamElement, StreamRecord } from "./types.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
@@ -27,7 +28,6 @@ import { isStreamControlElement, isPromiseLike } from "./types.js";
 
 const exchangeQueueCapacity = 256;
 const workerExchangeBatchFlushIntervalMs = 10;
-const routedKey = Symbol("routed-stream-key");
 const missingRoutedKey = { found: false, key: undefined } as const;
 export const MAX_PARALLELISM = 32_768;
 const DEFAULT_MAX_PARALLELISM_LOWER_BOUND = 128;
@@ -60,10 +60,6 @@ export type StreamEdgePartitioner =
 				numberOfPartitions: number,
 			) => MaybePromise<number>;
 	  };
-
-interface RoutedStreamRecord<T, K> extends StreamRecord<T> {
-	readonly [routedKey]?: K;
-}
 
 export function withProducerSubtask<T>(
 	input: AsyncIterable<StreamElement<T>>,
@@ -1178,9 +1174,8 @@ class RecordExchange<T> {
 export function readRoutedKey<T, K>(
 	element: StreamRecord<T>,
 ): { readonly found: boolean; readonly key: K | undefined } {
-	const routed = element as RoutedStreamRecord<T, K>;
-	return routedKey in routed
-		? { found: true, key: routed[routedKey] }
+	return hasRoutedKey(element)
+		? { found: true, key: routedKeyOf(element) as K }
 		: missingRoutedKey;
 }
 
@@ -1188,17 +1183,9 @@ export function readRoutedKeyOr<T, K>(
 	element: StreamRecord<T>,
 	selector: ((value: T) => MaybePromise<K>) | undefined,
 ): MaybePromise<K | undefined> {
-	const routed = element as RoutedStreamRecord<T, K>;
-	return routedKey in routed ? routed[routedKey] : selector?.(element.value);
-}
-
-function withRoutedKey<T, K>(
-	element: StreamRecord<T>,
-	key: K,
-): StreamRecord<T> {
-	const routed = { ...element } as RoutedStreamRecord<T, K>;
-	Object.defineProperty(routed, routedKey, { value: key });
-	return routed;
+	return hasRoutedKey(element)
+		? (routedKeyOf(element) as K)
+		: selector?.(element.value);
 }
 
 export function validateParallelism(parallelism: number): number {

@@ -4,6 +4,7 @@ import {
 	isAbortSafeForRead,
 } from "./async-iterable.js";
 import { copyProducerSubtask } from "./producer-subtask.js";
+import { copyRoutedKey } from "./routed-key.js";
 import type { MaybePromise } from "./types.js";
 import { isPromiseLike } from "./types.js";
 
@@ -22,14 +23,32 @@ class AsyncQueue<T> implements AsyncIterator<T> {
 
 	constructor(private readonly capacity: number) {}
 
-	async push(value: T): Promise<void> {
-		while (
+	/**
+	 * Adds a value at once when the queue has room, or returns a promise that
+	 * adds it once the queue has room.
+	 */
+	push(value: T): Promise<void> | undefined {
+		if (this.isFull()) return this.pushWhenReady(value);
+		this.add(value);
+		return undefined;
+	}
+
+	private async pushWhenReady(value: T): Promise<void> {
+		while (this.isFull()) {
+			await new Promise<void>((resolve) => this.writers.push(resolve));
+		}
+		this.add(value);
+	}
+
+	private isFull(): boolean {
+		return (
 			!this.closed &&
 			this.values.length >= this.capacity &&
 			this.readers.length === 0
-		) {
-			await new Promise<void>((resolve) => this.writers.push(resolve));
-		}
+		);
+	}
+
+	private add(value: T): void {
 		if (this.closed) {
 			return;
 		}
@@ -157,6 +176,27 @@ export class AsyncBroadcast<T> {
 		await this.producer;
 	}
 
+	/**
+	 * Gives every consumer its own copy of a record, as consumers may change
+	 * records in place; the last consumer gets the record itself. Returns the
+	 * pushes that wait for a full queue, if any.
+	 */
+	private pushToAll(value: T): Promise<void>[] | undefined {
+		const queues = this.queues;
+		const last = queues.length - 1;
+		let waiting: Promise<void>[] | undefined;
+		for (let index = 0; index <= last; index += 1) {
+			const pushed = queues[index]!.push(
+				index === last ? value : cloneStreamElement(value),
+			);
+			if (pushed) {
+				waiting ??= [];
+				waiting.push(pushed);
+			}
+		}
+		return waiting;
+	}
+
 	private async produce(): Promise<void> {
 		let failure: unknown;
 		let failed = false;
@@ -170,10 +210,8 @@ export class AsyncBroadcast<T> {
 					completed = true;
 					break;
 				}
-				const value = result.value;
-				await Promise.all(
-					this.queues.map((queue) => queue.push(cloneStreamElement(value))),
-				);
+				const pushes = this.pushToAll(result.value);
+				if (pushes) await Promise.all(pushes);
 			}
 		} catch (error) {
 			failed = true;
@@ -215,11 +253,37 @@ function cloneStreamElement<T>(element: T): T {
 	if (element === null || typeof element !== "object" || "kind" in element) {
 		return element;
 	}
-	const clone = Object.create(
-		Object.getPrototypeOf(element),
-		Object.getOwnPropertyDescriptors(element),
+	const clone = (
+		isPlainRecord(element)
+			? { ...element }
+			: Object.create(
+					Object.getPrototypeOf(element),
+					Object.getOwnPropertyDescriptors(element),
+				)
 	) as T & object;
 	// Forward partitioning routes by the producer subtask, so the copy keeps it.
 	copyProducerSubtask(element, clone);
+	copyRoutedKey(element, clone);
 	return clone;
+}
+
+/**
+ * Whether a spread copies an element exactly: a plain object whose own
+ * properties are string-keyed data properties that are writable, enumerable
+ * and configurable. Copying property descriptors costs far more than a spread.
+ */
+function isPlainRecord(element: object): boolean {
+	if (Object.getPrototypeOf(element) !== Object.prototype) return false;
+	for (const key of Reflect.ownKeys(element)) {
+		if (typeof key === "symbol") return false;
+		const descriptor = Reflect.getOwnPropertyDescriptor(element, key)!;
+		if (
+			!descriptor.writable ||
+			!descriptor.enumerable ||
+			!descriptor.configurable
+		) {
+			return false;
+		}
+	}
+	return true;
 }

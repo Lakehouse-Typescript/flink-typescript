@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import {
 	STREAM_FAST_NEXT,
@@ -165,6 +166,26 @@ test("abort helpers resolve, reject, and mark safe reads", async () => {
 	);
 	pendingController.abort(new Error("stop pending read"));
 	await assert.rejects(pending, /stop pending read/u);
+
+	// Reads waiting on one signal share a single abort listener.
+	const shared = new AbortController();
+	for (let index = 0; index < 3; index += 1) {
+		assert.equal(
+			await awaitWithAbort(Promise.resolve(index), shared.signal),
+			index,
+		);
+	}
+	const waiting = [
+		awaitWithAbort(new Promise(() => {}), shared.signal),
+		awaitWithAbort(new Promise(() => {}), shared.signal),
+	];
+	const settled = awaitWithAbort(Promise.resolve("settled"), shared.signal);
+	assert.equal(getEventListeners(shared.signal, "abort").length, 1);
+	assert.equal(await settled, "settled");
+	shared.abort();
+	for (const read of waiting) {
+		await assert.rejects(read, (error) => error === shared.signal.reason);
+	}
 
 	const input = asAsyncIterable([]);
 	assert.equal(isAbortSafeForRead(input), false);

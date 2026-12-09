@@ -118,6 +118,33 @@ type RegisteredMetric =
 const METER_WINDOW_MS = 60_000;
 const METER_FLUSH_THRESHOLD = 1_024;
 const MAX_HISTOGRAM_SAMPLES = 2_048;
+const METER_CLOCK_MAX_STRIDE = 64;
+
+// Meter buckets are whole seconds, and reading the clock costs more than the
+// rest of recording a record. While records arrive within a millisecond of
+// each other, they share clock readings: each such reading doubles how many
+// records share the next one, up to METER_CLOCK_MAX_STRIDE. A reading that is
+// further apart, or earlier, goes back to one reading per record.
+let meterClockBucket = 0;
+let meterClockReadAt = Number.NEGATIVE_INFINITY;
+let meterClockStride = 1;
+let meterClockUses = 0;
+
+function currentMeterBucket(): number {
+	if (meterClockUses > 0) {
+		meterClockUses -= 1;
+		return meterClockBucket;
+	}
+	const now = Date.now();
+	meterClockStride =
+		now >= meterClockReadAt && now - meterClockReadAt <= 1
+			? Math.min(meterClockStride * 2, METER_CLOCK_MAX_STRIDE)
+			: 1;
+	meterClockReadAt = now;
+	meterClockUses = meterClockStride - 1;
+	meterClockBucket = Math.floor(now / 1_000);
+	return meterClockBucket;
+}
 
 export class MetricRegistry {
 	private readonly groups = new Map<string, MetricGroupImpl>();
@@ -562,6 +589,10 @@ class BufferedRecordMetrics {
 	private counterCount = 0;
 	private meterCount = 0;
 	private pendingRecords = 0;
+	// Records of the latest bucket are counted here and moved to the map only
+	// when the bucket changes, so most records skip the map.
+	private pendingBucket = Number.NaN;
+	private pendingBucketRecords = 0;
 	private readonly pendingRecordBuckets = new Map<number, number>();
 	private safeCountLimit = Number.MAX_SAFE_INTEGER;
 
@@ -604,17 +635,30 @@ class BufferedRecordMetrics {
 			throw new RangeError("Metric count exceeded the safe integer range");
 		}
 		this.pendingRecords += 1;
-		const bucket = Math.floor(Date.now() / 1_000);
+		const bucket = currentMeterBucket();
+		if (bucket !== this.pendingBucket) {
+			this.stashPendingBucket();
+			this.pendingBucket = bucket;
+		}
+		this.pendingBucketRecords += 1;
+		if (this.pendingRecords === METER_FLUSH_THRESHOLD) this.flush();
+	}
+
+	private stashPendingBucket(): void {
+		const records = this.pendingBucketRecords;
+		if (records === 0) return;
+		const bucket = this.pendingBucket;
 		this.pendingRecordBuckets.set(
 			bucket,
-			(this.pendingRecordBuckets.get(bucket) ?? 0) + 1,
+			(this.pendingRecordBuckets.get(bucket) ?? 0) + records,
 		);
-		if (this.pendingRecords === METER_FLUSH_THRESHOLD) this.flush();
+		this.pendingBucketRecords = 0;
 	}
 
 	private flush(): void {
 		const pending = this.pendingRecords;
 		if (pending === 0) return;
+		this.stashPendingBucket();
 		this.counterMetric.inc(pending);
 		for (const [bucket, events] of this.pendingRecordBuckets) {
 			this.meterMetric.markEventsAtBucket(bucket, events);

@@ -306,6 +306,7 @@ export class CheckpointCoordinator {
 			const states = await this.checkpointStates(
 				pending.checkpointId,
 				checkpointStates,
+				acknowledgements.some(({ sink }) => sink.commitCheckpoint),
 			);
 			const pendingSinkCommits = new Map<number, unknown>();
 			for (const { sink, committable } of acknowledgements) {
@@ -347,7 +348,8 @@ export class CheckpointCoordinator {
 				checkpointStates,
 			);
 			this.pending.delete(pending.checkpointId);
-			await this.onCheckpointCompleted?.(structuredClone(completed));
+			// The listener only reads the snapshot and copies what it keeps.
+			await this.onCheckpointCompleted?.(completed);
 			pending.resolve();
 			for (const next of this.pending.values()) {
 				this.tryComplete(next);
@@ -380,16 +382,23 @@ export class CheckpointCoordinator {
 	 * keys of the previous checkpoint. Keys that no acknowledgement refreshed
 	 * come from the carried values, the restored snapshot, or, when their value
 	 * was already released, from the previous checkpoint in storage.
+	 *
+	 * Acknowledged state was copied when its barrier took it, so it is only
+	 * copied again when sinks get their barriers back to commit before the
+	 * completed snapshot is written (`sinksCommit`).
 	 */
 	private async checkpointStates(
 		checkpointId: bigint,
 		refreshed: ReadonlyMap<string, unknown>,
+		sinksCommit: boolean,
 	): Promise<Map<string, unknown>> {
 		const states = new Map<string, unknown>();
 		const missing: string[] = [];
+		const take = (state: unknown) =>
+			sinksCommit ? cloneCheckpointState(state) : state;
 		for (const key of this.latestStateKeys) {
 			if (refreshed.has(key)) {
-				states.set(key, cloneCheckpointState(refreshed.get(key)));
+				states.set(key, take(refreshed.get(key)));
 			} else if (this.carriedStates.has(key)) {
 				states.set(key, this.carriedStates.get(key));
 			} else if (this.restoredStates?.has(key)) {
@@ -400,7 +409,7 @@ export class CheckpointCoordinator {
 			}
 		}
 		for (const [key, state] of refreshed) {
-			if (!states.has(key)) states.set(key, cloneCheckpointState(state));
+			if (!states.has(key)) states.set(key, take(state));
 		}
 		if (missing.length === 0) return states;
 		const previous = await this.storage.load(this.jobName);

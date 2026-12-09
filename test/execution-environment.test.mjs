@@ -1137,6 +1137,25 @@ test("fixed delay restart strategy reruns a failed attempt and returns one resul
 	assert.equal(attempts, 2);
 });
 
+test("a job that keeps failing runs maxAttempts restarts and then rejects with the last failure", async () => {
+	for (const maxAttempts of [0, 1, 2]) {
+		const environment = new StreamExecutionEnvironment();
+		environment.setRestartStrategy({ maxAttempts, delayMs: 0 });
+		let attempts = 0;
+		environment.fromElements(1).sinkTo({
+			async write() {
+				attempts += 1;
+				throw new Error(`attempt ${attempts} failed`);
+			},
+		});
+		// `maxAttempts` counts restarts after the first execution.
+		await assert.rejects(environment.execute(`restart-limit-${maxAttempts}`), {
+			message: `attempt ${maxAttempts + 1} failed`,
+		});
+		assert.equal(attempts, maxAttempts + 1);
+	}
+});
+
 test("abort cancels a retry delay and rejects an already aborted execution", async () => {
 	const environment = new StreamExecutionEnvironment();
 	environment.setRestartStrategy({ maxAttempts: 2, delayMs: 1_000 });

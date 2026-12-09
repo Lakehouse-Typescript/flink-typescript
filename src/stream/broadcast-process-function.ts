@@ -11,8 +11,14 @@ import {
 } from "./managed-state.js";
 import type { StreamCollector } from "./keyed-process-function.js";
 import {
+	tagInput,
+	twoInputs,
+	type TaggedInput as TaggedTwoInput,
+} from "./co-process-function.js";
+import {
 	closeUserFunction,
 	createOperatorRuntimeContext,
+	rejectSharedParallelInstance,
 	type OperatorRuntimeContext,
 } from "./rich-functions.js";
 import type { SourceContext, StreamElement, StreamRecord } from "./types.js";
@@ -50,10 +56,7 @@ export interface BroadcastProcessFunction<IN1, IN2, OUT> {
 
 type InputSide = "regular" | "broadcast";
 
-interface TaggedInput<IN1, IN2> {
-	readonly side: InputSide;
-	readonly value: IN1 | IN2;
-}
+type TaggedInput<IN1, IN2> = TaggedTwoInput<IN1, IN2, InputSide>;
 
 export function broadcastProcessTransform<IN1, IN2, OUT>(
 	createFunction: () => BroadcastProcessFunction<IN1, IN2, OUT>,
@@ -66,20 +69,12 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<OUT>> {
 	return async function* (inputs, context) {
-		if (
-			usesSharedInstance &&
-			context.subtaskIndex !== undefined &&
-			context.operatorParallelism !== 1
-		) {
-			throw new Error(
-				"Parallel broadcast process functions must be created by a factory",
-			);
-		}
-		const regularInput = inputs[0];
-		const broadcastInput = inputs[1];
-		if (!regularInput || !broadcastInput) {
-			throw new Error(`Operator ${operatorName} requires two input streams`);
-		}
+		rejectSharedParallelInstance(
+			context,
+			usesSharedInstance,
+			"broadcast process",
+		);
+		const [regularInput, broadcastInput] = twoInputs(inputs, operatorName);
 
 		const operatorId = getOperatorId();
 		const stateKey = checkpointStateKey(
@@ -99,8 +94,8 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 		let opened = false;
 		let failing = false;
 		const inputsWithSide = mergeStreamElements<TaggedInput<IN1, IN2>>([
-			tagInput<IN1, IN2>(regularInput, "regular"),
-			tagInput<IN1, IN2>(broadcastInput, "broadcast"),
+			tagInput<IN1, IN2, InputSide>(regularInput, "regular"),
+			tagInput<IN1, IN2, InputSide>(broadcastInput, "broadcast"),
 		]);
 
 		try {
@@ -163,22 +158,6 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 			}
 		}
 	};
-}
-
-async function* tagInput<IN1, IN2>(
-	input: AsyncIterable<StreamElement<unknown>>,
-	side: InputSide,
-): AsyncGenerator<StreamElement<TaggedInput<IN1, IN2>>, void, unknown> {
-	for await (const element of input) {
-		if (isStreamControlElement(element)) {
-			yield element;
-		} else {
-			yield {
-				...element,
-				value: { side, value: element.value as IN1 | IN2 },
-			};
-		}
-	}
 }
 
 function createReadOnlyContext(

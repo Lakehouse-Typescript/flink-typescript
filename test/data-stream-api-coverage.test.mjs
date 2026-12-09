@@ -515,11 +515,22 @@ test("stream wrapper rescalers cover rich, process, and async operators", async 
 		descriptorKinds: new Map(),
 	};
 	const states = new Map([[undefined, emptyState]]);
-	const rescale = async (register) => {
+	const keyedStates = new Map([
+		[
+			undefined,
+			{
+				version: 1,
+				state: emptyState,
+				timers: new Map(),
+				currentWatermark: Number.NEGATIVE_INFINITY,
+			},
+		],
+	]);
+	const rescale = async (register, saved = states) => {
 		register();
 		const result = await h.registrations
 			.at(-1)
-			.rescaleState(states, 1, 2, context());
+			.rescaleState(saved, 1, 2, context());
 		assert.equal(result.size, 2);
 	};
 
@@ -528,20 +539,26 @@ test("stream wrapper rescalers cover rich, process, and async operators", async 
 	);
 	await rescale(() => h.input.filterRich(() => ({ filter: () => true })));
 	await rescale(() => h.input.process({ processElement() {} }));
-	await rescale(() =>
-		h.input
-			.keyBy((value) => value.key)
-			.mapRich(() => ({ map: (value) => value })),
+	await rescale(
+		() =>
+			h.input
+				.keyBy((value) => value.key)
+				.mapRich(() => ({ map: (value) => value })),
+		keyedStates,
 	);
-	await rescale(() =>
-		h.input
-			.keyBy((value) => value.key)
-			.flatMapRich(() => ({ flatMap: (value) => [value] })),
+	await rescale(
+		() =>
+			h.input
+				.keyBy((value) => value.key)
+				.flatMapRich(() => ({ flatMap: (value) => [value] })),
+		keyedStates,
 	);
-	await rescale(() =>
-		h.input
-			.keyBy((value) => value.key)
-			.filterRich(() => ({ filter: () => true })),
+	await rescale(
+		() =>
+			h.input
+				.keyBy((value) => value.key)
+				.filterRich(() => ({ filter: () => true })),
+		keyedStates,
 	);
 
 	const asyncState = {

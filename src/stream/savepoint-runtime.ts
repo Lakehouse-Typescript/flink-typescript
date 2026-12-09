@@ -4,10 +4,16 @@ import {
 } from "./checkpoint-storage.js";
 import type {
 	StreamCheckpointSnapshot,
+	StreamSavepointOperatorState,
 	StreamSavepointSnapshot,
 	StreamSavepointStorage,
 } from "./checkpoint-storage.js";
-import type { StreamGraphBuilder, StreamInputPartitioning } from "./graph.js";
+import type {
+	StreamGraphBuilder,
+	StreamInputPartitioning,
+	StreamNode,
+	StreamSinkRegistration,
+} from "./graph.js";
 import { FLINK_KEY_GROUP_HASH_ALGORITHM } from "./local-exchange.js";
 import type {
 	KeyGroupHashAlgorithm,
@@ -357,9 +363,6 @@ export async function restoreSavepointState(
 	graphBuilder: StreamGraphBuilder,
 ): Promise<Map<string, unknown>> {
 	const nodesByUid = new Map(graph.nodes.map((node) => [node.uid, node]));
-	const sinksByStateKey = new Map(
-		graph.sinks.map((sink) => [sink.stateKey, sink]),
-	);
 	for (const saved of savepoint.operators) {
 		const node = nodesByUid.get(saved.uid);
 		if (
@@ -379,127 +382,185 @@ export async function restoreSavepointState(
 	const sameTopology =
 		savepoint.topologySignature !== undefined &&
 		savepoint.topologySignature === executionGraphTopologySignature(graph);
-	const states = new Map<string, unknown>();
+	const restore: SavepointRestore = {
+		savepoint,
+		allowNonRestoredState,
+		context,
+		graphMatches: sameGraph || sameTopology,
+		states: new Map(),
+	};
 	for (const saved of savepoint.operators) {
-		const hasState = saved.states.size > 0;
-		if (hasState && !sameGraph && !sameTopology && !saved.uidIsExplicit) {
-			if (!allowNonRestoredState) {
-				throw new Error(
-					`Savepoint state for operator UID ${saved.uid} uses a generated UID; ` +
-						"assign a stable UID before migrating graph changes",
-				);
-			}
-			continue;
-		}
-		const node = nodesByUid.get(saved.uid);
-		if (!node) {
-			if (hasState && !allowNonRestoredState) {
-				throw new Error(
-					`Savepoint state for operator UID ${saved.uid} has no matching operator`,
-				);
-			}
-			continue;
-		}
-		if (node.stateKind !== saved.kind) {
-			if (hasState) {
-				throw new Error(
-					`Savepoint operator UID ${saved.uid} changed from ${saved.kind} ` +
-						`to ${node.stateKind}`,
-				);
-			}
-			continue;
-		}
-		const savedMaxParallelism = saved.maxParallelism ?? saved.parallelism;
-		const currentMaxParallelism = node.maxParallelism!;
-		const keyedMaxParallelismChanged =
-			hasState &&
-			node.keyedStateful &&
-			savedMaxParallelism !== currentMaxParallelism;
-		const savedHashAlgorithm: KeyGroupHashAlgorithm =
-			saved.keyGroupHashAlgorithm ??
-			(savepoint.graphSignature.startsWith("v7:") ||
-			savepoint.graphSignature.startsWith("v8:")
-				? "token-fnv-v1"
-				: FLINK_KEY_GROUP_HASH_ALGORITHM);
-		const keyedHashAlgorithmChanged =
-			hasState &&
-			node.keyedStateful &&
-			savedHashAlgorithm !== FLINK_KEY_GROUP_HASH_ALGORITHM;
-		if (
-			keyedMaxParallelismChanged &&
-			saved.maxParallelism !== undefined &&
-			node.maxParallelismExplicit
-		) {
-			if (allowNonRestoredState) continue;
-			throw new Error(
-				`Savepoint operator UID ${saved.uid} uses max parallelism ` +
-					`${saved.maxParallelism}; this graph uses ${currentMaxParallelism}`,
-			);
-		}
-		if (
-			hasState &&
-			(node.parallelism !== saved.parallelism ||
-				keyedMaxParallelismChanged ||
-				keyedHashAlgorithmChanged)
-		) {
-			if (!node.rescaleState) {
-				if (allowNonRestoredState) {
-					continue;
-				}
-				throw new Error(
-					`Savepoint operator UID ${saved.uid} has parallelism ` +
-						`${saved.parallelism}; this graph uses ${node.parallelism} and ` +
-						"the operator does not support state redistribution",
-				);
-			}
-			let rescaled: ReadonlyMap<number | undefined, unknown>;
-			try {
-				rescaled = await node.rescaleState(
-					saved.states,
-					saved.parallelism,
-					node.parallelism,
-					context,
-					savedMaxParallelism,
-					currentMaxParallelism,
-					savedHashAlgorithm,
-					FLINK_KEY_GROUP_HASH_ALGORITHM,
-				);
-			} catch (error) {
-				if (
-					allowNonRestoredState &&
-					error instanceof UnsupportedOperatorStateRedistributionError
-				) {
-					continue;
-				}
-				throw error;
-			}
-			for (const [subtaskIndex, state] of rescaled) {
-				if (
-					subtaskIndex !== undefined &&
-					(!Number.isSafeInteger(subtaskIndex) ||
-						subtaskIndex < 0 ||
-						subtaskIndex >= node.parallelism)
-				) {
-					throw new Error(
-						`State rescaler for operator UID ${saved.uid} returned invalid ` +
-							`subtask index ${subtaskIndex}`,
-					);
-				}
-				states.set(
-					checkpointStateKey(saved.kind, node.id, subtaskIndex),
-					cloneCheckpointState(state),
-				);
-			}
-			continue;
-		}
-		for (const [subtaskIndex, state] of saved.states) {
-			states.set(
-				checkpointStateKey(saved.kind, node.id, subtaskIndex),
-				cloneCheckpointState(state),
-			);
-		}
+		await restoreOperatorState(saved, nodesByUid.get(saved.uid), restore);
 	}
-	for (const [stateKey, state] of savepoint.sinkStates) {
+	await restoreSinkStates(graph.sinks, restore);
+	return restore.states;
+}
+
+/** The savepoint being restored and the checkpoint state restored so far. */
+interface SavepointRestore {
+	readonly savepoint: StreamSavepointSnapshot;
+	readonly allowNonRestoredState: boolean;
+	readonly context: SourceContext;
+	/** Whether the graph, or at least its topology, matches the savepoint. */
+	readonly graphMatches: boolean;
+	readonly states: Map<string, unknown>;
+}
+
+/**
+ * Restores the saved state of one operator, and rescales it when the
+ * parallelism, max parallelism, or key-group hash changed. State that
+ * cannot be restored is skipped when non-restored state is allowed.
+ */
+async function restoreOperatorState(
+	saved: StreamSavepointOperatorState,
+	node: StreamNode | undefined,
+	restore: SavepointRestore,
+): Promise<void> {
+	const { savepoint, allowNonRestoredState } = restore;
+	const hasState = saved.states.size > 0;
+	if (hasState && !restore.graphMatches && !saved.uidIsExplicit) {
+		if (!allowNonRestoredState) {
+			throw new Error(
+				`Savepoint state for operator UID ${saved.uid} uses a generated UID; ` +
+					"assign a stable UID before migrating graph changes",
+			);
+		}
+		return;
+	}
+	if (!node) {
+		if (hasState && !allowNonRestoredState) {
+			throw new Error(
+				`Savepoint state for operator UID ${saved.uid} has no matching operator`,
+			);
+		}
+		return;
+	}
+	if (node.stateKind !== saved.kind) {
+		if (hasState) {
+			throw new Error(
+				`Savepoint operator UID ${saved.uid} changed from ${saved.kind} ` +
+					`to ${node.stateKind}`,
+			);
+		}
+		return;
+	}
+	const savedMaxParallelism = saved.maxParallelism ?? saved.parallelism;
+	const currentMaxParallelism = node.maxParallelism!;
+	const keyedMaxParallelismChanged =
+		hasState &&
+		node.keyedStateful &&
+		savedMaxParallelism !== currentMaxParallelism;
+	const savedHashAlgorithm: KeyGroupHashAlgorithm =
+		saved.keyGroupHashAlgorithm ??
+		(savepoint.graphSignature.startsWith("v7:") ||
+		savepoint.graphSignature.startsWith("v8:")
+			? "token-fnv-v1"
+			: FLINK_KEY_GROUP_HASH_ALGORITHM);
+	const keyedHashAlgorithmChanged =
+		hasState &&
+		node.keyedStateful &&
+		savedHashAlgorithm !== FLINK_KEY_GROUP_HASH_ALGORITHM;
+	if (
+		keyedMaxParallelismChanged &&
+		saved.maxParallelism !== undefined &&
+		node.maxParallelismExplicit
+	) {
+		if (allowNonRestoredState) return;
+		throw new Error(
+			`Savepoint operator UID ${saved.uid} uses max parallelism ` +
+				`${saved.maxParallelism}; this graph uses ${currentMaxParallelism}`,
+		);
+	}
+	if (
+		hasState &&
+		(node.parallelism !== saved.parallelism ||
+			keyedMaxParallelismChanged ||
+			keyedHashAlgorithmChanged)
+	) {
+		await restoreRescaledOperatorState(
+			saved,
+			node,
+			savedMaxParallelism,
+			savedHashAlgorithm,
+			restore,
+		);
+		return;
+	}
+	for (const [subtaskIndex, state] of saved.states) {
+		restore.states.set(
+			checkpointStateKey(saved.kind, node.id, subtaskIndex),
+			cloneCheckpointState(state),
+		);
+	}
+}
+
+/** Redistributes the saved state of one operator to its new subtasks. */
+async function restoreRescaledOperatorState(
+	saved: StreamSavepointOperatorState,
+	node: StreamNode,
+	savedMaxParallelism: number,
+	savedHashAlgorithm: KeyGroupHashAlgorithm,
+	restore: SavepointRestore,
+): Promise<void> {
+	const { allowNonRestoredState } = restore;
+	if (!node.rescaleState) {
+		if (allowNonRestoredState) {
+			return;
+		}
+		throw new Error(
+			`Savepoint operator UID ${saved.uid} has parallelism ` +
+				`${saved.parallelism}; this graph uses ${node.parallelism} and ` +
+				"the operator does not support state redistribution",
+		);
+	}
+	let rescaled: ReadonlyMap<number | undefined, unknown>;
+	try {
+		rescaled = await node.rescaleState(
+			saved.states,
+			saved.parallelism,
+			node.parallelism,
+			restore.context,
+			savedMaxParallelism,
+			node.maxParallelism!,
+			savedHashAlgorithm,
+			FLINK_KEY_GROUP_HASH_ALGORITHM,
+		);
+	} catch (error) {
+		if (
+			allowNonRestoredState &&
+			error instanceof UnsupportedOperatorStateRedistributionError
+		) {
+			return;
+		}
+		throw error;
+	}
+	for (const [subtaskIndex, state] of rescaled) {
+		if (
+			subtaskIndex !== undefined &&
+			(!Number.isSafeInteger(subtaskIndex) ||
+				subtaskIndex < 0 ||
+				subtaskIndex >= node.parallelism)
+		) {
+			throw new Error(
+				`State rescaler for operator UID ${saved.uid} returned invalid ` +
+					`subtask index ${subtaskIndex}`,
+			);
+		}
+		restore.states.set(
+			checkpointStateKey(saved.kind, node.id, subtaskIndex),
+			cloneCheckpointState(state),
+		);
+	}
+}
+
+/** Restores saved sink state, and rescales it when the parallelism changed. */
+async function restoreSinkStates(
+	sinks: readonly StreamSinkRegistration[],
+	restore: SavepointRestore,
+): Promise<void> {
+	const { allowNonRestoredState, context, states } = restore;
+	const sinksByStateKey = new Map(sinks.map((sink) => [sink.stateKey, sink]));
+	for (const [stateKey, state] of restore.savepoint.sinkStates) {
 		const sink = sinksByStateKey.get(stateKey);
 		if (!sink) {
 			if (!allowNonRestoredState) {
@@ -540,7 +601,6 @@ export async function restoreSavepointState(
 		}
 		states.set(stateKey, cloneCheckpointState(state));
 	}
-	return states;
 }
 
 function parseNodeStateKey(key: string):

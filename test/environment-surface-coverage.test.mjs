@@ -25,10 +25,9 @@ test("environment source constructors cover names, strategies, and async iterabl
 		);
 	}
 
-	const invalidStrategy = WatermarkStrategy.forMonotonousTimestamps();
-	assert.throws(
-		() => environment.fromSource(async function* () {}, invalidStrategy),
-		/requires a timestamp assigner/u,
+	const sourceTimestampStrategy = WatermarkStrategy.forMonotonousTimestamps();
+	assert.ok(
+		environment.fromSource(async function* () {}, sourceTimestampStrategy),
 	);
 
 	environment

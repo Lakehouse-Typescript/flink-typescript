@@ -35,6 +35,7 @@ import {
 } from "./checkpoint-storage.js";
 import {
 	keyedProcessTransform,
+	keyedRichOperatorTransform,
 	rescaleKeyedProcessState as rescaleKeyedProcessSnapshots,
 } from "./keyed-process-function.js";
 import type { KeyedProcessFunction } from "./keyed-process-function.js";
@@ -46,9 +47,12 @@ import {
 	readRoutedKey,
 	validateParallelism,
 } from "./local-exchange.js";
-import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import type { StreamEdgePartitioner } from "./local-exchange.js";
 import type {
+	KeyedRichFilterFunction,
+	KeyedRichFlatMapFunction,
+	KeyedRichFunction,
+	KeyedRichMapFunction,
 	RichFilterFunction,
 	RichFlatMapFunction,
 	RichMapFunction,
@@ -103,6 +107,16 @@ export {
 	rescaleWindowState,
 } from "./state-rescaling.js";
 export { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
+
+/**
+ * Extracts an event timestamp from a record. `previousTimestamp` is the
+ * timestamp the record already carries, such as one set by its source, or
+ * `undefined` when it has none.
+ */
+export type TimestampAssigner<T> = (
+	value: T,
+	previousTimestamp: number | undefined,
+) => MaybePromise<number | Date>;
 
 export class DataStream<T> {
 	constructor(
@@ -553,14 +567,14 @@ export class DataStream<T> {
 	}
 
 	assignTimestamps(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
 		const processElement = (
 			element: StreamElement<T>,
 		): MaybePromise<StreamElement<T>> => {
 			if (isStreamControlElement(element)) return element;
-			const assigned = assigner(element.value);
+			const assigned = assigner(element.value, element.timestamp);
 			const assign = (value: number | Date) =>
 				recordElement({
 					...element,
@@ -571,7 +585,7 @@ export class DataStream<T> {
 		const processElementInPlace = (
 			element: StreamRecord<T>,
 		): MaybePromise<void> => {
-			const assigned = assigner(element.value);
+			const assigned = assigner(element.value, element.timestamp);
 			const assign = (value: number | Date): void => {
 				(element as { timestamp: number | undefined }).timestamp =
 					timestampMilliseconds(value);
@@ -600,19 +614,24 @@ export class DataStream<T> {
 	}
 
 	assignTimestampsSync(
-		assigner: (value: T) => number | Date,
+		assigner: (
+			value: T,
+			previousTimestamp: number | undefined,
+		) => number | Date,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
 		const processElement = (element: StreamElement<T>): StreamElement<T> => {
 			if (isStreamControlElement(element)) return element;
 			return recordElement({
 				...element,
-				timestamp: timestampMilliseconds(assigner(element.value)),
+				timestamp: timestampMilliseconds(
+					assigner(element.value, element.timestamp),
+				),
 			});
 		};
 		const processElementInPlace = (element: StreamRecord<T>): void => {
 			(element as { timestamp: number | undefined }).timestamp =
-				timestampMilliseconds(assigner(element.value));
+				timestampMilliseconds(assigner(element.value, element.timestamp));
 		};
 		const nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
@@ -662,7 +681,7 @@ export class DataStream<T> {
 	}
 
 	assignTimestampsAndWatermarks(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		strategy: WatermarkStrategy,
 		name = "Timestamps and Watermarks",
 	): DataStream<T> {
@@ -944,86 +963,72 @@ export class KeyedStream<K, T> {
 	}
 
 	mapRich<U>(
-		createFunction: () => RichMapFunction<T, U>,
+		createFunction: () => KeyedRichMapFunction<K, T, U>,
 		name = "Keyed Rich Map",
 	): DataStream<U> {
-		return this.transform<U>(
+		return this.richTransform<U, KeyedRichMapFunction<K, T, U>>(
 			name,
-			(input, context, getOperatorId) =>
-				richOperatorTransform<T, U, RichMapFunction<T, U>>(
-					createFunction,
-					getOperatorId,
-					name,
-					async function* (operator, element) {
-						yield recordElement({
-							...element,
-							value: await operator.map(element.value),
-						});
-					},
-				)(input, context),
-			(states, oldParallelism, newParallelism, context, _oldMax, newMax) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			createFunction,
+			async function* (operator, element) {
+				yield recordElement({
+					...element,
+					value: await operator.map(element.value),
+				});
+			},
 		);
 	}
 
 	flatMapRich<U>(
-		createFunction: () => RichFlatMapFunction<T, U>,
+		createFunction: () => KeyedRichFlatMapFunction<K, T, U>,
 		name = "Keyed Rich Flat Map",
 	): DataStream<U> {
-		return this.transform<U>(
+		return this.richTransform<U, KeyedRichFlatMapFunction<K, T, U>>(
 			name,
-			(input, context, getOperatorId) =>
-				richOperatorTransform<T, U, RichFlatMapFunction<T, U>>(
-					createFunction,
-					getOperatorId,
-					name,
-					async function* (operator, element) {
-						const values = await operator.flatMap(element.value);
-						for await (const value of values) {
-							yield recordElement({ ...element, value });
-						}
-					},
-				)(input, context),
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			createFunction,
+			async function* (operator, element) {
+				const values = await operator.flatMap(element.value);
+				for await (const value of values) {
+					yield recordElement({ ...element, value });
+				}
+			},
 		);
 	}
 
 	filterRich(
-		createFunction: () => RichFilterFunction<T>,
+		createFunction: () => KeyedRichFilterFunction<K, T>,
 		name = "Keyed Rich Filter",
 	): DataStream<T> {
-		return this.transform<T>(
+		return this.richTransform<T, KeyedRichFilterFunction<K, T>>(
+			name,
+			createFunction,
+			async function* (operator, element) {
+				if (await operator.filter(element.value)) yield element;
+			},
+		);
+	}
+
+	/** Runs a rich function whose runtime context exposes keyed state. */
+	private richTransform<U, F extends KeyedRichFunction<K>>(
+		name: string,
+		createFunction: () => F,
+		transformRecord: (
+			operator: F,
+			record: StreamRecord<T>,
+		) => AsyncIterable<StreamElement<U>>,
+	): DataStream<U> {
+		const selector = this.selector;
+		return this.transform<U>(
 			name,
 			(input, context, getOperatorId) =>
-				richOperatorTransform<T, T, RichFilterFunction<T>>(
+				keyedRichOperatorTransform<K, T, U, F>(
 					createFunction,
+					selector,
 					getOperatorId,
 					name,
-					async function* (operator, element) {
-						if (await operator.filter(element.value)) yield element;
-					},
+					transformRecord,
 				)(input, context),
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			rescaleKeyedNodeState,
+			true,
 		);
 	}
 
@@ -1089,7 +1094,7 @@ export class KeyedStream<K, T> {
 	}
 
 	assignTimestamps(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		name = "Keyed Timestamp Assigner",
 	): DataStream<T> {
 		return this.transform(name, async function* (input) {
@@ -1098,7 +1103,7 @@ export class KeyedStream<K, T> {
 					yield element;
 					continue;
 				}
-				const assigned = assigner(element.value);
+				const assigned = assigner(element.value, element.timestamp);
 				const timestamp = timestampMilliseconds(
 					isPromiseLike(assigned) ? await assigned : assigned,
 				);
@@ -1123,7 +1128,7 @@ export class KeyedStream<K, T> {
 	}
 
 	assignTimestampsAndWatermarks(
-		assigner: (value: T) => MaybePromise<number | Date>,
+		assigner: TimestampAssigner<T>,
 		strategy: WatermarkStrategy,
 		name = "Keyed Timestamps and Watermarks",
 	): DataStream<T> {
@@ -1574,25 +1579,7 @@ export class KeyedStream<K, T> {
 				),
 			parallelism,
 			false,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedProcessState<K>(
-					states,
-					oldParallelism,
-					newParallelism,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
+			rescaleKeyedNodeState,
 			this.input.inputPartitioner,
 			true,
 			undefined,
@@ -1786,16 +1773,18 @@ export class DataStreamSink<T = unknown> {
 	}
 }
 
-function rescaleKeyedProcessState<K>(
-	states: ReadonlyMap<number | undefined, unknown>,
-	oldParallelism: number,
-	newParallelism: number,
+/** Rescales keyed process snapshots (keyed state and timers) by key group. */
+const rescaleKeyedNodeState: StreamNodeStateRescaler = (
+	states,
+	oldParallelism,
+	newParallelism,
+	_context,
 	oldMaxParallelism = oldParallelism,
 	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-): ReadonlyMap<number | undefined, unknown> {
-	return rescaleKeyedProcessSnapshots<K>(
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+) =>
+	rescaleKeyedProcessSnapshots(
 		states,
 		oldParallelism,
 		newParallelism,
@@ -1805,4 +1794,3 @@ function rescaleKeyedProcessState<K>(
 		oldKeyGroupHashAlgorithm,
 		newKeyGroupHashAlgorithm,
 	);
-}

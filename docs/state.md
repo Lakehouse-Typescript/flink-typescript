@@ -167,12 +167,59 @@ configuration, the cancellation signal, and the
 value, list, or map descriptors in `open()` and use the returned state
 handles in record callbacks.
 
-On savepoint rescale, `getListState()` redistributes list entries
-evenly across subtasks. `getUnionListState()` gives each subtask the
-combined list. For custom value or regular map state, implement
-`rescaleState(oldParallelism, newParallelism, states, context)` and
-return snapshots keyed by the new subtask indexes. Use `undefined`
-as the key for parallelism one.
+The stream decides what the state handles hold:
+
+- After `keyBy()`, the runtime context is a `KeyedRuntimeContext`. Each
+  handle reads and writes the state of the current record's key, as in a
+  keyed process function. On savepoint rescale, the state moves with its
+  key. Keyed rich functions have no union list state and no
+  `rescaleState()` hook.
+- On an unkeyed stream, the runtime context is an
+  `OperatorRuntimeContext`. Its handles hold operator state, which all
+  records of a subtask share.
+
+```ts
+import { StreamExecutionEnvironment, ValueStateDescriptor, type ValueState } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+const seen = new ValueStateDescriptor<number>('seen', 0);
+
+env.fromElements('a', 'b', 'a', 'b')
+  .keyBy((value) => value)
+  .mapRich(() => {
+    let count: ValueState<number>;
+    return {
+      open(context) {
+        count = context.getState(seen);
+      },
+      map(value) {
+        count.update((count.value() ?? 0) + 1);
+        return `${value}:${count.value()}`;
+      },
+    };
+  })
+  .forEach((value) => console.log(value));
+
+await env.execute('count-per-key');
+```
+
+```text
+a:1
+b:1
+a:2
+b:2
+```
+
+A checkpoint taken before keyed rich functions used keyed state holds
+operator state for them, which they can't restore. Restore such a job
+without that operator's state.
+
+On savepoint rescale of an unkeyed rich function, `getListState()`
+redistributes list entries evenly across subtasks. `getUnionListState()`
+gives each subtask the combined list. For custom value or regular map
+state, implement `rescaleState(oldParallelism, newParallelism, states,
+context)` and return snapshots keyed by the new subtask indexes. Use
+`undefined` as the key for parallelism one.
 
 ## Spill managed state to local files
 

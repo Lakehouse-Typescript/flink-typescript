@@ -314,13 +314,59 @@ function validateSequenceBounds(from: bigint, to: bigint): void {
 	if (from > to) throw new RangeError("Sequence source 'from' must be <= 'to'");
 }
 
+/**
+ * Adapts an async iterable for `fromAsyncIterable()`. A repeatable iterable
+ * opens a fresh iterator for every execution attempt. A one-shot iterable,
+ * such as an async generator object, can be read by a single attempt; a later
+ * attempt fails instead of reporting success after reading nothing.
+ */
+export function asyncIterableSource<T>(
+	iterable: AsyncIterable<T>,
+): () => AsyncIterable<T> {
+	const openedIterators = new WeakSet<object>();
+	return () => {
+		const iterator = iterable[Symbol.asyncIterator]();
+		if (openedIterators.has(iterator)) {
+			throw new Error(
+				"fromAsyncIterable() cannot restart a one-shot async iterable that an " +
+					"earlier execution attempt already read; pass a factory to " +
+					"fromAsyncIterable to allow restarts, for example " +
+					"fromAsyncIterable(() => createIterable())",
+			);
+		}
+		openedIterators.add(iterator);
+		return { [Symbol.asyncIterator]: () => iterator };
+	};
+}
+
+/**
+ * Lets a one-shot iterable be read once. A second read means an execution
+ * attempt would silently see no input, so it fails with the fix instead.
+ */
+function singleReadIterable<T>(values: Iterable<T>): Iterable<T> {
+	let read = false;
+	return {
+		[Symbol.iterator]() {
+			if (read) {
+				throw new Error(
+					"fromCollection() cannot restart a one-shot iterable that an " +
+						"earlier execution attempt already read; pass an array or " +
+						"another repeatable iterable to allow restarts",
+				);
+			}
+			read = true;
+			return values[Symbol.iterator]();
+		},
+	};
+}
+
 export function collectionSource<T>(
-	values: Iterable<T>,
+	input: Iterable<T>,
 	supportsRestoreOverride?: boolean,
 ): ParallelCheckpointableStreamSource<T> {
 	const supportsRestore =
-		supportsRestoreOverride ??
-		(values[Symbol.iterator]() as unknown) !== values;
+		supportsRestoreOverride ?? (input[Symbol.iterator]() as unknown) !== input;
+	const values = supportsRestore ? input : singleReadIterable(input);
 	return {
 		...collectionSourceReader(values, undefined, supportsRestore),
 		async rescaleSubtaskStates(oldParallelism, newParallelism, states) {

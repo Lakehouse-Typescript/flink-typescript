@@ -10,6 +10,7 @@ export {
 	KeyedStream,
 	TimeWindowedStream,
 } from "./stream/data-stream.js";
+export type { TimestampAssigner } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
 export { TableQueryError } from "./stream/table-sql.js";
@@ -84,11 +85,17 @@ export type {
 	ProcessWindowFunction,
 } from "./stream/window-function.js";
 export type {
+	KeyedRichFilterFunction,
+	KeyedRichFlatMapFunction,
+	KeyedRichFunction,
+	KeyedRichMapFunction,
+	KeyedRuntimeContext,
 	OperatorRuntimeContext,
 	RichFilterFunction,
 	RichFlatMapFunction,
 	RichFunction,
 	RichMapFunction,
+	RuntimeContextInfo,
 } from "./stream/rich-functions.js";
 export type {
 	BroadcastProcessContext,

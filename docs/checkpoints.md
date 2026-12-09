@@ -47,6 +47,16 @@ an older one ([why](#keep-checkpoints-in-files)). `maxAttempts` counts
 restarts after the first execution. Before reading resumes, the runtime
 restores source and operator state and recovers pending sink commits.
 
+Restart strategies apply to jobs that run in one process. A
+[worker group](workers.md) doesn't restart yet: when it fails, it reports
+the original error. If you set a restart strategy, the error says that
+restart strategies are not supported in worker groups yet.
+
+A restart reads its sources again. Pass a factory to `fromAsyncIterable()`,
+or an array or another repeatable iterable to `fromCollection()`. A
+restart that would read a one-shot input again, such as a generator
+object, fails with an error instead of finishing without records.
+
 - Use a source that can replay input from a saved position. Collections,
   split sources, and Iceberg sources can save their progress. For custom
   input, implement `CheckpointableStreamSource` or the

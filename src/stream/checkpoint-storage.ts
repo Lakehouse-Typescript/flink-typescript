@@ -62,46 +62,111 @@ const staleTemporaryFileAgeMs = 600_000;
 /** Valid checkpoint file digests remembered per storage instance. */
 const validManifestLimit = 64;
 
+/**
+ * The state of a whole job at one checkpoint, as a checkpoint storage saves
+ * and loads it.
+ */
 export interface StreamCheckpointSnapshot {
+	/** The job the checkpoint belongs to. */
 	readonly jobName: string;
+	/**
+	 * Fingerprint of the job graph. Recovery fails when it differs from the
+	 * graph of the job that loads the checkpoint.
+	 */
 	readonly graphSignature: string;
+	/** ID of the checkpoint; IDs increase from 1 for each job. */
 	readonly checkpointId: bigint;
+	/**
+	 * State snapshots by state key: `source:<id>` and `operator:<id>`, with
+	 * `:<subtask>` for parallel subtasks, and each sink's `stateKey`.
+	 */
 	readonly states: ReadonlyMap<string, unknown>;
+	/**
+	 * Committables of sinks that have not committed this checkpoint yet, by
+	 * sink ID. Recovery replays these commits before the sinks open.
+	 */
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	/** Number of workers when a worker group took the checkpoint. */
 	readonly workerGroupWorkerCount?: number;
 }
 
+/**
+ * Saves and loads checkpoints, one latest checkpoint per job name. The
+ * runtime may save a checkpoint twice: before its sink commits, and once
+ * they finish.
+ */
 export interface StreamCheckpointStorage {
+	/** Returns the newest saved checkpoint of the job, or `undefined` when there is none. */
 	load(jobName: string): Promise<StreamCheckpointSnapshot | undefined>;
+	/**
+	 * Saves a checkpoint durably. The job waits for it before it commits
+	 * sinks and treats the checkpoint as complete.
+	 */
 	save(snapshot: StreamCheckpointSnapshot): Promise<void>;
 }
 
+/** The saved state of one source or operator in a savepoint. */
 export interface StreamSavepointOperatorState {
+	/** The UID that matches the state to an operator when restoring. */
 	readonly uid: string;
+	/**
+	 * Whether the UID was set with `uid()`. State under a generated UID can
+	 * be restored only into an unchanged graph.
+	 */
 	readonly uidIsExplicit: boolean;
+	/** Whether the state belongs to a source or to another operator. */
 	readonly kind: "source" | "operator";
+	/** The parallelism the state was saved at. */
 	readonly parallelism: number;
+	/** Number of key groups, for operators that route by key. */
 	readonly maxParallelism?: number;
+	/** The hash that assigned keys to key groups. */
 	readonly keyGroupHashAlgorithm?: KeyGroupHashAlgorithm;
+	/** State by subtask index, or under `undefined` at parallelism one. */
 	readonly states: ReadonlyMap<number | undefined, unknown>;
 }
 
+/**
+ * A savepoint: a job's state stored by operator UID, so it can be restored
+ * into a changed or rescaled job.
+ */
 export interface StreamSavepointSnapshot {
+	/** The job the savepoint came from. */
 	readonly jobName: string;
+	/** Fingerprint of the job graph the savepoint came from. */
 	readonly graphSignature: string;
+	/**
+	 * Fingerprint of the job graph without parallelism, so a rescaled job
+	 * still matches it.
+	 */
 	readonly topologySignature?: string;
+	/** ID of the checkpoint the savepoint was made from. */
 	readonly checkpointId: bigint;
+	/** One entry per source and operator of the job graph. */
 	readonly operators: readonly StreamSavepointOperatorState[];
+	/** Sink state by each sink's `stateKey`. */
 	readonly sinkStates: ReadonlyMap<string, unknown>;
 }
 
+/** Saves and loads savepoints by path. */
 export interface StreamSavepointStorage {
+	/** Returns the savepoint at `path`, or `undefined` when there is none. */
 	load(path: string): Promise<StreamSavepointSnapshot | undefined>;
+	/** Saves a savepoint at `path`, replacing one already there. */
 	save(path: string, snapshot: StreamSavepointSnapshot): Promise<void>;
 }
 
+/** Options for `StreamExecutionEnvironment.enableCheckpointing()`. */
 export interface CheckpointOptions {
+	/**
+	 * Milliseconds between checkpoint triggers. A trigger is skipped while
+	 * the previous checkpoint is still in progress.
+	 */
 	readonly intervalMs: number;
+	/**
+	 * Where completed checkpoints are saved. Defaults to a
+	 * `MemoryCheckpointStorage` owned by the environment.
+	 */
 	readonly storage?: StreamCheckpointStorage;
 	/**
 	 * Expire a checkpoint that has not completed this many milliseconds after
@@ -118,14 +183,20 @@ export interface CheckpointOptions {
 
 const checkpointSaveQueues = new Map<string, Promise<void>>();
 
+/**
+ * Keeps the latest checkpoint of each job in this instance's memory. The
+ * checkpoints survive restarts within the process, but not the process.
+ */
 export class MemoryCheckpointStorage implements StreamCheckpointStorage {
 	private readonly snapshots = new Map<string, StreamCheckpointSnapshot>();
 
+	/** Returns a copy of the job's latest checkpoint, or `undefined`. */
 	async load(jobName: string): Promise<StreamCheckpointSnapshot | undefined> {
 		const snapshot = this.snapshots.get(jobName);
 		return snapshot === undefined ? undefined : cloneSnapshot(snapshot);
 	}
 
+	/** Stores a copy of the checkpoint, replacing the job's previous one. */
 	async save(snapshot: StreamCheckpointSnapshot): Promise<void> {
 		this.snapshots.set(snapshot.jobName, cloneSnapshot(snapshot));
 	}
@@ -140,6 +211,12 @@ interface StoredCheckpointRecord {
 	readonly descriptor: CheckpointDescriptor | undefined;
 }
 
+/**
+ * Saves checkpoints as files in a directory, so a job can resume after the
+ * process exits. Each job uses files named after it, and the storage keeps
+ * the two newest checkpoints. Saves to the same files from several storages
+ * or processes are serialized with a lock file.
+ */
 export class FileCheckpointStorage implements StreamCheckpointStorage {
 	private readonly directory: string;
 	private readonly records = new Map<string, StoredCheckpointRecord>();
@@ -147,6 +224,11 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	/** Digests of checkpoint files whose chunks were written or verified. */
 	private readonly validManifests = new Set<string>();
 
+	/**
+	 * @param directory - Where checkpoint files go, resolved against the
+	 * current working directory.
+	 * @throws TypeError when `directory` is empty.
+	 */
 	constructor(directory: string) {
 		if (!directory) {
 			throw new TypeError("Checkpoint directory must not be empty");
@@ -154,10 +236,21 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 		this.directory = resolve(directory);
 	}
 
+	/**
+	 * Returns the job's newest checkpoint, or `undefined` when there is none.
+	 * Rejects when the files of the newest checkpoint are damaged; it does
+	 * not fall back to an older checkpoint.
+	 */
 	async load(jobName: string): Promise<StreamCheckpointSnapshot | undefined> {
 		return (await this.readNewest(jobName))?.snapshot;
 	}
 
+	/**
+	 * Writes the checkpoint durably. Saves for one job run one at a time.
+	 * Rejects with a `TypeError` for an invalid snapshot, and with an `Error`
+	 * when a checkpoint would replace a newer one or would change the state
+	 * of a checkpoint with the same ID.
+	 */
 	async save(snapshot: StreamCheckpointSnapshot): Promise<void> {
 		if (!isCheckpointSnapshot(snapshot)) {
 			throw new TypeError("Invalid checkpoint snapshot");
@@ -420,7 +513,16 @@ async function syncFile(path: string): Promise<void> {
 	}
 }
 
+/**
+ * Saves each savepoint as one file at its path, resolved against the
+ * current working directory. The default savepoint storage.
+ */
 export class FileSavepointStorage implements StreamSavepointStorage {
+	/**
+	 * Returns the savepoint in the file at `path`, or `undefined` when the
+	 * file does not exist. Rejects with a `TypeError` for an empty path, and
+	 * with an `Error` when the file is not a savepoint.
+	 */
 	async load(path: string): Promise<StreamSavepointSnapshot | undefined> {
 		const filePath = savepointPath(path);
 		let bytes: Uint8Array;
@@ -446,6 +548,12 @@ export class FileSavepointStorage implements StreamSavepointStorage {
 		return cloneSavepointSnapshot(envelope.snapshot);
 	}
 
+	/**
+	 * Writes the savepoint to the file at `path` atomically, creating parent
+	 * directories and replacing an existing file. Only the owner can read the
+	 * new file. Rejects with a `TypeError` for an empty path or an invalid
+	 * snapshot.
+	 */
 	async save(path: string, snapshot: StreamSavepointSnapshot): Promise<void> {
 		const filePath = savepointPath(path);
 		if (!isSavepointSnapshot(snapshot)) {

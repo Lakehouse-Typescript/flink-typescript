@@ -13,12 +13,28 @@ const SMALL_INTEGER_KEY_TOKENS = Array.from(
 	(_, value) => `number:${value}`,
 );
 
+/** The kind of a state descriptor: value, list, or map state. */
 export type KeyedStateKind = "value" | "list" | "map";
 
+/**
+ * Holds the state values of one operator subtask store outside the heap,
+ * for a custom `StateBackend`. The runtime keeps the keys in memory and
+ * reads and writes each value by key token and state name. Every call is
+ * synchronous. The runtime may change a value it read before writing it
+ * back, and it always writes after a change.
+ */
 export interface StateValueStorage {
+	/** Returns the value last written for the key and state, or `undefined`. */
 	read(keyToken: string, stateName: string): unknown;
+	/** Stores the value for the key and state, replacing the previous one. */
 	write(keyToken: string, stateName: string, value: unknown): void;
+	/** Removes the value for the key and state. */
 	delete(keyToken: string, stateName: string): void;
+	/**
+	 * Per-entry access to map state, so single map entries are read and
+	 * written without the whole map. Without it, a map state value is read
+	 * and written whole, as a `Map` from map key token to key and value.
+	 */
 	readonly mapState?: {
 		read(
 			keyToken: string,
@@ -49,26 +65,83 @@ export interface StateValueStorage {
 	};
 }
 
+/** Identifies the operator subtask store a `StateValueStorage` is created for. */
 export interface StateStorageScope {
+	/** The name of the job. */
 	readonly jobName: string;
+	/** The run's execution ID; see `SourceContext.executionId`. */
 	readonly executionId: string;
 	/** Unique identifier for storage cleanup when jobs share a backend instance. */
 	readonly storageExecutionId?: string;
+	/** Graph ID of the operator. */
 	readonly operatorId: number;
+	/** Index of the operator subtask, when the operator runs in parallel. */
 	readonly subtaskIndex?: number;
+	/** Index of the worker, when the job runs in a worker group. */
 	readonly workerIndex?: number;
+	/**
+	 * Which store of the operator: `"keyed-state"`, `"operator-state"`,
+	 * `"broadcast-state"`, or a window store.
+	 */
 	readonly storeName: string;
 }
 
+/**
+ * Creates the storage that operators keep managed state in, such as a
+ * `FileSpillStateBackend`. Set it with
+ * `StreamExecutionEnvironment.setStateBackend()`. Checkpoints still copy the
+ * state into checkpoint storage.
+ */
 export interface StateBackend {
+	/**
+	 * Creates the storage of one operator subtask store. The runtime calls it
+	 * in each execution attempt, when the operator opens, and writes any
+	 * restored state into the new storage.
+	 */
 	createStateStorage(scope: StateStorageScope): StateValueStorage;
+	/**
+	 * Called once, synchronously, after an `execute()` or `submit()` run
+	 * ends, to release the storage of all its attempts.
+	 */
 	cleanupExecution?(executionId: string, storageExecutionId?: string): void;
 }
 
+/**
+ * Describes a value state: one value per key, or per operator subtask in
+ * operator state. A function gets the state through its context's
+ * `getState()`, usually in `open()`.
+ *
+ * @example
+ * ```ts
+ * const countDescriptor = new ValueStateDescriptor<number>("count", 0);
+ *
+ * clicks.keyBy((click) => click.userId).process<number>(() => {
+ *   let count: ValueState<number>;
+ *   return {
+ *     open(context) {
+ *       count = context.getState(countDescriptor);
+ *     },
+ *     processElement(_click, _context, output) {
+ *       const next = (count.value() ?? 0) + 1;
+ *       count.update(next);
+ *       output.collect(next);
+ *     },
+ *   };
+ * });
+ * ```
+ */
 export class ValueStateDescriptor<T> {
+	/** Marks the descriptor as value state. */
 	readonly kind = "value" as const;
 	declare readonly __stateType?: (value: T) => T;
 
+	/**
+	 * @param name - Identifies the state in the operator and in checkpoints.
+	 * One name can be used for only one kind of state.
+	 * @param defaultValue - What `value()` returns, as a copy, for a key with
+	 * no value.
+	 * @throws TypeError when `name` is empty or only whitespace.
+	 */
 	constructor(
 		readonly name: string,
 		readonly defaultValue?: T,
@@ -77,88 +150,163 @@ export class ValueStateDescriptor<T> {
 	}
 }
 
+/** Describes a list state: a list of values per key, or per operator subtask. */
 export class ListStateDescriptor<T> {
+	/** Marks the descriptor as list state. */
 	readonly kind = "list" as const;
 	declare readonly __stateType?: (value: T) => T;
 
+	/**
+	 * @param name - Identifies the state in the operator and in checkpoints.
+	 * @throws TypeError when `name` is empty or only whitespace.
+	 */
 	constructor(readonly name: string) {
 		validateStateName(name);
 	}
 }
 
+/**
+ * Describes a map state: a map per key, or per operator subtask. It also
+ * describes broadcast state.
+ */
 export class MapStateDescriptor<UK, UV> {
+	/** Marks the descriptor as map state. */
 	readonly kind = "map" as const;
 	// Takes and returns both types, so a descriptor is invariant in each.
 	declare readonly __stateType?: (key: UK, value: UV) => readonly [UK, UV];
 
+	/**
+	 * @param name - Identifies the state in the operator and in checkpoints.
+	 * @throws TypeError when `name` is empty or only whitespace.
+	 */
 	constructor(readonly name: string) {
 		validateStateName(name);
 	}
 }
 
+/**
+ * One value for the current key. Keyed state methods act on the key of the
+ * record or timer being processed, and throw outside such a callback. The
+ * state stores copies, so changing a value after `update()` or after
+ * reading it does not change the state.
+ */
 export interface ValueState<T> {
+	/** Returns a copy of the value, or of the descriptor's default when there is none. */
 	value(): T | undefined;
+	/** Replaces the value with a copy of `value`. `undefined` clears it. */
 	update(value: T | undefined): void;
+	/** Removes the value. */
 	clear(): void;
 }
 
+/** A list of values for the current key. It stores and returns copies. */
 export interface ListState<T> {
+	/** Returns a copy of the list; empty when there is none. */
 	get(): readonly T[];
+	/** Appends a copy of `value`. */
 	add(value: T): void;
+	/** Appends copies of `values`. */
 	addAll(values: Iterable<T>): void;
+	/** Replaces the list with copies of `values`. An empty list clears it. */
 	update(values: Iterable<T>): void;
+	/** Returns whether the list is empty. */
 	isEmpty(): boolean;
+	/** Removes the list. */
 	clear(): void;
 }
 
+/**
+ * A map for the current key. Map keys are compared by value, so equal
+ * arrays, dates, and plain objects are the same key. Keys cannot contain
+ * functions or symbols. It stores and returns copies.
+ */
 export interface MapState<UK, UV> {
+	/** Returns a copy of the value for `key`, or `undefined`. */
 	get(key: UK): UV | undefined;
+	/** Sets the value for `key` to a copy of `value`. */
 	put(key: UK, value: UV): void;
+	/** Sets copies of each key and value. */
 	putAll(values: Iterable<readonly [UK, UV]>): void;
+	/** Removes `key`. Removing the last entry clears the state. */
 	remove(key: UK): void;
+	/** Returns whether the map has `key`. */
 	contains(key: UK): boolean;
+	/** Returns copies of the entries, in insertion order. */
 	entries(): Iterable<readonly [UK, UV]>;
+	/**
+	 * Returns copies of the entries for which `predicate` returns true. The
+	 * predicate gets copies, so it cannot change the state.
+	 */
 	entriesWhere(
 		predicate: (key: UK, value: UV) => boolean,
 	): Iterable<readonly [UK, UV]>;
+	/**
+	 * Appends a copy of `value` to the array stored under `key`, starting a
+	 * new array when the key is missing. Throws when the stored value is not
+	 * an array.
+	 */
 	appendToList?(
 		key: UK,
 		value: UV extends readonly (infer Item)[] ? Item : never,
 	): void;
+	/** Returns copies of the keys. */
 	keys(): Iterable<UK>;
+	/** Returns copies of the values. */
 	values(): Iterable<UV>;
+	/** Returns whether the map is empty. */
 	isEmpty(): boolean;
+	/** Removes every entry. */
 	clear(): void;
 }
 
+/**
+ * Broadcast state as `processElement()` sees it: readable, not writable.
+ * Reads return copies.
+ */
 export interface ReadOnlyBroadcastState<UK, UV> {
+	/** Returns a copy of the value for `key`, or `undefined`. */
 	get(key: UK): UV | undefined;
+	/** Returns whether the state has `key`. */
 	contains(key: UK): boolean;
+	/** Returns copies of the entries, in insertion order. */
 	entries(): Iterable<readonly [UK, UV]>;
+	/** Returns copies of the keys. */
 	keys(): Iterable<UK>;
+	/** Returns copies of the values. */
 	values(): Iterable<UV>;
+	/** Returns whether the state is empty. */
 	isEmpty(): boolean;
 }
 
 /** Any map state descriptor, whatever its key and value types. */
 export interface AnyMapStateDescriptor {
+	/** Marks the descriptor as map state. */
 	readonly kind: "map";
+	/** The state's name. */
 	readonly name: string;
+	/** Type marker only; never set at runtime. */
 	readonly __stateType?: (key: never, value: never) => unknown;
 }
 
 /** Any value state descriptor, whatever its value type. */
 export interface AnyValueStateDescriptor {
+	/** Marks the descriptor as value state. */
 	readonly kind: "value";
+	/** The state's name. */
 	readonly name: string;
+	/** The value returned for a key with no value. */
 	readonly defaultValue?: unknown;
+	/** Type marker only; never set at runtime. */
 	readonly __stateType?: (value: never) => unknown;
 }
 
 /** Any list state descriptor, whatever its element type. */
 export interface AnyListStateDescriptor {
+	/** Marks the descriptor as list state. */
 	readonly kind: "list";
+	/** The state's name. */
 	readonly name: string;
+	/** Type marker only; never set at runtime. */
 	readonly __stateType?: (value: never) => unknown;
 }
 
@@ -168,6 +316,7 @@ export type ManagedStateDescriptor =
 	| AnyListStateDescriptor
 	| AnyMapStateDescriptor;
 
+/** The state object a descriptor gives: `ValueState`, `ListState`, or `MapState`. */
 export type ManagedStateValue<Descriptor extends ManagedStateDescriptor> =
 	Descriptor extends ValueStateDescriptor<infer T>
 		? ValueState<T>
@@ -177,30 +326,69 @@ export type ManagedStateValue<Descriptor extends ManagedStateDescriptor> =
 				? MapState<K, V>
 				: never;
 
+/**
+ * Called by `applyToKeyedState()` for each key that has the state, with
+ * the key and its state. The state acts on that key during the call.
+ */
 export type KeyedStateFunction<K, Descriptor extends ManagedStateDescriptor> = (
 	key: K,
 	state: ManagedStateValue<Descriptor>,
 ) => void | PromiseLike<void>;
 
+/**
+ * Broadcast state as `processBroadcastElement()` sees it: a map that each
+ * subtask keeps its own copy of. Every subtask receives every broadcast
+ * element, so updating it the same way keeps the copies equal. It stores
+ * copies.
+ */
 export interface BroadcastState<UK, UV> extends ReadOnlyBroadcastState<UK, UV> {
+	/** Sets the value for `key` to a copy of `value`. */
 	put(key: UK, value: UV): void;
+	/** Sets copies of each key and value. */
 	putAll(values: Iterable<readonly [UK, UV]>): void;
+	/** Removes `key`. */
 	remove(key: UK): void;
+	/** Removes every entry. */
 	clear(): void;
 }
 
+/**
+ * Gives access to managed state, which the runtime includes in checkpoints
+ * and restores after a restart. One name can be used for only one kind of
+ * state; asking for it as another kind throws.
+ */
 export interface ManagedStateContext {
+	/** Returns the value state of the descriptor. */
 	getState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T>;
+	/** Returns the list state of the descriptor. */
 	getListState<T>(descriptor: ListStateDescriptor<T>): ListState<T>;
+	/** Returns the map state of the descriptor. */
 	getMapState<UK, UV>(descriptor: MapStateDescriptor<UK, UV>): MapState<UK, UV>;
 }
 
+/**
+ * State access for a function on a keyed stream, passed to its `open()`.
+ * The states it returns act on the key being processed.
+ */
 // biome-ignore lint/correctness/noUnusedVariables: K names the key type for callers.
 export interface KeyedStateContext<K> extends ManagedStateContext {
+	/** Returns the metric group of the operator subtask. */
 	getMetricGroup(): MetricGroup;
 }
 
+/**
+ * State access for a function on a non-keyed stream: one set of states per
+ * operator subtask. When a savepoint is restored at another parallelism,
+ * `getListState()` lists are split evenly across the new subtasks, and
+ * `getUnionListState()` lists go whole to every subtask. Value state and
+ * non-empty map state cannot be redistributed.
+ */
 export interface OperatorStateContext extends ManagedStateContext {
+	/**
+	 * Returns list state that each subtask restores in full, the union of
+	 * all subtasks' lists, after rescaling. A name cannot be used for both
+	 * union and regular list state.
+	 */
 	getUnionListState<T>(descriptor: ListStateDescriptor<T>): ListState<T>;
 }
 
@@ -211,19 +399,36 @@ interface KeyedStateEntry<K> {
 
 const SPILLED_STATE_VALUE = Symbol("spilled-state-value");
 
+/**
+ * The saved form of the keyed state of one operator subtask, as stored in
+ * checkpoints and savepoints.
+ */
 export interface KeyedStateSnapshot<K> {
+	/** Format version of the snapshot. */
 	readonly version: 1;
+	/** Each key with state, by key token, with its values by state name. */
 	readonly entries: ReadonlyMap<string, KeyedStateEntry<K>>;
+	/** The kind of each state name that was used. */
 	readonly descriptorKinds: ReadonlyMap<string, KeyedStateKind>;
 }
 
+/**
+ * How operator list state moves to a new parallelism: split evenly, or the
+ * union of all lists to every subtask.
+ */
 export type OperatorListStateRedistribution = "even-split" | "union";
 
+/**
+ * The saved form of the operator state of one subtask. A
+ * `RichFunction.rescaleState()` hook receives and returns these.
+ */
 export interface OperatorStateSnapshot extends KeyedStateSnapshot<undefined> {
+	/** How each list state moves to a new parallelism, by state name. */
 	readonly listStateRedistributions?: ReadonlyMap<
 		string,
 		OperatorListStateRedistribution
 	>;
+	/** Names of the map states that hold broadcast state. */
 	readonly broadcastStateNames?: ReadonlySet<string>;
 }
 

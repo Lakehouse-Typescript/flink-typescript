@@ -23,32 +23,68 @@ import {
 } from "./rich-functions.js";
 import { collector, type StreamCollector } from "./keyed-process-function.js";
 
+/**
+ * Time services of a non-keyed process function. Timers need a keyed
+ * stream: the register and delete methods throw here.
+ */
 export interface ProcessFunctionTimerService {
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/** Returns the highest watermark the operator subtask has received. */
 	currentWatermark(): number;
+	/** Throws: timers need a keyed stream; use `keyBy(...).process(...)`. */
 	registerEventTimeTimer(timestamp: number): void;
+	/** Throws: timers need a keyed stream. */
 	deleteEventTimeTimer(timestamp: number): void;
+	/** Throws: timers need a keyed stream. */
 	registerProcessingTimeTimer(timestamp: number): void;
+	/** Throws: timers need a keyed stream. */
 	deleteProcessingTimeTimer(timestamp: number): void;
 }
 
+/** Context of one `ProcessFunction.processElement()` call. */
 export interface ProcessFunctionContext {
+	/** Returns the timestamp of the record being processed, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the time services. */
 	timerService(): ProcessFunctionTimerService;
+	/**
+	 * Sends `value` to the side output `tag`, with the record's timestamp.
+	 * Outputs are emitted when `processElement()` resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T): void;
 }
 
+/**
+ * Context of a `ProcessFunction.onTimer()` call. Non-keyed streams cannot
+ * register timers, so the runtime does not call `onTimer()` yet.
+ */
 export interface ProcessFunctionOnTimerContext extends ProcessFunctionContext {
+	/** Returns the timer's timestamp. */
 	timestamp(): number;
+	/** Whether an event-time or a processing-time timer fired. */
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/**
+ * Processes each record of a non-keyed stream, for `DataStream.process()`.
+ * The runtime calls `open()` with an `OperatorRuntimeContext` before the
+ * first record, `processElement()` for each record, and `close()` when the
+ * input ends or the attempt fails. Its operator state is included in
+ * checkpoints.
+ */
 export interface ProcessFunction<IN, OUT> extends RichFunction {
+	/**
+	 * Called for each record. Outputs collected with `output.collect()` get
+	 * the record's timestamp unless they pass their own, and are emitted
+	 * when the call resolves.
+	 */
 	processElement(
 		value: IN,
 		context: ProcessFunctionContext,
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
+	/** Not called yet: non-keyed streams cannot register timers. */
 	onTimer?(
 		timestamp: number,
 		context: ProcessFunctionOnTimerContext,

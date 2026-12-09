@@ -32,14 +32,23 @@ import type {
 
 /** Job and operator details shared by rich function runtime contexts. */
 export interface RuntimeContextInfo {
+	/** The name of the job. */
 	readonly jobName: string;
+	/** The run's execution ID; see `SourceContext.executionId`. */
 	readonly executionId: string;
+	/** Graph ID of the operator. */
 	readonly operatorId: number;
+	/** The operator's name. */
 	readonly operatorName: string;
+	/** Index of the operator subtask, when the operator runs in parallel. */
 	readonly subtaskIndex?: number;
+	/** Aborts when the execution attempt stops. */
 	readonly signal: AbortSignal;
+	/** Whether checkpointing is enabled for the job. */
 	readonly checkpointingEnabled: boolean;
+	/** The checkpoint interval in milliseconds, when checkpointing is enabled. */
 	readonly checkpointIntervalMs?: number;
+	/** Returns the metric group of this operator subtask. */
 	getMetricGroup(): MetricGroup;
 }
 
@@ -57,8 +66,21 @@ export interface KeyedRuntimeContext<K = unknown>
 	extends RuntimeContextInfo,
 		KeyedStateContext<K> {}
 
+/**
+ * Lifecycle hooks of a function on a non-keyed stream. Each execution
+ * attempt creates the function, calls `open()`, passes it the records, and
+ * calls `close()`. Its operator state is included in checkpoints.
+ */
 export interface RichFunction {
+	/**
+	 * Called once per attempt before the first record. Get state handles
+	 * here; restored state is already in place.
+	 */
 	open?(context: OperatorRuntimeContext): MaybePromise<void>;
+	/**
+	 * Called once when the input ends or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 	/**
 	 * Redistribute state snapshots when built-in operator-state rules do not
@@ -73,34 +95,54 @@ export interface RichFunction {
 	): MaybePromise<ReadonlyMap<number | undefined, unknown>>;
 }
 
+/** A map function with lifecycle hooks and operator state, for `mapRich()`. */
 export interface RichMapFunction<T, U> extends RichFunction {
+	/** Maps one record value; the output keeps the record's timestamp. */
 	map: StreamTransform<T, U>;
 }
 
+/** A flat map function with lifecycle hooks and operator state, for `flatMapRich()`. */
 export interface RichFlatMapFunction<T, U> extends RichFunction {
+	/** Maps one record value to any number of values with the record's timestamp. */
 	flatMap: StreamFlatMap<T, U>;
 }
 
+/** A filter with lifecycle hooks and operator state, for `filterRich()`. */
 export interface RichFilterFunction<T> extends RichFunction {
+	/** Returns whether to keep the record. */
 	filter: StreamPredicate<T>;
 }
 
 /** Lifecycle hooks of a rich function on a KeyedStream. */
 export interface KeyedRichFunction<K = unknown> {
+	/**
+	 * Called once per attempt before the first record. Get keyed state
+	 * handles here, and use them while records are processed.
+	 */
 	open?(context: KeyedRuntimeContext<K>): MaybePromise<void>;
+	/**
+	 * Called once when the input ends or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 }
 
+/** A map function on a keyed stream, with keyed state. */
 export interface KeyedRichMapFunction<K, T, U> extends KeyedRichFunction<K> {
+	/** Maps one record value; the output keeps the record's timestamp. */
 	map: StreamTransform<T, U>;
 }
 
+/** A flat map function on a keyed stream, with keyed state. */
 export interface KeyedRichFlatMapFunction<K, T, U>
 	extends KeyedRichFunction<K> {
+	/** Maps one record value to any number of values with the record's timestamp. */
 	flatMap: StreamFlatMap<T, U>;
 }
 
+/** A filter on a keyed stream, with keyed state. */
 export interface KeyedRichFilterFunction<K, T> extends KeyedRichFunction<K> {
+	/** Returns whether to keep the record. */
 	filter: StreamPredicate<T>;
 }
 

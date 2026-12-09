@@ -48,47 +48,116 @@ import type {
 	StreamRecord,
 } from "./types.js";
 
+/**
+ * Event-time timers for the current key. Timers are kept per key and
+ * timestamp, so registering one twice has no extra effect. They are
+ * included in checkpoints.
+ */
 export interface EventTimeTimerService {
+	/** Returns the operator's current watermark, `-Infinity` before the first. */
 	currentWatermark(): number;
+	/**
+	 * Registers a timer that fires once the watermark reaches `timestamp`.
+	 * A timer at or before the current watermark fires right after the
+	 * current call. When the input ends, all remaining timers fire.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	registerEventTimeTimer(timestamp: number): void;
+	/**
+	 * Deletes the timer at `timestamp`, if there is one.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	deleteEventTimeTimer(timestamp: number): void;
 }
 
+/** Event-time and processing-time timers for the current key. */
 export interface KeyedTimerService extends EventTimeTimerService {
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/**
+	 * Registers a timer that fires once `Date.now()` reaches `timestamp`,
+	 * while the input is still being read. It does not fire after the input
+	 * ends.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	registerProcessingTimeTimer(timestamp: number): void;
+	/**
+	 * Deletes the processing-time timer at `timestamp`, if there is one.
+	 *
+	 * @throws RangeError when `timestamp` is not a safe integer.
+	 */
 	deleteProcessingTimeTimer(timestamp: number): void;
 }
 
+/** Context of one `KeyedProcessFunction.processElement()` call. */
 export interface KeyedProcessContext<K> {
+	/** The key of the record being processed. */
 	readonly key: K;
+	/** The timestamp of the record, if it has one. */
 	readonly timestamp: number | undefined;
+	/** The operator's watermark when the call started. */
 	readonly currentWatermark: number;
+	/** Returns the timers of the current key. */
 	timerService(): KeyedTimerService;
+	/**
+	 * Sends `value` to the side output `tag`. The timestamp defaults to the
+	 * record's. Outputs are emitted when the call resolves.
+	 */
 	output<T>(tag: OutputTag<T>, value: T, timestamp?: number): void;
 }
 
+/** Context of one `onTimer()` call. */
 export interface KeyedOnTimerContext<K> extends KeyedProcessContext<K> {
+	/** The timer's timestamp, which outputs get by default. */
 	readonly timestamp: number;
+	/** Whether an event-time or a processing-time timer fired. */
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/** Collects the outputs of a process function call. */
 export interface StreamCollector<T> {
+	/**
+	 * Emits `value` when the call resolves. The timestamp defaults to that
+	 * of the record or timer being processed.
+	 */
 	collect(value: T, timestamp?: number): void;
 }
 
+/**
+ * Processes each record of a keyed stream, with keyed state and timers, for
+ * `KeyedStream.process()`. The runtime calls `open()` before the first
+ * record, `processElement()` for each record and `onTimer()` for each timer,
+ * both with the state of the current key, and `close()` when the input ends
+ * or the attempt fails. Keyed state and timers are included in checkpoints.
+ */
 export interface KeyedProcessFunction<K, I, O> {
+	/**
+	 * Called once per attempt before the first record. Get state handles
+	 * here; they act on the current key in later calls.
+	 */
 	open?(runtimeContext: KeyedStateContext<K>): MaybePromise<void>;
+	/** Called for each record. */
 	processElement(
 		value: I,
 		context: KeyedProcessContext<K>,
 		output: StreamCollector<O>,
 	): MaybePromise<void>;
+	/**
+	 * Called when a timer fires. Registering the same timer again while it
+	 * fires throws.
+	 */
 	onTimer?(
 		timestamp: number,
 		context: KeyedOnTimerContext<K>,
 		output: StreamCollector<O>,
 	): MaybePromise<void>;
+	/**
+	 * Called once when the input ends or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): MaybePromise<void>;
 }
 

@@ -7,60 +7,126 @@ import {
 } from "./types.js";
 import type { StreamElement } from "./types.js";
 
+/**
+ * A count that goes up and down. The built-in counter starts at 0, and
+ * throws a `RangeError` for an amount that is not a non-negative safe
+ * integer.
+ */
 export interface Counter {
+	/** Adds `amount`, 1 by default. */
 	inc(amount?: number): void;
+	/** Subtracts `amount`, 1 by default. */
 	dec(amount?: number): void;
+	/** Returns the current count. */
 	getCount(): number;
 }
 
+/** A metric whose value is read when metrics are reported. */
 export interface Gauge<T> {
+	/** Returns the current value. A thrown error is reported as the gauge's error. */
 	getValue(): T;
 }
 
+/** Counts events and their rate. */
 export interface Meter {
+	/**
+	 * Records `events` events, 1 by default. The built-in meter throws a
+	 * `RangeError` when it is not a non-negative safe integer.
+	 */
 	markEvent(events?: number): void;
+	/** Returns the number of events recorded in total. */
 	getCount(): number;
+	/** Returns the average events per second over at most the last 60 seconds. */
 	getRate(): number;
 }
 
+/**
+ * Statistics over a histogram's samples, which for the built-in histogram
+ * are its last 2048 values. Each method returns `NaN` when there are none.
+ */
 export interface HistogramStatistics {
+	/** Returns the largest sample. */
 	getMax(): number;
+	/** Returns the mean of the samples. */
 	getMean(): number;
+	/** Returns the smallest sample. */
 	getMin(): number;
+	/**
+	 * Returns the sample at `quantile`, from 0 to 1.
+	 *
+	 * @throws RangeError when `quantile` is outside 0 to 1.
+	 */
 	getQuantile(quantile: number): number;
+	/** Returns the population standard deviation of the samples. */
 	getStdDev(): number;
+	/** Returns a copy of the samples, oldest first. */
 	getValues(): readonly number[];
+	/** Returns the number of samples. */
 	size(): number;
 }
 
+/**
+ * Histogram statistics in a metric snapshot. The sample statistics are
+ * `undefined` when there are no samples.
+ */
 export interface HistogramStatisticsSnapshot {
+	/** Number of values recorded in total. */
 	readonly count: number;
+	/** Number of samples the statistics cover. */
 	readonly sampleSize: number;
+	/** The smallest sample. */
 	readonly min: number | undefined;
+	/** The largest sample. */
 	readonly max: number | undefined;
+	/** The mean of the samples. */
 	readonly mean: number | undefined;
+	/** The population standard deviation of the samples. */
 	readonly stdDev: number | undefined;
+	/** The 0.5 quantile. */
 	readonly median: number | undefined;
+	/** The 0.95 quantile. */
 	readonly p95: number | undefined;
+	/** The 0.99 quantile. */
 	readonly p99: number | undefined;
 }
 
+/** Records a distribution of values. */
 export interface Histogram {
+	/**
+	 * Records `value`. The built-in histogram keeps the last 2048 values and
+	 * throws a `RangeError` for a value that is not finite.
+	 */
 	update(value: number): void;
+	/** Returns the number of values recorded in total. */
 	getCount(): number;
+	/** Returns statistics over the current samples. */
 	getStatistics(): HistogramStatistics;
 }
 
+/**
+ * A named scope of metrics, such as a job, an operator, or a subtask. Names
+ * must not be empty or only whitespace, or the methods throw a `TypeError`.
+ * Registering a name that already holds a metric of the same type returns
+ * the existing metric; one of another type throws.
+ */
 export interface MetricGroup {
+	/** Registers a counter, by default a new built-in one, and returns it. */
 	counter(name: string, counter?: Counter): Counter;
+	/** Registers a gauge, or a function used as one, and returns it. */
 	gauge<T>(name: string, gauge: Gauge<T> | (() => T)): Gauge<T>;
+	/** Registers a meter, by default a new built-in one, and returns it. */
 	meter(name: string, meter?: Meter): Meter;
+	/** Registers a histogram, by default a new built-in one, and returns it. */
 	histogram(name: string, histogram?: Histogram): Histogram;
+	/** Returns the subgroup `name`, creating it when it does not exist. */
 	addGroup(name: string): MetricGroup;
+	/** Returns the group's scope components and `metricName`, joined with dots. */
 	getMetricIdentifier(metricName: string): string;
+	/** Returns the names of the group and its parents, outermost first. */
 	getScopeComponents(): readonly string[];
 }
 
+/** The value of one metric in a snapshot. A gauge that threw reports `error`. */
 export type MetricSnapshotValue =
 	| { readonly type: "counter"; readonly value: number }
 	| { readonly type: "gauge"; readonly value: unknown }
@@ -71,30 +137,56 @@ export type MetricSnapshotValue =
 			readonly statistics: HistogramStatisticsSnapshot;
 	  };
 
+/** The metrics of one group at one moment. */
 export interface MetricGroupSnapshot {
+	/** The group's scope components, URI-encoded and joined with `/`. */
 	readonly scope: string;
+	/** The value of each metric, by name. */
 	readonly metrics: Readonly<Record<string, MetricSnapshotValue>>;
 }
 
+/** Identifies the job run a metric reporter reports for. */
 export interface MetricReporterContext {
+	/** The name of the job. */
 	readonly jobName: string;
+	/** The run's execution ID; see `SourceContext.executionId`. */
 	readonly executionId: string;
 }
 
+/**
+ * Sends metric snapshots somewhere. In each execution attempt the runtime
+ * creates a reporter, calls `open()`, then `report()` every interval, and
+ * `close()` when the attempt ends. Errors go to the `onError` option, or
+ * to `console.warn`, and never fail the job.
+ */
 export interface MetricReporter {
+	/** Called once after the reporter is created. If it fails, `close()` follows. */
 	open?(context: MetricReporterContext): void | Promise<void>;
+	/**
+	 * Receives snapshots of every group that has metrics, sorted by scope.
+	 * A report is skipped while the previous one is still running.
+	 */
 	report(metrics: readonly MetricGroupSnapshot[]): void | Promise<void>;
+	/**
+	 * Called once when the attempt ends, after a running report finishes.
+	 * No final report is sent first.
+	 */
 	close?(): void | Promise<void>;
 }
 
+/** Creates a metric reporter for an execution attempt. */
 export type MetricReporterFactory = (
 	context: MetricReporterContext,
 ) => MetricReporter | Promise<MetricReporter>;
 
+/** The reporter step that failed: creating, opening, reporting, or closing. */
 export type MetricReporterErrorPhase = "factory" | "open" | "report" | "close";
 
+/** Options for `StreamExecutionEnvironment.addMetricReporter()`. */
 export interface MetricReporterOptions {
+	/** Milliseconds between reports. Defaults to 10000. */
 	readonly intervalMs?: number;
+	/** Receives reporter errors. Without it they are logged with `console.warn`. */
 	readonly onError?: (error: unknown, phase: MetricReporterErrorPhase) => void;
 }
 

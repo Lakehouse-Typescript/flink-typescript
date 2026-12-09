@@ -54,32 +54,64 @@ import type {
 import { ExecutionAttempt } from "./execution-attempt.js";
 import type { ExecutionGraph } from "./execution-attempt.js";
 
+/** The value one sink produced in a finished job. */
 export interface SinkExecutionResult {
+	/** ID of the sink in its environment's job graph, counting from 1. */
 	readonly id: number;
+	/** The name the sink was registered under. */
 	readonly name: string;
+	/** What the sink's `write()` resolved to; `DataStreamSink.valueFrom()` reads it. */
 	readonly value: unknown;
 }
 
+/** The result of a finished job, from `execute()` or `RunningStreamJob.completion`. */
 export interface StreamExecutionResult {
+	/** The name the job ran under. */
 	readonly jobName: string;
+	/** Identifies the run; see `SourceContext.executionId`. */
 	readonly executionId: string;
+	/** Milliseconds from the start of the run to its end, restarts included. */
 	readonly durationMs: number;
+	/** Results of the sinks that ran in this process, in the order they were added. */
 	readonly sinks: readonly SinkExecutionResult[];
+	/** Metrics of the final attempt, snapshotted again each time this is read. */
 	readonly metrics: readonly MetricGroupSnapshot[];
 }
 
+/** Options for `execute()` and `submit()`. */
 export interface StreamExecutionOptions {
+	/**
+	 * Cancels the job when it aborts. A cancelled job does not restart, and
+	 * an already aborted signal fails the job before it starts.
+	 */
 	readonly signal?: AbortSignal;
+	/**
+	 * Runs this process's share of the job as one worker of a worker group.
+	 * The APIs of `flink-typescript/worker` provide it.
+	 */
 	readonly workerRuntime?: WorkerRuntimeContext;
 }
 
+/** Options for `restoreFromSavepoint()`. */
 export interface SavepointRestoreOptions {
+	/**
+	 * Skip saved state the job cannot restore, such as the state of removed
+	 * operators, instead of failing. Defaults to false.
+	 */
 	readonly allowNonRestoredState?: boolean;
 }
 
+/**
+ * A job started with `submit()`. Use it to wait for the result, cancel the
+ * job, or save its state while it runs.
+ */
 export class RunningStreamJob {
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
+		/**
+		 * Resolves with the job's result when every sink has finished. Rejects
+		 * when the job fails and no restart is left, or when it is cancelled.
+		 */
 		readonly completion: Promise<StreamExecutionResult>,
 		private readonly cancellation: AbortController,
 		private readonly savepointRequests: {
@@ -87,20 +119,46 @@ export class RunningStreamJob {
 		},
 	) {}
 
+	/**
+	 * Cancels the job by aborting its signal with `reason`. The job stops
+	 * without restarting, and `completion` rejects, normally with `reason`.
+	 */
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
 		this.cancellation.abort(reason);
 	}
 
+	/**
+	 * Requests a savepoint at `path`, written from the next checkpoint that
+	 * completes. Resolves with `path` once it is stored. Rejects when `path`
+	 * is empty, when checkpointing is disabled, or when the job ends before
+	 * another checkpoint completes.
+	 */
 	triggerSavepoint(path: string): Promise<string> {
 		return this.savepointRequests.trigger(path);
 	}
 }
 
+/** Options for `setRestartStrategy()`: a fixed number of restarts with a fixed delay. */
 export interface FixedDelayRestartStrategyOptions {
+	/** How many times a failed job restarts after its first attempt; 0 means never. */
 	readonly maxAttempts: number;
+	/** Milliseconds to wait before each restart. */
 	readonly delayMs: number;
 }
 
+/**
+ * Builds a streaming job and runs it. Create streams from the environment,
+ * transform them, add sinks, then call `execute()` or `submit()`. An
+ * environment runs one job at a time.
+ *
+ * @example
+ * ```ts
+ * const env = new StreamExecutionEnvironment();
+ * const sink = env.fromElements(1, 2, 3).map((n) => n * 2).sinkTo(collectSink());
+ * const result = await env.execute("doubles");
+ * sink.valueFrom(result).map((record) => record.value); // [2, 4, 6]
+ * ```
+ */
 export class StreamExecutionEnvironment {
 	private readonly graph = new StreamGraphBuilder();
 	private readonly defaultCheckpointStorage = new MemoryCheckpointStorage();
@@ -120,14 +178,22 @@ export class StreamExecutionEnvironment {
 	private executionNumber = 0;
 	private executing = false;
 
+	/** The checkpoint interval in milliseconds, or `undefined` while checkpointing is off. */
 	get checkpointIntervalMs(): number | undefined {
 		return this.checkpointOptions?.intervalMs;
 	}
 
+	/** Returns a new environment, the same as `new StreamExecutionEnvironment()`. */
 	static getExecutionEnvironment(): StreamExecutionEnvironment {
 		return new StreamExecutionEnvironment();
 	}
 
+	/**
+	 * Creates a bounded stream of `values` whose source saves its position in
+	 * checkpoints. A one-shot iterable, such as a generator object, can be
+	 * read only once, so a restart fails, and so does a job that enables
+	 * checkpointing. Pass an array or another repeatable iterable instead.
+	 */
 	fromCollection<T>(
 		values: Iterable<T>,
 		name = "Collection Source",
@@ -135,6 +201,7 @@ export class StreamExecutionEnvironment {
 		return this.fromSource(collectionSource(values), name);
 	}
 
+	/** Creates a bounded stream of the given values, like `fromCollection()`. */
 	fromElements<T>(...values: readonly T[]): DataStream<T> {
 		return this.fromCollection(values, "Elements Source");
 	}
@@ -144,7 +211,14 @@ export class StreamExecutionEnvironment {
 		return this.fromSource(sequenceSource(from, to), "Sequence Source");
 	}
 
+	/** Creates a stream from a source. The name defaults to "Source". */
 	fromSource<T>(source: StreamSource<T>, name?: string): DataStream<T>;
+	/**
+	 * Creates a stream from a source and generates watermarks for it with
+	 * `strategy`. A timestamp assigner on the strategy sets each record's
+	 * timestamp first; without one, records keep the timestamps the source
+	 * set. `WatermarkStrategy.noWatermarks()` without an assigner adds nothing.
+	 */
 	fromSource<T>(
 		source: StreamSource<T>,
 		strategy: WatermarkStrategy<T>,
@@ -180,6 +254,7 @@ export class StreamExecutionEnvironment {
 			: sourceStream.withWatermarks(strategy, `${operatorName} Generator`);
 	}
 
+	/** Creates a stream from a checkpointable source, like `fromSource()`. */
 	fromCheckpointableSource<T>(
 		source: CheckpointableStreamSource<T>,
 		name = "Checkpointable Source",
@@ -187,6 +262,13 @@ export class StreamExecutionEnvironment {
 		return this.fromSource(source, name);
 	}
 
+	/**
+	 * Creates a stream from an async iterable, or from a function that
+	 * creates one for each execution attempt. A restart cannot read a
+	 * one-shot iterable, such as an async generator object, again. The source
+	 * cannot save its position, so a job that enables checkpointing fails
+	 * when it starts.
+	 */
 	fromAsyncIterable<T>(
 		source: AsyncIterable<T> | ((context: SourceContext) => AsyncIterable<T>),
 		name = "Async Iterable Source",
@@ -274,10 +356,24 @@ export class StreamExecutionEnvironment {
 		return new DataStreamSink<T, TValue>(id, nodeId, name, this);
 	}
 
+	/**
+	 * Describes the job graph that `execute()` would run. Operators that feed
+	 * no sink are left out.
+	 *
+	 * @throws Error when the job has no sink.
+	 */
 	executionPlan(): StreamExecutionPlan {
 		return this.graph.executionPlan();
 	}
 
+	/**
+	 * Sets how often, in milliseconds, watermark strategies emit periodic
+	 * watermarks. Defaults to 200. With 0, periodic watermarks are off, so
+	 * bounded out-of-orderness strategies emit only the final watermark at
+	 * the end of input. Each execution attempt reads the value when it starts.
+	 *
+	 * @throws RangeError when `intervalMs` is not an integer from 0 to 2147483647.
+	 */
 	setAutoWatermarkInterval(intervalMs: number): this {
 		if (
 			!Number.isSafeInteger(intervalMs) ||
@@ -292,10 +388,32 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/** Returns the periodic watermark interval in milliseconds. */
 	getAutoWatermarkInterval(): number {
 		return this.autoWatermarkIntervalMs;
 	}
 
+	/**
+	 * Enables checkpointing: sources start a checkpoint every `intervalMs`
+	 * milliseconds, and a restarted attempt resumes from the latest completed
+	 * checkpoint. Options merge with those set earlier. Without a storage,
+	 * checkpoints stay in this environment's memory. A later run of a job
+	 * with the same name also resumes from its latest checkpoint in the
+	 * storage.
+	 *
+	 * @throws RangeError when `intervalMs` or `checkpointTimeoutMs` is not an
+	 * integer from 1 to 2147483647, or `tolerableCheckpointFailures` is not a
+	 * non-negative integer.
+	 *
+	 * @example
+	 * ```ts
+	 * const env = new StreamExecutionEnvironment()
+	 *   .enableCheckpointing(5_000, {
+	 *     storage: new FileCheckpointStorage("./checkpoints"),
+	 *   })
+	 *   .setRestartStrategy({ maxAttempts: 3, delayMs: 1_000 });
+	 * ```
+	 */
 	enableCheckpointing(
 		intervalMs: number,
 		options?: Pick<CheckpointOptions, "storage">,
@@ -324,6 +442,10 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Stores checkpoints in `storage`. When checkpointing is off, this also
+	 * enables it with a 1000 ms interval.
+	 */
 	setCheckpointStorage(storage: StreamCheckpointStorage): this {
 		this.checkpointOptions = {
 			...this.checkpointOptions,
@@ -333,6 +455,12 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Sets where operators keep managed state while a job runs, such as a
+	 * `FileSpillStateBackend`. By default state stays in memory.
+	 *
+	 * @throws Error while a job is running.
+	 */
 	setStateBackend(stateBackend: StateBackend): this {
 		if (this.executing) {
 			throw new Error("Cannot configure state storage while a job is running");
@@ -341,11 +469,23 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Sets where savepoints are written and read. Defaults to a
+	 * `FileSavepointStorage`, which treats savepoint paths as file paths.
+	 */
 	setSavepointStorage(storage: StreamSavepointStorage): this {
 		this.savepointStorage = storage;
 		return this;
 	}
 
+	/**
+	 * Adds a metric reporter. Each execution attempt calls `factory` to create
+	 * a reporter, which then reports every `options.intervalMs` milliseconds.
+	 *
+	 * @throws TypeError when `factory` or `options.onError` is not a function.
+	 * @throws RangeError when `options.intervalMs` is not an integer from 1 to
+	 * 2147483647.
+	 */
 	addMetricReporter(
 		factory: MetricReporterFactory,
 		options: MetricReporterOptions = {},
@@ -361,6 +501,16 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Makes the next `execute()` or `submit()` start from the savepoint at
+	 * `path`; later runs do not. The run writes the savepoint's state into
+	 * checkpoint storage, so checkpointing must be enabled. It fails when the
+	 * savepoint does not exist or does not match the job, unless
+	 * `allowNonRestoredState` lets it skip state.
+	 *
+	 * @throws Error while a job is running.
+	 * @throws TypeError when `path` is empty.
+	 */
 	restoreFromSavepoint(
 		path: string,
 		options: SavepointRestoreOptions = {},
@@ -380,6 +530,14 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Writes a savepoint at `path` from the latest completed checkpoint of
+	 * `jobName` in checkpoint storage, and resolves with `path`. Use it after
+	 * a job ended; use `RunningStreamJob.triggerSavepoint()` while it runs.
+	 * Rejects while a job is running, when the job has no completed
+	 * checkpoint, when the checkpoint still has sink commits to finish, or
+	 * when it does not match this environment's job graph.
+	 */
 	async createSavepoint(
 		path: string,
 		jobName = "typescript-flink-job",
@@ -404,6 +562,14 @@ export class StreamExecutionEnvironment {
 		return path;
 	}
 
+	/**
+	 * Restarts a failed job up to `maxAttempts` times, `delayMs` after each
+	 * failure. A cancelled job does not restart, and jobs in worker groups do
+	 * not support restarts yet. By default a failed job does not restart.
+	 *
+	 * @throws RangeError when `maxAttempts` is not a non-negative safe integer,
+	 * or `delayMs` is not an integer from 0 to 2147483647.
+	 */
 	setRestartStrategy(options: FixedDelayRestartStrategyOptions): this {
 		if (!Number.isSafeInteger(options.maxAttempts) || options.maxAttempts < 0) {
 			throw new RangeError(
@@ -423,6 +589,12 @@ export class StreamExecutionEnvironment {
 		return this;
 	}
 
+	/**
+	 * Runs the job and resolves with its result once every sink has finished.
+	 * A failed attempt restarts as the restart strategy allows. Rejects when
+	 * the job has no sink, when another job is running in the environment,
+	 * when `options.signal` aborts, or when the job fails for good.
+	 */
 	async execute(
 		jobName = "typescript-flink-job",
 		options: StreamExecutionOptions = {},
@@ -430,6 +602,13 @@ export class StreamExecutionEnvironment {
 		return this.runExecution(jobName, options);
 	}
 
+	/**
+	 * Starts the job like `execute()` and returns a handle to cancel it,
+	 * trigger savepoints, or wait for `completion`.
+	 *
+	 * @throws Error when another job is running in the environment, or the
+	 * job has no sink.
+	 */
 	submit(
 		jobName = "typescript-flink-job",
 		options: StreamExecutionOptions = {},

@@ -129,6 +129,18 @@
 - An operator or sink that ignores the abort signal no longer blocks
   recovery or `cancel()`. After 6 seconds the job stops waiting and names
   the stuck operator.
+- Checkpoint state too large for a remote worker frame fails with an error
+  that names the checkpoint, the largest operator states, and the
+  `maxFrameBytes` option that raises the limit, instead of a bare
+  `RangeError`.
+- Errors from workers keep their `name`, `cause` chain, and properties that
+  can be cloned, such as `code`, when they cross to the coordinator.
+- `Table.selectColumns()` copies a column named `__proto__` as data instead
+  of replacing the output row's prototype, and reads only a row's own
+  properties. A `Table` cannot wrap a stream of another environment.
+- Loading a checkpoint whose every stored copy is damaged fails with
+  `InvalidCheckpointFileError`, with each copy's error in its `cause`,
+  instead of a bare `AggregateError`.
 - `forEach()` sinks are typed by the record count they return, and `sum()`,
   `min()`, and `max()` compile on a keyed stream of any parallelism.
 - A job whose source never waits on I/O no longer holds the event loop until
@@ -202,6 +214,10 @@
   about 2 s.
 - Count windows append without `Array#shift`, window state is cloned once
   per barrier, and split watermarks aggregate incrementally.
+- Remote worker groups encode each exchange batch once instead of twice
+  (about 10% less time in an exchange-bound job).
+- Keyed state builds key tokens without `JSON.stringify`; the token format,
+  and so savepoints, are unchanged.
 - `flatMap()` and `flatMapRich()`, keyed or not, await only results and
   items that are promises: a 200,000-record `flatMap()` returning one-element
   arrays runs in about two thirds of the time.

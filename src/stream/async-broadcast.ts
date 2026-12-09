@@ -253,12 +253,37 @@ function cloneStreamElement<T>(element: T): T {
 	if (element === null || typeof element !== "object" || "kind" in element) {
 		return element;
 	}
-	const clone = Object.create(
-		Object.getPrototypeOf(element),
-		Object.getOwnPropertyDescriptors(element),
+	const clone = (
+		isPlainRecord(element)
+			? { ...element }
+			: Object.create(
+					Object.getPrototypeOf(element),
+					Object.getOwnPropertyDescriptors(element),
+				)
 	) as T & object;
 	// Forward partitioning routes by the producer subtask, so the copy keeps it.
 	copyProducerSubtask(element, clone);
 	copyRoutedKey(element, clone);
 	return clone;
+}
+
+/**
+ * Whether a spread copies an element exactly: a plain object whose own
+ * properties are string-keyed data properties that are writable, enumerable
+ * and configurable. Copying property descriptors costs far more than a spread.
+ */
+function isPlainRecord(element: object): boolean {
+	if (Object.getPrototypeOf(element) !== Object.prototype) return false;
+	for (const key of Reflect.ownKeys(element)) {
+		if (typeof key === "symbol") return false;
+		const descriptor = Reflect.getOwnPropertyDescriptor(element, key)!;
+		if (
+			!descriptor.writable ||
+			!descriptor.enumerable ||
+			!descriptor.configurable
+		) {
+			return false;
+		}
+	}
+	return true;
 }

@@ -1,6 +1,6 @@
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import { OperatorStateBackend } from "./managed-state.js";
 import type {
@@ -137,7 +137,11 @@ export function processFunctionTransform<IN, OUT>(
 			for await (const element of input) {
 				context.signal.throwIfAborted();
 				if (isStreamCheckpointBarrier(element)) {
-					yield withCheckpointState(element, stateKey, stateBackend.snapshot());
+					yield withIsolatedCheckpointState(
+						element,
+						stateKey,
+						stateBackend.snapshot(),
+					);
 					continue;
 				}
 				if (isStreamSideOutput(element)) {

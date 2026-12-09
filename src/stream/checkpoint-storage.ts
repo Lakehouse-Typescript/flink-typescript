@@ -606,6 +606,21 @@ export function withCheckpointState(
 	return { ...barrier, states };
 }
 
+/**
+ * Attaches checkpoint state that the caller already copied, such as a state
+ * backend's snapshot(), so later operator updates cannot reach it, without
+ * withCheckpointState's second clone.
+ */
+export function withIsolatedCheckpointState(
+	barrier: StreamCheckpointBarrier,
+	key: string,
+	state: unknown,
+): StreamCheckpointBarrier {
+	const states = new Map(barrier.states);
+	states.set(key, state);
+	return { ...barrier, states };
+}
+
 export function mergeCheckpointStates(
 	...stateMaps: readonly ReadonlyMap<string, unknown>[]
 ): Map<string, unknown> {

@@ -10,7 +10,7 @@ import type {
 import { isStreamControlElement } from "./types.js";
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import type {
 	KeyedStateContext,
@@ -283,7 +283,11 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 			for await (const element of input) {
 				context.signal.throwIfAborted();
 				if ("kind" in element && element.kind === "checkpoint") {
-					yield withCheckpointState(element, stateKey, stateBackend.snapshot());
+					yield withIsolatedCheckpointState(
+						element,
+						stateKey,
+						stateBackend.snapshot(),
+					);
 					continue;
 				}
 				if (isStreamControlElement(element)) {

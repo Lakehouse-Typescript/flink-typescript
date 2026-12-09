@@ -1,7 +1,7 @@
 import { mergeStreamElements } from "./async-iterable.js";
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import {
 	OperatorStateBackend,
@@ -111,7 +111,11 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 			for await (const element of inputsWithSide) {
 				context.signal.throwIfAborted();
 				if (isStreamCheckpointBarrier(element)) {
-					yield withCheckpointState(element, stateKey, stateBackend.snapshot());
+					yield withIsolatedCheckpointState(
+						element,
+						stateKey,
+						stateBackend.snapshot(),
+					);
 					continue;
 				}
 				if (isStreamControlElement(element)) {

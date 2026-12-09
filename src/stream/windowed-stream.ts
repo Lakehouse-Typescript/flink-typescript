@@ -21,6 +21,7 @@ import {
 import {
 	checkpointStateKey,
 	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import { closeUserFunction } from "./rich-functions.js";
@@ -89,20 +90,6 @@ import {
 } from "./state-rescaling.js";
 import type { CountWindowAccumulator } from "./state-rescaling.js";
 export type { CountWindowAccumulator } from "./state-rescaling.js";
-
-/**
- * Attaches checkpoint state that the caller already copied, so later operator
- * updates cannot reach it, without withCheckpointState's second clone.
- */
-function withIsolatedCheckpointState(
-	barrier: StreamCheckpointBarrier,
-	key: string,
-	state: unknown,
-): StreamCheckpointBarrier {
-	const states = new Map(barrier.states);
-	states.set(key, state);
-	return { ...barrier, states };
-}
 
 const SMALL_KEY_LIMIT = 4_096;
 

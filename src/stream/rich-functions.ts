@@ -12,7 +12,10 @@ import {
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
-import type { OperatorStateContext } from "./managed-state.js";
+import type {
+	KeyedStateContext,
+	OperatorStateContext,
+} from "./managed-state.js";
 import { OperatorStateBackend } from "./managed-state.js";
 import {
 	rescaleOperatorState,
@@ -27,7 +30,8 @@ import type {
 	ValueStateDescriptor,
 } from "./managed-state.js";
 
-export interface OperatorRuntimeContext extends OperatorStateContext {
+/** Job and operator details shared by rich function runtime contexts. */
+export interface RuntimeContextInfo {
 	readonly jobName: string;
 	readonly executionId: string;
 	readonly operatorId: number;
@@ -38,6 +42,20 @@ export interface OperatorRuntimeContext extends OperatorStateContext {
 	readonly checkpointIntervalMs?: number;
 	getMetricGroup(): MetricGroup;
 }
+
+/** Runtime context of a rich function on a DataStream: state is operator state. */
+export interface OperatorRuntimeContext
+	extends RuntimeContextInfo,
+		OperatorStateContext {}
+
+/**
+ * Runtime context of a rich function on a KeyedStream. Value, list, and map
+ * state handles read and write the state of the current record's key, and
+ * savepoint rescaling moves that state with its key group.
+ */
+export interface KeyedRuntimeContext<K = unknown>
+	extends RuntimeContextInfo,
+		KeyedStateContext<K> {}
 
 export interface RichFunction {
 	open?(context: OperatorRuntimeContext): MaybePromise<void>;
@@ -67,6 +85,25 @@ export interface RichFilterFunction<T> extends RichFunction {
 	filter: StreamPredicate<T>;
 }
 
+/** Lifecycle hooks of a rich function on a KeyedStream. */
+export interface KeyedRichFunction<K = unknown> {
+	open?(context: KeyedRuntimeContext<K>): MaybePromise<void>;
+	close?(): MaybePromise<void>;
+}
+
+export interface KeyedRichMapFunction<K, T, U> extends KeyedRichFunction<K> {
+	map: StreamTransform<T, U>;
+}
+
+export interface KeyedRichFlatMapFunction<K, T, U>
+	extends KeyedRichFunction<K> {
+	flatMap: StreamFlatMap<T, U>;
+}
+
+export interface KeyedRichFilterFunction<K, T> extends KeyedRichFunction<K> {
+	filter: StreamPredicate<T>;
+}
+
 export async function rescaleRichOperatorState(
 	createFunction: () => RichFunction,
 	states: ReadonlyMap<number | undefined, unknown>,
@@ -93,12 +130,11 @@ export async function rescaleRichOperatorState(
 	}
 }
 
-export function createOperatorRuntimeContext(
+function createRuntimeContextInfo(
 	context: SourceContext,
 	operatorId: number,
 	operatorName: string,
-	stateBackend: OperatorStateBackend,
-): OperatorRuntimeContext {
+): RuntimeContextInfo {
 	const operatorMetricGroup =
 		context.metricGroup ??
 		new MetricRegistry().rootGroup.addGroup(
@@ -122,6 +158,34 @@ export function createOperatorRuntimeContext(
 			checkpointIntervalMs: context.checkpointIntervalMs,
 		}),
 		getMetricGroup: () => metricGroup,
+	};
+}
+
+export function createKeyedRuntimeContext<K>(
+	context: SourceContext,
+	operatorId: number,
+	operatorName: string,
+	stateBackend: KeyedStateContext<K>,
+): KeyedRuntimeContext<K> {
+	return {
+		...createRuntimeContextInfo(context, operatorId, operatorName),
+		getState: <TState>(descriptor: ValueStateDescriptor<TState>) =>
+			stateBackend.getState(descriptor),
+		getListState: <TState>(descriptor: ListStateDescriptor<TState>) =>
+			stateBackend.getListState(descriptor),
+		getMapState: <TKey, TValue>(descriptor: MapStateDescriptor<TKey, TValue>) =>
+			stateBackend.getMapState(descriptor),
+	};
+}
+
+export function createOperatorRuntimeContext(
+	context: SourceContext,
+	operatorId: number,
+	operatorName: string,
+	stateBackend: OperatorStateBackend,
+): OperatorRuntimeContext {
+	return {
+		...createRuntimeContextInfo(context, operatorId, operatorName),
 		getState: <TState>(descriptor: ValueStateDescriptor<TState>) =>
 			stateBackend.getState(descriptor),
 		getListState: <TState>(descriptor: ListStateDescriptor<TState>) =>

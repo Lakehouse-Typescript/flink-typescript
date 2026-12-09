@@ -7,9 +7,14 @@ import {
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
-import { closeUserFunction } from "./rich-functions.js";
+import {
+	closeUserFunction,
+	createKeyedRuntimeContext,
+} from "./rich-functions.js";
+import type { KeyedRichFunction } from "./rich-functions.js";
 import {
 	isKeyedStateSnapshot,
+	isOperatorStateSnapshot,
 	KeyedStateBackend,
 	keyedValueToken,
 } from "./managed-state.js";
@@ -20,6 +25,7 @@ import type {
 } from "./managed-state.js";
 import {
 	isStreamCheckpointBarrier,
+	isStreamControlElement,
 	isStreamSideOutput,
 	isStreamWatermark,
 	isStreamWatermarkStatus,
@@ -35,7 +41,12 @@ import {
 	validateParallelism,
 } from "./local-exchange.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
-import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
+import type {
+	MaybePromise,
+	SourceContext,
+	StreamElement,
+	StreamRecord,
+} from "./types.js";
 
 export interface EventTimeTimerService {
 	currentWatermark(): number;
@@ -466,6 +477,99 @@ export function keyedProcessTransform<K, I, O>(
 			if (opened) {
 				await closeUserFunction(() => processor.close?.(), failing);
 			}
+		}
+	};
+}
+
+/**
+ * Runs a rich function on a keyed stream. Its runtime context exposes keyed
+ * state scoped to each record's key. Snapshots use the keyed process format
+ * (without timers), so savepoint rescaling moves state with its key group.
+ */
+export function keyedRichOperatorTransform<
+	K,
+	T,
+	U,
+	F extends KeyedRichFunction<K>,
+>(
+	createFunction: () => F,
+	selector: (value: T) => MaybePromise<K>,
+	getOperatorId: () => number,
+	operatorName: string,
+	transformRecord: (
+		operator: F,
+		record: StreamRecord<T>,
+	) => AsyncIterable<StreamElement<U>>,
+): (
+	input: AsyncIterable<StreamElement<T>>,
+	context: SourceContext,
+) => AsyncIterable<StreamElement<U>> {
+	return async function* (input, context) {
+		context.signal.throwIfAborted();
+		const operatorId = getOperatorId();
+		const stateKey = checkpointStateKey(
+			"operator",
+			operatorId,
+			context.subtaskIndex,
+		);
+		const restored = context.restoredState.get(stateKey);
+		if (isOperatorStateSnapshot(restored)) {
+			throw new Error(
+				`Operator ${operatorName} has operator state from a checkpoint taken ` +
+					"before keyed rich functions used keyed state; restore it without " +
+					"that state",
+			);
+		}
+		const stateBackend = new KeyedStateBackend<K>(
+			readSnapshot<K>(restored)?.state,
+			subtaskMetricGroup(context.metricGroup, context.subtaskIndex),
+			context.createStateValueStorage?.(
+				operatorId,
+				context.subtaskIndex,
+				"keyed-state",
+			),
+		);
+		const operator = createFunction();
+		let failing = false;
+		try {
+			await operator.open?.(
+				createKeyedRuntimeContext(
+					context,
+					operatorId,
+					operatorName,
+					stateBackend,
+				),
+			);
+			for await (const element of input) {
+				context.signal.throwIfAborted();
+				if (isStreamCheckpointBarrier(element)) {
+					yield withCheckpointState(element, stateKey, {
+						version: 1,
+						state: stateBackend.snapshot(),
+						timers: new Map(),
+						currentWatermark: Number.NEGATIVE_INFINITY,
+					} satisfies KeyedProcessSnapshot<K>);
+					continue;
+				}
+				if (isStreamControlElement(element)) {
+					yield element;
+					continue;
+				}
+				const routed = readRoutedKey<T, K>(element);
+				stateBackend.setCurrentKey(
+					routed.found ? (routed.key as K) : await selector(element.value),
+				);
+				try {
+					yield* transformRecord(operator, element);
+				} finally {
+					stateBackend.clearCurrentKey();
+				}
+			}
+		} catch (error) {
+			failing = true;
+			throw error;
+		} finally {
+			await closeUserFunction(() => operator.close?.(), failing);
 		}
 	};
 }

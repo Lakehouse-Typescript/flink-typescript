@@ -35,6 +35,7 @@ import {
 } from "./checkpoint-storage.js";
 import {
 	keyedProcessTransform,
+	keyedRichOperatorTransform,
 	rescaleKeyedProcessState as rescaleKeyedProcessSnapshots,
 } from "./keyed-process-function.js";
 import type { KeyedProcessFunction } from "./keyed-process-function.js";
@@ -46,9 +47,12 @@ import {
 	readRoutedKey,
 	validateParallelism,
 } from "./local-exchange.js";
-import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import type { StreamEdgePartitioner } from "./local-exchange.js";
 import type {
+	KeyedRichFilterFunction,
+	KeyedRichFlatMapFunction,
+	KeyedRichFunction,
+	KeyedRichMapFunction,
 	RichFilterFunction,
 	RichFlatMapFunction,
 	RichMapFunction,
@@ -959,86 +963,72 @@ export class KeyedStream<K, T> {
 	}
 
 	mapRich<U>(
-		createFunction: () => RichMapFunction<T, U>,
+		createFunction: () => KeyedRichMapFunction<K, T, U>,
 		name = "Keyed Rich Map",
 	): DataStream<U> {
-		return this.transform<U>(
+		return this.richTransform<U, KeyedRichMapFunction<K, T, U>>(
 			name,
-			(input, context, getOperatorId) =>
-				richOperatorTransform<T, U, RichMapFunction<T, U>>(
-					createFunction,
-					getOperatorId,
-					name,
-					async function* (operator, element) {
-						yield recordElement({
-							...element,
-							value: await operator.map(element.value),
-						});
-					},
-				)(input, context),
-			(states, oldParallelism, newParallelism, context, _oldMax, newMax) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			createFunction,
+			async function* (operator, element) {
+				yield recordElement({
+					...element,
+					value: await operator.map(element.value),
+				});
+			},
 		);
 	}
 
 	flatMapRich<U>(
-		createFunction: () => RichFlatMapFunction<T, U>,
+		createFunction: () => KeyedRichFlatMapFunction<K, T, U>,
 		name = "Keyed Rich Flat Map",
 	): DataStream<U> {
-		return this.transform<U>(
+		return this.richTransform<U, KeyedRichFlatMapFunction<K, T, U>>(
 			name,
-			(input, context, getOperatorId) =>
-				richOperatorTransform<T, U, RichFlatMapFunction<T, U>>(
-					createFunction,
-					getOperatorId,
-					name,
-					async function* (operator, element) {
-						const values = await operator.flatMap(element.value);
-						for await (const value of values) {
-							yield recordElement({ ...element, value });
-						}
-					},
-				)(input, context),
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			createFunction,
+			async function* (operator, element) {
+				const values = await operator.flatMap(element.value);
+				for await (const value of values) {
+					yield recordElement({ ...element, value });
+				}
+			},
 		);
 	}
 
 	filterRich(
-		createFunction: () => RichFilterFunction<T>,
+		createFunction: () => KeyedRichFilterFunction<K, T>,
 		name = "Keyed Rich Filter",
 	): DataStream<T> {
-		return this.transform<T>(
+		return this.richTransform<T, KeyedRichFilterFunction<K, T>>(
+			name,
+			createFunction,
+			async function* (operator, element) {
+				if (await operator.filter(element.value)) yield element;
+			},
+		);
+	}
+
+	/** Runs a rich function whose runtime context exposes keyed state. */
+	private richTransform<U, F extends KeyedRichFunction<K>>(
+		name: string,
+		createFunction: () => F,
+		transformRecord: (
+			operator: F,
+			record: StreamRecord<T>,
+		) => AsyncIterable<StreamElement<U>>,
+	): DataStream<U> {
+		const selector = this.selector;
+		return this.transform<U>(
 			name,
 			(input, context, getOperatorId) =>
-				richOperatorTransform<T, T, RichFilterFunction<T>>(
+				keyedRichOperatorTransform<K, T, U, F>(
 					createFunction,
+					selector,
 					getOperatorId,
 					name,
-					async function* (operator, element) {
-						if (await operator.filter(element.value)) yield element;
-					},
+					transformRecord,
 				)(input, context),
-			(states, oldParallelism, newParallelism, context) =>
-				rescaleRichOperatorState(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-				),
+			rescaleKeyedNodeState,
+			true,
 		);
 	}
 
@@ -1589,25 +1579,7 @@ export class KeyedStream<K, T> {
 				),
 			parallelism,
 			false,
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				_context,
-				oldMaxParallelism,
-				newMaxParallelism,
-				oldHash,
-				newHash,
-			) =>
-				rescaleKeyedProcessState<K>(
-					states,
-					oldParallelism,
-					newParallelism,
-					oldMaxParallelism ?? oldParallelism,
-					newMaxParallelism ?? newParallelism,
-					oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
+			rescaleKeyedNodeState,
 			this.input.inputPartitioner,
 			true,
 			undefined,
@@ -1801,16 +1773,18 @@ export class DataStreamSink<T = unknown> {
 	}
 }
 
-function rescaleKeyedProcessState<K>(
-	states: ReadonlyMap<number | undefined, unknown>,
-	oldParallelism: number,
-	newParallelism: number,
+/** Rescales keyed process snapshots (keyed state and timers) by key group. */
+const rescaleKeyedNodeState: StreamNodeStateRescaler = (
+	states,
+	oldParallelism,
+	newParallelism,
+	_context,
 	oldMaxParallelism = oldParallelism,
 	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-): ReadonlyMap<number | undefined, unknown> {
-	return rescaleKeyedProcessSnapshots<K>(
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+) =>
+	rescaleKeyedProcessSnapshots(
 		states,
 		oldParallelism,
 		newParallelism,
@@ -1820,4 +1794,3 @@ function rescaleKeyedProcessState<K>(
 		oldKeyGroupHashAlgorithm,
 		newKeyGroupHashAlgorithm,
 	);
-}

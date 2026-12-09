@@ -85,11 +85,17 @@ export type {
 	ProcessWindowFunction,
 } from "./stream/window-function.js";
 export type {
+	KeyedRichFilterFunction,
+	KeyedRichFlatMapFunction,
+	KeyedRichFunction,
+	KeyedRichMapFunction,
+	KeyedRuntimeContext,
 	OperatorRuntimeContext,
 	RichFilterFunction,
 	RichFlatMapFunction,
 	RichFunction,
 	RichMapFunction,
+	RuntimeContextInfo,
 } from "./stream/rich-functions.js";
 export type {
 	BroadcastProcessContext,

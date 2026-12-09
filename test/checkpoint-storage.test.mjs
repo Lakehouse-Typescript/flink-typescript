@@ -963,7 +963,11 @@ test("file savepoint storage round trips snapshots and validates paths and data"
 		);
 		assert.equal((await storage.load(path))?.checkpointId, 2n);
 		await writeFile(path, "not v8 data");
-		await assert.rejects(storage.load(path), /deserialize/u);
+		await assert.rejects(storage.load(path), (error) => {
+			assert.match(error.message, /^Invalid savepoint file at .+/u);
+			assert.match(String(error.cause), /deserialize|data/u);
+			return true;
+		});
 
 		const blockedParent = join(directory, "blocked-parent");
 		await writeFile(blockedParent, "not a directory");

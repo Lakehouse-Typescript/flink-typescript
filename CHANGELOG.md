@@ -106,6 +106,8 @@
 - A window, list append, join, or split checkpoint with hundreds of
   thousands of values no longer overflows the call stack.
 - `sink.valueFrom()` rejects a result from another environment's job.
+- `FileSavepointStorage.load()` reports a file that is not a savepoint as
+  "Invalid savepoint file at <path>", with the decoding error as `cause`.
 - An interval join whose exclusive bounds leave an empty interval fails
   when it is built instead of never matching.
 - A remote worker given `tls` options for a plaintext relay endpoint fails

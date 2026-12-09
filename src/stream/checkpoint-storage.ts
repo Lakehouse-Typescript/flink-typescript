@@ -535,10 +535,17 @@ export class FileSavepointStorage implements StreamSavepointStorage {
 			throw error;
 		}
 
-		const envelope = deserialize(bytes) as {
+		let envelope: {
 			readonly formatVersion?: unknown;
 			readonly snapshot?: unknown;
 		};
+		try {
+			envelope = deserialize(bytes);
+		} catch (error) {
+			throw new Error(`Invalid savepoint file at ${filePath}`, {
+				cause: error,
+			});
+		}
 		if (
 			(envelope?.formatVersion !== 1 && envelope?.formatVersion !== 2) ||
 			!isSavepointSnapshot(envelope.snapshot)

@@ -94,6 +94,8 @@
 
 ### Added
 
+- Optional `append()` on `StateValueStorage` and its `mapState`, so a
+  custom state backend can add to a list without reading it whole.
 - `minPauseBetweenCheckpointsMs` checkpoint option: the least time from
   one checkpoint completing to the interval triggering the next.
 - `CheckpointStorageError`, with `jobName`, `operation`, `checkpointId`,
@@ -279,6 +281,12 @@
 
 ### Improved
 
+- CEP patterns with `within()` buffer each record once instead of copying
+  the whole buffer per record: 1,000 events took 13.6 s and now take
+  0.7 s. Savepoints from earlier builds still restore.
+- With `FileSpillStateBackend`, adding to list state and to window and
+  join buffers writes only the new items: a one-key coGroup of 2,000
+  records per side took 17.8 s and now takes 0.3 s.
 - Checkpoints no longer starve a job when copying state takes longer than
   the interval. With 80,000 records over 20,000 keys and a 50 ms
   interval, a keyed reduce took 44 to 109 s and 500 to 600 checkpoints;

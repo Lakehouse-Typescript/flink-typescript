@@ -350,6 +350,72 @@ test("keyed state is isolated by key and restores a cloned snapshot", () => {
 	);
 });
 
+test("state reads and snapshots are copies that share nothing with state", () => {
+	const backend = new KeyedStateBackend();
+	const list = backend.getListState(new ListStateDescriptor("list"));
+	const objects = backend.getListState(new ListStateDescriptor("objects"));
+	const map = backend.getMapState(new MapStateDescriptor("map"));
+	const value = backend.getState(new ValueStateDescriptor("value"));
+	const count = backend.getState(new ValueStateDescriptor("count"));
+	backend.setCurrentKey("k");
+	list.addAll([1, "two", null]);
+	objects.add({ n: 1 });
+	map.put("a", 1);
+	map.put("b", { n: 2 });
+	value.update({ n: 3 });
+	count.update(7);
+
+	const primitives = list.get();
+	assert.notEqual(primitives, list.get());
+	primitives[0] = 0;
+	primitives.push(4);
+	assert.deepEqual(list.get(), [1, "two", null]);
+	const copied = objects.get();
+	copied[0].n = 9;
+	assert.deepEqual(objects.get(), [{ n: 1 }]);
+	const keys = map.keys();
+	assert.notEqual(keys, map.keys());
+	keys.push("c");
+	assert.deepEqual(map.keys(), ["a", "b"]);
+	const values = map.values();
+	values[0] = 0;
+	values[1].n = 9;
+	assert.deepEqual(map.values(), [1, { n: 2 }]);
+
+	const snapshot = backend.snapshot();
+	const saved = snapshot.entries.get(keyedValueToken("k"));
+	assert.equal(saved.key, "k");
+	assert.equal(saved.values.get("count"), 7);
+	saved.values.get("value").n = 9;
+	saved.values.get("list").push(4);
+	saved.values.get("map").get(keyedValueToken("b")).value.n = 9;
+	snapshot.descriptorKinds.set("value", "list");
+	assert.deepEqual(value.value(), { n: 3 });
+	assert.deepEqual(list.get(), [1, "two", null]);
+	assert.deepEqual(map.get("b"), { n: 2 });
+	assert.deepEqual(backend.snapshot().descriptorKinds.get("value"), "value");
+	value.update({ n: 4 });
+	objects.add({ n: 5 });
+	assert.deepEqual(saved.values.get("objects"), [{ n: 1 }]);
+
+	// A restored list that is not an array still reads as a copy.
+	const restored = new KeyedStateBackend({
+		version: 1,
+		entries: new Map([
+			[
+				keyedValueToken("k"),
+				{ key: "k", values: new Map([["list", { not: "a list" }]]) },
+			],
+		]),
+		descriptorKinds: new Map([["list", "list"]]),
+	});
+	const restoredList = restored.getListState(new ListStateDescriptor("list"));
+	restored.setCurrentKey("k");
+	const read = restoredList.get();
+	read.not = "changed";
+	assert.deepEqual(restoredList.get(), { not: "a list" });
+});
+
 test("state descriptors validate names and reject descriptor type changes", () => {
 	assert.throws(() => new ValueStateDescriptor("  "), /must not be empty/u);
 	assert.throws(() => new ListStateDescriptor(""), /must not be empty/u);

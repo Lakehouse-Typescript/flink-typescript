@@ -491,7 +491,19 @@ export function withCheckpointState(
 }
 
 export function cloneCheckpointState<T>(state: T): T {
-	return structuredClone(state);
+	return isImmutableCheckpointValue(state) ? state : structuredClone(state);
+}
+
+/**
+ * Whether a value is a primitive that structuredClone returns unchanged, so
+ * a copy of it needs no clone.
+ */
+export function isImmutableCheckpointValue(value: unknown): boolean {
+	const type = typeof value;
+	return (
+		value === null ||
+		(type !== "object" && type !== "function" && type !== "symbol")
+	);
 }
 
 export function mergeCheckpointStates(

@@ -147,6 +147,19 @@
 
 ### Fixed
 
+- Keyed operators and windows in a worker group no longer hang when their
+  subtasks do not cover every worker, for example parallelism 1 on two
+  workers.
+- Checkpointed keyed jobs in worker groups complete checkpoints. Barriers
+  used to wait for every worker's input to end, so the first checkpoint
+  expired.
+- In a worker group, `fromSource()` with a function or a
+  `CheckpointableStreamSource`, `fromAsyncIterable()`, and `kafkaSource()`
+  run as one reader on one worker instead of failing with
+  `createSubtaskSources is not a function`.
+- A worker group that fails across an exchange reports the original error,
+  with its name, code, cause, and stack, instead of a plain `Error` raised
+  where the failure arrived. Workers forward the whole error description.
 - The published declarations give streams, joins, sinks, running jobs, and
   running worker groups a `protected` constructor, so `new DataStream()`
   no longer compiles and then fails at run time.

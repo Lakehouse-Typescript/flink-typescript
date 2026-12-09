@@ -33,7 +33,8 @@ import { recordElement, timestampMilliseconds } from "./window-runtime.js";
  * An operator that fused chains can call one element at a time.
  * `processElement` handles any element and returns a new record; unfused, it
  * runs over the operator's input. `processElementInPlace` rewrites a record
- * instead. Both must give the same result.
+ * instead. Both must give the same result, as
+ * test/record-operator-forms.test.mjs checks.
  */
 export interface ElementOperator<T, U> {
 	readonly processElement: (

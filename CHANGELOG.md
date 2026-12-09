@@ -101,6 +101,21 @@
   restart from, and seek back to their read position after a restart.
   `KafkaConsumerClient` can report crashes with `on('consumer.crash')`.
 
+### Documentation
+
+- `docs/security.md` describes the trust model: worker relay
+  authentication and TLS, what an authenticated worker can do, why
+  checkpoint and savepoint storage must be trusted, and how SQL is run.
+- `docs/extending.md` has checked examples of a checkpointable source, a
+  split source, and a two-phase-commit sink.
+- The guides document that branches of a stream share record objects, the
+  worker scheduling limits, and how parallelism applies to each kind of
+  stream.
+- Corrected the Iceberg `limit` split, the `heartbeatTimeoutMs` default,
+  when `InvalidCheckpointFileError` has a `cause`, and the README's
+  development notes.
+- Every public export and member has TSDoc.
+
 ### Fixed
 
 - `setParallelism()` after `assignTimestampsAndWatermarks()` now applies to

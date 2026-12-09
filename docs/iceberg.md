@@ -183,7 +183,9 @@ completed snapshot range saved in the checkpoint.
 
 Given an open `LocalTable` named `table`, this job prints rows from
 future appends until you press Ctrl+C. The adapter passes the job's
-cancellation signal through to `LocalTable.refresh({ signal })`.
+cancellation signal through to `LocalTable.refresh({ signal })`, which
+needs iceberg-typescript 0.4.0 or later. With an earlier version, call
+`table.refresh()` without the signal.
 
 ```ts
 import type { LocalTable } from 'iceberg-typescript/table';

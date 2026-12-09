@@ -10,28 +10,69 @@ import { createHash } from "node:crypto";
 import { mergeAsyncIterables, withAbort } from "../stream/async-iterable.js";
 import { validateParallelism } from "../stream/local-exchange.js";
 
+/**
+ * Options for {@link icebergTableSource}: the table's scan options, plus
+ * `taskGroupConcurrency`. The source applies a `limit` scan option itself,
+ * across all of its readers.
+ */
 export type IcebergTableSourceOptions<TScanOptions extends object = object> =
 	TScanOptions & {
-		/** Maximum number of cost-planned Iceberg task groups read per source reader. */
+		/**
+		 * Number of cost-planned Iceberg task groups each source reader scans
+		 * at once. Defaults to 1. Values above 1 need a table with
+		 * `iterateTaskGroups()`.
+		 */
 		readonly taskGroupConcurrency?: number;
 	};
 
+/**
+ * Where a continuous append source starts the first time it runs:
+ *
+ * - `"latest"` includes the appends of the current branch head.
+ * - `"latest-exclusive"` starts after the current branch head.
+ * - `"earliest"` starts from the oldest snapshot retained on the branch.
+ * - `{ snapshotId, inclusive }` starts after the given snapshot, or at it
+ *   when `inclusive` is `true`. The snapshot must be an ancestor of the
+ *   branch head.
+ */
 export type IcebergContinuousStartingStrategy =
 	| "latest"
 	| "latest-exclusive"
 	| "earliest"
 	| {
 			readonly snapshotId: bigint | number | string;
+			/** Whether to include the given snapshot. Defaults to `false`. */
 			readonly inclusive?: boolean;
 	  };
 
+/** Options for the continuous Iceberg append sources. */
 export interface IcebergContinuousAppendOptions<
 	TScanOptions extends object = object,
 > {
+	/**
+	 * Branch to follow. Defaults to `"main"`. Recovery fails if the
+	 * checkpoint was taken on another branch.
+	 */
 	readonly branch?: string;
+	/**
+	 * Milliseconds to wait before polling again when no new snapshot has
+	 * arrived. Defaults to 1000; must be from 1 to 2147483647.
+	 */
 	readonly pollIntervalMs?: number;
+	/**
+	 * Most new snapshots that one append scan reads. The source can take a
+	 * checkpoint after each scan. Defaults to 10.
+	 */
 	readonly maxSnapshotsPerPoll?: number;
+	/**
+	 * Where the first run starts. Defaults to `"latest"`. Recovery resumes
+	 * from the checkpoint instead.
+	 */
 	readonly startingStrategy?: IcebergContinuousStartingStrategy;
+	/**
+	 * Extra options for each append scan, such as a column selection. The
+	 * source sets the snapshot range, branch, and signal itself.
+	 */
 	readonly scanOptions?: TScanOptions;
 }
 
@@ -76,7 +117,21 @@ interface IcebergContinuousSourceState {
 	readonly inclusiveFrom: bigint | null;
 }
 
-/** Poll an Iceberg table for append snapshots and checkpoint at scan boundaries. */
+/**
+ * Poll an Iceberg table for append snapshots and checkpoint at scan boundaries.
+ *
+ * Each poll calls `table.refresh(signal)` with the job's signal, and reads
+ * the appends of new snapshots on the branch with `scanAppends()`. A
+ * checkpoint can complete once the source has fixed its start position,
+ * while it waits for new snapshots, and after each scan; a checkpoint
+ * requested during a scan waits for the scan to end. Recovery resumes after
+ * the last checkpointed snapshot range. The source runs at parallelism 1
+ * and never ends unless the job is cancelled or fails.
+ *
+ * @throws Error if `branch` is empty or `startingStrategy` is invalid.
+ * @throws RangeError if `pollIntervalMs` or `maxSnapshotsPerPoll` is out of
+ * range.
+ */
 export function icebergTableContinuousAppendSource<
 	T extends object,
 	TScanOptions extends object,
@@ -106,7 +161,17 @@ export function icebergTableContinuousAppendSource<
 	}, settings);
 }
 
-/** Poll a REST catalog table for append snapshots and checkpoint at scan boundaries. */
+/**
+ * Poll a REST catalog table for append snapshots and checkpoint at scan boundaries.
+ *
+ * Each poll loads the table with all snapshots, then reads the appends of
+ * new snapshots on the branch with `catalog.scanAppends()`. Checkpoints and
+ * recovery work as in {@link icebergTableContinuousAppendSource}.
+ *
+ * @throws Error if `branch` is empty or `startingStrategy` is invalid.
+ * @throws RangeError if `pollIntervalMs` or `maxSnapshotsPerPoll` is out of
+ * range.
+ */
 export function restIcebergContinuousAppendSource<
 	T extends object,
 	TIdentifier,
@@ -534,6 +599,12 @@ function waitForPoll(signal: AbortSignal, intervalMs: number): Promise<void> {
 	});
 }
 
+/**
+ * Turn a function that returns rows into a bounded source. The source can
+ * checkpoint only after it has emitted every row, and recovery from that
+ * checkpoint emits nothing; a restart before then reads every row again.
+ * It runs at parallelism 1.
+ */
 export function icebergSource<T>(
 	createRows: (
 		context: SourceContext,
@@ -542,12 +613,41 @@ export function icebergSource<T>(
 	return boundedCheckpointSource(createRows);
 }
 
+/**
+ * Turn a function that returns an Iceberg scan into a bounded source.
+ * Checkpoints and restarts work as in {@link icebergSource}.
+ */
 export function icebergScanSource<T>(
 	createScan: (context: SourceContext) => AsyncIterable<T>,
 ): StreamSource<T> {
 	return boundedCheckpointSource(createScan);
 }
 
+/**
+ * Read a bounded scan of an Iceberg table handle, divided among the
+ * source's parallel readers by task group.
+ *
+ * The source plans the table's task groups for one snapshot with
+ * `iterateTaskGroups()`, gives each reader every n-th group, and reads them
+ * with `scan()`, passing the job's signal. With checkpointing enabled, a
+ * reader can checkpoint after each group, or each wave of
+ * `taskGroupConcurrency` groups, at any parallelism; recovery skips the
+ * groups the checkpoint records as completed and reads the rest again,
+ * also at a new parallelism.
+ *
+ * Opening the source fails when parallelism or `taskGroupConcurrency` is
+ * above 1 and the table has no `iterateTaskGroups()`, and when readers on
+ * several workers start fresh without the `snapshotId` scan option. Without
+ * `iterateTaskGroups()`, the source checkpoints only when the scan ends.
+ *
+ * @throws RangeError if `taskGroupConcurrency` is not a positive safe integer.
+ * @example
+ * ```ts
+ * const rows = env
+ *   .fromSource(icebergTableSource(table, { taskGroupConcurrency: 2 }))
+ *   .setParallelism(4);
+ * ```
+ */
 export function icebergTableSource<T extends object, TOptions extends object>(
 	table: {
 		scan(
@@ -1687,6 +1787,13 @@ function divideIcebergRowLimit(
 	return base + (BigInt(workerIndex) < remainder ? 1n : 0n);
 }
 
+/**
+ * Read a bounded scan of a REST catalog table with `catalog.scan()`, passing
+ * `options` and the job's signal. The source can checkpoint only after the
+ * scan ends, so a restart before then reads every row again. To checkpoint
+ * during the scan, open a table handle and use {@link icebergTableSource}.
+ * It runs at parallelism 1.
+ */
 export function restIcebergSource<T extends object, TIdentifier, TOptions>(
 	catalog: {
 		scan(
@@ -1705,6 +1812,13 @@ export function restIcebergSource<T extends object, TIdentifier, TOptions>(
 	);
 }
 
+/**
+ * Read the rows appended within a snapshot range of a table handle with
+ * `table.scanAppends()`, passing `options`, such as `fromSnapshotExclusive`
+ * and `toSnapshot`, and the job's signal. The source can checkpoint only
+ * after the scan ends, so a restart before then reads every row again. It
+ * runs at parallelism 1.
+ */
 export function icebergTableAppendSource<
 	T extends object,
 	TOptions extends object,
@@ -1724,6 +1838,11 @@ export function icebergTableAppendSource<
 	);
 }
 
+/**
+ * Read the row changes within a snapshot range of a table handle with
+ * `table.scanChanges()`, passing `options` and the job's signal.
+ * Checkpoints and restarts work as in {@link icebergTableAppendSource}.
+ */
 export function icebergTableChangelogSource<
 	T extends object,
 	TOptions extends object,
@@ -1743,6 +1862,11 @@ export function icebergTableChangelogSource<
 	);
 }
 
+/**
+ * Read the rows appended within a snapshot range of a REST catalog table
+ * with `catalog.scanAppends()`, passing `options` and the job's signal.
+ * Checkpoints and restarts work as in {@link icebergTableAppendSource}.
+ */
 export function restIcebergAppendSource<
 	T extends object,
 	TIdentifier,
@@ -1765,6 +1889,11 @@ export function restIcebergAppendSource<
 	);
 }
 
+/**
+ * Read the row changes within a snapshot range of a REST catalog table
+ * with `catalog.scanChanges()`, passing `options` and the job's signal.
+ * Checkpoints and restarts work as in {@link icebergTableAppendSource}.
+ */
 export function restIcebergChangelogSource<
 	T extends object,
 	TIdentifier,

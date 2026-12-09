@@ -35,6 +35,10 @@ import {
 /** Default time between SIGTERM and SIGKILL for a worker that will not stop. */
 export const DEFAULT_WORKER_KILL_TIMEOUT_MS = 5_000;
 
+/**
+ * Options for {@link submitJobModule} and {@link submitWorkerGroup}.
+ * Aborting `signal` cancels the job, as `cancel()` does.
+ */
 export interface WorkerProcessOptions
 	extends Pick<StreamExecutionOptions, "signal"> {
 	/**
@@ -64,6 +68,11 @@ interface PendingSavepoint {
 
 /** A submitted job running in a local child process. */
 export class RunningWorkerJob {
+	/**
+	 * Resolves with the job's result from the worker. Rejects when the job
+	 * fails, is cancelled or closed, or the worker process exits before it
+	 * reports a result.
+	 */
 	readonly completion: Promise<StreamExecutionResult>;
 	private ready = false;
 	private settled = false;
@@ -76,6 +85,11 @@ export class RunningWorkerJob {
 	private readonly exchangeCoordinator: WorkerExchangeCoordinator;
 	private readonly termination: ChildTermination;
 
+	/**
+	 * Track a worker child process that runs one job. Use
+	 * {@link submitJobModule}, which starts the process and creates this
+	 * handle.
+	 */
 	constructor(
 		private readonly child: ChildProcess,
 		signal?: AbortSignal,
@@ -130,6 +144,12 @@ export class RunningWorkerJob {
 		this.termination.kill();
 	}
 
+	/**
+	 * Ask the worker to write a savepoint of the running job to `path`, and
+	 * resolve with the path the worker reports. Rejects with a `TypeError`
+	 * for an empty path, and with an error if the job has completed, fails,
+	 * or cannot write the savepoint.
+	 */
 	triggerSavepoint(path: string): Promise<string> {
 		if (!path.trim()) {
 			return Promise.reject(new TypeError("Savepoint path must not be empty"));
@@ -228,10 +248,20 @@ export class RunningWorkerJob {
 
 /** A local group of worker processes running one job module. */
 export class RunningWorkerGroup {
+	/**
+	 * Resolves with every worker's result once all workers complete. Rejects
+	 * with the first worker failure, early exit, or lost connection, and
+	 * when the group is cancelled or closed.
+	 */
 	readonly completion: Promise<GroupExecutionResult>;
 	private readonly coordinator: WorkerGroupCoordinator;
 	private readonly terminations: readonly ChildTermination[];
 
+	/**
+	 * Coordinate worker child processes, one per entry of `workers`. Use
+	 * {@link submitWorkerGroup}, which starts the processes and creates this
+	 * handle.
+	 */
 	constructor(
 		children: readonly ChildProcess[],
 		workers: readonly WorkerSlotPoolEntry[],
@@ -318,7 +348,21 @@ export class RunningWorkerGroup {
 	}
 }
 
-/** Start a job module in an isolated local worker process. */
+/**
+ * Start a job module in an isolated local worker process.
+ *
+ * The worker imports the module and calls its
+ * `createStreamExecutionEnvironment` export, or else its default export,
+ * with a `WorkerRuntimeContext`; the export may also be an
+ * environment instance. The worker then submits that environment's job as
+ * `jobName`, which defaults to `"typescript-flink-job"`. It inherits this
+ * process's standard streams, environment variables, and Node.js flags, and
+ * is killed if this process exits.
+ *
+ * @throws The signal's reason if `options.signal` is already aborted.
+ * @throws TypeError if `jobName` or `modulePath` is empty.
+ * @throws RangeError if a timeout option is not a positive safe integer.
+ */
 export function submitJobModule(
 	modulePath: string | URL,
 	jobName = "typescript-flink-job",
@@ -334,7 +378,31 @@ export function submitJobModule(
 	return new RunningWorkerJob(child, options.signal, settings);
 }
 
-/** Start one copy of a job module in each local worker process. */
+/**
+ * Start one copy of a job module in each local worker process.
+ *
+ * Each entry of `workers` starts one process with that worker ID and slot
+ * count. Every worker builds the job from the module as in
+ * {@link submitJobModule}; the group checks that they built the same plan,
+ * schedules its subtasks across the worker slots, and runs it as one job.
+ * When one worker fails or exits early, the group fails and the other
+ * workers are cancelled.
+ *
+ * @throws The signal's reason if `options.signal` is already aborted.
+ * @throws RangeError if `workers` is empty, a slot count is not a positive
+ * safe integer, or a timeout option is not a positive safe integer.
+ * @throws TypeError if a worker ID, `jobName`, or `modulePath` is empty.
+ * @throws Error if two workers share an ID.
+ * @example
+ * ```ts
+ * const job = submitWorkerGroup(
+ *   new URL('./orders-job.mjs', import.meta.url),
+ *   [{ id: 'worker-a', slots: 1 }, { id: 'worker-b', slots: 1 }],
+ *   'orders',
+ * );
+ * const { workers } = await job.completion;
+ * ```
+ */
 export function submitWorkerGroup(
 	modulePath: string | URL,
 	workers: readonly WorkerSlotPoolEntry[],

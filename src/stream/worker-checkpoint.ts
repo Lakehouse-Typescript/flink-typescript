@@ -22,6 +22,11 @@ const progressDependentRequests = new Set<WorkerCheckpointRequest["type"]>([
 	"worker-group-finish-request",
 ]);
 
+/**
+ * A message between a worker's checkpoint client and the group
+ * coordinator: checkpoint triggers, completions, and aborts from worker 0,
+ * sink acknowledgements and commits, and watermark alignment calls.
+ */
 export type WorkerCheckpointMessage =
 	| {
 			readonly type: "checkpoint-snapshot";
@@ -107,16 +112,20 @@ export type WorkerWatermarkAlignmentOperation =
 	  }
 	| { readonly kind: "finish"; readonly participantId: string };
 
+/** An error sent between workers, rebuilt as an `Error` by the receiver. */
 export interface WorkerCheckpointError {
 	readonly name: string;
 	readonly message: string;
 	readonly stack?: string;
 }
 
+/** Carries a checkpoint client's messages to the group coordinator. */
 export interface WorkerCheckpointTransport {
+	/** Send a message to the group coordinator. */
 	send(message: WorkerCheckpointMessage): Promise<void>;
 }
 
+/** Options for a {@link WorkerCheckpointClient}. */
 export interface WorkerCheckpointClientOptions {
 	/**
 	 * Fail a sink-commit or watermark-alignment-state request that gets no
@@ -125,33 +134,66 @@ export interface WorkerCheckpointClientOptions {
 	readonly requestTimeoutMs?: number;
 }
 
+/**
+ * A worker's side of group checkpointing. Worker 0 runs the checkpoint
+ * coordinator and watermark alignment for the whole group; the other
+ * workers follow its triggers and send it their sink acknowledgements.
+ * Methods marked "Worker 0" fail with an `Error` on any other worker.
+ */
 export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
+	/** Zero-based position of this worker in the group. */
 	readonly workerIndex: number;
+	/** Number of workers in the group. */
 	readonly workerCount: number;
+	/**
+	 * Worker 0: share the checkpoint the group restores from, or `undefined`
+	 * for a fresh start, with the other workers.
+	 */
 	publishSnapshot(
 		snapshot: StreamCheckpointSnapshot | undefined,
 	): Promise<void>;
+	/** Wait for the checkpoint snapshot that worker 0 publishes. */
 	waitForSnapshot(
 		signal?: AbortSignal,
 	): Promise<StreamCheckpointSnapshot | undefined>;
+	/** Worker 0: tell the other workers to start a checkpoint. */
 	broadcastTrigger(checkpointId: bigint): Promise<void>;
+	/** Worker 0: tell the other workers that a checkpoint completed. */
 	broadcastComplete(checkpointId: bigint): Promise<void>;
+	/** Worker 0: tell the other workers that a checkpoint was aborted. */
 	broadcastAborted(checkpointId: bigint): Promise<void>;
+	/** Worker 0: tell the other workers that recovery from the restored checkpoint finished. */
 	broadcastRecovered(): Promise<void>;
+	/** Wait until worker 0 reports that recovery finished. */
 	waitForRecovery(signal?: AbortSignal): Promise<void>;
+	/** Handle checkpoint triggers from worker 0, including any that arrived earlier. */
 	registerTriggerHandler(handler: (checkpointId: bigint) => void): void;
+	/**
+	 * Handle checkpoint completions from worker 0. Resolves after the handler
+	 * has run for completions that arrived earlier.
+	 */
 	registerCompleteHandler(
 		handler: (checkpointId: bigint) => void | Promise<void>,
 	): Promise<void>;
+	/**
+	 * Handle checkpoint aborts from worker 0. Resolves after the handler has
+	 * run for aborts that arrived earlier.
+	 */
 	registerAbortHandler(
 		handler: (checkpointId: bigint) => void | Promise<void>,
 	): Promise<void>;
+	/**
+	 * Acknowledge a checkpoint barrier at a sink to worker 0, with the sink's
+	 * committable. Resolves when the checkpoint completes and rejects if it
+	 * fails; the call has no reply deadline.
+	 */
 	acknowledge(
 		checkpointSinkId: number,
 		barrier: StreamCheckpointBarrier,
 		committable: unknown,
 		signal?: AbortSignal,
 	): Promise<void>;
+	/** Handle the sink acknowledgements of every worker; worker 0 registers it. */
 	registerAcknowledger(
 		handler: (
 			checkpointSinkId: number,
@@ -159,8 +201,18 @@ export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 			committable: unknown,
 		) => Promise<void>,
 	): void;
+	/** Tell worker 0 that a sink finished, so later checkpoints stop waiting for it. */
 	finishSink(checkpointSinkId: number): Promise<void>;
+	/**
+	 * Handle the finished sinks of every worker, including earlier reports;
+	 * worker 0 registers it.
+	 */
 	registerSinkFinisher(handler: (checkpointSinkId: number) => void): void;
+	/**
+	 * Commit a checkpoint on a sink of the worker that owns it, and resolve
+	 * with the sink's state after the commit. A call to another worker fails
+	 * after the request timeout.
+	 */
 	commitSink(
 		ownerWorkerIndex: number,
 		sinkId: number,
@@ -168,6 +220,7 @@ export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 		committable: unknown,
 		hasPendingCheckpointCommit?: boolean,
 	): Promise<unknown>;
+	/** Handle commits for this worker's sinks, including requests that were waiting. */
 	registerCommitter(
 		handler: (
 			sinkId: number,
@@ -176,9 +229,16 @@ export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 			hasPendingCheckpointCommit?: boolean,
 		) => Promise<unknown>,
 	): void;
+	/** Worker 0: set the watermark alignment coordinator for the whole group. */
 	registerWatermarkAlignmentHandler(handler: WatermarkAlignmentRuntime): void;
+	/** Handle a message from the group coordinator. Does nothing after `close()`. */
 	handleMessage(message: WorkerCheckpointMessage): Promise<void>;
+	/** Close the client and reject every pending call and wait with `error`. */
 	close(error?: unknown): void;
+	/**
+	 * Wait until every worker of the group has finished its job. Resolves at
+	 * once in a group of one worker.
+	 */
 	awaitWorkerGroupCompletion(signal?: AbortSignal): Promise<void>;
 }
 
@@ -283,6 +343,14 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		AbortController
 	>();
 
+	/**
+	 * Create the client for worker `workerIndex` of a group of `workerCount`
+	 * workers, sending its messages through `transport`.
+	 *
+	 * @throws RangeError if `workerCount` is not a positive safe integer,
+	 * `workerIndex` is outside the group, or `requestTimeoutMs` is not a
+	 * positive safe integer.
+	 */
 	constructor(
 		readonly workerIndex: number,
 		readonly workerCount: number,
@@ -533,6 +601,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		}
 	}
 
+	/** Report a participant's watermark to the group's alignment coordinator on worker 0. */
 	async reportWatermark(
 		participantId: string,
 		watermark: number,
@@ -551,6 +620,10 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		});
 	}
 
+	/**
+	 * Report whether a participant is active or idle to the group's alignment
+	 * coordinator on worker 0.
+	 */
 	async reportStatus(
 		participantId: string,
 		status: "active" | "idle",
@@ -569,6 +642,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		});
 	}
 
+	/** Report that a participant finished to the group's alignment coordinator on worker 0. */
 	async finish(participantId: string): Promise<void> {
 		if (this.workerIndex === 0) {
 			await this.requireWatermarkAlignmentHandler().finish(participantId);
@@ -581,6 +655,11 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		});
 	}
 
+	/**
+	 * Wait until the group's alignment coordinator on worker 0 lets the
+	 * participant read on. The call has no reply deadline; aborting `signal`
+	 * cancels it.
+	 */
 	async waitUntilAllowed(
 		participantId: string,
 		signal: AbortSignal,
@@ -608,6 +687,10 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (response.error) throw toError(response.error);
 	}
 
+	/**
+	 * Return a participant's alignment state from the group's coordinator on
+	 * worker 0. A call from another worker fails after the request timeout.
+	 */
 	async getAlignmentState(
 		participantId: string,
 		signal?: AbortSignal,

@@ -1355,6 +1355,12 @@ function resolveRemoteWorkerSettings(
 	) {
 		throw new TypeError("Remote worker endpoint is invalid");
 	}
+	if (!endpoint.tls && options.tls !== undefined) {
+		throw new TypeError(
+			"Remote worker tls options were given for a plaintext relay endpoint; " +
+				"start the relay with tls so its endpoint is a TLS endpoint, or remove tls",
+		);
+	}
 	if (
 		!endpoint.tls &&
 		!isLoopbackHost(endpoint.host) &&
@@ -1409,6 +1415,9 @@ function resolveHeartbeat(
 }
 
 function resolveModuleFile(modulePath: string | URL): string {
+	if (typeof modulePath === "string" && !modulePath.trim()) {
+		throw new TypeError("Job module path must not be empty");
+	}
 	return typeof modulePath === "string"
 		? modulePath.startsWith("file:")
 			? fileURLToPath(modulePath)

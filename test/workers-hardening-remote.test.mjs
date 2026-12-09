@@ -214,6 +214,29 @@ test("remote workers need TLS to reach a relay outside loopback", async () => {
 	);
 });
 
+test("remote workers reject tls options for a plaintext relay and empty module paths", async () => {
+	const endpoint = {
+		host: "127.0.0.1",
+		port: 9,
+		token: "token",
+		tls: false,
+		maxFrameBytes: 1024,
+	};
+	// Without this check the worker silently connected without TLS.
+	await assert.rejects(
+		runRemoteWorkerModule(jobModule, {
+			endpoint,
+			workerId: "remote-a",
+			tls: { ca: "certificate" },
+		}),
+		/tls options were given for a plaintext relay endpoint/u,
+	);
+	await assert.rejects(
+		runRemoteWorkerModule(" ", { endpoint, workerId: "remote-a" }),
+		/Job module path must not be empty/u,
+	);
+});
+
 test("a relay never decodes structured frames before a worker registers", async () => {
 	const group = await startRemoteWorkerGroup(workers);
 	const structured = await openSocket(group.endpoint);

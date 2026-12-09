@@ -894,32 +894,7 @@ export class StreamExecutionEnvironment {
 			throw new Error("This execution environment is already running a job");
 		}
 		if (options.workerRuntime) {
-			const { workerIndex, workerCount, exchange } = options.workerRuntime;
-			if (
-				!Number.isSafeInteger(workerCount) ||
-				workerCount < 1 ||
-				!Number.isSafeInteger(workerIndex) ||
-				workerIndex < 0 ||
-				workerIndex >= workerCount ||
-				exchange.workerIndex !== workerIndex ||
-				exchange.workerCount !== workerCount ||
-				typeof options.workerRuntime.workerId !== "string" ||
-				options.workerRuntime.workerId.trim().length === 0 ||
-				(workerCount > 1 && !options.workerRuntime.schedule)
-			) {
-				throw new Error(
-					"Worker runtime context does not match its exchange client",
-				);
-			}
-			if (
-				workerCount > 1 &&
-				(options.workerRuntime.checkpoints.workerIndex !== workerIndex ||
-					options.workerRuntime.checkpoints.workerCount !== workerCount)
-			) {
-				throw new Error(
-					"Worker checkpoint context does not match its worker runtime",
-				);
-			}
+			validateWorkerRuntime(options.workerRuntime);
 		}
 		options.signal?.throwIfAborted();
 		const graph = this.graph.executionGraph();
@@ -947,40 +922,14 @@ export class StreamExecutionEnvironment {
 				this.savepointToRestore &&
 				(!distributedWorkers || options.workerRuntime?.workerIndex === 0)
 			) {
-				if (!checkpointOptions) {
-					throw new Error("Enable checkpointing before restoring a savepoint");
-				}
-				const { path, allowNonRestoredState } = this.savepointToRestore;
-				const savepoint = await this.savepointStorage.load(path);
-				if (!savepoint) {
-					throw new Error(`Savepoint ${path} does not exist`);
-				}
-				const states = await restoreSavepointState(
-					savepoint,
+				graphSignature = await this.restoreSavepoint(
+					this.savepointToRestore,
 					graph,
-					allowNonRestoredState,
-					{
-						executionId,
-						jobName,
-						signal: options.signal ?? new AbortController().signal,
-						restoredState: new Map(),
-						restoredCheckpointId: savepoint.checkpointId,
-						checkpointingEnabled: true,
-						checkpointIntervalMs: checkpointOptions.intervalMs,
-					},
-					this.graph,
-				);
-				graphSignature = executionGraphSignature(graph);
-				const checkpointStorage =
-					checkpointOptions.storage ?? this.defaultCheckpointStorage;
-				await checkpointStorage.save({
 					jobName,
-					graphSignature,
-					checkpointId: savepoint.checkpointId,
-					states,
-					pendingSinkCommits: new Map(),
-				});
-				this.savepointToRestore = undefined;
+					executionId,
+					checkpointOptions,
+					options.signal,
+				);
 			}
 			let restartAttempts = 0;
 			while (true) {
@@ -1041,8 +990,60 @@ export class StreamExecutionEnvironment {
 		}
 	}
 
+	/**
+	 * Restores a savepoint into the checkpoint storage, so the first attempt
+	 * starts from it, and returns the graph signature after the restore.
+	 */
+	private async restoreSavepoint(
+		savepoint: {
+			readonly path: string;
+			readonly allowNonRestoredState: boolean;
+		},
+		graph: ExecutionGraph,
+		jobName: string,
+		executionId: string,
+		checkpointOptions: CheckpointOptions | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<string> {
+		if (!checkpointOptions) {
+			throw new Error("Enable checkpointing before restoring a savepoint");
+		}
+		const { path, allowNonRestoredState } = savepoint;
+		const saved = await this.savepointStorage.load(path);
+		if (!saved) {
+			throw new Error(`Savepoint ${path} does not exist`);
+		}
+		const states = await restoreSavepointState(
+			saved,
+			graph,
+			allowNonRestoredState,
+			{
+				executionId,
+				jobName,
+				signal: signal ?? new AbortController().signal,
+				restoredState: new Map(),
+				restoredCheckpointId: saved.checkpointId,
+				checkpointingEnabled: true,
+				checkpointIntervalMs: checkpointOptions.intervalMs,
+			},
+			this.graph,
+		);
+		const graphSignature = executionGraphSignature(graph);
+		const checkpointStorage =
+			checkpointOptions.storage ?? this.defaultCheckpointStorage;
+		await checkpointStorage.save({
+			jobName,
+			graphSignature,
+			checkpointId: saved.checkpointId,
+			states,
+			pendingSinkCommits: new Map(),
+		});
+		this.savepointToRestore = undefined;
+		return graphSignature;
+	}
+
 	private async executeAttempt(
-		graph: ReturnType<StreamGraphBuilder["executionGraph"]>,
+		graph: ExecutionGraph,
 		graphSignature: string,
 		jobName: string,
 		executionId: string,
@@ -1054,22 +1055,216 @@ export class StreamExecutionEnvironment {
 		metricReporterRegistrations: readonly MetricReporterRegistration[] = [],
 		workerRuntime?: WorkerRuntimeContext,
 	): Promise<StreamExecutionResult> {
+		return new ExecutionAttempt({
+			graph,
+			graphSignature,
+			jobName,
+			executionId,
+			storageExecutionId,
+			started,
+			checkpointOptions,
+			checkpointStorage:
+				checkpointOptions?.storage ?? this.defaultCheckpointStorage,
+			stateBackend: this.stateBackend,
+			autoWatermarkIntervalMs: () => this.autoWatermarkIntervalMs,
+			executionSignal,
+			savepointRequests,
+			metricReporterRegistrations,
+			workerRuntime,
+		}).run();
+	}
+}
+
+type ExecutionGraph = ReturnType<StreamGraphBuilder["executionGraph"]>;
+
+type AttemptStream =
+	| AsyncIterable<StreamElement<unknown>>
+	| AsyncBroadcast<StreamElement<unknown>>;
+
+/** What one execution attempt needs from its environment and job. */
+interface ExecutionAttemptSettings {
+	readonly graph: ExecutionGraph;
+	readonly graphSignature: string;
+	readonly jobName: string;
+	readonly executionId: string;
+	readonly storageExecutionId: string;
+	readonly started: number;
+	readonly checkpointOptions: CheckpointOptions | undefined;
+	readonly checkpointStorage: StreamCheckpointStorage;
+	readonly stateBackend: StateBackend | undefined;
+	readonly autoWatermarkIntervalMs: () => number;
+	readonly executionSignal: AbortSignal | undefined;
+	readonly savepointRequests: RunningSavepointRequests | undefined;
+	readonly metricReporterRegistrations: readonly MetricReporterRegistration[];
+	readonly workerRuntime: WorkerRuntimeContext | undefined;
+}
+
+/** The checkpoint, metric, and sink runtime an attempt sets up before it runs. */
+interface AttemptRuntime {
+	readonly checkpointSnapshot: StreamCheckpointSnapshot | undefined;
+	readonly restoredState: Map<string, unknown>;
+	readonly metricRegistry: MetricRegistry;
+	readonly metricReporterRuntime: MetricReporterRuntime;
+	readonly checkpointTriggers: CheckpointTriggerCoordinator | undefined;
+	readonly watermarkAlignment: WatermarkAlignmentCoordinator | undefined;
+	readonly alignsWatermarks: boolean;
+	readonly sourceContext: SourceContext;
+	readonly groupCheckpointSinks:
+		| readonly WorkerGroupCheckpointSinkEntry[]
+		| undefined;
+	readonly checkpointSinks: readonly CheckpointSink[];
+	readonly coordinator: CheckpointCoordinator | undefined;
+	readonly sinkContexts: Map<number, SinkContext>;
+}
+
+/**
+ * Runs the graph once: it restores the latest checkpoint, wires sources,
+ * operators, and sinks, runs the sinks to completion, and tears down.
+ */
+class ExecutionAttempt {
+	private readonly controller = new AbortController();
+	/** The worker runtime when this attempt runs in a group of workers. */
+	private readonly workerGroup: WorkerRuntimeContext | undefined;
+	/** Whether this process coordinates checkpoints: worker 0 or a local run. */
+	private readonly leadsCheckpoints: boolean;
+	private primaryFailure: unknown;
+	private hasPrimaryFailure = false;
+
+	constructor(private readonly settings: ExecutionAttemptSettings) {
+		const { workerRuntime } = settings;
+		this.workerGroup =
+			workerRuntime !== undefined && workerRuntime.workerCount > 1
+				? workerRuntime
+				: undefined;
+		this.leadsCheckpoints =
+			this.workerGroup === undefined || this.workerGroup.workerIndex === 0;
+	}
+
+	private readonly abortExecution = () => {
+		this.controller.abort(this.settings.executionSignal!.reason);
+	};
+
+	async run(): Promise<StreamExecutionResult> {
+		const { graph, executionSignal } = this.settings;
 		executionSignal?.throwIfAborted();
-		const controller = new AbortController();
-		const abortExecution = () => {
-			controller.abort(executionSignal!.reason);
+		const runtime = await this.prepare();
+		executionSignal?.addEventListener("abort", this.abortExecution, {
+			once: true,
+		});
+		if (executionSignal?.aborted) {
+			this.abortExecution();
+		}
+		let executionResult: StreamExecutionResult | undefined;
+		try {
+			this.controller.signal.throwIfAborted();
+			await this.restoreSinks(runtime);
+			const streams = this.wireStreams(runtime.sourceContext);
+			await runtime.metricReporterRuntime.start();
+			if (this.leadsCheckpoints) {
+				runtime.checkpointTriggers?.start();
+			}
+			const settled = await Promise.allSettled(
+				graph.sinks.map((sink) => this.runSink(runtime, sink, streams)),
+			);
+			executionResult = await this.finish(runtime, settled);
+		} catch (error) {
+			this.primaryFailure = error;
+			this.hasPrimaryFailure = true;
+		} finally {
+			await this.teardown(runtime);
+		}
+		if (this.hasPrimaryFailure) throw this.primaryFailure;
+		return executionResult!;
+	}
+
+	/** Restores checkpoint state and builds the runtime the sinks run in. */
+	private async prepare(): Promise<AttemptRuntime> {
+		const { graph, jobName, executionId, workerRuntime } = this.settings;
+		const checkpointSnapshot = await this.loadCheckpointSnapshot();
+		this.settings.executionSignal?.throwIfAborted();
+		const restoredState = cloneCheckpointState(
+			new Map(checkpointSnapshot?.states),
+		);
+		const metricRegistry = new MetricRegistry();
+		registerProcessMetrics(metricRegistry.rootGroup.addGroup("process"));
+		const metricReporterRuntime = new MetricReporterRuntime(
+			metricRegistry,
+			this.settings.metricReporterRegistrations,
+			{ jobName, executionId },
+		);
+		const checkpointTriggers =
+			await this.createCheckpointTriggers(checkpointSnapshot);
+		const alignment = this.createWatermarkAlignment();
+		const sourceContext = this.createSourceContext(
+			restoredState,
+			metricRegistry,
+			new SourceReaderControlRouter(workerRuntime),
+			alignment.runtime,
+			checkpointSnapshot,
+		);
+		if (checkpointTriggers) {
+			attachCheckpointTriggers(sourceContext, checkpointTriggers);
+		}
+		const groupCheckpointSinks =
+			this.settings.checkpointOptions && this.workerGroup?.workerIndex === 0
+				? createWorkerGroupCheckpointSinks(graph.sinks, this.workerGroup)
+				: undefined;
+		const checkpointSinks = groupCheckpointSinks
+			? groupCheckpointSinks.map(({ checkpointSink }) => checkpointSink)
+			: graph.sinks;
+		const coordinator = this.createCheckpointCoordinator(
+			checkpointSinks,
+			checkpointSnapshot,
+			checkpointTriggers,
+		);
+		const sinkContexts = this.createSinkContexts(
+			sourceContext,
+			metricRegistry,
+			coordinator,
+		);
+		if (this.workerGroup && coordinator && groupCheckpointSinks) {
+			registerWorkerGroupSinkHandlers(
+				this.workerGroup,
+				coordinator,
+				groupCheckpointSinks,
+				sinkContexts,
+			);
+		}
+		return {
+			checkpointSnapshot,
+			restoredState,
+			metricRegistry,
+			metricReporterRuntime,
+			checkpointTriggers,
+			watermarkAlignment: alignment.coordinator,
+			alignsWatermarks: alignment.enabled,
+			sourceContext,
+			groupCheckpointSinks,
+			checkpointSinks,
+			coordinator,
+			sinkContexts,
 		};
-		const checkpointStorage =
-			checkpointOptions?.storage ?? this.defaultCheckpointStorage;
-		const distributedWorkers =
-			workerRuntime !== undefined && workerRuntime.workerCount > 1;
+	}
+
+	/**
+	 * Loads the latest checkpoint, migrates a legacy one, and shares it with
+	 * the other workers of a group.
+	 */
+	private async loadCheckpointSnapshot(): Promise<
+		StreamCheckpointSnapshot | undefined
+	> {
+		const { graph, graphSignature, jobName, executionId, checkpointOptions } =
+			this.settings;
+		const workerGroup = this.workerGroup;
 		let checkpointSnapshot: StreamCheckpointSnapshot | undefined;
 		if (checkpointOptions) {
-			if (distributedWorkers && workerRuntime.workerIndex !== 0) {
-				checkpointSnapshot =
-					await workerRuntime.checkpoints.waitForSnapshot(executionSignal);
+			if (workerGroup && workerGroup.workerIndex !== 0) {
+				checkpointSnapshot = await workerGroup.checkpoints.waitForSnapshot(
+					this.settings.executionSignal,
+				);
 			} else {
-				checkpointSnapshot = await checkpointStorage.load(jobName);
+				checkpointSnapshot =
+					await this.settings.checkpointStorage.load(jobName);
 			}
 		}
 		if (checkpointSnapshot) {
@@ -1087,7 +1282,7 @@ export class StreamExecutionEnvironment {
 					{
 						executionId,
 						jobName,
-						signal: controller.signal,
+						signal: this.controller.signal,
 						restoredState: new Map(),
 						restoredCheckpointId: checkpointSnapshot.checkpointId,
 						checkpointingEnabled: checkpointOptions !== undefined,
@@ -1103,37 +1298,35 @@ export class StreamExecutionEnvironment {
 				);
 			}
 		}
-		if (
-			checkpointOptions &&
-			distributedWorkers &&
-			workerRuntime.workerIndex === 0
-		) {
+		if (checkpointOptions && workerGroup?.workerIndex === 0) {
 			checkpointSnapshot = normalizeWorkerGroupCheckpointSnapshot(
 				checkpointSnapshot,
 				graph.sinks,
-				workerRuntime,
+				workerGroup,
 			);
-			await workerRuntime.checkpoints.publishSnapshot(checkpointSnapshot);
+			await workerGroup.checkpoints.publishSnapshot(checkpointSnapshot);
 		}
-		executionSignal?.throwIfAborted();
-		const restoredState = cloneCheckpointState(
-			new Map(checkpointSnapshot?.states),
-		);
-		const metricRegistry = new MetricRegistry();
-		registerProcessMetrics(metricRegistry.rootGroup.addGroup("process"));
-		const metricReporterRuntime = new MetricReporterRuntime(
-			metricRegistry,
-			metricReporterRegistrations,
-			{ jobName, executionId },
-		);
+		return checkpointSnapshot;
+	}
+
+	/**
+	 * Creates the checkpoint trigger for this attempt. Worker 0 broadcasts its
+	 * triggers; the other workers of a group follow them.
+	 */
+	private async createCheckpointTriggers(
+		checkpointSnapshot: StreamCheckpointSnapshot | undefined,
+	): Promise<CheckpointTriggerCoordinator | undefined> {
+		const { checkpointOptions } = this.settings;
+		const workerGroup = this.workerGroup;
+		const controller = this.controller;
 		let checkpointTriggers: CheckpointTriggerCoordinator | undefined;
 		checkpointTriggers = checkpointOptions
 			? new CheckpointTriggerCoordinator(
 					checkpointSnapshot?.checkpointId ?? 0n,
 					checkpointOptions.intervalMs,
-					distributedWorkers && workerRuntime.workerIndex === 0
+					workerGroup?.workerIndex === 0
 						? (checkpointId) => {
-								void workerRuntime.checkpoints
+								void workerGroup.checkpoints
 									.broadcastTrigger(checkpointId)
 									.catch((error) => {
 										checkpointTriggers?.fail(error);
@@ -1143,18 +1336,30 @@ export class StreamExecutionEnvironment {
 						: undefined,
 				)
 			: undefined;
-		if (distributedWorkers && workerRuntime.workerIndex !== 0) {
-			workerRuntime.checkpoints.registerTriggerHandler((checkpointId) =>
+		if (workerGroup && workerGroup.workerIndex !== 0) {
+			workerGroup.checkpoints.registerTriggerHandler((checkpointId) =>
 				checkpointTriggers?.trigger(checkpointId),
 			);
-			await workerRuntime.checkpoints.registerCompleteHandler((checkpointId) =>
+			await workerGroup.checkpoints.registerCompleteHandler((checkpointId) =>
 				checkpointTriggers?.complete(checkpointId),
 			);
-			await workerRuntime.checkpoints.registerAbortHandler((checkpointId) =>
+			await workerGroup.checkpoints.registerAbortHandler((checkpointId) =>
 				checkpointTriggers?.notifyCheckpointAborted(checkpointId),
 			);
 		}
-		const alignmentRegistrations = graph.nodes.flatMap((node) =>
+		return checkpointTriggers;
+	}
+
+	/**
+	 * Creates the watermark alignment coordinator, which runs on worker 0 of
+	 * a group, and the alignment runtime that sources report to.
+	 */
+	private createWatermarkAlignment(): {
+		readonly coordinator: WatermarkAlignmentCoordinator | undefined;
+		readonly runtime: SourceContext["watermarkAlignment"];
+		readonly enabled: boolean;
+	} {
+		const alignmentRegistrations = this.settings.graph.nodes.flatMap((node) =>
 			node.watermarkAlignment
 				? [
 						{
@@ -1165,28 +1370,43 @@ export class StreamExecutionEnvironment {
 					]
 				: [],
 		);
-		const watermarkAlignment =
-			alignmentRegistrations.length > 0 &&
-			(!distributedWorkers || workerRuntime.workerIndex === 0)
+		const coordinator =
+			alignmentRegistrations.length > 0 && this.leadsCheckpoints
 				? new WatermarkAlignmentCoordinator(alignmentRegistrations)
 				: undefined;
-		if (watermarkAlignment && distributedWorkers) {
-			workerRuntime.checkpoints.registerWatermarkAlignmentHandler(
-				watermarkAlignment,
+		if (coordinator && this.workerGroup) {
+			this.workerGroup.checkpoints.registerWatermarkAlignmentHandler(
+				coordinator,
 			);
 		}
-		const watermarkAlignmentRuntime =
-			alignmentRegistrations.length === 0
-				? undefined
-				: distributedWorkers
-					? workerRuntime.checkpoints
-					: watermarkAlignment;
-		const sourceReaderControl = new SourceReaderControlRouter(workerRuntime);
-		const stateBackend = this.stateBackend;
-		const sourceContext: SourceContext = {
+		const enabled = alignmentRegistrations.length > 0;
+		const runtime = !enabled
+			? undefined
+			: this.workerGroup
+				? this.workerGroup.checkpoints
+				: coordinator;
+		return { coordinator, runtime, enabled };
+	}
+
+	private createSourceContext(
+		restoredState: Map<string, unknown>,
+		metricRegistry: MetricRegistry,
+		sourceReaderControl: SourceReaderControlRouter,
+		watermarkAlignment: SourceContext["watermarkAlignment"],
+		checkpointSnapshot: StreamCheckpointSnapshot | undefined,
+	): SourceContext {
+		const {
+			jobName,
+			executionId,
+			storageExecutionId,
+			workerRuntime,
+			stateBackend,
+			checkpointOptions,
+		} = this.settings;
+		return {
 			executionId,
 			jobName,
-			signal: controller.signal,
+			signal: this.controller.signal,
 			...(workerRuntime && { workerRuntime }),
 			sourceReaderControl,
 			restoredState,
@@ -1207,10 +1427,8 @@ export class StreamExecutionEnvironment {
 						...(workerRuntime && { workerIndex: workerRuntime.workerIndex }),
 					}),
 			}),
-			autoWatermarkIntervalMs: this.autoWatermarkIntervalMs,
-			...(watermarkAlignmentRuntime && {
-				watermarkAlignment: watermarkAlignmentRuntime,
-			}),
+			autoWatermarkIntervalMs: this.settings.autoWatermarkIntervalMs(),
+			...(watermarkAlignment && { watermarkAlignment }),
 			...(checkpointSnapshot && {
 				restoredCheckpointId: checkpointSnapshot.checkpointId,
 			}),
@@ -1219,75 +1437,72 @@ export class StreamExecutionEnvironment {
 				checkpointIntervalMs: checkpointOptions.intervalMs,
 			}),
 		};
-		if (checkpointTriggers) {
-			attachCheckpointTriggers(sourceContext, checkpointTriggers);
-		}
-		const groupCheckpointSinks =
-			checkpointOptions && distributedWorkers && workerRuntime.workerIndex === 0
-				? createWorkerGroupCheckpointSinks(graph.sinks, workerRuntime)
-				: undefined;
-		const checkpointSinks = groupCheckpointSinks
-			? groupCheckpointSinks.map(({ checkpointSink }) => checkpointSink)
-			: graph.sinks;
-		const coordinator =
-			checkpointOptions &&
-			(!distributedWorkers || workerRuntime.workerIndex === 0)
-				? new CheckpointCoordinator(
-						jobName,
-						graphSignature,
-						checkpointStorage,
-						checkpointSinks,
-						checkpointSnapshot,
-						async (snapshot) => {
-							const notifications = await Promise.allSettled([
-								Promise.resolve().then(() =>
-									checkpointTriggers?.complete(snapshot.checkpointId),
-								),
-								...(distributedWorkers
-									? [
-											workerRuntime.checkpoints.broadcastComplete(
-												snapshot.checkpointId,
-											),
-										]
-									: []),
-							]);
-							const errors = notifications.flatMap((result) =>
-								result.status === "rejected" ? [result.reason] : [],
-							);
-							if (errors.length === 1) throw errors[0];
-							if (errors.length > 1) {
-								throw new AggregateError(
-									errors,
-									`Checkpoint ${snapshot.checkpointId} completion notifications failed`,
-								);
-							}
-							savepointRequests?.checkpointCompleted(snapshot);
-						},
-						distributedWorkers ? workerRuntime.workerCount : undefined,
-						async (checkpointId) => {
-							const notifications = await Promise.allSettled([
-								Promise.resolve().then(() =>
-									checkpointTriggers?.notifyCheckpointAborted(checkpointId),
-								),
-								...(distributedWorkers
-									? [workerRuntime.checkpoints.broadcastAborted(checkpointId)]
-									: []),
-							]);
-							const errors = notifications.flatMap((result) =>
-								result.status === "rejected" ? [result.reason] : [],
-							);
-							if (errors.length === 1) throw errors[0];
-							if (errors.length > 1) {
-								throw new AggregateError(
-									errors,
-									`Checkpoint ${checkpointId} abort notifications failed`,
-								);
-							}
-						},
-					)
-				: undefined;
+	}
+
+	/**
+	 * Creates the checkpoint coordinator on worker 0 or in a local run. It
+	 * tells triggers, other workers, and savepoint requests when a checkpoint
+	 * completes or aborts.
+	 */
+	private createCheckpointCoordinator(
+		checkpointSinks: readonly CheckpointSink[],
+		checkpointSnapshot: StreamCheckpointSnapshot | undefined,
+		checkpointTriggers: CheckpointTriggerCoordinator | undefined,
+	): CheckpointCoordinator | undefined {
+		const { jobName, graphSignature, checkpointOptions, savepointRequests } =
+			this.settings;
+		if (!checkpointOptions || !this.leadsCheckpoints) return undefined;
+		const workerGroup = this.workerGroup;
+		return new CheckpointCoordinator(
+			jobName,
+			graphSignature,
+			this.settings.checkpointStorage,
+			checkpointSinks,
+			checkpointSnapshot,
+			async (snapshot) => {
+				await settleNotifications(
+					[
+						Promise.resolve().then(() =>
+							checkpointTriggers?.complete(snapshot.checkpointId),
+						),
+						...(workerGroup
+							? [
+									workerGroup.checkpoints.broadcastComplete(
+										snapshot.checkpointId,
+									),
+								]
+							: []),
+					],
+					`Checkpoint ${snapshot.checkpointId} completion notifications failed`,
+				);
+				savepointRequests?.checkpointCompleted(snapshot);
+			},
+			workerGroup ? workerGroup.workerCount : undefined,
+			async (checkpointId) => {
+				await settleNotifications(
+					[
+						Promise.resolve().then(() =>
+							checkpointTriggers?.notifyCheckpointAborted(checkpointId),
+						),
+						...(workerGroup
+							? [workerGroup.checkpoints.broadcastAborted(checkpointId)]
+							: []),
+					],
+					`Checkpoint ${checkpointId} abort notifications failed`,
+				);
+			},
+		);
+	}
+
+	private createSinkContexts(
+		sourceContext: SourceContext,
+		metricRegistry: MetricRegistry,
+		coordinator: CheckpointCoordinator | undefined,
+	): Map<number, SinkContext> {
+		const { checkpointOptions } = this.settings;
+		const workerGroup = this.workerGroup;
 		const sinkContexts = new Map<number, SinkContext>();
-		for (const sink of graph.sinks) {
+		for (const sink of this.settings.graph.sinks) {
 			const baseMetricGroup = sinkMetricGroup(
 				metricRegistry.rootGroup,
 				sink.id,
@@ -1303,12 +1518,12 @@ export class StreamExecutionEnvironment {
 				getMetricGroup: () => metricGroup,
 				...(checkpointOptions && {
 					acknowledgeCheckpoint: (barrier, committable) =>
-						distributedWorkers
-							? workerRuntime.checkpoints.acknowledge(
+						workerGroup
+							? workerGroup.checkpoints.acknowledge(
 									workerGroupCheckpointSinkId(
 										sink.id,
-										workerRuntime.workerIndex,
-										workerRuntime.workerCount,
+										workerGroup.workerIndex,
+										workerGroup.workerCount,
 									),
 									barrier,
 									committable,
@@ -1318,388 +1533,472 @@ export class StreamExecutionEnvironment {
 			};
 			sinkContexts.set(sink.id, context);
 		}
-		if (distributedWorkers && coordinator && groupCheckpointSinks) {
-			const entriesById = new Map(
-				groupCheckpointSinks.map((entry) => [entry.checkpointSink.id, entry]),
-			);
-			workerRuntime.checkpoints.registerAcknowledger(
-				async (checkpointSinkId, barrier, committable) => {
-					const entry = entriesById.get(checkpointSinkId);
-					const context = entry && sinkContexts.get(entry.sink.id);
-					if (!entry || !context) {
-						throw new Error(
-							`Checkpoint sink ${checkpointSinkId} is unavailable on worker 0`,
-						);
-					}
-					await coordinator.acknowledge(
-						entry.checkpointSink,
-						barrier,
-						committable,
-						context,
-					);
-				},
-			);
-			workerRuntime.checkpoints.registerSinkFinisher((checkpointSinkId) =>
-				coordinator.finishSink(checkpointSinkId),
-			);
-		}
-		executionSignal?.addEventListener("abort", abortExecution, { once: true });
-		if (executionSignal?.aborted) {
-			abortExecution();
-		}
-		let primaryFailure: unknown;
-		let hasPrimaryFailure = false;
-		let executionResult: StreamExecutionResult | undefined;
-		try {
-			controller.signal.throwIfAborted();
-			const stateKeys = new Set<string>();
-			for (const sink of graph.sinks) {
-				if (sink.restoreState || sink.commitCheckpoint) {
-					if (
-						!sink.stateKey ||
-						sink.stateKey.startsWith("source:") ||
-						sink.stateKey.startsWith("operator:")
-					) {
-						throw new Error(
-							`Sink ${sink.name} must use a non-empty stateKey outside ` +
-								"the source: and operator: namespaces",
-						);
-					}
-					if (stateKeys.has(sink.stateKey)) {
-						throw new Error(`Duplicate sink state key ${sink.stateKey}`);
-					}
-					stateKeys.add(sink.stateKey);
-				}
-				if (
-					workerSubtaskIndices(workerRuntime, "sink", sink.id, sink.parallelism)
-						.length === 0
+		return sinkContexts;
+	}
+
+	/** The checkpoint sink ID of `sink` in this run. */
+	private checkpointSinkId(sink: StreamSinkRegistration): number {
+		return this.workerGroup
+			? workerGroupCheckpointSinkId(
+					sink.id,
+					this.workerGroup.workerIndex,
+					this.workerGroup.workerCount,
 				)
-					continue;
-				const context = sinkContexts.get(sink.id)!;
-				await sink.initialize?.(context);
-				if (!sink.restoreState) {
-					continue;
-				}
-				const state = await sink.restoreState({
-					...context,
-					hasPendingCheckpointCommit:
-						checkpointSnapshot?.pendingSinkCommits.has(
-							distributedWorkers
-								? workerGroupCheckpointSinkId(
-										sink.id,
-										workerRuntime.workerIndex,
-										workerRuntime.workerCount,
-									)
-								: sink.id,
-						) ?? false,
-				});
-				if (state !== undefined) {
-					restoredState.set(sink.stateKey, state);
-				}
-			}
+			: sink.id;
+	}
 
-			if (distributedWorkers && checkpointOptions) {
-				workerRuntime.checkpoints.registerCommitter(
-					async (sinkId, barrier, committable, hasPendingCheckpointCommit) => {
-						const sink = graph.sinks.find(
-							(candidate) => candidate.id === sinkId,
-						);
-						const context = sinkContexts.get(sinkId);
-						if (!sink?.commitCheckpoint || !context) {
-							throw new Error(
-								`Sink ${sinkId} is unavailable for checkpoint commit`,
-							);
-						}
-						return sink.commitCheckpoint(
-							barrier,
-							committable,
-							hasPendingCheckpointCommit
-								? { ...context, hasPendingCheckpointCommit: true }
-								: context,
-						);
-					},
-				);
-			}
+	private hasLocalSinkSubtasks(sink: StreamSinkRegistration): boolean {
+		return (
+			workerSubtaskIndices(
+				this.settings.workerRuntime,
+				"sink",
+				sink.id,
+				sink.parallelism,
+			).length > 0
+		);
+	}
 
-			if (coordinator && checkpointSnapshot) {
-				const recoveryContexts = new Map<number, SinkContext>();
-				if (groupCheckpointSinks) {
-					for (const entry of groupCheckpointSinks) {
-						const context = sinkContexts.get(entry.sink.id);
-						if (!context) continue;
-						recoveryContexts.set(entry.checkpointSink.id, {
-							...context,
-							hasPendingCheckpointCommit:
-								checkpointSnapshot.pendingSinkCommits.has(
-									entry.checkpointSink.id,
-								),
-						});
-					}
-				} else {
-					for (const [sinkId, context] of sinkContexts) {
-						recoveryContexts.set(
-							sinkId,
-							checkpointSnapshot.pendingSinkCommits.has(sinkId)
-								? { ...context, hasPendingCheckpointCommit: true }
-								: context,
-						);
-					}
-				}
-				const recovered = await coordinator.recover(
-					checkpointSnapshot,
-					checkpointSinks,
-					recoveryContexts,
-				);
-				for (const [key, state] of recovered) {
-					restoredState.set(key, state);
-				}
+	/**
+	 * Initializes the sinks, restores their state and pending commits from
+	 * the checkpoint, and opens them.
+	 */
+	private async restoreSinks(runtime: AttemptRuntime): Promise<void> {
+		const { graph, checkpointOptions } = this.settings;
+		const { checkpointSnapshot, restoredState, sinkContexts } = runtime;
+		const stateKeys = new Set<string>();
+		for (const sink of graph.sinks) {
+			if (sink.restoreState || sink.commitCheckpoint) {
+				validateSinkStateKey(sink, stateKeys);
 			}
-
-			if (distributedWorkers && checkpointOptions) {
-				if (workerRuntime.workerIndex === 0) {
-					await workerRuntime.checkpoints.broadcastRecovered();
-				} else {
-					await workerRuntime.checkpoints.waitForRecovery(executionSignal);
-				}
+			if (!this.hasLocalSinkSubtasks(sink)) continue;
+			const context = sinkContexts.get(sink.id)!;
+			await sink.initialize?.(context);
+			if (!sink.restoreState) {
+				continue;
 			}
-
-			for (const sink of graph.sinks) {
-				if (
-					workerSubtaskIndices(workerRuntime, "sink", sink.id, sink.parallelism)
-						.length === 0
-				)
-					continue;
-				const context = sinkContexts.get(sink.id)!;
-				await sink.open?.(context);
-			}
-
-			const consumerCounts = new Map<number, number>(
-				graph.nodes.map(({ id }): [number, number] => [id, 0]),
-			);
-			for (const node of graph.nodes) {
-				for (const parent of node.parents) {
-					consumerCounts.set(parent, consumerCounts.get(parent)! + 1);
-				}
-			}
-			for (const sink of graph.sinks) {
-				consumerCounts.set(sink.nodeId, consumerCounts.get(sink.nodeId)! + 1);
-			}
-
-			const streams = new Map<
-				number,
-				| AsyncIterable<StreamElement<unknown>>
-				| AsyncBroadcast<StreamElement<unknown>>
-			>();
-			const streamsMayHaveSideOutputs = new Map<number, boolean>();
-			for (const node of graph.nodes) {
-				const parentStream =
-					node.parents.length === 1 ? streams.get(node.parents[0]!) : undefined;
-				const parentMayHaveSideOutputs = node.parents.some(
-					(parent) => streamsMayHaveSideOutputs.get(parent) === true,
-				);
-				const canFuse =
-					!distributedWorkers &&
-					node.processElement !== undefined &&
-					node.parallelizable &&
-					node.parallelism === 1 &&
-					node.inputPartitioning === undefined &&
-					node.watermarkAlignment === undefined &&
-					node.rescaleState === undefined &&
-					!node.keyedStateful &&
-					!parentMayHaveSideOutputs &&
-					parentStream !== undefined &&
-					!(parentStream instanceof AsyncBroadcast);
-				let output: AsyncIterable<StreamElement<unknown>>;
-				if (canFuse) {
-					output =
-						parentStream instanceof FusedRecordStream
-							? new FusedRecordStream(
-									parentStream.input,
-									[...parentStream.stages, node],
-									sourceContext,
-								)
-							: new FusedRecordStream(parentStream, [node], sourceContext);
-				} else {
-					const inputs = node.parents.map((parent) => {
-						const stream = streams.get(parent)!;
-						const input =
-							stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
-						return streamsMayHaveSideOutputs.get(parent) === true &&
-							node.sideOutputMode !== "accept"
-							? dropSideOutputElements(input)
-							: input;
-					});
-					output = node.create(inputs, sourceContext);
-				}
-				streamsMayHaveSideOutputs.set(node.id, node.sideOutputMode === "emit");
-				const consumers = consumerCounts.get(node.id)!;
-				streams.set(
-					node.id,
-					consumers > 1
-						? new AsyncBroadcast(output, consumers, controller.signal)
-						: output,
-				);
-			}
-
-			await metricReporterRuntime.start();
-			if (!distributedWorkers || workerRuntime.workerIndex === 0) {
-				checkpointTriggers?.start();
-			}
-			const tasks = graph.sinks.map(async (sink) => {
-				const stream = streams.get(sink.nodeId)!;
-				const context = sinkContexts.get(sink.id)!;
-				try {
-					const subscribed =
-						stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
-					const inputNode = graph.nodes.find((node) => node.id === sink.nodeId);
-					const upstreamParallelism = inputNode!.parallelism;
-					const distributed = workerRuntime && workerRuntime.workerCount > 1;
-					const partitioner = sink.inputPartitioner ?? {
-						kind:
-							upstreamParallelism === sink.parallelism
-								? ("forward" as const)
-								: ("rebalance" as const),
-					};
-					const inputs =
-						distributed || sink.writeParallel || sink.inputPartitioner
-							? distributed
-								? workerPartition(
-										subscribed,
-										partitioner,
-										upstreamParallelism,
-										sink.parallelism,
-										context.signal,
-										workerRuntime,
-										`sink-input-${sink.id}`,
-										"sink",
-										sink.id,
-									)
-								: partitionStream(
-										subscribed,
-										partitioner,
-										upstreamParallelism,
-										sink.parallelism,
-										context.signal,
-									)
-							: undefined;
-					const localSinkSubtasks = workerSubtaskIndices(
-						workerRuntime,
-						"sink",
-						sink.id,
-						sink.parallelism,
-					);
-					if (distributed && localSinkSubtasks.length === 0) {
-						for (const input of inputs ?? []) {
-							for await (const element of input) void element;
-						}
-						return undefined;
-					}
-					let value: unknown;
-					if (sink.writeParallel) {
-						value = await sink.writeParallel(inputs!, context);
-					} else {
-						const sinkInput =
-							distributed || sink.inputPartitioner
-								? mergeStreamElements(inputs!)
-								: subscribed;
-						value = await sink.write(sinkInput, context);
-					}
-					if (checkpointOptions) {
-						if (distributedWorkers) {
-							await workerRuntime.checkpoints.finishSink(
-								workerGroupCheckpointSinkId(
-									sink.id,
-									workerRuntime.workerIndex,
-									workerRuntime.workerCount,
-								),
-							);
-						} else {
-							coordinator?.finishSink(sink.id);
-						}
-					}
-					return { id: sink.id, name: sink.name, value };
-				} catch (error) {
-					await coordinator?.fail(
-						error,
-						checkpointTriggers?.currentCheckpointId(),
-					);
-					checkpointTriggers?.fail(error);
-					if (!controller.signal.aborted) {
-						hasPrimaryFailure = true;
-						primaryFailure = error;
-						controller.abort(error);
-					}
-					throw error;
-				}
+			const state = await sink.restoreState({
+				...context,
+				hasPendingCheckpointCommit:
+					checkpointSnapshot?.pendingSinkCommits.has(
+						this.checkpointSinkId(sink),
+					) ?? false,
 			});
-			const settled = await Promise.allSettled(tasks);
-			if (hasPrimaryFailure) {
-				throw primaryFailure;
+			if (state !== undefined) {
+				restoredState.set(sink.stateKey!, state);
 			}
-			const failed = settled.find(
+		}
+
+		if (this.workerGroup && checkpointOptions) {
+			registerWorkerGroupCommitter(this.workerGroup, graph.sinks, sinkContexts);
+		}
+
+		if (runtime.coordinator && checkpointSnapshot) {
+			const recovered = await runtime.coordinator.recover(
+				checkpointSnapshot,
+				runtime.checkpointSinks,
+				recoveryContexts(
+					checkpointSnapshot,
+					sinkContexts,
+					runtime.groupCheckpointSinks,
+				),
+			);
+			for (const [key, state] of recovered) {
+				restoredState.set(key, state);
+			}
+		}
+
+		if (this.workerGroup && checkpointOptions) {
+			if (this.workerGroup.workerIndex === 0) {
+				await this.workerGroup.checkpoints.broadcastRecovered();
+			} else {
+				await this.workerGroup.checkpoints.waitForRecovery(
+					this.settings.executionSignal,
+				);
+			}
+		}
+
+		for (const sink of graph.sinks) {
+			if (!this.hasLocalSinkSubtasks(sink)) continue;
+			const context = sinkContexts.get(sink.id)!;
+			await sink.open?.(context);
+		}
+	}
+
+	/**
+	 * Creates the stream of every node. Chains of local single-subtask
+	 * operators are fused, and a stream with several consumers is broadcast.
+	 */
+	private wireStreams(
+		sourceContext: SourceContext,
+	): Map<number, AttemptStream> {
+		const { graph } = this.settings;
+		const consumerCounts = countStreamConsumers(graph);
+		const streams = new Map<number, AttemptStream>();
+		const streamsMayHaveSideOutputs = new Map<number, boolean>();
+		for (const node of graph.nodes) {
+			const parentStream =
+				node.parents.length === 1 ? streams.get(node.parents[0]!) : undefined;
+			const parentMayHaveSideOutputs = node.parents.some(
+				(parent) => streamsMayHaveSideOutputs.get(parent) === true,
+			);
+			const canFuse =
+				!this.workerGroup &&
+				node.processElement !== undefined &&
+				node.parallelizable &&
+				node.parallelism === 1 &&
+				node.inputPartitioning === undefined &&
+				node.watermarkAlignment === undefined &&
+				node.rescaleState === undefined &&
+				!node.keyedStateful &&
+				!parentMayHaveSideOutputs &&
+				parentStream !== undefined &&
+				!(parentStream instanceof AsyncBroadcast);
+			let output: AsyncIterable<StreamElement<unknown>>;
+			if (canFuse) {
+				output =
+					parentStream instanceof FusedRecordStream
+						? new FusedRecordStream(
+								parentStream.input,
+								[...parentStream.stages, node],
+								sourceContext,
+							)
+						: new FusedRecordStream(parentStream, [node], sourceContext);
+			} else {
+				const inputs = node.parents.map((parent) => {
+					const stream = streams.get(parent)!;
+					const input =
+						stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
+					return streamsMayHaveSideOutputs.get(parent) === true &&
+						node.sideOutputMode !== "accept"
+						? dropSideOutputElements(input)
+						: input;
+				});
+				output = node.create(inputs, sourceContext);
+			}
+			streamsMayHaveSideOutputs.set(node.id, node.sideOutputMode === "emit");
+			const consumers = consumerCounts.get(node.id)!;
+			streams.set(
+				node.id,
+				consumers > 1
+					? new AsyncBroadcast(output, consumers, this.controller.signal)
+					: output,
+			);
+		}
+		return streams;
+	}
+
+	/**
+	 * Writes the input of one sink and finishes its checkpoints. A worker
+	 * without subtasks of the sink drains its share of the input. The first
+	 * sink failure aborts the attempt.
+	 */
+	private async runSink(
+		runtime: AttemptRuntime,
+		sink: StreamSinkRegistration,
+		streams: ReadonlyMap<number, AttemptStream>,
+	): Promise<SinkExecutionResult | undefined> {
+		const { coordinator, checkpointTriggers } = runtime;
+		const stream = streams.get(sink.nodeId)!;
+		const context = runtime.sinkContexts.get(sink.id)!;
+		try {
+			const subscribed =
+				stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
+			const inputs = this.partitionSinkInput(sink, subscribed, context);
+			const distributed = this.workerGroup !== undefined;
+			const hasLocalSubtasks = this.hasLocalSinkSubtasks(sink);
+			if (distributed && !hasLocalSubtasks) {
+				for (const input of inputs ?? []) {
+					for await (const element of input) void element;
+				}
+				return undefined;
+			}
+			let value: unknown;
+			if (sink.writeParallel) {
+				value = await sink.writeParallel(inputs!, context);
+			} else {
+				const sinkInput =
+					distributed || sink.inputPartitioner
+						? mergeStreamElements(inputs!)
+						: subscribed;
+				value = await sink.write(sinkInput, context);
+			}
+			if (this.settings.checkpointOptions) {
+				if (this.workerGroup) {
+					await this.workerGroup.checkpoints.finishSink(
+						this.checkpointSinkId(sink),
+					);
+				} else {
+					coordinator?.finishSink(sink.id);
+				}
+			}
+			return { id: sink.id, name: sink.name, value };
+		} catch (error) {
+			await coordinator?.fail(error, checkpointTriggers?.currentCheckpointId());
+			checkpointTriggers?.fail(error);
+			if (!this.controller.signal.aborted) {
+				this.hasPrimaryFailure = true;
+				this.primaryFailure = error;
+				this.controller.abort(error);
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * Splits the input of a sink across its subtasks, and across workers in a
+	 * group. A sink that reads one input directly gets undefined.
+	 */
+	private partitionSinkInput(
+		sink: StreamSinkRegistration,
+		subscribed: AsyncIterable<StreamElement<unknown>>,
+		context: SinkContext,
+	): readonly AsyncIterable<StreamElement<unknown>>[] | undefined {
+		const inputNode = this.settings.graph.nodes.find(
+			(node) => node.id === sink.nodeId,
+		);
+		const upstreamParallelism = inputNode!.parallelism;
+		const partitioner = sink.inputPartitioner ?? {
+			kind:
+				upstreamParallelism === sink.parallelism
+					? ("forward" as const)
+					: ("rebalance" as const),
+		};
+		if (this.workerGroup) {
+			return workerPartition(
+				subscribed,
+				partitioner,
+				upstreamParallelism,
+				sink.parallelism,
+				context.signal,
+				this.workerGroup,
+				`sink-input-${sink.id}`,
+				"sink",
+				sink.id,
+			);
+		}
+		if (!sink.writeParallel && !sink.inputPartitioner) return undefined;
+		return partitionStream(
+			subscribed,
+			partitioner,
+			upstreamParallelism,
+			sink.parallelism,
+			context.signal,
+		);
+	}
+
+	/** Reports the first sink failure, or waits for the exchanges and builds the result. */
+	private async finish(
+		runtime: AttemptRuntime,
+		settled: readonly PromiseSettledResult<SinkExecutionResult | undefined>[],
+	): Promise<StreamExecutionResult> {
+		if (this.hasPrimaryFailure) {
+			throw this.primaryFailure;
+		}
+		const failed = settled.find(
+			(result): result is PromiseRejectedResult => result.status === "rejected",
+		);
+		if (failed) {
+			throw failed.reason;
+		}
+		const fulfilled = settled as PromiseFulfilledResult<
+			SinkExecutionResult | undefined
+		>[];
+		await this.settings.workerRuntime?.exchange.waitForExchanges();
+		if (this.workerGroup && runtime.alignsWatermarks) {
+			await this.workerGroup.checkpoints.awaitWorkerGroupCompletion(
+				this.controller.signal,
+			);
+		}
+		const { metricRegistry } = runtime;
+		return {
+			jobName: this.settings.jobName,
+			executionId: this.settings.executionId,
+			durationMs: performance.now() - this.settings.started,
+			get metrics() {
+				return metricRegistry.snapshot();
+			},
+			sinks: fulfilled.flatMap(({ value }) =>
+				value === undefined ? [] : [value],
+			),
+		};
+	}
+
+	/**
+	 * Stops triggers and alignment, aborts the remaining work, and closes the
+	 * sinks and metric reporters. A close failure is reported only when the
+	 * attempt did not fail already.
+	 */
+	private async teardown(runtime: AttemptRuntime): Promise<void> {
+		runtime.checkpointTriggers?.close();
+		runtime.watermarkAlignment?.close();
+		this.settings.executionSignal?.removeEventListener(
+			"abort",
+			this.abortExecution,
+		);
+		if (!this.controller.signal.aborted) {
+			this.controller.abort(new Error("Stream execution completed"));
+		}
+		const closing = await Promise.allSettled(
+			this.settings.graph.sinks.map(async (sink) => {
+				if (!this.hasLocalSinkSubtasks(sink)) return;
+				const context = runtime.sinkContexts.get(sink.id);
+				if (context) await sink.close?.(context);
+			}),
+		);
+		await runtime.metricReporterRuntime.close();
+		if (!this.hasPrimaryFailure) {
+			const closeFailure = closing.find(
 				(result): result is PromiseRejectedResult =>
 					result.status === "rejected",
 			);
-			if (failed) {
-				throw failed.reason;
-			}
-			const fulfilled = settled as PromiseFulfilledResult<
-				SinkExecutionResult | undefined
-			>[];
-			await workerRuntime?.exchange.waitForExchanges();
-			if (distributedWorkers && alignmentRegistrations.length > 0) {
-				await workerRuntime.checkpoints.awaitWorkerGroupCompletion(
-					controller.signal,
-				);
-			}
-			executionResult = {
-				jobName,
-				executionId,
-				durationMs: performance.now() - started,
-				get metrics() {
-					return metricRegistry.snapshot();
-				},
-				sinks: fulfilled.flatMap(({ value }) =>
-					value === undefined ? [] : [value],
-				),
-			};
-		} catch (error) {
-			primaryFailure = error;
-			hasPrimaryFailure = true;
-		} finally {
-			checkpointTriggers?.close();
-			watermarkAlignment?.close();
-			executionSignal?.removeEventListener("abort", abortExecution);
-			if (!controller.signal.aborted) {
-				controller.abort(new Error("Stream execution completed"));
-			}
-			const closing = await Promise.allSettled(
-				graph.sinks.map(async (sink) => {
-					if (
-						workerSubtaskIndices(
-							workerRuntime,
-							"sink",
-							sink.id,
-							sink.parallelism,
-						).length === 0
-					)
-						return;
-					const context = sinkContexts.get(sink.id);
-					if (context) await sink.close?.(context);
-				}),
-			);
-			await metricReporterRuntime.close();
-			if (!hasPrimaryFailure) {
-				const closeFailure = closing.find(
-					(result): result is PromiseRejectedResult =>
-						result.status === "rejected",
-				);
-				if (closeFailure) throw closeFailure.reason;
-			}
+			if (closeFailure) throw closeFailure.reason;
 		}
-		if (hasPrimaryFailure) throw primaryFailure;
-		return executionResult!;
 	}
+}
+
+/**
+ * Waits for every checkpoint notification and rethrows a failure; several
+ * failures are reported together.
+ */
+async function settleNotifications(
+	notifications: readonly unknown[],
+	failureMessage: string,
+): Promise<void> {
+	const settled = await Promise.allSettled(notifications);
+	const errors = settled.flatMap((result) =>
+		result.status === "rejected" ? [result.reason] : [],
+	);
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) {
+		throw new AggregateError(errors, failureMessage);
+	}
+}
+
+/**
+ * Lets worker 0 acknowledge checkpoints and finish sinks for the other
+ * workers of a group.
+ */
+function registerWorkerGroupSinkHandlers(
+	workerGroup: WorkerRuntimeContext,
+	coordinator: CheckpointCoordinator,
+	groupCheckpointSinks: readonly WorkerGroupCheckpointSinkEntry[],
+	sinkContexts: ReadonlyMap<number, SinkContext>,
+): void {
+	const entriesById = new Map(
+		groupCheckpointSinks.map((entry) => [entry.checkpointSink.id, entry]),
+	);
+	workerGroup.checkpoints.registerAcknowledger(
+		async (checkpointSinkId, barrier, committable) => {
+			const entry = entriesById.get(checkpointSinkId);
+			const context = entry && sinkContexts.get(entry.sink.id);
+			if (!entry || !context) {
+				throw new Error(
+					`Checkpoint sink ${checkpointSinkId} is unavailable on worker 0`,
+				);
+			}
+			await coordinator.acknowledge(
+				entry.checkpointSink,
+				barrier,
+				committable,
+				context,
+			);
+		},
+	);
+	workerGroup.checkpoints.registerSinkFinisher((checkpointSinkId) =>
+		coordinator.finishSink(checkpointSinkId),
+	);
+}
+
+/** Lets worker 0 commit checkpoints on the sinks of this worker. */
+function registerWorkerGroupCommitter(
+	workerGroup: WorkerRuntimeContext,
+	sinks: readonly StreamSinkRegistration[],
+	sinkContexts: ReadonlyMap<number, SinkContext>,
+): void {
+	workerGroup.checkpoints.registerCommitter(
+		async (sinkId, barrier, committable, hasPendingCheckpointCommit) => {
+			const sink = sinks.find((candidate) => candidate.id === sinkId);
+			const context = sinkContexts.get(sinkId);
+			if (!sink?.commitCheckpoint || !context) {
+				throw new Error(`Sink ${sinkId} is unavailable for checkpoint commit`);
+			}
+			return sink.commitCheckpoint(
+				barrier,
+				committable,
+				hasPendingCheckpointCommit
+					? { ...context, hasPendingCheckpointCommit: true }
+					: context,
+			);
+		},
+	);
+}
+
+/** Checks that a stateful sink has a unique state key outside the reserved namespaces. */
+function validateSinkStateKey(
+	sink: StreamSinkRegistration,
+	stateKeys: Set<string>,
+): void {
+	if (
+		!sink.stateKey ||
+		sink.stateKey.startsWith("source:") ||
+		sink.stateKey.startsWith("operator:")
+	) {
+		throw new Error(
+			`Sink ${sink.name} must use a non-empty stateKey outside ` +
+				"the source: and operator: namespaces",
+		);
+	}
+	if (stateKeys.has(sink.stateKey)) {
+		throw new Error(`Duplicate sink state key ${sink.stateKey}`);
+	}
+	stateKeys.add(sink.stateKey);
+}
+
+/** The sink contexts for checkpoint recovery, keyed by checkpoint sink ID. */
+function recoveryContexts(
+	checkpointSnapshot: StreamCheckpointSnapshot,
+	sinkContexts: ReadonlyMap<number, SinkContext>,
+	groupCheckpointSinks: readonly WorkerGroupCheckpointSinkEntry[] | undefined,
+): Map<number, SinkContext> {
+	const contexts = new Map<number, SinkContext>();
+	if (groupCheckpointSinks) {
+		for (const entry of groupCheckpointSinks) {
+			const context = sinkContexts.get(entry.sink.id);
+			if (!context) continue;
+			contexts.set(entry.checkpointSink.id, {
+				...context,
+				hasPendingCheckpointCommit: checkpointSnapshot.pendingSinkCommits.has(
+					entry.checkpointSink.id,
+				),
+			});
+		}
+		return contexts;
+	}
+	for (const [sinkId, context] of sinkContexts) {
+		contexts.set(
+			sinkId,
+			checkpointSnapshot.pendingSinkCommits.has(sinkId)
+				? { ...context, hasPendingCheckpointCommit: true }
+				: context,
+		);
+	}
+	return contexts;
+}
+
+/** Counts the operators and sinks that read each node's stream. */
+function countStreamConsumers(graph: ExecutionGraph): Map<number, number> {
+	const consumerCounts = new Map<number, number>(
+		graph.nodes.map(({ id }): [number, number] => [id, 0]),
+	);
+	for (const node of graph.nodes) {
+		for (const parent of node.parents) {
+			consumerCounts.set(parent, consumerCounts.get(parent)! + 1);
+		}
+	}
+	for (const sink of graph.sinks) {
+		consumerCounts.set(sink.nodeId, consumerCounts.get(sink.nodeId)! + 1);
+	}
+	return consumerCounts;
 }
 
 interface WorkerGroupCheckpointSinkEntry {
@@ -1948,6 +2247,36 @@ function workerGroupExecutionFailure(
 			`configured restart strategy was not applied: ${reason}`,
 		{ cause: error },
 	);
+}
+
+/** Checks that a worker runtime matches its exchange and checkpoint clients. */
+function validateWorkerRuntime(workerRuntime: WorkerRuntimeContext): void {
+	const { workerIndex, workerCount, exchange } = workerRuntime;
+	if (
+		!Number.isSafeInteger(workerCount) ||
+		workerCount < 1 ||
+		!Number.isSafeInteger(workerIndex) ||
+		workerIndex < 0 ||
+		workerIndex >= workerCount ||
+		exchange.workerIndex !== workerIndex ||
+		exchange.workerCount !== workerCount ||
+		typeof workerRuntime.workerId !== "string" ||
+		workerRuntime.workerId.trim().length === 0 ||
+		(workerCount > 1 && !workerRuntime.schedule)
+	) {
+		throw new Error(
+			"Worker runtime context does not match its exchange client",
+		);
+	}
+	if (
+		workerCount > 1 &&
+		(workerRuntime.checkpoints.workerIndex !== workerIndex ||
+			workerRuntime.checkpoints.workerCount !== workerCount)
+	) {
+		throw new Error(
+			"Worker checkpoint context does not match its worker runtime",
+		);
+	}
 }
 
 function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {

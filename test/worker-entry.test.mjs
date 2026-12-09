@@ -401,3 +401,30 @@ test("worker entry rejects invalid worker indexes", async () => {
 		/Worker index must be a non-negative safe integer/u,
 	);
 });
+
+test("a worker process whose parent disconnects at once exits without an unhandled IPC error", async () => {
+	const { fork } = await import("node:child_process");
+	const jobModule = fileURLToPath(
+		new URL("./worker-entry-job.mjs", import.meta.url),
+	);
+	const child = fork(
+		fileURLToPath(new URL("../dist/stream/worker-entry.js", import.meta.url)),
+		[jobModule, "disconnect-before-ready"],
+		{ stdio: ["ignore", "ignore", "pipe", "ipc"] },
+	);
+	let stderr = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => {
+		stderr += chunk;
+	});
+	const exited = new Promise((resolve) => child.once("exit", resolve));
+	// The worker sends "ready" while it starts; the channel is already closed.
+	child.disconnect();
+	const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+	await exited;
+	clearTimeout(timer);
+	assert.doesNotMatch(
+		stderr,
+		/Unhandled 'error' event|ERR_IPC_CHANNEL_CLOSED|EPIPE/u,
+	);
+});

@@ -140,7 +140,11 @@ process.on("disconnect", () => {
 	runningJob?.cancel(error);
 });
 
-process.send?.({ type: "ready" });
+// Through sendMessage, so a parent that already closed the channel ends
+// this worker through the disconnect handler instead of an unhandled IPC
+// error. Any other send failure also fails the job's own reports, which
+// end the worker, and the parent's registration timeout covers the rest.
+void sendMessage({ type: "ready" }).catch(() => {});
 void runWorkerJob();
 
 async function runWorkerJob(): Promise<void> {

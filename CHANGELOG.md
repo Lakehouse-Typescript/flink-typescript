@@ -30,8 +30,23 @@
 - Value, list, and map state descriptors are invariant in their types, so a
   `MapStateDescriptor<string, number>` no longer widens to one of
   `number | string`.
-- `TimeWindowedStream.setParallelism()` returns a new stream instead of
-  changing the one it is called on. Use the stream it returns.
+- `TimeWindowedStream.setParallelism()`, `KeyedStream.setParallelism()`,
+  and `CountWindowedStream.setParallelism()` return a new stream instead of
+  changing the one they are called on. Use the stream they return: code
+  that calls `keyed.setParallelism(4);` as a statement and keeps using
+  `keyed` now runs at parallelism 1, without an error. Before, the type of
+  `keyed` still said parallelism 1 while its windows ran in parallel, so a
+  shared window process function type-checked and then failed at run time.
+- `filter()` and `filterRich()` narrow the stream's type when given a type
+  guard, including the guards TypeScript 5.5 infers, so an annotation wider
+  than the narrowed stream may no longer compile.
+- `DataStreamSink` and `KeyedStateContext` check their record and key
+  types: a `DataStreamSink<number>` is no longer a `DataStreamSink<string>`.
+- `SourceContext` no longer publishes the runtime hooks
+  `watermarkAlignment`, `createStateValueStorage`, and
+  `sourceReaderControl`.
+- The root and Iceberg declarations reference `@types/node`, which
+  TypeScript users need installed (it is an optional peer dependency).
 - Keyed and window aggregations (`reduce()`, `sum()`, `min()`, `max()`,
   `aggregate()`, and count windows) emit a copy of their result, so changing
   the emitted record downstream no longer changes the stored state. A result
@@ -99,6 +114,8 @@
 - An operator or sink that ignores the abort signal no longer blocks
   recovery or `cancel()`. After 6 seconds the job stops waiting and names
   the stuck operator.
+- `forEach()` sinks are typed by the record count they return, and `sum()`,
+  `min()`, and `max()` compile on a keyed stream of any parallelism.
 - A job whose source never waits on I/O no longer holds the event loop until
   it finishes. Sinks give timers a turn every 5 ms, so periodic checkpoints
   are taken, processing-time timers and heartbeats fire, and `cancel()` or

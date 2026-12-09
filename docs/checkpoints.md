@@ -138,8 +138,8 @@ host that exited is removed, and so are temporary files that an interrupted
 save left behind for more than 10 minutes. A lock from another host is never
 removed automatically; see
 [Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
-A failed load names the job and keeps the reason as the error's `cause`;
-catch it as `InvalidCheckpointFileError`. On Windows, the store skips flushing directory
+Loading a damaged checkpoint fails with `InvalidCheckpointFileError`, which
+names the job and keeps the reason as its `cause`. On Windows, the store skips flushing directory
 entries, which the platform does not support.
 
 ## Restore from a savepoint

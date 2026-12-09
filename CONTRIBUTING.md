@@ -23,9 +23,12 @@ npm run check
 ```
 
 `npm run check` runs the formatting check, linter, typecheck, tests,
-`npm run check:types`, and `npm run check:docs`. The types check compiles the
-API tests in `type-tests/` against the built declaration files, as users
-import them. The docs check typechecks every example in the README
+`npm run check:types`, `npm run check:package`, and `npm run check:docs`. The
+types check compiles the API tests in `type-tests/` against the built
+declaration files, as users import them. The package check packs the
+package as publishing would, installs the tarball into an empty project
+outside the repository, and confirms that each entry point imports, a job
+runs, and typed code compiles there. The docs check typechecks every example in the README
 and `docs/` that imports `flink-typescript`, and runs each example that shows
 its output to confirm it prints exactly that.
 

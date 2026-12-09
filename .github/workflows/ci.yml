@@ -31,6 +31,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run check:types
+      - run: npm run check:package
       - run: npm run check:docs
 
   os:

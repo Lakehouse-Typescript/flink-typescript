@@ -156,6 +156,10 @@
   GitHub Actions dependencies current.
 - `npm run check:types` compiles the API type tests against the published
   declaration files, and `prepublishOnly` runs the full check.
+- `npm run check:package` installs the packed tarball into an empty project
+  and checks that its entry points import, run a job, and typecheck.
+  Packing now builds from an empty `dist/`, so stale build output is never
+  published.
 - Setting parallelism on a keyed operator explains how to do it on the
   `KeyedStream` instead.
 - Without `onCommitError`, Kafka offset-commit failures are logged once per

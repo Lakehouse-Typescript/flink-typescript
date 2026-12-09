@@ -147,6 +147,23 @@ test("interval join applies exclusive bounds, timestamps pairs, and emits side o
 			),
 		/lower bound must not exceed/u,
 	);
+	for (const exclude of [
+		(window) => window.lowerBoundExclusive(),
+		(window) => window.upperBoundExclusive(),
+	]) {
+		assert.throws(
+			() =>
+				twoInputHarness((left, right) =>
+					exclude(
+						left
+							.keyBy((value) => value)
+							.intervalJoin(right.keyBy((value) => value))
+							.between(5, 5),
+					).process({ processElement() {} }),
+				),
+			/bounds \[5, 5\] with their exclusive ends left out match no records/u,
+		);
+	}
 	assert.throws(
 		() =>
 			twoInputHarness((left, right) =>

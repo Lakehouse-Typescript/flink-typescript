@@ -135,6 +135,12 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 			this.upperBoundMs,
 			this.upperIsExclusive ? -1 : 0,
 		);
+		if (lowerBound > upperBound) {
+			throw new RangeError(
+				`Interval join bounds [${this.lowerBoundMs}, ${this.upperBoundMs}] ` +
+					"with their exclusive ends left out match no records",
+			);
+		}
 		const leftBufferDescriptor = new MapStateDescriptor<number, IN1[]>(
 			"interval-join-left-buffer",
 		);

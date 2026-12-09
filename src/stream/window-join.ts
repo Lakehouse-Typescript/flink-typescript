@@ -318,7 +318,7 @@ interface WindowInfo {
  * `flatApply()`.
  */
 export class JoinedStreams<IN1, IN2> {
-	/** Pairs two streams for a window join, as `DataStream.join()` does. */
+	/** @internal Pairs two streams for a window join; use `DataStream.join()`. */
 	constructor(
 		private readonly first: DataStream<IN1>,
 		private readonly second: DataStream<IN2>,
@@ -497,7 +497,10 @@ class WindowedJoin<K, IN1, IN2> {
  * Continue with `where()`, `equalTo()`, and `window()`, then `apply()`.
  */
 export class CoGroupedStreams<IN1, IN2> {
-	/** Pairs two streams for a window co-group, as `DataStream.coGroup()` does. */
+	/**
+	 * @internal Pairs two streams for a window co-group; use
+	 * `DataStream.coGroup()`.
+	 */
 	constructor(
 		private readonly first: DataStream<IN1>,
 		private readonly second: DataStream<IN2>,

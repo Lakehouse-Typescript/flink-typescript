@@ -5,6 +5,16 @@ import test from "node:test";
 const declarations = (file) =>
 	readFile(new URL(`../dist/stream/${file}.d.ts`, import.meta.url), "utf8");
 
+/** The declaration of class `name` in `source`, whatever its type parameters. */
+function classDeclaration(source, name) {
+	const match = new RegExp(`^export declare class ${name}\\b`, "mu").exec(
+		source,
+	);
+	assert.ok(match, `${name} is declared`);
+	const end = source.indexOf("\n}", match.index);
+	return source.slice(match.index, end);
+}
+
 test("published declarations leave out the graph-building methods", async () => {
 	const environment = await declarations("execution-environment");
 	for (const name of [
@@ -31,17 +41,29 @@ test("published declarations leave out the graph-building methods", async () => 
 
 test("published stream classes have no public constructors or graph fields", async () => {
 	const dataStream = await declarations("data-stream");
-	const body = (name) => {
-		const start = dataStream.indexOf(`export declare class ${name}`);
-		assert.notEqual(start, -1, `${name} is declared`);
-		const end = dataStream.indexOf("\nexport ", start + 1);
-		return dataStream.slice(start, end === -1 ? undefined : end);
-	};
-	for (const name of ["DataStream<T>", "KeyedStream<K, T>"]) {
-		assert.doesNotMatch(body(name), /constructor\(/u, `${name} constructor`);
+	for (const name of ["DataStream", "KeyedStream", "BroadcastStream"]) {
+		assert.doesNotMatch(
+			classDeclaration(dataStream, name),
+			/constructor\(/u,
+			`${name} constructor`,
+		);
 	}
 	assert.doesNotMatch(
-		body("DataStream<T>"),
+		classDeclaration(dataStream, "DataStream"),
 		/readonly (environment|nodeId|inputPartitioner|parallelismTargets)\b/u,
 	);
+});
+
+test("published join and pattern streams have no public constructors", async () => {
+	for (const [file, name] of [
+		["window-join", "JoinedStreams"],
+		["window-join", "CoGroupedStreams"],
+		["cep", "PatternStream"],
+	]) {
+		assert.doesNotMatch(
+			classDeclaration(await declarations(file), name),
+			/constructor\(/u,
+			`${name} constructor`,
+		);
+	}
 });

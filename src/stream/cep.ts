@@ -170,7 +170,7 @@ interface PatternProcessState<T> {
 
 /** Select one output for every completed event pattern. */
 export class PatternStream<T> {
-	/** Wraps a stream of matches, as `match()` does. */
+	/** @internal Wraps a stream of matches; use `match()`. */
 	constructor(private readonly matches: DataStream<PatternMatch<T>>) {}
 
 	/**

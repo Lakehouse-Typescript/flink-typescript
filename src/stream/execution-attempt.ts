@@ -44,10 +44,11 @@ import type { MetricReporterRegistration } from "./metric-reporter-runtime.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
 import type { StreamElement, SinkContext, SourceContext } from "./types.js";
 import { isPromiseLike, isStreamSideOutput } from "./types.js";
-import type {
-	CheckpointOptions,
-	StreamCheckpointSnapshot,
-	StreamCheckpointStorage,
+import {
+	callCheckpointStorage,
+	type CheckpointOptions,
+	type StreamCheckpointSnapshot,
+	type StreamCheckpointStorage,
 } from "./checkpoint-storage.js";
 import type {
 	SinkExecutionResult,
@@ -452,8 +453,11 @@ export class ExecutionAttempt {
 					this.settings.executionSignal,
 				);
 			} else {
-				checkpointSnapshot =
-					await this.settings.checkpointStorage.load(jobName);
+				const storage = this.settings.checkpointStorage;
+				checkpointSnapshot = await callCheckpointStorage(
+					() => storage.load(jobName),
+					{ jobName, operation: "load" },
+				);
 			}
 		}
 		if (checkpointSnapshot) {

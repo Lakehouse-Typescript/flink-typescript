@@ -1,4 +1,8 @@
-import { mergeCheckpointStates } from "./checkpoint-storage.js";
+import {
+	callCheckpointStorage,
+	mergeCheckpointStates,
+	saveCheckpointSnapshot,
+} from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type {
 	StreamCheckpointSnapshot,
@@ -448,7 +452,14 @@ export class CheckpointCoordinator {
 			if (!states.has(key)) states.set(key, take(state));
 		}
 		if (missing.length === 0) return states;
-		const previous = await this.storage.load(this.jobName);
+		const previous = await callCheckpointStorage(
+			() => this.storage.load(this.jobName),
+			{
+				jobName: this.jobName,
+				operation: "load",
+				checkpointId: this.lastCompletedCheckpointId,
+			},
+		);
 		for (const key of missing) {
 			if (
 				previous?.checkpointId !== this.lastCompletedCheckpointId ||
@@ -541,7 +552,7 @@ export class CheckpointCoordinator {
 	 */
 	private save(snapshot: StreamCheckpointSnapshot): Promise<void> {
 		this.throwIfFailed();
-		const saving = this.storage.save(snapshot);
+		const saving = saveCheckpointSnapshot(this.storage, snapshot);
 		this.saves.add(saving);
 		const settle = () => {
 			this.saves.delete(saving);

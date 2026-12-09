@@ -21,12 +21,16 @@ export { TableQueryError } from "./stream/table-sql.js";
 export { CheckpointExpiredError } from "./stream/checkpoint-triggers.js";
 export { InvalidCheckpointFileError } from "./stream/checkpoint-file-format.js";
 export {
+	CheckpointStorageError,
 	FileCheckpointStorage,
 	FileSavepointStorage,
 	MemoryCheckpointStorage,
 } from "./stream/checkpoint-storage.js";
 export type {
 	CheckpointOptions,
+	CheckpointStorageErrorOptions,
+	CheckpointStorageOperation,
+	CheckpointStoragePhase,
 	StreamCheckpointSnapshot,
 	StreamCheckpointStorage,
 	StreamSavepointOperatorState,

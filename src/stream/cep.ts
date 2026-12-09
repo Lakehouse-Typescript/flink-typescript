@@ -1,5 +1,9 @@
-import { ValueStateDescriptor } from "./managed-state.js";
-import type { ValueState } from "./managed-state.js";
+import {
+	appendMapListValue,
+	MapStateDescriptor,
+	ValueStateDescriptor,
+} from "./managed-state.js";
+import type { MapState, ValueState } from "./managed-state.js";
 import type {
 	KeyedProcessContext,
 	KeyedProcessFunction,
@@ -154,18 +158,50 @@ interface PartialPatternMatch<T> {
 	readonly expiresAt: number | undefined;
 }
 
+/** A record that waits for the watermark, as version 1 state saved it. */
 interface PendingPatternEvent<T> {
 	readonly timestamp: number;
 	readonly sequence: bigint;
 	readonly value: T;
 }
 
+/** The partial matches of one key, as saved in the pattern's value state. */
 interface PatternProcessState<T> {
+	readonly kind: "cep";
+	readonly version: 2;
+	readonly partialMatches: readonly PartialPatternMatch<T>[];
+}
+
+/**
+ * The value state of builds before version 2, which also held the records
+ * that wait for the watermark. Reading and writing it whole for each record
+ * made bounded patterns quadratic in the number of waiting records.
+ */
+interface LegacyPatternProcessState<T> {
 	readonly kind: "cep";
 	readonly version: 1;
 	readonly partialMatches: readonly PartialPatternMatch<T>[];
 	readonly pendingEvents: readonly PendingPatternEvent<T>[];
 	readonly nextSequence: bigint;
+}
+
+/** What a key's pattern value state holds, in any saved layout. */
+interface SavedPatternState<T> {
+	readonly partialMatches: readonly PartialPatternMatch<T>[];
+	/** Waiting records, which only version 1 state holds. */
+	readonly pendingEvents: readonly PendingPatternEvent<T>[];
+}
+
+/** The keyed states of a pattern operator. */
+interface PatternStates<T> {
+	/** The partial matches. */
+	readonly matches: ValueState<PatternProcessState<T>>;
+	/**
+	 * Records that wait for the watermark, by timestamp, in arrival order.
+	 * Each timestamp has an event-time timer that matches its records, so
+	 * buffering a record costs the same however many records wait.
+	 */
+	readonly pending: MapState<number, T[]>;
 }
 
 /** Select one output for every completed event pattern. */
@@ -190,21 +226,25 @@ export class PatternStream<T> {
 export function createPatternProcessFunction<K, T>(
 	definition: PatternDefinition<T>,
 ): KeyedProcessFunction<K, T, PatternMatch<T>> {
-	const stateDescriptor = new ValueStateDescriptor<PatternProcessState<T>>(
+	const matchesDescriptor = new ValueStateDescriptor<PatternProcessState<T>>(
 		definition.stateName,
 	);
-	let patternState: ValueState<PatternProcessState<T>> | undefined;
+	const pendingDescriptor = new MapStateDescriptor<number, T[]>(
+		`${definition.stateName}:pending`,
+	);
+	let states: PatternStates<T> | undefined;
 
 	return {
 		open(runtimeContext) {
-			patternState = runtimeContext.getState(stateDescriptor);
+			states = {
+				matches: runtimeContext.getState(matchesDescriptor),
+				pending: runtimeContext.getMapState(pendingDescriptor),
+			};
 		},
 		async processElement(value, context, output) {
-			const state = requirePatternState(patternState);
-			const timestamp = context.timestamp;
-			const saved = readPatternState<T>(state.value());
+			const patternStates = requirePatternStates(states);
 			if (definition.withinMs !== undefined) {
-				bufferPatternEvent(state, saved, value, context);
+				bufferPatternEvent(patternStates.pending, value, context);
 				return;
 			}
 			// Unbounded patterns match records as they arrive, so they do not
@@ -212,48 +252,39 @@ export function createPatternProcessFunction<K, T>(
 			const next = await matchPatternRecord(
 				definition,
 				value,
-				timestamp,
-				saved.partialMatches,
+				context.timestamp,
+				readPartialMatches(patternStates),
 				context,
 				output,
 			);
-			if (next.length === 0 && saved.pendingEvents.length === 0) state.clear();
-			else state.update({ ...saved, partialMatches: next });
+			writePartialMatches(patternStates.matches, next);
 		},
 		async onTimer(timestamp, context, output) {
 			if (context.timeDomain !== "event-time") return;
-			const state = requirePatternState(patternState);
-			const saved = readPatternState<T>(state.value());
-			const due = saved.pendingEvents
-				.filter((event) => event.timestamp <= timestamp)
-				.sort(comparePatternEvents);
-			let partialMatches = saved.partialMatches;
-			for (const event of due) {
+			const patternStates = requirePatternStates(states);
+			let partialMatches = readPartialMatches(patternStates);
+			// Every waiting record has a timer at its timestamp, and timers fire
+			// in timestamp order, so the records due now are the ones at this
+			// timestamp.
+			const due = patternStates.pending.get(timestamp) ?? [];
+			patternStates.pending.remove(timestamp);
+			for (const value of due) {
 				partialMatches = await matchPatternRecord(
 					definition,
-					event.value,
-					event.timestamp,
+					value,
+					timestamp,
 					partialMatches,
 					context,
 					output,
 				);
 			}
-			const remainingMatches = partialMatches.filter(
-				(partial) =>
-					partial.expiresAt === undefined || partial.expiresAt > timestamp,
+			writePartialMatches(
+				patternStates.matches,
+				partialMatches.filter(
+					(partial) =>
+						partial.expiresAt === undefined || partial.expiresAt > timestamp,
+				),
 			);
-			const pendingEvents = saved.pendingEvents.filter(
-				(event) => event.timestamp > timestamp,
-			);
-			if (remainingMatches.length === 0 && pendingEvents.length === 0) {
-				state.clear();
-			} else {
-				state.update({
-					...saved,
-					partialMatches: remainingMatches,
-					pendingEvents,
-				});
-			}
 		},
 	};
 }
@@ -263,8 +294,7 @@ export function createPatternProcessFunction<K, T>(
  * watermark passes it, then match in timestamp order.
  */
 function bufferPatternEvent<K, T>(
-	state: ValueState<PatternProcessState<T>>,
-	saved: PatternProcessState<T>,
+	pending: MapState<number, T[]>,
 	value: T,
 	context: KeyedProcessContext<K>,
 ): void {
@@ -276,15 +306,42 @@ function bufferPatternEvent<K, T>(
 		throw new Error("Event-time CEP patterns require safe integer timestamps");
 	}
 	if (timestamp <= context.currentWatermark) return;
-	state.update({
-		...saved,
-		pendingEvents: [
-			...saved.pendingEvents,
-			{ timestamp, sequence: saved.nextSequence, value },
-		],
-		nextSequence: saved.nextSequence + 1n,
-	});
+	appendMapListValue(pending, timestamp, value);
 	context.timerService().registerEventTimeTimer(timestamp);
+}
+
+/**
+ * Returns the current key's partial matches. Version 1 state also holds
+ * waiting records; they move to the pending map first, ahead of records
+ * buffered since the restore at the same timestamps, which arrived later.
+ * Their timers were saved with them.
+ */
+function readPartialMatches<T>(
+	states: PatternStates<T>,
+): readonly PartialPatternMatch<T>[] {
+	const saved = readPatternState<T>(states.matches.value());
+	if (saved.pendingEvents.length > 0) {
+		const byTimestamp = new Map<number, T[]>();
+		for (const event of [...saved.pendingEvents].sort(comparePatternEvents)) {
+			const values = byTimestamp.get(event.timestamp) ?? [];
+			values.push(event.value);
+			byTimestamp.set(event.timestamp, values);
+		}
+		for (const [timestamp, values] of byTimestamp) {
+			const later = states.pending.get(timestamp) ?? [];
+			states.pending.put(timestamp, [...values, ...later]);
+		}
+		writePartialMatches(states.matches, saved.partialMatches);
+	}
+	return saved.partialMatches;
+}
+
+function writePartialMatches<T>(
+	state: ValueState<PatternProcessState<T>>,
+	partialMatches: readonly PartialPatternMatch<T>[],
+): void {
+	if (partialMatches.length === 0) state.clear();
+	else state.update({ kind: "cep", version: 2, partialMatches });
 }
 
 /**
@@ -410,40 +467,49 @@ async function stageAccepts<T>(
 	return true;
 }
 
-function readPatternState<T>(value: unknown): PatternProcessState<T> {
+/**
+ * Reads a key's pattern value state in any layout: version 2, version 1,
+ * which also holds waiting records, or the array of partial matches that
+ * builds before version 1 saved.
+ */
+function readPatternState<T>(value: unknown): SavedPatternState<T> {
 	if (value === undefined || value === null) {
-		return {
-			kind: "cep",
-			version: 1,
-			partialMatches: [],
-			pendingEvents: [],
-			nextSequence: 0n,
-		};
+		return { partialMatches: [], pendingEvents: [] };
 	}
 	if (Array.isArray(value)) {
 		return {
-			kind: "cep",
-			version: 1,
 			partialMatches: value as readonly PartialPatternMatch<T>[],
 			pendingEvents: [],
-			nextSequence: 0n,
 		};
 	}
-	if (!value || typeof value !== "object" || !("kind" in value)) {
+	if (typeof value !== "object" || !("kind" in value)) {
 		throw new Error("Invalid CEP checkpoint state");
 	}
-	const state = value as Partial<PatternProcessState<T>>;
+	const state = value as Partial<
+		PatternProcessState<T> | LegacyPatternProcessState<T>
+	>;
 	if (
-		state.kind !== "cep" ||
-		state.version !== 1 ||
-		!Array.isArray(state.partialMatches) ||
-		!Array.isArray(state.pendingEvents) ||
-		typeof state.nextSequence !== "bigint" ||
-		state.nextSequence < 0n
+		state.kind === "cep" &&
+		state.version === 2 &&
+		Array.isArray(state.partialMatches)
+	) {
+		return { partialMatches: state.partialMatches, pendingEvents: [] };
+	}
+	const legacy = state as Partial<LegacyPatternProcessState<T>>;
+	if (
+		legacy.kind !== "cep" ||
+		legacy.version !== 1 ||
+		!Array.isArray(legacy.partialMatches) ||
+		!Array.isArray(legacy.pendingEvents) ||
+		typeof legacy.nextSequence !== "bigint" ||
+		legacy.nextSequence < 0n
 	) {
 		throw new Error("Invalid CEP checkpoint state");
 	}
-	return state as PatternProcessState<T>;
+	return {
+		partialMatches: legacy.partialMatches,
+		pendingEvents: legacy.pendingEvents,
+	};
 }
 
 function comparePatternEvents<T>(
@@ -459,11 +525,11 @@ function comparePatternEvents<T>(
 			: 0;
 }
 
-function requirePatternState<T>(
-	state: ValueState<PatternProcessState<T>> | undefined,
-): ValueState<PatternProcessState<T>> {
-	if (!state) throw new Error("CEP state is not initialized");
-	return state;
+function requirePatternStates<T>(
+	states: PatternStates<T> | undefined,
+): PatternStates<T> {
+	if (!states) throw new Error("CEP state is not initialized");
+	return states;
 }
 
 function emptyPatternMatch<T>(): PatternMatch<T> {

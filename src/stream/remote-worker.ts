@@ -330,7 +330,11 @@ export class RunningRemoteWorkerGroup {
 		});
 		const registrationTimer = setTimeout(() => {
 			if (workerIndex === undefined) {
-				channel.close(new Error("Remote worker registration timed out"));
+				rejectRemoteWorker(
+					channel,
+					`Remote worker did not register within ${registrationFrameTimeoutMs} ms ` +
+						"of connecting",
+				);
 			}
 		}, registrationFrameTimeoutMs);
 		registrationTimer.unref();
@@ -443,10 +447,15 @@ export class RunningRemoteWorkerGroup {
 			.filter((_, index) => !this.registeredWorkers.has(index))
 			.map(({ id }) => id);
 		if (missing.length === 0) return;
+		const evicted = this.settings.admission?.evictedConnections ?? 0;
 		this.close(
 			new Error(
 				`Remote workers did not register within ${this.settings.registrationTimeoutMs} ms: ` +
-					missing.join(", "),
+					missing.join(", ") +
+					(evicted === 0
+						? ""
+						: `; the relay closed ${evicted} ${evicted === 1 ? "connection" : "connections"} ` +
+							"waiting to register because too many were waiting"),
 			),
 		);
 	}
@@ -689,6 +698,30 @@ async function registerOnce(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/**
+ * Explains a connection that the relay closed or reset before assigning
+ * the worker. The relay gives no reason in these cases, so the message
+ * lists what makes a relay do this.
+ */
+function closedBeforeAssignment(
+	error: Error,
+): RelayClosedBeforeAssignmentError | undefined {
+	const reset = retryableConnectionErrors.has(
+		(error as NodeJS.ErrnoException).code ?? "",
+	);
+	if (!reset && error.message !== "Worker network connection closed") {
+		return undefined;
+	}
+	return new RelayClosedBeforeAssignmentError(
+		`Remote worker relay ${reset ? `reset the connection (${error.message})` : "closed the connection"} ` +
+			"before assigning this worker. A relay does this without a reason when " +
+			"too many connections are waiting to register, when it does not accept " +
+			"the worker's TLS client certificate, or when it speaks a worker network " +
+			`protocol version other than ${WORKER_NETWORK_PROTOCOL_VERSION}`,
+		reset ? { cause: error } : undefined,
+	);
 }
 
 function isRetryableRegistrationFailure(error: unknown): boolean {
@@ -1005,14 +1038,7 @@ class RemoteWorkerSession {
 		this.connectionClosed = true;
 		this.stopMessages();
 		const reason =
-			!this.assignmentReceived &&
-			error.message === "Worker network connection closed"
-				? new RelayClosedBeforeAssignmentError(
-						"Remote worker relay closed the connection before assigning this " +
-							"worker; check that it accepts this worker and uses worker " +
-							`network protocol version ${WORKER_NETWORK_PROTOCOL_VERSION}`,
-					)
-				: error;
+			(!this.assignmentReceived && closedBeforeAssignment(error)) || error;
 		this.assignment.reject(reason);
 		this.schedule.reject(reason);
 		this.runningJob?.cancel(reason);

@@ -1341,6 +1341,8 @@ test("remote worker registration timeout closes a socket without a worker messag
 			socket.once("connect", resolve);
 			socket.once("error", reject);
 		});
+		// Read the relay's rejection so the end of the stream is seen.
+		socket.resume();
 		await new Promise((resolve) => socket.once("close", resolve));
 	} finally {
 		globalThis.setTimeout = originalSetTimeout;

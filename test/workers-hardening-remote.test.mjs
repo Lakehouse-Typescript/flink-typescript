@@ -322,11 +322,11 @@ test("connections from one address cannot crowd out connections from another", {
 		}
 		// Each flooding address keeps at most its share of the waiting slots,
 		// and the busiest address loses its oldest connection first.
-		const open = [];
-		for (const socket of flood) {
-			if (!(await closesWithin(socket, 50))) open.push(socket);
-		}
-		assert.ok(open.length <= 3, `${open.length} flooding connections open`);
+		const closed = await Promise.all(
+			flood.map((socket) => closesWithin(socket, 500)),
+		);
+		const open = closed.filter((wasClosed) => !wasClosed).length;
+		assert.ok(open <= 3, `${open} flooding connections open`);
 		assert.equal(early.destroyed, false);
 		const { channel, reply } = register(
 			early,
@@ -432,10 +432,100 @@ test("a remote worker gives up at its connect deadline and names the cause", {
 		);
 		assert.match(
 			error.message,
-			/closed the connection before assigning this worker|ECONNRESET/u,
+			/(closed|reset) the connection .*before assigning this worker\. A relay does this without a reason when too many connections are waiting to register/u,
 		);
+		assert.doesNotMatch(error.message, /accepts this worker/u);
 	} finally {
 		server.close();
+	}
+});
+
+test("a remote worker explains a relay that resets its connection", {
+	timeout: 20_000,
+}, async () => {
+	let connections = 0;
+	const { server, port } = await listenOnLoopback((socket) => {
+		connections += 1;
+		socket.once("data", () => socket.resetAndDestroy());
+	});
+	try {
+		await assert.rejects(
+			runRemoteWorkerModule(jobModule, {
+				endpoint: {
+					host: "127.0.0.1",
+					port,
+					token: "token",
+					tls: false,
+					maxFrameBytes: 1024,
+				},
+				workerId: "remote-a",
+				connectTimeoutMs: 400,
+			}),
+			(error) => {
+				assert.match(
+					error.message,
+					/: Remote worker relay reset the connection \(read ECONNRESET\) before assigning this worker\. /u,
+				);
+				assert.equal(error.cause.cause.code, "ECONNRESET");
+				return true;
+			},
+		);
+		assert.ok(connections > 1, `${connections} connections`);
+	} finally {
+		server.close();
+	}
+});
+
+test("a relay reports connections it closed to stay within its waiting limit", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers, {
+		maxUnauthenticatedConnections: 2,
+		registrationTimeoutMs: 1_000,
+	});
+	// With two slots one address may hold one, so each new connection
+	// closes the one before it.
+	const sockets = [];
+	for (let index = 0; index < 5; index += 1) {
+		sockets.push(await openSocket(group.endpoint));
+	}
+	try {
+		await assert.rejects(
+			group.completion,
+			/^Error: Remote workers did not register within 1000 ms: remote-a; the relay closed 4 connections waiting to register because too many were waiting$/u,
+		);
+	} finally {
+		for (const socket of sockets) socket.destroy();
+	}
+});
+
+test("a relay tells a connection that does not register in time why it closes", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers);
+	const originalSetTimeout = globalThis.setTimeout;
+	// Shorten only the relay's registration deadline for the next connection.
+	globalThis.setTimeout = (callback, delay, ...args) => {
+		if (delay !== 5_000) return originalSetTimeout(callback, delay, ...args);
+		globalThis.setTimeout = originalSetTimeout;
+		return originalSetTimeout(callback, 0, ...args);
+	};
+	try {
+		const channel = new WorkerSocketChannel(await openSocket(group.endpoint), {
+			initiallyAuthenticated: false,
+		});
+		const rejection = new Promise((resolve) => {
+			channel.onMessage(resolve);
+			channel.onClose(() => resolve("closed without a reason"));
+		});
+		assert.deepEqual(await rejection, {
+			type: "remote-rejected",
+			reason: "Remote worker did not register within 5000 ms of connecting",
+		});
+		channel.close();
+	} finally {
+		globalThis.setTimeout = originalSetTimeout;
+		await closeGroup(group);
 	}
 });
 

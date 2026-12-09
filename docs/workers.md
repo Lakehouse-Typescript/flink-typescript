@@ -298,6 +298,14 @@ Relays and workers speak worker network protocol version 2. Until a
 worker registers, both sides exchange only small JSON messages; the
 relay decodes structured job data only from registered workers.
 Upgrade relays and workers together: a relay rejects a worker on
-another protocol version with an error that names both versions, and
-a worker that reaches an older relay fails with an error that names
-the version it requires.
+another protocol version with an error that names both versions. An
+older relay closes the connection without a reason, so a worker that
+reaches one keeps trying until `connectTimeoutMs` and then fails with
+an error that lists why a relay closes a connection that way, including
+the protocol version the worker requires.
+
+When a relay rejects a registration, for example for a wrong token or
+a missed 5-second registration deadline, the worker's error gives the
+relay's reason. A connection that the relay closes to make room gets
+no reason; if workers then do not register in time, the group's error
+says how many waiting connections the relay closed.

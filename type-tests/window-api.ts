@@ -67,3 +67,29 @@ parallelWindow.setParallelism(1).process(processor);
 const runtimeParallelism: number = 2;
 // @ts-expect-error A parallelism known only at run time needs a factory.
 singleWindow.setParallelism(runtimeParallelism).process(processor);
+
+// A keyed stream's parallelism carries into its windows, so a shared
+// processor is only accepted at parallelism 1.
+const events = environment.fromElements<Event>({ key: 1, value: 2 });
+const parallelKeyed = events.keyBy((event) => event.key).setParallelism(3);
+parallelKeyed.windowTumbling(1_000).process(() => processor);
+parallelKeyed.windowSliding(1_000, 500).process(() => processor);
+parallelKeyed.windowSession(1_000).process(() => processor);
+// @ts-expect-error Parallel window processors are created per subtask.
+parallelKeyed.windowTumbling(1_000).process(processor);
+// @ts-expect-error Parallel window processors are created per subtask.
+parallelKeyed.windowSession(1_000).process(processor);
+const rekeyed = parallelKeyed.keyBy((event) => event.value);
+// @ts-expect-error Re-keying keeps the parallelism.
+rekeyed.windowTumbling(1_000).process(processor);
+const runtimeKeyed = events
+	.keyBy((event) => event.key)
+	.setParallelism(runtimeParallelism);
+// @ts-expect-error A parallelism known only at run time needs a factory.
+runtimeKeyed.windowTumbling(1_000).process(processor);
+events
+	.keyBy((event) => event.key)
+	.setParallelism(1)
+	.windowTumbling(1_000)
+	.process(processor);
+parallelKeyed.windowTumbling(1_000).setParallelism(1).process(processor);

@@ -9,9 +9,9 @@ export {
 	DataStreamSink,
 	KeyedBroadcastConnectedStreams,
 	KeyedConnectedStreams,
-	KeyedStream,
 	TimeWindowedStream,
 } from "./stream/data-stream.js";
+export { KeyedStream } from "./stream/keyed-stream.js";
 export type {
 	SinkFactoryValue,
 	TimestampAssigner,

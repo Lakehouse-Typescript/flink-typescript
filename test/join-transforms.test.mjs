@@ -12,6 +12,7 @@ import {
 	TumblingEventTimeWindows,
 	TumblingProcessingTimeWindows,
 } from "../dist/stream/window-join.js";
+import { KeyedStateBackend } from "../dist/stream/managed-state.js";
 import { OutputTag } from "../dist/stream/types.js";
 
 function twoInputHarness(build) {
@@ -1212,4 +1213,74 @@ test("window session state keeps both side buffers for each merged window", asyn
 	} finally {
 		KeyedConnectedStreams.prototype.process = originalProcess;
 	}
+});
+
+test("interval join rebuilds timestamp indexes from restored state when a shared function restarts", async () => {
+	const originalProcess = KeyedConnectedStreams.prototype.process;
+	let processor;
+	KeyedConnectedStreams.prototype.process = function (processorOrFactory) {
+		processor =
+			typeof processorOrFactory === "function"
+				? processorOrFactory()
+				: processorOrFactory;
+		return this.firstStream.environment.stream(99);
+	};
+	const emitted = [];
+	const output = {
+		collect(value) {
+			emitted.push(value);
+		},
+	};
+	const keyedContext = (timestamp) => ({
+		timestamp: () => timestamp,
+		currentWatermark: () => Number.NEGATIVE_INFINITY,
+		getCurrentKey: () => "a",
+		timerService: () => ({ registerEventTimeTimer() {} }),
+		output() {},
+	});
+	try {
+		twoInputHarness((left, right) =>
+			left
+				.keyBy((value) => value.key)
+				.intervalJoin(right.keyBy((value) => value.key))
+				.between(0, 5_000)
+				.process({
+					processElement(leftValue, rightValue, _context, collector) {
+						collector.collect(`${leftValue.id}+${rightValue.id}`);
+					},
+				}),
+		);
+
+		// First attempt: L is checkpointed, R joins it, then cleanup drops L.
+		const firstAttempt = new KeyedStateBackend();
+		await processor.open(firstAttempt);
+		firstAttempt.setCurrentKey("a");
+		await processor.processElement1(
+			{ key: "a", id: "L" },
+			keyedContext(1_000),
+			output,
+		);
+		const checkpoint = firstAttempt.snapshot();
+		await processor.processElement2(
+			{ key: "a", id: "R" },
+			keyedContext(3_000),
+			output,
+		);
+		await processor.onTimer(6_000, { getCurrentKey: () => "a" }, output);
+		await processor.close();
+
+		// Restart from the checkpoint with the same shared join function.
+		const restored = new KeyedStateBackend(checkpoint);
+		await processor.open(restored);
+		restored.setCurrentKey("a");
+		await processor.processElement2(
+			{ key: "a", id: "R" },
+			keyedContext(3_000),
+			output,
+		);
+		await processor.close();
+	} finally {
+		KeyedConnectedStreams.prototype.process = originalProcess;
+	}
+	assert.deepEqual(emitted, ["L+R", "L+R"]);
 });

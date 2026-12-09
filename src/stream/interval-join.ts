@@ -136,6 +136,9 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 
 			return {
 				open: async (state: KeyedStateContext<K>) => {
+					// A shared operator instance is reopened for every restart attempt.
+					// Drop cached indexes so they are rebuilt from the restored buffers.
+					timestampIndexes.clear();
 					leftBuffer = state.getMapState(leftBufferDescriptor);
 					rightBuffer = state.getMapState(rightBufferDescriptor);
 					await joinFunction.open?.();

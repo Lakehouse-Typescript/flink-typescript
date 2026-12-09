@@ -14,13 +14,20 @@ import {
 	submitJobModule,
 	submitWorkerGroup,
 } from "../dist/stream/worker-process.js";
+import { scheduleExecutionPlan } from "../dist/stream/worker-scheduler.js";
 import {
 	assertDetailedFailure,
 	detailedFailure,
 } from "./worker-fixture-detailed-failure-job.mjs";
+import { createStreamExecutionEnvironment as forwardedFailureEnvironment } from "./worker-fixture-forwarded-failure-job.mjs";
+import { runWorkerGroup } from "./worker-group-runner.mjs";
 
 const failingJob = new URL(
 	"./worker-fixture-detailed-failure-job.mjs",
+	import.meta.url,
+);
+const forwardedFailureJob = new URL(
+	"./worker-fixture-forwarded-failure-job.mjs",
 	import.meta.url,
 );
 
@@ -170,4 +177,32 @@ test("a remote worker failure too large for a frame is sent with less detail", a
 		/order 7 rejected/u,
 	);
 	await groupFailure;
+});
+
+test("a worker group reports the error of the worker where a failure began", {
+	timeout: 30_000,
+}, async () => {
+	const workers = [
+		{ id: "worker-a", slots: 1 },
+		{ id: "worker-b", slots: 1 },
+	];
+	const sinkWorkers = scheduleExecutionPlan(
+		forwardedFailureEnvironment({ workerIndex: 0 }).executionPlan(),
+		workers,
+	)
+		.tasks.filter(({ kind }) => kind === "sink")
+		.map(({ workerId }) => workerId);
+	assert.deepEqual(sinkWorkers.sort(), ["worker-a", "worker-b"]);
+	// Both workers fail with an error that wraps the failure they read, and
+	// either may report first. Each run must report the map's error.
+	for (let run = 0; run < 3; run += 1) {
+		await assert.rejects(
+			runWorkerGroup(forwardedFailureJob, workers, `forwarded-${run}`),
+			(error) => {
+				assertDetailedFailure(assert, error);
+				assert.doesNotMatch(error.stack, /readProducerChannel/u);
+				return true;
+			},
+		);
+	}
 });

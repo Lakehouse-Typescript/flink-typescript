@@ -323,6 +323,74 @@ test("worker groups reject inconsistent plans, malformed messages, and failed wo
 	);
 });
 
+test("worker groups report the first failure that crossed an exchange over the failures it caused", async () => {
+	let deliveryId = 0;
+	const publish = (coordinator, sourceWorker, payload) =>
+		coordinator.receive(sourceWorker, {
+			type: "exchange-publish",
+			deliveryId: ++deliveryId,
+			sourceWorker,
+			sourceSubtask: 0,
+			targetWorker: 1 - sourceWorker,
+			exchangeId: "edge",
+			targetSubtask: 0,
+			payload,
+		});
+	const original = {
+		name: "OrderRejectedError",
+		message: "order 7 rejected",
+		properties: { code: "E_ORDER" },
+	};
+	const wrapper = { name: "Error", message: "the sink read a failed input" };
+
+	// Either worker's wrapper of the failure reports the failure itself.
+	for (const reportingWorker of [0, 1]) {
+		const wrapped = new WorkerGroupCoordinator(workers);
+		const { sent } = endpoints(wrapped);
+		publish(wrapped, 1, { kind: "failure", message: "", error: original });
+		publish(wrapped, 0, {
+			kind: "failure",
+			message: "",
+			error: { name: "Error", message: "a later failure" },
+		});
+		await turn();
+		assert.equal(sent[0][0].type, "exchange-deliver");
+		wrapped.receive(reportingWorker, { type: "failed", error: wrapper });
+		await assert.rejects(wrapped.completion, (error) => {
+			assert.equal(error.name, "OrderRejectedError");
+			assert.equal(error.code, "E_ORDER");
+			return true;
+		});
+	}
+
+	// A report of the same error wins over a copy shortened to fit a frame.
+	const same = new WorkerGroupCoordinator(workers);
+	endpoints(same);
+	publish(same, 1, {
+		kind: "failure",
+		message: original.message,
+		error: { name: original.name, message: original.message },
+	});
+	same.receive(1, { type: "failed", error: original });
+	await assert.rejects(same.completion, (error) => error.code === "E_ORDER");
+
+	// Failures without a description, such as an older worker sends, and
+	// malformed payloads leave the report as it is.
+	const undescribed = new WorkerGroupCoordinator(workers);
+	endpoints(undescribed);
+	for (const payload of [
+		{ kind: "failure", message: "older worker" },
+		{ kind: "failure", message: "malformed", error: "not described" },
+		{ kind: "end" },
+		"not a payload",
+		undefined,
+	]) {
+		publish(undescribed, 1, payload);
+	}
+	undescribed.receive(0, { type: "failed", error: wrapper });
+	await assert.rejects(undescribed.completion, /the sink read a failed input/u);
+});
+
 test("worker groups fail when exchange relay transport fails", async () => {
 	const failure = new Error("exchange relay failed");
 	const coordinator = new WorkerGroupCoordinator(workers);

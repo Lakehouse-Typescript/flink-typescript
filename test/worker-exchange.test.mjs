@@ -5,6 +5,7 @@ import {
 	WorkerExchangeClient,
 	WorkerExchangeCoordinator,
 } from "../dist/stream/worker-exchange.js";
+import { WorkerFrameSizeError } from "../dist/stream/worker-network.js";
 
 function exchangeCluster(workerCount = 2) {
 	const clients = [];
@@ -1007,6 +1008,115 @@ test("worker exchange remembers source failures that arrive before subscription"
 		/publish transport failed/u,
 	);
 	source.close();
+});
+
+test("an exchange failure reaches its target with the producer's error details", async () => {
+	const { clients } = exchangeCluster();
+	const input = clients[1].input("detailed", 0, [
+		{ workerIndex: 0, subtaskIndex: 0 },
+	]);
+	const failure = new RangeError("upstream rejected", {
+		cause: new Error("inner"),
+	});
+	failure.code = "E_UPSTREAM";
+	const failed = clients[0].fail("detailed", 0, 1, 0, failure);
+	await assert.rejects(input[Symbol.asyncIterator]().next(), (error) => {
+		assert.equal(error.name, "RangeError");
+		assert.equal(error.message, "upstream rejected");
+		assert.equal(error.code, "E_UPSTREAM");
+		assert.equal(error.cause.message, "inner");
+		assert.equal(error.stack, failure.stack);
+		return true;
+	});
+	await failed;
+	await assert.rejects(
+		clients[0].fail("detailed", 0, 1, 0, failure),
+		/already ended/u,
+	);
+
+	// A producer on an older version sends only the message.
+	const target = new WorkerExchangeClient(1, 2, { send: async () => {} });
+	const legacyInput = target.input("legacy", 0, [
+		{ workerIndex: 0, subtaskIndex: 0 },
+	]);
+	target.handleMessage({
+		type: "exchange-deliver",
+		deliveryId: 1,
+		sourceWorker: 0,
+		sourceSubtask: 0,
+		targetWorker: 1,
+		exchangeId: "legacy",
+		targetSubtask: 0,
+		payload: { kind: "failure", message: "older producer failed" },
+	});
+	await assert.rejects(legacyInput[Symbol.asyncIterator]().next(), (error) => {
+		assert.equal(error.name, "Error");
+		assert.equal(error.message, "older producer failed");
+		return true;
+	});
+	target.close();
+});
+
+test("an exchange failure that does not fit a frame is sent with less detail", async () => {
+	const clients = [];
+	const coordinator = new WorkerExchangeCoordinator(2, async (index, message) =>
+		clients[index]?.handleMessage(message),
+	);
+	const attempts = [];
+	clients.push(
+		new WorkerExchangeClient(0, 2, {
+			send(message) {
+				const error = message.payload?.error;
+				if (error) {
+					attempts.push(Object.keys(error).sort().join(","));
+					// Only the name and message fit.
+					if (error.stack !== undefined || error.cause !== undefined) {
+						return Promise.reject(new WorkerFrameSizeError(2_000, 1_000));
+					}
+				}
+				return coordinator.handleMessage(0, message);
+			},
+		}),
+		new WorkerExchangeClient(1, 2, {
+			send: (message) => coordinator.handleMessage(1, message),
+		}),
+	);
+	const input = clients[1].input("large", 0, [
+		{ workerIndex: 0, subtaskIndex: 0 },
+	]);
+	const failure = new TypeError("large failure", { cause: new Error("inner") });
+	failure.code = "E_LARGE";
+	const failed = clients[0].fail("large", 0, 1, 0, failure);
+	await assert.rejects(input[Symbol.asyncIterator]().next(), (error) => {
+		assert.equal(error.name, "TypeError");
+		assert.equal(error.message, "large failure");
+		assert.equal(error.cause, undefined);
+		assert.equal(error.code, undefined);
+		return true;
+	});
+	await failed;
+	assert.deepEqual(attempts, [
+		"cause,message,name,properties,stack",
+		"message,name,stack",
+		"message,name",
+	]);
+
+	// The last attempt's frame error, and any other send error, rejects.
+	const tooLarge = new WorkerExchangeClient(0, 2, {
+		send: () => Promise.reject(new WorkerFrameSizeError(2_000, 1_000)),
+	});
+	await assert.rejects(
+		tooLarge.fail("large", 0, 1, 0, "plain failure"),
+		WorkerFrameSizeError,
+	);
+	const broken = new WorkerExchangeClient(0, 2, {
+		send: () => Promise.reject(new Error("transport down")),
+	});
+	await assert.rejects(
+		broken.fail("large", 0, 1, 0, failure),
+		/transport down/u,
+	);
+	for (const client of [...clients, tooLarge, broken]) client.close();
 });
 
 test("worker source relay reports handler failures and unregisters exact handlers", async () => {

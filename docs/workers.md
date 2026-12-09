@@ -253,6 +253,13 @@ check its `name` or `code` rather than `instanceof`. When a remote
 worker's error does not fit a message frame, the worker sends it again
 without its cause and properties, and then without its stack.
 
+A failure also crosses exchanges in the same form: a subtask on another
+worker that reads from a failed operator throws a copy of the
+operator's error. That worker, and the operator's own worker, may then
+fail with the copy or with an error of their own that wraps it, and
+either may report first. The group reports the error where the failure
+began, the first one that an exchange carried between workers.
+
 `cancel(reason)` asks every worker to stop. A worker that has not
 stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
 further `killTimeoutMs`. `completion` then rejects with the reason and

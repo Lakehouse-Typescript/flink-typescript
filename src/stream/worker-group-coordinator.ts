@@ -219,7 +219,12 @@ export class WorkerGroupCoordinator {
 				// example from a message that arrived during its shutdown, must not
 				// fail a group whose other workers may still succeed.
 				if (state.result === undefined)
-					this.finish(restoreWorkerError(message.error));
+					this.finish(
+						originalFailure(
+							this.exchangeCoordinator.firstExchangeFailure(),
+							restoreWorkerError(message.error),
+						),
+					);
 		}
 	}
 
@@ -863,6 +868,20 @@ function isWatermarkAlignmentParticipantId(value: unknown): value is string {
 		Number.isSafeInteger(subtaskIndex) &&
 		subtaskIndex >= 0
 	);
+}
+
+/**
+ * The error a failed group reports for a worker's failure `reported`. A
+ * failure that crossed an exchange earlier is where the group's failure
+ * began: workers that read it fail with a copy, or with their own error
+ * that wraps it. The report wins when it is that same error, as it may
+ * carry more of its details than the exchange could.
+ */
+function originalFailure(exchanged: Error | undefined, reported: Error): Error {
+	return exchanged &&
+		(exchanged.name !== reported.name || exchanged.message !== reported.message)
+		? exchanged
+		: reported;
 }
 
 function describeReason(reason: unknown): string {

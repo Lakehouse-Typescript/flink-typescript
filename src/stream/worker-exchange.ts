@@ -6,7 +6,14 @@ import {
 	oversizedCheckpointError,
 	WorkerFrameSizeError,
 } from "./worker-network.js";
-import { resolveTimeoutMs, startTimeout } from "./worker-protocol.js";
+import {
+	describeWorkerError,
+	reducedWorkerErrors,
+	resolveTimeoutMs,
+	restoreWorkerError,
+	startTimeout,
+	type WorkerError,
+} from "./worker-protocol.js";
 
 export const MAX_WORKER_EXCHANGE_BATCH_SIZE = 1_024;
 
@@ -25,7 +32,12 @@ type ExchangePayload =
 			readonly elements: readonly StreamElement<unknown>[];
 	  }
 	| { readonly kind: "end" }
-	| { readonly kind: "failure"; readonly message: string };
+	| {
+			readonly kind: "failure";
+			readonly message: string;
+			/** The producer's error, with its name, cause, and properties. */
+			readonly error?: WorkerError;
+	  };
 
 /**
  * A message between a worker's exchange client and the group coordinator:
@@ -249,6 +261,8 @@ interface PendingDelivery {
 export class WorkerExchangeCoordinator {
 	private readonly pending = new Map<string, PendingDelivery>();
 	private closed = false;
+	/** The first described failure that a worker sent to another worker. */
+	private firstFailure: WorkerError | undefined;
 
 	/**
 	 * Create the coordinator for a group of `workerCount` workers, which
@@ -264,6 +278,16 @@ export class WorkerExchangeCoordinator {
 		) => Promise<void>,
 	) {
 		validateWorkerCount(workerCount);
+	}
+
+	/**
+	 * @internal The error of the first failure that a worker sent to another
+	 * worker through an exchange, if it carried a described error. The
+	 * workers that read a failure fail with a copy of it, or with their own
+	 * error that wraps it, and can report that before the original.
+	 */
+	firstExchangeFailure(): Error | undefined {
+		return this.firstFailure && restoreWorkerError(this.firstFailure);
 	}
 
 	/**
@@ -451,6 +475,7 @@ export class WorkerExchangeCoordinator {
 			targetSubtask: message.targetSubtask,
 		};
 		this.pending.set(key, pending);
+		this.firstFailure ??= describedFailure(message.payload);
 		try {
 			await this.sendToWorker(message.targetWorker, {
 				...message,
@@ -1101,10 +1126,12 @@ export class WorkerExchangeClient {
 
 	/**
 	 * End this subtask's output to an exchange input with a failure: the
-	 * target's input throws an error with `error`'s message. Rejects if the
-	 * output already ended or failed.
+	 * target's input throws a copy of `error`, with its name, message, stack,
+	 * cause, and cloneable properties. When that does not fit a message
+	 * frame, the copy leaves out the cause and properties, then the stack.
+	 * Rejects if the output already ended or failed.
 	 */
-	fail(
+	async fail(
 		exchangeId: string,
 		sourceSubtask: number,
 		targetWorker: number,
@@ -1118,19 +1145,31 @@ export class WorkerExchangeClient {
 			targetSubtask,
 		);
 		if (this.endedOutputs.has(outputKey)) {
-			return Promise.reject(new Error("Exchange input has already ended"));
+			throw new Error("Exchange input has already ended");
 		}
 		this.endedOutputs.add(outputKey);
-		return this.publish(
-			exchangeId,
-			sourceSubtask,
-			targetWorker,
-			targetSubtask,
-			{
-				kind: "failure",
-				message: describeExchangeError(error),
-			},
-		);
+		const message = describeExchangeError(error);
+		const described = describeWorkerError(error);
+		const attempts = [described, ...reducedWorkerErrors(described)];
+		for (const [index, attempt] of attempts.entries()) {
+			try {
+				await this.publish(
+					exchangeId,
+					sourceSubtask,
+					targetWorker,
+					targetSubtask,
+					{
+						kind: "failure",
+						message,
+						error: attempt,
+					},
+				);
+				return;
+			} catch (failure) {
+				const last = index === attempts.length - 1;
+				if (last || !(failure instanceof WorkerFrameSizeError)) throw failure;
+			}
+		}
 	}
 
 	/**
@@ -1606,7 +1645,9 @@ export class WorkerExchangeClient {
 			if (!delivery) return;
 			if (delivery.payload.kind === "failure") {
 				await this.acknowledge(delivery.deliveryId, sourceWorker);
-				const failure = new Error(delivery.payload.message);
+				const { error, message } = delivery.payload;
+				const failure =
+					error === undefined ? new Error(message) : restoreWorkerError(error);
 				queue.close(failure, true);
 				throw failure;
 			}
@@ -2004,6 +2045,15 @@ function channelKey(
 		sourceSubtask,
 		targetSubtask,
 	]);
+}
+
+/** The described error of a failure payload, which a remote worker may omit. */
+function describedFailure(payload: unknown): WorkerError | undefined {
+	if (!payload || typeof payload !== "object") return undefined;
+	const { kind, error } = payload as { kind?: unknown; error?: unknown };
+	return kind === "failure" && error && typeof error === "object"
+		? (error as WorkerError)
+		: undefined;
 }
 
 function describeExchangeError(error: unknown): string {

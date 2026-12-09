@@ -338,8 +338,10 @@ export class CheckpointTriggerCoordinator {
 			() => this.expire(checkpointId),
 			this.checkpointTimeoutMs,
 		);
-		// An expiry timer alone must not keep a finished process alive.
-		this.expiryTimer.unref?.();
+		// The timer stays referenced: a job stuck on a checkpoint with nothing
+		// else pending must fail when the checkpoint expires, not let the
+		// process exit with the job unsettled. Completion, abort, and close
+		// clear it.
 	}
 
 	private clearExpiry(): void {

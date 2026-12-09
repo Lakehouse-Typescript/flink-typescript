@@ -120,7 +120,11 @@ test("a failing group delivers cancel to every worker before closing it", async 
 	}
 });
 
-test("a cancelled group fails once its workers outlast the cancel timeout", async () => {
+test("a cancelled group fails once its workers outlast the cancel timeout", async (t) => {
+	// Fake workers do not keep the event loop alive as worker processes do,
+	// and the cancel timer is unreferenced.
+	const keepAlive = setInterval(() => {}, 1_000);
+	t.after(() => clearInterval(keepAlive));
 	assert.throws(
 		() =>
 			new WorkerGroupCoordinator(workers, undefined, { cancelTimeoutMs: 0 }),

@@ -116,7 +116,10 @@ test("worker socket channels validate frames, listener lifecycle, and close erro
 		channel.send({ tooLarge: "payload" }),
 		/maximum frame size/u,
 	);
-	await assert.rejects(channel.send(() => {}));
+	await assert.rejects(
+		channel.send(() => {}),
+		/could not be cloned/u,
+	);
 	const firstListener = () => {};
 	const removeMessage = channel.onMessage(firstListener);
 	removeMessage();
@@ -409,7 +412,11 @@ test("worker socket channels answer protocol version 1 peers in their framing", 
 	socket.destroy();
 });
 
-test("worker socket channels exchange heartbeats and close silent peers", async () => {
+test("worker socket channels exchange heartbeats and close silent peers", async (t) => {
+	// Fake sockets do not keep the event loop alive as real sockets do, and
+	// the channel's own timers are unreferenced.
+	const keepAlive = setInterval(() => {}, 1_000);
+	t.after(() => clearInterval(keepAlive));
 	assert.throws(
 		() => new WorkerSocketChannel(new PassThrough(), { heartbeatTimeoutMs: 5 }),
 		/requires a heartbeat interval/u,
@@ -468,7 +475,11 @@ test("worker socket channels exchange heartbeats and close silent peers", async 
 	pending.close();
 });
 
-test("worker socket channels enable keepalive and bound graceful closes", async () => {
+test("worker socket channels enable keepalive and bound graceful closes", async (t) => {
+	// Fake sockets do not keep the event loop alive as real sockets do, and
+	// the channel's own timers are unreferenced.
+	const keepAlive = setInterval(() => {}, 1_000);
+	t.after(() => clearInterval(keepAlive));
 	class KeepAliveSocket extends EventEmitter {
 		keepAlive = [];
 		destroyed = false;

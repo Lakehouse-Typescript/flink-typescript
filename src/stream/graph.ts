@@ -59,6 +59,9 @@ export type StreamNodeFactory = (
  * `undefined` at parallelism 1, when restored state was saved at another
  * parallelism, max parallelism, or key-group hash. Returns the new states
  * by subtask index.
+ *
+ * Graph nodes take a {@link StateRescaler} instead; the package root still
+ * exports this positional form.
  */
 export type StreamNodeStateRescaler = (
 	states: ReadonlyMap<number | undefined, unknown>,
@@ -69,6 +72,31 @@ export type StreamNodeStateRescaler = (
 	newMaxParallelism?: number,
 	oldKeyGroupHashAlgorithm?: KeyGroupHashAlgorithm,
 	newKeyGroupHashAlgorithm?: KeyGroupHashAlgorithm,
+) => MaybePromise<ReadonlyMap<number | undefined, unknown>>;
+
+/** The saved state of one operator, and the layout to redistribute it to. */
+export interface StateRescaleRequest {
+	/** The saved state of each old subtask, by subtask index. */
+	readonly states: ReadonlyMap<number | undefined, unknown>;
+	readonly oldParallelism: number;
+	readonly newParallelism: number;
+	readonly context: SourceContext;
+	/** Defaults to `oldParallelism`. */
+	readonly oldMaxParallelism?: number | undefined;
+	/** Defaults to `newParallelism`. */
+	readonly newMaxParallelism?: number | undefined;
+	/** Defaults to Flink's key group hash. */
+	readonly oldKeyGroupHashAlgorithm?: KeyGroupHashAlgorithm | undefined;
+	/** Defaults to Flink's key group hash. */
+	readonly newKeyGroupHashAlgorithm?: KeyGroupHashAlgorithm | undefined;
+}
+
+/**
+ * Redistributes the saved state of a node's subtasks to its new subtasks,
+ * by new subtask index.
+ */
+export type StateRescaler = (
+	request: StateRescaleRequest,
 ) => MaybePromise<ReadonlyMap<number | undefined, unknown>>;
 
 /**
@@ -93,7 +121,7 @@ export interface TransformNodeOptions<T, U> {
 	 */
 	readonly parallelizable?: boolean | undefined;
 	/** Redistributes the node's checkpoint state when parallelism changes. */
-	readonly rescaleState?: StreamNodeStateRescaler | undefined;
+	readonly rescaleState?: StateRescaler | undefined;
 	/** How records reach the node's subtasks. */
 	readonly inputPartitioner?: StreamEdgePartitioner | undefined;
 	/** Whether the transform records its own input and output metrics. */
@@ -121,7 +149,7 @@ export interface TwoInputTransformNodeOptions {
 	/** Subtasks that run the node. Defaults to 1. */
 	readonly parallelism?: number | undefined;
 	/** Redistributes the node's checkpoint state when parallelism changes. */
-	readonly rescaleState?: StreamNodeStateRescaler | undefined;
+	readonly rescaleState?: StateRescaler | undefined;
 	/**
 	 * How each input reaches the subtasks. Defaults to partitioning the first
 	 * input and broadcasting the second.
@@ -150,7 +178,7 @@ export interface StreamNode {
 		| StreamInputPartitioning
 		| undefined
 	)[];
-	readonly rescaleState?: StreamNodeStateRescaler;
+	readonly rescaleState?: StateRescaler;
 	readonly watermarkAlignment?: WatermarkAlignmentConfig;
 	readonly parents: readonly number[];
 	readonly processElement?: (
@@ -315,7 +343,7 @@ export class StreamGraphBuilder {
 			parallelizable: parallelSource,
 			...(splitSource && { coordinatorPlacement: "worker-zero" as const }),
 			...(rescaleSubtaskStates && {
-				rescaleState: (states, oldParallelism, newParallelism, context) =>
+				rescaleState: ({ states, oldParallelism, newParallelism, context }) =>
 					rescaleSubtaskStates.call(
 						source,
 						oldParallelism,

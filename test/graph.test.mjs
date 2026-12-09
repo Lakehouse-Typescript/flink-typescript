@@ -1292,7 +1292,7 @@ test("two-input graph nodes preserve keyed and partitioned edge metadata", async
 		},
 		{
 			parallelism: 2,
-			rescaleState: (states) => states,
+			rescaleState: ({ states }) => states,
 			inputDistributions: [
 				{ kind: "partition", partitioner: { kind: "rebalance" } },
 				{ kind: "keyed", keySelector: (value) => value.key },

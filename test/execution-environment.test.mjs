@@ -2051,7 +2051,7 @@ test("savepoint restoration handles unsupported and invalid operator rescalers",
 	const initial = new StreamExecutionEnvironment();
 	initial.enableCheckpointing(10);
 	initial.setSavepointStorage(savepointStorage);
-	configure(initial, (states) => states);
+	configure(initial, ({ states }) => states);
 	await initial.execute("operator-rescaler-savepoint");
 	await initial.createSavepoint(
 		"memory://operator-rescaler",

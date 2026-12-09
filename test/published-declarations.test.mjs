@@ -41,9 +41,13 @@ test("published declarations leave out the graph-building methods", async () => 
 
 test("published stream classes have no public constructors or graph fields", async () => {
 	const dataStream = await declarations("data-stream");
-	for (const name of ["DataStream", "KeyedStream", "BroadcastStream"]) {
+	for (const [file, name] of [
+		["data-stream", "DataStream"],
+		["keyed-stream", "KeyedStream"],
+		["data-stream", "BroadcastStream"],
+	]) {
 		assert.doesNotMatch(
-			classDeclaration(dataStream, name),
+			classDeclaration(await declarations(file), name),
 			/constructor\(/u,
 			`${name} constructor`,
 		);

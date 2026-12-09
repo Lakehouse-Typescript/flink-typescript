@@ -886,6 +886,33 @@ export function sessionWindowAssigner<T>(
 	};
 }
 
+/**
+ * The assigner of windows of `sizeMs` that start every `slideMs`, aligned to
+ * the epoch plus `offsetMs`.
+ *
+ * @throws RangeError if `sizeMs` or `slideMs` is not a positive safe
+ * integer, or `offsetMs` is not a safe integer.
+ */
+export function slidingWindowAssigner(
+	sizeMs: number,
+	slideMs: number,
+	offsetMs: number,
+): FixedWindowAssigner {
+	validateSlidingWindow(sizeMs, slideMs, offsetMs);
+	return {
+		kind: "sliding",
+		sizeMs,
+		slideMs,
+		offsetMs,
+		descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
+	};
+}
+
+/** The assigner of one window for all records, which never fires. */
+export function globalWindowAssigner(): GlobalWindowAssigner {
+	return { kind: "global", descriptor: "global" };
+}
+
 export function validateWindow(sizeMs: number, offsetMs: number): void {
 	if (!Number.isSafeInteger(sizeMs) || sizeMs < 1) {
 		throw new RangeError("Window size must be a positive safe integer");

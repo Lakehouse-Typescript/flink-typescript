@@ -28,11 +28,7 @@ import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";
 import type { StateValueStorage } from "./managed-state.js";
-import {
-	FLINK_KEY_GROUP_HASH_ALGORITHM,
-	readRoutedKeyOr,
-	validateParallelism,
-} from "./local-exchange.js";
+import { readRoutedKeyOr, validateParallelism } from "./local-exchange.js";
 import type { AggregateFunction } from "./aggregate-function.js";
 import type { ProcessWindowFunction } from "./window-function.js";
 import type { MetricGroup, OperatorIoMetrics } from "./metrics.js";
@@ -334,25 +330,7 @@ export class CountWindowedStream<K, T> {
 				),
 			{
 				parallelism,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					_context,
-					oldMaxParallelism,
-					newMaxParallelism,
-					oldHash,
-					newHash,
-				) =>
-					rescaleKeyedCountWindowState<K, T>(
-						states,
-						oldParallelism,
-						newParallelism,
-						oldMaxParallelism ?? oldParallelism,
-						newMaxParallelism ?? newParallelism,
-						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: rescaleKeyedCountWindowState<K, T>,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 			},
@@ -789,26 +767,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			{
 				parallelism,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					_context,
-					oldMaxParallelism,
-					newMaxParallelism,
-					oldHash,
-					newHash,
-				) =>
-					rescaleWindowState<K, ACC>(
-						states,
-						oldParallelism,
-						newParallelism,
-						timeDomain === "processing-time",
-						oldMaxParallelism ?? oldParallelism,
-						newMaxParallelism ?? newParallelism,
-						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: (request) =>
+					rescaleWindowState<K, ACC>(request, timeDomain === "processing-time"),
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 				sideOutputMode: "emit",

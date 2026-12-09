@@ -6,12 +6,77 @@ import {
 	validateParallelism,
 } from "./local-exchange.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
+import type { StateRescaleRequest, StateRescaler } from "./graph.js";
+import { rescaleKeyedProcessState } from "./keyed-process-function.js";
+import { rescaleKeyedBroadcastProcessState } from "./keyed-broadcast-process-function.js";
+import type { MaybePromise } from "./types.js";
 import {
 	cloneWindows,
 	windowCheckpoint,
 	windowStateOwnerKey,
 } from "./window-runtime.js";
 import type { KeyedWindowState, WindowStateKey } from "./window-runtime.js";
+
+/**
+ * Adapts a rescale function that needs only the saved states and both
+ * parallelisms to a node's state rescaler.
+ */
+export function parallelismStateRescaler(
+	rescale: (
+		states: ReadonlyMap<number | undefined, unknown>,
+		oldParallelism: number,
+		newParallelism: number,
+	) => MaybePromise<ReadonlyMap<number | undefined, unknown>>,
+): StateRescaler {
+	return ({ states, oldParallelism, newParallelism }) =>
+		rescale(states, oldParallelism, newParallelism);
+}
+
+/** Rescales keyed process snapshots, keyed state and timers, by key group. */
+export function rescaleKeyedProcessNodeState({
+	states,
+	oldParallelism,
+	newParallelism,
+	oldMaxParallelism = oldParallelism,
+	newMaxParallelism = newParallelism,
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+}: StateRescaleRequest): ReadonlyMap<number | undefined, unknown> {
+	return rescaleKeyedProcessState(
+		states,
+		oldParallelism,
+		newParallelism,
+		undefined,
+		oldMaxParallelism,
+		newMaxParallelism,
+		oldKeyGroupHashAlgorithm,
+		newKeyGroupHashAlgorithm,
+	);
+}
+
+/**
+ * Rescales keyed broadcast process snapshots: keyed state and timers by key
+ * group, and the rest, such as broadcast state, as operator state.
+ */
+export function rescaleKeyedBroadcastNodeState({
+	states,
+	oldParallelism,
+	newParallelism,
+	oldMaxParallelism = oldParallelism,
+	newMaxParallelism = newParallelism,
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+}: StateRescaleRequest): ReadonlyMap<number | undefined, unknown> {
+	return rescaleKeyedBroadcastProcessState(
+		states,
+		oldParallelism,
+		newParallelism,
+		oldMaxParallelism,
+		newMaxParallelism,
+		oldKeyGroupHashAlgorithm,
+		newKeyGroupHashAlgorithm,
+	);
+}
 
 export interface CountWindowAccumulator<K, T> {
 	readonly key: K;
@@ -20,15 +85,15 @@ export interface CountWindowAccumulator<K, T> {
 	readonly values: T[];
 }
 
-export function rescaleKeyedCountWindowState<K, T>(
-	states: ReadonlyMap<number | undefined, unknown>,
-	oldParallelism: number,
-	newParallelism: number,
+export function rescaleKeyedCountWindowState<K, T>({
+	states,
+	oldParallelism,
+	newParallelism,
 	oldMaxParallelism = oldParallelism,
 	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-): ReadonlyMap<number | undefined, unknown> {
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+}: StateRescaleRequest): ReadonlyMap<number | undefined, unknown> {
 	validateParallelism(oldParallelism);
 	validateParallelism(newParallelism);
 	if (states.size !== oldParallelism) {
@@ -96,15 +161,15 @@ function isCountWindowAccumulator<K, T>(
 	);
 }
 
-export function rescaleKeyedReduceState<K, T>(
-	states: ReadonlyMap<number | undefined, unknown>,
-	oldParallelism: number,
-	newParallelism: number,
+export function rescaleKeyedReduceState<K, T>({
+	states,
+	oldParallelism,
+	newParallelism,
 	oldMaxParallelism = oldParallelism,
 	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-): ReadonlyMap<number | undefined, unknown> {
+	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+}: StateRescaleRequest): ReadonlyMap<number | undefined, unknown> {
 	validateParallelism(oldParallelism);
 	validateParallelism(newParallelism);
 	if (states.size !== oldParallelism) {
@@ -155,15 +220,22 @@ export function rescaleKeyedReduceState<K, T>(
 	return mapSubtaskStates(buckets, newParallelism);
 }
 
+/**
+ * Rescales window state by key group. `resetWatermark` drops the saved
+ * watermarks, as processing-time windows do, instead of requiring them to
+ * agree.
+ */
 export function rescaleWindowState<K, T>(
-	states: ReadonlyMap<number | undefined, unknown>,
-	oldParallelism: number,
-	newParallelism: number,
+	{
+		states,
+		oldParallelism,
+		newParallelism,
+		oldMaxParallelism = oldParallelism,
+		newMaxParallelism = newParallelism,
+		oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+		newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
+	}: StateRescaleRequest,
 	resetWatermark = false,
-	oldMaxParallelism = oldParallelism,
-	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
 ): ReadonlyMap<number | undefined, unknown> {
 	validateParallelism(oldParallelism);
 	validateParallelism(newParallelism);

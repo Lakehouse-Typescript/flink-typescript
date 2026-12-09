@@ -934,8 +934,8 @@ export class DataStream<T> {
 	 * Partitions the stream by the key `selector` returns, for keyed state,
 	 * rolling aggregations, windows, and keyed process functions. Keys are
 	 * compared by value, so equal objects are one key. Operators on the
-	 * returned stream run at parallelism 1 until its `setParallelism()` is
-	 * called.
+	 * returned stream run at parallelism 1; its `setParallelism()` returns a
+	 * keyed stream whose operators run at another.
 	 *
 	 * @example
 	 * ```ts
@@ -1257,12 +1257,11 @@ export class DataStream<T> {
  * function only when it is 1.
  */
 export class KeyedStream<K, T, PARALLELISM extends number = 1> {
-	private parallelism = 1;
-
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
+		private readonly parallelism = 1,
 	) {}
 
 	/**
@@ -1272,9 +1271,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	keyBy<K2>(
 		selector: (value: T) => MaybePromise<K2>,
 	): KeyedStream<K2, T, PARALLELISM> {
-		return this.input
-			.keyBy(selector)
-			.setParallelism(this.parallelism as PARALLELISM);
+		return new KeyedStream(this.input, selector, this.parallelism);
 	}
 
 	/**
@@ -1282,9 +1279,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * key itself rather than a promise.
 	 */
 	keyBySync<K2>(selector: (value: T) => K2): KeyedStream<K2, T, PARALLELISM> {
-		return new KeyedStream(this.input, selector).setParallelism(
-			this.parallelism as PARALLELISM,
-		);
+		return new KeyedStream(this.input, selector, this.parallelism);
 	}
 
 	/**
@@ -1704,14 +1699,21 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	}
 
 	/**
-	 * Sets the parallelism of the keyed operators and windows that follow,
-	 * and returns this stream typed with it.
+	 * Returns a copy of this keyed stream whose keyed operators, windows, and
+	 * keyed sinks run at `parallelism`, typed with it. This stream keeps its
+	 * own parallelism, so its type stays accurate: a stream typed for
+	 * parallelism 1 still runs with parallelism 1. Use the stream it returns.
+	 *
+	 * @throws RangeError if `parallelism` is not an integer from 1 to 32768.
 	 */
 	setParallelism<NEXT_PARALLELISM extends number>(
 		parallelism: NEXT_PARALLELISM,
 	): KeyedStream<K, T, NEXT_PARALLELISM> {
-		this.parallelism = validateParallelism(parallelism);
-		return this as unknown as KeyedStream<K, T, NEXT_PARALLELISM>;
+		return new KeyedStream<K, T, NEXT_PARALLELISM>(
+			this.input,
+			this.selector,
+			validateParallelism(parallelism),
+		);
 	}
 
 	/**

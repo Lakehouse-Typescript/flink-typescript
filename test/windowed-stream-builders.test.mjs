@@ -62,3 +62,51 @@ test("window setParallelism keeps lateness and the late-data tag", () => {
 		/Global windows require parallelism 1/u,
 	);
 });
+
+test("keyed setParallelism returns a new stream and leaves the original unchanged", () => {
+	const { stream, registrations } = harness();
+	const keyed = stream.keyBy((value) => value);
+	const parallel = keyed.setParallelism(3);
+	assert.notEqual(parallel, keyed);
+
+	// The original still has parallelism 1, as its type says, so its windows
+	// accept a shared processor.
+	keyed.windowTumbling(10).process(processor);
+	parallel.windowTumbling(10).process(() => processor);
+	assert.throws(
+		() => parallel.windowTumbling(10).process(processor),
+		/must be created by a factory/u,
+	);
+	keyed.reduce((left, right) => left + right);
+	parallel.reduce((left, right) => left + right);
+	keyed.countWindow(2).reduce((left, right) => left + right);
+	parallel.countWindow(2).reduce((left, right) => left + right);
+	parallel.keyBy((value) => `${value}`).reduce((left, right) => left + right);
+	assert.deepEqual(
+		registrations.map(({ parallelism }) => parallelism),
+		[1, 3, 1, 3, 1, 3, 3],
+	);
+	assert.throws(() => keyed.setParallelism(0), RangeError);
+});
+
+test("count window setParallelism returns a new stream and leaves the original unchanged", () => {
+	const { stream, registrations } = harness();
+	const window = stream.keyBy((value) => value).countWindow(2);
+	const parallel = window.setParallelism(2);
+	assert.notEqual(parallel, window);
+
+	window.reduce((left, right) => left + right);
+	parallel.reduce((left, right) => left + right);
+	parallel.aggregate({
+		createAccumulator: () => 0,
+		add: (value, accumulator) => accumulator + value,
+		getResult: (accumulator) => accumulator,
+		merge: (left, right) => left + right,
+	});
+	window.setParallelism(4).reduce((left, right) => left + right);
+	assert.deepEqual(
+		registrations.map(({ parallelism }) => parallelism),
+		[1, 2, 2, 4],
+	);
+	assert.throws(() => window.setParallelism(0), RangeError);
+});

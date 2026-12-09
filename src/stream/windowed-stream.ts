@@ -234,21 +234,27 @@ export class CountWindowedStream<K, T> {
 		private readonly selector: (value: T) => MaybePromise<K>,
 		private readonly size: number,
 		private readonly slide: number,
-		private parallelism = 1,
+		private readonly parallelism = 1,
 	) {
 		validateCountWindow(size, slide);
-		this.parallelism = validateParallelism(parallelism);
+		validateParallelism(parallelism);
 	}
 
 	/**
-	 * Sets the parallelism of the window operators that `reduce()` and
-	 * `aggregate()` create after this call, and returns this stream.
+	 * Returns a copy of this window stream whose `reduce()` and `aggregate()`
+	 * operators run at `parallelism`. This stream keeps its own parallelism,
+	 * so use the stream it returns.
 	 *
 	 * @throws RangeError if `parallelism` is not an integer from 1 to 32768.
 	 */
-	setParallelism(parallelism: number): this {
-		this.parallelism = validateParallelism(parallelism);
-		return this;
+	setParallelism(parallelism: number): CountWindowedStream<K, T> {
+		return new CountWindowedStream(
+			this.input,
+			this.selector,
+			this.size,
+			this.slide,
+			parallelism,
+		);
 	}
 
 	/**

@@ -9,6 +9,7 @@ On this page
 - [Read, transform, and collect records](#read-transform-and-collect-records)
 - [Read from a source](#read-from-a-source)
 - [Transform records](#transform-records)
+- [Don't change shared records](#dont-change-shared-records)
 - [Write to a sink](#write-to-a-sink)
 - [Enrich records with async I/O](#enrich-records-with-async-io)
 - [Build a split source](#build-a-split-source)
@@ -70,6 +71,64 @@ Use a source that saves its read position to [resume from a checkpoint](checkpoi
 - For synchronous callbacks, `mapSync()`, `assignTimestampsSync()`,
   `keyBySync()`, and window `reduceSync()` give the runtime a synchronous
   execution path. The regular variants accept promise-returning callbacks.
+
+## Don't change shared records
+
+When several operators read the same stream, every branch receives the
+same record objects: within a process, the runtime passes records
+between operators without copying them. A function that changes its
+input therefore changes what every other branch sees. A keyed
+`reduce()` keeps a key's first record object as its running value, so
+the change can corrupt its state too. Apache Flink, with object reuse
+off as it is by default, gives each branch its own copy, so code
+ported from Flink can break here.
+
+Treat records as read-only. Don't change a function's input, including
+the running value that `reduce()` passes in; return a new object
+instead, for example with `{ ...record, amount }`.
+
+In this example one branch totals purchases by customer and another
+converts amounts to cents. The first run converts by changing its
+input, which corrupts the totals; the second returns new objects.
+
+```js
+import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';
+
+async function totalsWith(toCents) {
+  const env = new StreamExecutionEnvironment();
+  const purchases = env.fromElements(
+    { customerId: 'a', amount: 12 },
+    { customerId: 'a', amount: 34 },
+  );
+  const totals = purchases
+    .keyBy((purchase) => purchase.customerId)
+    .reduce((total, purchase) => ({
+      ...purchase,
+      amount: total.amount + purchase.amount,
+    }))
+    .sinkTo(collectSink());
+  purchases.map(toCents).sinkTo(collectSink());
+  const result = await env.execute('purchase-totals');
+  return totals.valueFrom(result).map(({ value }) => value.amount);
+}
+
+// Changes its input: the totals branch sees amounts in cents.
+console.log(await totalsWith((purchase) => {
+  purchase.amount *= 100;
+  return purchase;
+}));
+
+// Returns a new object: the totals are unaffected.
+console.log(await totalsWith((purchase) => ({
+  ...purchase,
+  amount: purchase.amount * 100,
+})));
+```
+
+```text
+[ 1200, 4600 ]
+[ 12, 46 ]
+```
 
 ## Write to a sink
 

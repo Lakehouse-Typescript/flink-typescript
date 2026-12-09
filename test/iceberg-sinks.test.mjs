@@ -302,6 +302,95 @@ test("checkpointed sink stages each writer and publishes the batch after the bar
 	});
 });
 
+test("checkpointed sink stages plain-data row snapshots at every batch size", async () => {
+	class Purchase {
+		constructor(id) {
+			this.id = id;
+			this.payload = Buffer.from(`row-${id}`);
+			this.tags = ["new"];
+		}
+
+		get label() {
+			return `purchase-${this.id}`;
+		}
+	}
+	const temporaryRoot = await mkdtemp(
+		join(tmpdir(), "iceberg-sink-row-shape-test-"),
+	);
+	const stageRows = async (rowCount, checkpointingEnabled) => {
+		const table = createLocalTable();
+		const appended = [];
+		const transaction = table.transaction.bind(table);
+		table.transaction = (work, options) =>
+			transaction(
+				({ table: inner }) =>
+					work({
+						table: {
+							...inner,
+							async append(input, appendOptions) {
+								const rows = [];
+								for await (const row of input) rows.push(row);
+								appended.push(...rows);
+								return inner.append(rows, appendOptions);
+							},
+						},
+					}),
+				options,
+			);
+		const sink = icebergCheckpointedAppendSink(table, {
+			jobId: "row-shape",
+			sinkId: `rows-${rowCount}-${checkpointingEnabled}`,
+			checkpointEveryRecords: 2,
+			temporaryDirectory: join(temporaryRoot, `${rowCount}`),
+		});
+		const context = sinkContext({ checkpointingEnabled });
+		await sink.restoreState(context);
+		const rows = Array.from({ length: rowCount }, (_, id) => new Purchase(id));
+		if (!checkpointingEnabled) {
+			await sink.write(records(rows), context);
+			for (const row of rows) row.tags.push("changed");
+			return appended;
+		}
+		const { ready, release, writing } = startCheckpointedSinkWrite(
+			sink,
+			context,
+			rows,
+		);
+		await ready;
+		// Rows are captured when they reach the sink, not at the barrier.
+		for (const row of rows) row.tags.push("changed");
+		const barrier = checkpointBarrier(1);
+		const committable = await sink.prepareCheckpoint(barrier, context);
+		await sink.commitCheckpoint(barrier, committable, context);
+		release.resolve();
+		await writing;
+		return appended;
+	};
+
+	try {
+		for (const [rowCount, checkpointingEnabled] of [
+			[1, true],
+			[3, true],
+			[3, false],
+		]) {
+			const appended = await stageRows(rowCount, checkpointingEnabled);
+			assert.equal(appended.length, rowCount);
+			for (const row of appended) {
+				assert.equal(Object.getPrototypeOf(row), Object.prototype);
+				assert.equal(row.label, undefined);
+				assert.ok(Buffer.isBuffer(row.payload));
+				assert.deepEqual(row.tags, ["new"]);
+			}
+			assert.deepEqual(
+				appended.map(({ id }) => id).sort(),
+				Array.from({ length: rowCount }, (_, id) => id),
+			);
+		}
+	} finally {
+		await rm(temporaryRoot, { recursive: true, force: true });
+	}
+});
+
 test("checkpointed sink spills rows past its memory limit and cleans up files", async () => {
 	const temporaryRoot = await mkdtemp(
 		join(tmpdir(), "iceberg-sink-spill-test-"),
@@ -1054,11 +1143,34 @@ test("checkpointed sink hashes supported row values and rejects unstable values"
 	assert.equal(result?.recordsCommitted, 1n);
 	assert.equal(table.metadata.snapshots.length, 1);
 
-	const circular = {};
-	circular.self = circular;
+	// Values the structured clone algorithm rejects fail as the row arrives.
 	for (const [kind, invalid] of Object.entries({
 		function: { value: () => undefined },
 		symbol: { value: Symbol("row") },
+	})) {
+		const invalidSink = icebergCheckpointedAppendSink(createLocalTable(), {
+			jobId: "job",
+			sinkId: `uncloneable-${kind}`,
+			writerParallelism: 2,
+		});
+		const invalidContext = sinkContext({ checkpointingEnabled: true });
+		await invalidSink.restoreState(invalidContext);
+		await assert.rejects(
+			invalidSink.write(
+				(async function* () {
+					yield { value: invalid, timestamp: 1 };
+				})(),
+				invalidContext,
+			),
+			(error) =>
+				error instanceof TypeError &&
+				/structured-cloneable/u.test(error.message),
+		);
+	}
+
+	const circular = {};
+	circular.self = circular;
+	for (const [kind, invalid] of Object.entries({
 		invalidDate: { value: new Date(Number.NaN) },
 		circular: { value: circular },
 	})) {

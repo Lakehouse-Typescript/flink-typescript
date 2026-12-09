@@ -705,8 +705,13 @@ interface SpilledWriterFile {
 	rowCount: number;
 }
 
+/**
+ * Buffers one checkpoint's rows. Every row is snapshotted with `v8.serialize`
+ * when it arrives, whether it stays in memory or spills to disk, so staged
+ * rows have the same plain-data shape at any batch size.
+ */
 class CheckpointBatchBuffer<T extends object> {
-	private rows: T[] = [];
+	private rows: Buffer[] = [];
 	private directory: string | undefined;
 	private readonly writers = new Map<number, SpilledWriterFile>();
 	private rowCount = 0;
@@ -729,13 +734,14 @@ class CheckpointBatchBuffer<T extends object> {
 		if (!Number.isSafeInteger(this.rowCount + 1)) {
 			throw new RangeError("Iceberg checkpoint batch is too large");
 		}
+		const payload = serializeCheckpointRow(row);
 		if (!this.directory && this.rows.length < this.maxInMemoryRecords) {
-			this.rows.push(row);
+			this.rows.push(payload);
 			this.rowCount += 1;
 			return;
 		}
 		if (!this.directory) await this.startSpilling();
-		await this.writeSpilledRow(row);
+		await this.writeSpilledRow(payload);
 		this.rowCount += 1;
 	}
 
@@ -745,7 +751,7 @@ class CheckpointBatchBuffer<T extends object> {
 		}
 		this.taken = true;
 		if (!this.directory) {
-			const rows = this.rows;
+			const rows = this.rows.map((payload) => deserialize(payload) as T);
 			this.rows = [];
 			return { kind: "memory", rows, recordCount: this.rowCount };
 		}
@@ -788,13 +794,17 @@ class CheckpointBatchBuffer<T extends object> {
 		this.directory = await mkdtemp(
 			join(this.temporaryDirectory, "flink-iceberg-sink-"),
 		);
-		const rows = this.rows;
+		const payloads = this.rows;
 		this.rows = [];
-		for (const row of rows) await this.writeSpilledRow(row);
+		for (const payload of payloads) await this.writeSpilledRow(payload);
 	}
 
-	private async writeSpilledRow(row: T): Promise<void> {
-		const bucket = writerBucketFor(row, this.writerParallelism);
+	private async writeSpilledRow(payload: Buffer): Promise<void> {
+		// Route the row's plain-data snapshot, the same value later staged.
+		const bucket =
+			this.writerParallelism === 1
+				? 0
+				: writerBucketFor(deserialize(payload) as T, this.writerParallelism);
 		let writer = this.writers.get(bucket);
 		if (!writer) {
 			const path = join(this.directory!, `writer-${bucket}.bin`);
@@ -805,7 +815,6 @@ class CheckpointBatchBuffer<T extends object> {
 			};
 			this.writers.set(bucket, writer);
 		}
-		const payload = serialize(row);
 		if (payload.byteLength > 0xffff_ffff) {
 			throw new RangeError(
 				"Iceberg checkpoint row exceeds the spill format limit",
@@ -1039,7 +1048,7 @@ function createCheckpointedSink<T extends object>(
 
 			for await (const record of records) {
 				context.signal.throwIfAborted();
-				batch.push(record.value);
+				batch.push(snapshotCheckpointRow(record.value));
 				if (batch.length === settings.checkpointEveryRecords) {
 					checkpoint = await settings.commitBatch(
 						batch,
@@ -1245,9 +1254,28 @@ function checkpointWriterBatches<T extends object>(
 }
 
 function writerBucketFor(row: object, writerParallelism: number): number {
-	if (writerParallelism === 1) return 0;
 	const digest = createHash("sha256").update(stableSerialize(row)).digest();
 	return digest.readUInt32BE(0) % writerParallelism;
+}
+
+/**
+ * Snapshot a sink row as plain data, as the structured clone algorithm with
+ * Node's `v8` serializer does: class instances become plain objects with
+ * their own enumerable properties, and prototype getters and methods vanish.
+ */
+function serializeCheckpointRow(row: object): Buffer {
+	try {
+		return serialize(row);
+	} catch (cause) {
+		throw new TypeError(
+			"Iceberg sink rows must contain only structured-cloneable values",
+			{ cause },
+		);
+	}
+}
+
+function snapshotCheckpointRow<T extends object>(row: T): T {
+	return deserialize(serializeCheckpointRow(row)) as T;
 }
 
 async function* readSpilledRows<T>(

@@ -935,13 +935,17 @@ export function fixedWindowsFor(
 	return windows;
 }
 
+/**
+ * Mirrors Flink's TimeWindow.intersects: sessions that merely touch (one ends
+ * where the other starts) belong to the same session and are merged.
+ */
 export function sessionsConnect(
 	leftStart: number,
 	leftEnd: number,
 	rightStart: number,
 	rightEnd: number,
 ): boolean {
-	return leftStart < rightEnd && rightStart < leftEnd;
+	return leftStart <= rightEnd && rightStart <= leftEnd;
 }
 
 export function windowReduceName<T>(

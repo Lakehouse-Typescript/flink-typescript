@@ -71,7 +71,10 @@ Durations are in milliseconds.
 | Session, for bursts of activity separated by a gap | `windowSession(gap)` | `windowSessionProcessingTime(gap)` |
 
 Time windows work on keyed streams, and session gaps can be fixed or
-selected per event. Processing-time windows use the runtime clock. If a
+selected per event. A record's session covers `[timestamp, timestamp + gap)`,
+and sessions that overlap or touch merge, as in Flink. With a gap of
+`10`, records at `0` and `10` share the session `[0, 20)`, while a record
+at `30` starts a new one. Processing-time windows use the runtime clock. If a
 bounded job has open processing-time windows, it waits for them to fire.
 Checkpoint restore rebuilds pending window deadlines.
 

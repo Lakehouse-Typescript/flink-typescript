@@ -398,7 +398,7 @@ test("sliding windows exclude windows that end before the record", async () => {
 	);
 });
 
-test("session windows keep exactly touching intervals separate", async () => {
+test("session windows merge exactly touching intervals like Flink", async () => {
 	const environment = new StreamExecutionEnvironment();
 	const result = environment
 		.fromElements(
@@ -415,7 +415,7 @@ test("session windows keep exactly touching intervals separate", async () => {
 	const execution = await environment.execute("touching-sessions");
 	assert.deepEqual(
 		execution.sinks[0]?.value.map(({ value }) => value.value),
-		[1, 2],
+		[3],
 	);
 	assert.ok(result.id > 0);
 });

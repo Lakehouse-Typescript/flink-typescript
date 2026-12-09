@@ -43,11 +43,9 @@ Each worker registers with a token.
   the shared token from registering any of them. The relay fails to
   start when `workerTokens` names an unknown worker.
 - Tokens have 1 to 512 characters and must not be only whitespace.
-- The relay compares the UTF-8 bytes of a token with
-  `crypto.timingSafeEqual()` after checking that the lengths match. The
-  time a comparison takes does not depend on the token's content, but it
-  can reveal the token's length. That matters little for long random
-  tokens such as the generated default.
+- The relay hashes the received and expected tokens with SHA-256 and
+  compares the digests with `crypto.timingSafeEqual()`, so the time a
+  comparison takes reveals neither the token's content nor its length.
 - An unknown worker ID and a wrong token get the same rejection,
   `Worker identity or registration token is invalid`. A worker ID that
   is already connected cannot register again.
@@ -133,8 +131,9 @@ only check. After it, the relay treats the worker as part of the job:
   worker may send, and that exchange and source messages come from the
   worker they name. Only worker 0 may send checkpoint triggers,
   completions, and aborts. Within those rules a worker can send records
-  to any exchange input, acknowledge or fail checkpoints, fail the
-  group, and answer a pending savepoint request with any path.
+  to any exchange input, acknowledge or fail checkpoints, and fail the
+  group. Savepoints are requested from worker 0, and a savepoint reply
+  from any other worker fails the group.
 - **Certificates.** A client certificate is not bound to a worker ID,
   so one worker's certificate and another worker's token register that
   other worker.

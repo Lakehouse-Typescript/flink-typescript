@@ -97,3 +97,73 @@ test("aborting a checkpoint other than the active one keeps the active checkpoin
 	assert.equal(triggers.currentCheckpointId(), first);
 	triggers.close();
 });
+
+test("a request-mode source answers a checkpoint caught after a watermark without waiting for its next event", async () => {
+	const { StreamGraphBuilder } = await import("../dist/stream/graph.js");
+	const { attachCheckpointTriggers } = await import(
+		"../dist/stream/checkpoint-triggers.js"
+	);
+	const { MetricRegistry } = await import("../dist/stream/metrics.js");
+	const metricGroup = new MetricRegistry().rootGroup;
+	let snapshotTaken;
+	const snapshotted = new Promise((resolve) => {
+		snapshotTaken = resolve;
+	});
+	// The reader's next event depends on the checkpoint, like a split
+	// assignment that is held until the reader has snapshotted.
+	const source = {
+		supportsRestore: true,
+		checkpointMode: "request",
+		restoreState() {},
+		snapshotState(_context, checkpointId) {
+			if (checkpointId !== undefined) snapshotTaken();
+			return "state";
+		},
+		async *openWithCheckpoints() {
+			yield { kind: "watermark", timestamp: 1 };
+			await snapshotted;
+			yield { kind: "record", value: "after-checkpoint" };
+		},
+	};
+	const builder = new StreamGraphBuilder();
+	const sourceId = builder.addSource("held-split-source", source);
+	builder.addSink(sourceId, { async write() {} }, "sink");
+	const node = builder.executionGraph().nodes[0];
+	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+	const context = attachCheckpointTriggers(
+		{
+			executionId: "held-split",
+			jobName: "held-split",
+			signal: AbortSignal.timeout(2_000),
+			restoredState: new Map(),
+			metricGroup,
+			getMetricGroup: () => metricGroup,
+			checkpointingEnabled: true,
+		},
+		triggers,
+	);
+	const seen = [];
+	for await (const element of node.create([], context)) {
+		if (element.kind === "watermark") {
+			// The request arrives while the watermark is being consumed.
+			triggers.requestCheckpoint();
+			seen.push("watermark");
+			continue;
+		}
+		if (element.kind === "checkpoint") {
+			seen.push(
+				element.isTerminal ? "terminal" : `barrier-${element.checkpointId}`,
+			);
+			if (!element.isTerminal) await triggers.complete(element.checkpointId);
+			continue;
+		}
+		if (element.kind === undefined) seen.push(element.value);
+	}
+	assert.deepEqual(seen, [
+		"watermark",
+		"barrier-1",
+		"after-checkpoint",
+		"terminal",
+	]);
+	triggers.close();
+});

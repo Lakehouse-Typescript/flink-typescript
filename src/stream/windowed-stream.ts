@@ -1,6 +1,5 @@
 import type {
 	MaybePromise,
-	SourceContext,
 	StreamElement,
 	StreamRecord,
 	OutputTag,
@@ -28,6 +27,7 @@ import {
 import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";
+import type { StateValueStorage } from "./managed-state.js";
 import {
 	FLINK_KEY_GROUP_HASH_ALGORITHM,
 	readRoutedKey,
@@ -368,23 +368,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => value,
 			reducer,
 			reducer,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
 					(value) => [value],
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -443,23 +435,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => bufferWindowElement(value),
 			appendWindowElement,
 			mergeWindowElementBuffers,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrFactory,
 					isFactory,
 					restored,
 					windowElementValues,
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -530,23 +514,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			initialize,
 			addValue,
 			mergeValues,
-			(restored, metricGroup, context, operatorId) =>
+			(restored, metricGroup, createStateStorage) =>
 				createProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
 					async (value) => [await aggregateFunction.getResult(value)],
 					metricGroup,
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-global-state",
-					),
-					context.createStateValueStorage?.(
-						operatorId,
-						context.subtaskIndex,
-						"window-local-state",
-					),
+					createStateStorage("window-global-state"),
+					createStateStorage("window-local-state"),
 				),
 		);
 	}
@@ -559,8 +535,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		createRuntime: (
 			restored: WindowFunctionState<K> | undefined,
 			metricGroup: MetricGroup,
-			context: SourceContext,
-			operatorId: number,
+			createStateStorage: (storeName: string) => StateValueStorage | undefined,
 		) => WindowRuntime<K, ACC, OUT>,
 		synchronousCallbacks = false,
 	): DataStream<OUT> {
@@ -638,8 +613,14 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 							const runtime = createRuntime(
 								runtimeState,
 								subtaskMetricGroup(context.metricGroup, subtaskIndex),
-								context,
-								nodeId,
+								// The node context is shared by in-process subtasks, so the
+								// subtask index must come from the keyed operator.
+								(storeName) =>
+									context.createStateValueStorage?.(
+										nodeId,
+										subtaskIndex,
+										storeName,
+									),
 							);
 							const deadlines = new WindowDeadlineQueue();
 							if (assigner.kind !== "global") {

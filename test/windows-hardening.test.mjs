@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { StreamExecutionEnvironment } from "../dist/index.js";
+import {
+	FileSpillStateBackend,
+	StreamExecutionEnvironment,
+	ValueStateDescriptor,
+} from "../dist/index.js";
 import { DataStream } from "../dist/stream/data-stream.js";
 
 function harness(build) {
@@ -129,3 +136,141 @@ test("session reductions merge a late-arriving bridge that touches both sessions
 		{ value: { key: "a", total: 7 }, timestamp: 14 },
 	]);
 });
+
+for (const [name, build] of [
+	[
+		"process",
+		(windowed, seen) =>
+			windowed.process(() => ({
+				process(key, context, values, output) {
+					const state = context.globalState().getState(seen);
+					state.update((state.value() ?? 0) + [...values].length);
+					output.collect(`${key}:${state.value()}`);
+				},
+			})),
+	],
+	[
+		"reduce with a process function",
+		(windowed, seen) =>
+			windowed.reduce(
+				(left) => left,
+				() => ({
+					process(key, context, _values, output) {
+						const state = context.globalState().getState(seen);
+						state.update((state.value() ?? 0) + 1);
+						output.collect(`${key}:${state.value()}`);
+					},
+				}),
+			),
+	],
+	[
+		"aggregate with a process function",
+		(windowed, seen) =>
+			windowed.aggregate(
+				{
+					createAccumulator: () => 0,
+					add: (_value, count) => count + 1,
+					getResult: (count) => count,
+					merge: (left, right) => left + right,
+				},
+				() => ({
+					process(key, context, _values, output) {
+						const state = context.globalState().getState(seen);
+						state.update((state.value() ?? 0) + 1);
+						output.collect(`${key}:${state.value()}`);
+					},
+				}),
+			),
+	],
+]) {
+	test(`parallel ${name} windows restore spilled state for every subtask`, async () => {
+		const keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
+		const seen = new ValueStateDescriptor("seen", 0);
+		const savepoints = new Map();
+		const createSource = () => {
+			let restored = false;
+			return {
+				checkpointMode: "request",
+				restoreState(state) {
+					restored = state?.phase === 1;
+				},
+				snapshotState() {
+					return { phase: 1 };
+				},
+				openWithCheckpoints(context) {
+					if (restored) {
+						return keys.map((key, index) => ({
+							kind: "record",
+							value: { key },
+							timestamp: 100 + index,
+						}));
+					}
+					return (async function* () {
+						for (const [index, key] of keys.entries()) {
+							yield { kind: "record", value: { key }, timestamp: index };
+						}
+						yield { kind: "watermark", timestamp: 150 };
+						await new Promise((resolve) => {
+							context.signal.addEventListener("abort", resolve, { once: true });
+						});
+						context.signal.throwIfAborted();
+					})();
+				},
+			};
+		};
+		const configure = (env, directory, outputs, onOutput = () => {}) => {
+			env.setStateBackend(new FileSpillStateBackend({ directory }));
+			env.setSavepointStorage({
+				async save(path, snapshot) {
+					savepoints.set(path, snapshot);
+				},
+				async load(path) {
+					return savepoints.get(path);
+				},
+			});
+			const windowed = env
+				.fromSource(createSource(), "Spill Window Source")
+				.uid("spill-window-source")
+				.keyBy((record) => record.key)
+				.setParallelism(2)
+				.windowTumbling(100);
+			build(windowed, seen).forEach((value) => {
+				outputs.push(value);
+				onOutput();
+			});
+		};
+		const directory = await mkdtemp(join(tmpdir(), "flink-ts-window-spill-"));
+		try {
+			const firstOutputs = [];
+			let firedAll;
+			const fired = new Promise((resolve) => {
+				firedAll = resolve;
+			});
+			const first = new StreamExecutionEnvironment().enableCheckpointing(20);
+			configure(first, join(directory, "first"), firstOutputs, () => {
+				if (firstOutputs.length === keys.length) firedAll();
+			});
+			const running = first.submit(`spill-window-${name}`);
+			await fired;
+			await running.triggerSavepoint("memory://spill-window");
+			running.cancel(new Error("spill window savepoint captured"));
+			await assert.rejects(running.completion, /savepoint captured/u);
+			assert.deepEqual(
+				firstOutputs.sort(),
+				keys.map((key) => `${key}:1`),
+			);
+
+			const restoredOutputs = [];
+			const restored = new StreamExecutionEnvironment().enableCheckpointing(20);
+			restored.restoreFromSavepoint("memory://spill-window");
+			configure(restored, join(directory, "restored"), restoredOutputs);
+			await restored.execute(`spill-window-${name}`);
+			assert.deepEqual(
+				restoredOutputs.sort(),
+				keys.map((key) => `${key}:2`),
+			);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}

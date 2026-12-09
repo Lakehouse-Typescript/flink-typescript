@@ -193,11 +193,20 @@
 - No function in the source is longer than 150 lines, and the source has no
   import cycles. Operator fusion, the per-attempt runtime, worker-group
   checkpoints, and the source runtime have their own modules.
+  `npm run check:structure` enforces both rules.
+- Tests pin the key group and subtask of representative keys, and restore a
+  committed savepoint written by an earlier build at three parallelisms, so
+  a change to key hashing or state encoding fails the tests.
+- `npm test` also enforces 85% line and branch coverage for each file, and
+  operator fusion has behaviour tests (69% to 100% of lines covered).
+- Biome reports floating promises in `src/`.
 - Biome's recommended lint rules are on.
 - `npm run check:docs` typechecks every documentation example and runs each
   one that shows its output, failing when the output differs.
-- CI also runs the tests on macOS and Windows, and Dependabot keeps npm and
-  GitHub Actions dependencies current.
+- CI also runs the tests, structure, type, and package checks on macOS and
+  Windows, tests the oldest supported iceberg-typescript (0.1.2), and stops
+  any job that runs too long. Dependabot keeps npm and GitHub Actions
+  dependencies current.
 - `npm run check:types` compiles the API type tests against the published
   declaration files, and `prepublishOnly` runs the full check.
 - `npm run check:package` installs the packed tarball into an empty project

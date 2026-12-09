@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { StreamGraphBuilder } from "../dist/stream/graph.js";
 import { AsyncBroadcast } from "../dist/stream/async-broadcast.js";
+import { roundRobinShuffle } from "../dist/stream/local-exchange.js";
 import { STREAM_FAST_NEXT } from "../dist/stream/async-iterable.js";
 import { MetricRegistry } from "../dist/stream/metrics.js";
 
@@ -150,6 +151,25 @@ function abortingInput(controller) {
 		}),
 	};
 }
+
+test("an exchange observes an input read that fails after it aborts", async () => {
+	await withoutUnhandledRejections(async () => {
+		const controller = new AbortController();
+		const [first, second] = roundRobinShuffle(
+			abortingInput(controller),
+			2,
+			controller.signal,
+		);
+		await assert.rejects(
+			first[Symbol.asyncIterator]().next(),
+			/exchange cancelled/u,
+		);
+		await assert.rejects(
+			second[Symbol.asyncIterator]().next(),
+			/exchange cancelled/u,
+		);
+	});
+});
 
 test("a broadcast observes an input read that fails after it aborts", async () => {
 	await withoutUnhandledRejections(async () => {

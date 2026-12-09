@@ -11,14 +11,15 @@ import {
 	STREAM_FAST_NEXT_READERS,
 	STREAM_FAST_NEXT_RECORDS_ONLY,
 	transformAsyncIterable,
-	withAbort,
 	readStreamIteratorNext,
 } from "./async-iterable.js";
-import type { StreamFastNextIterator } from "./async-iterable.js";
-import { AsyncBroadcast } from "./async-broadcast.js";
+import type {
+	StreamFastNextIterator,
+	StreamFastNextReaderSet,
+} from "./async-iterable.js";
+import { AsyncBroadcast, readWithAbort } from "./async-broadcast.js";
 import { keyedValueToken } from "./managed-state.js";
 import { producerSubtaskOf, setProducerSubtask } from "./producer-subtask.js";
-import type { ProducerSubtask } from "./producer-subtask.js";
 import { MAX_WORKER_EXCHANGE_BATCH_SIZE } from "./worker-exchange.js";
 import type { MaybePromise, StreamElement, StreamRecord } from "./types.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
@@ -100,7 +101,6 @@ export function partitionStream<T>(
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateParallelism(upstreamParallelism);
 	validateParallelism(downstreamParallelism);
-
 	if (partitioner.kind === "broadcast") {
 		if (downstreamParallelism === 1) return [input];
 		const broadcast = new AsyncBroadcast(input, downstreamParallelism, signal);
@@ -108,102 +108,160 @@ export function partitionStream<T>(
 			broadcast.subscribe(),
 		);
 	}
-
-	if (partitioner.kind === "rebalance") {
-		if (downstreamParallelism === 1) return [input];
-		const nextByProducer = new Map<string, number>();
-		return exchangeRecords(input, downstreamParallelism, signal, (element) => {
-			const producer = producerSubtaskFor(element, upstreamParallelism);
-			const producerKey = `${producer.operatorId}:${producer.subtaskIndex}`;
-			const next = nextByProducer.get(producerKey) ?? 0;
-			nextByProducer.set(producerKey, next + 1);
-			return { index: next % downstreamParallelism, element };
-		});
-	}
-
-	if (partitioner.kind === "shuffle") {
-		if (downstreamParallelism === 1) return [input];
-		return exchangeRecords(input, downstreamParallelism, signal, (element) => ({
-			index: Math.floor(Math.random() * downstreamParallelism),
-			element,
-		}));
-	}
-
-	if (partitioner.kind === "global") {
-		if (downstreamParallelism === 1) return [input];
-		return exchangeRecords(input, downstreamParallelism, signal, (element) => ({
-			index: 0,
-			element,
-		}));
-	}
-
-	if (partitioner.kind === "forward") {
-		return exchangeRecords(input, downstreamParallelism, signal, (element) => {
-			const producer = producerSubtaskFor(element, upstreamParallelism);
-			if (producer.parallelism !== downstreamParallelism) {
-				throw new Error(
-					"Forward partitioning requires matching upstream and downstream parallelism",
-				);
-			}
-			return { index: producer.subtaskIndex, element };
-		});
-	}
-
 	if (partitioner.kind === "keyed") {
 		validateKeyGroupParallelism(
 			downstreamParallelism,
 			partitioner.maxParallelism,
 		);
 		if (downstreamParallelism === 1) return [input];
-		const partitionKey = createKeyPartitioner(
+		return exchangeRecords(input, downstreamParallelism, signal, {
+			keyed: {
+				selectKey: partitioner.selectKey,
+				partitionKey: createKeyPartitioner(
+					downstreamParallelism,
+					partitioner.maxParallelism,
+				),
+				tagKey: false,
+			},
+		});
+	}
+	if (
+		downstreamParallelism === 1 &&
+		(partitioner.kind === "rebalance" ||
+			partitioner.kind === "shuffle" ||
+			partitioner.kind === "global")
+	) {
+		return [input];
+	}
+	return exchangeRecords(input, downstreamParallelism, signal, {
+		routeRecord: recordRouter(
+			partitioner,
+			upstreamParallelism,
 			downstreamParallelism,
-			partitioner.maxParallelism,
-		);
-		return exchangeRecords(input, downstreamParallelism, signal, undefined, {
-			selectKey: partitioner.selectKey,
-			partitionKey,
-			smallIntegerPartitions: partitionKey.smallIntegerPartitions,
-		});
-	}
+		),
+	});
+}
 
-	if (partitioner.kind === "rescale") {
-		const nextByProducer = new Map<string, number>();
-		return exchangeRecords(input, downstreamParallelism, signal, (element) => {
-			const producer = producerSubtaskFor(element, upstreamParallelism);
-			const producerKey = `${producer.operatorId}:${producer.subtaskIndex}`;
-			const range = rescaleTargetRange(
-				producer.subtaskIndex,
-				producer.parallelism,
-				downstreamParallelism,
-			);
-			const next = nextByProducer.get(producerKey) ?? 0;
-			nextByProducer.set(producerKey, next + 1);
-			return {
-				index: range.start + (next % range.size),
-				element,
+function recordRouter<T>(
+	partitioner: Exclude<StreamEdgePartitioner, { kind: "broadcast" | "keyed" }>,
+	upstreamParallelism: number,
+	downstreamParallelism: number,
+): RecordRouter<T> {
+	switch (partitioner.kind) {
+		case "rebalance":
+			return rebalanceRouter(upstreamParallelism, downstreamParallelism);
+		case "rescale":
+			return rescaleRouter(upstreamParallelism, downstreamParallelism);
+		case "forward":
+			return (record) => {
+				if (upstreamParallelism !== downstreamParallelism) {
+					throw new Error(
+						"Forward partitioning requires matching upstream and downstream parallelism",
+					);
+				}
+				return producerSubtaskIndex(record, upstreamParallelism);
 			};
-		});
+		case "shuffle":
+			return () => Math.floor(Math.random() * downstreamParallelism);
+		case "global":
+			return () => 0;
+		case "custom":
+			return customRouter(partitioner, downstreamParallelism);
 	}
+}
 
-	return exchangeRecords(
-		input,
-		downstreamParallelism,
-		signal,
-		async (element) => {
-			const key = await partitioner.selectKey(element.value);
-			const index = await partitioner.partition(key, downstreamParallelism);
-			if (
-				!Number.isSafeInteger(index) ||
-				index < 0 ||
-				index >= downstreamParallelism
-			) {
-				throw new RangeError(
-					`Custom partitioner returned ${index}; expected an index from 0 to ${downstreamParallelism - 1}`,
-				);
-			}
-			return { index, element };
-		},
-	);
+/** Sends the records of each producer subtask to the targets in turn. */
+function rebalanceRouter<T>(
+	upstreamParallelism: number,
+	downstreamParallelism: number,
+): RecordRouter<T> {
+	const counters = new ProducerRecordCounters(upstreamParallelism);
+	return (record) => {
+		const producer = producerSubtaskOf(record);
+		const tagged =
+			producer !== undefined && producer.parallelism === upstreamParallelism;
+		const subtaskIndex = tagged ? producer.subtaskIndex : 0;
+		const next = counters.forOperator(tagged ? producer.operatorId : -1);
+		const index = next[subtaskIndex]!;
+		next[subtaskIndex] = index + 1 === downstreamParallelism ? 0 : index + 1;
+		return index;
+	};
+}
+
+/** Sends the records of each producer subtask to its own range of targets. */
+function rescaleRouter<T>(
+	upstreamParallelism: number,
+	downstreamParallelism: number,
+): RecordRouter<T> {
+	const rangeStarts = new Int32Array(upstreamParallelism);
+	const rangeSizes = new Int32Array(upstreamParallelism);
+	for (let index = 0; index < upstreamParallelism; index += 1) {
+		const range = rescaleTargetRange(
+			index,
+			upstreamParallelism,
+			downstreamParallelism,
+		);
+		rangeStarts[index] = range.start;
+		rangeSizes[index] = range.size;
+	}
+	const counters = new ProducerRecordCounters(upstreamParallelism);
+	return (record) => {
+		const producer = producerSubtaskOf(record);
+		const tagged =
+			producer !== undefined && producer.parallelism === upstreamParallelism;
+		const subtaskIndex = tagged ? producer.subtaskIndex : 0;
+		const next = counters.forOperator(tagged ? producer.operatorId : -1);
+		const offset = next[subtaskIndex]!;
+		next[subtaskIndex] =
+			offset + 1 === rangeSizes[subtaskIndex] ? 0 : offset + 1;
+		return rangeStarts[subtaskIndex]! + offset;
+	};
+}
+
+function customRouter<T>(
+	partitioner: Extract<StreamEdgePartitioner, { kind: "custom" }>,
+	downstreamParallelism: number,
+): RecordRouter<T> {
+	return async (record) => {
+		const key = await partitioner.selectKey(record.value);
+		const index = await partitioner.partition(key, downstreamParallelism);
+		if (
+			!Number.isSafeInteger(index) ||
+			index < 0 ||
+			index >= downstreamParallelism
+		) {
+			throw new RangeError(
+				`Custom partitioner returned ${index}; expected an index from 0 to ${downstreamParallelism - 1}`,
+			);
+		}
+		return index;
+	};
+}
+
+/**
+ * Keeps the next target offset of each producer subtask, grouped by producer
+ * operator. Records without a producer tag count as subtask 0 of operator -1.
+ */
+class ProducerRecordCounters {
+	private readonly byOperator = new Map<number, Int32Array>();
+	private lastOperatorId = 0;
+	private lastCounters: Int32Array | undefined;
+
+	constructor(private readonly upstreamParallelism: number) {}
+
+	forOperator(operatorId: number): Int32Array {
+		if (this.lastCounters !== undefined && operatorId === this.lastOperatorId) {
+			return this.lastCounters;
+		}
+		let counters = this.byOperator.get(operatorId);
+		if (counters === undefined) {
+			counters = new Int32Array(this.upstreamParallelism);
+			this.byOperator.set(operatorId, counters);
+		}
+		this.lastOperatorId = operatorId;
+		this.lastCounters = counters;
+		return counters;
+	}
 }
 
 function isStreamRecord<T>(
@@ -212,17 +270,15 @@ function isStreamRecord<T>(
 	return !isStreamControlElement(element);
 }
 
-function producerSubtaskFor<T>(
+/** The producer subtask of a record, or 0 if no tag matches the upstream. */
+function producerSubtaskIndex<T>(
 	element: StreamRecord<T>,
-	fallbackParallelism: number,
-): ProducerSubtask {
+	upstreamParallelism: number,
+): number {
 	const producer = producerSubtaskOf(element);
-	if (producer && producer.parallelism === fallbackParallelism) return producer;
-	return {
-		operatorId: -1,
-		subtaskIndex: 0,
-		parallelism: fallbackParallelism,
-	};
+	return producer !== undefined && producer.parallelism === upstreamParallelism
+		? producer.subtaskIndex
+		: 0;
 }
 
 function rescaleTargetRange(
@@ -383,33 +439,47 @@ export function keyedShuffle<T, K>(
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateKeyGroupParallelism(parallelism, maxParallelism);
 	if (parallelism === 1) {
-		if (!tagSingleSubtaskRecords) return [input];
-		return [
-			(async function* () {
-				for await (const element of withAbort(input, signal)) {
-					if (isStreamControlElement(element)) {
-						yield element;
-						continue;
-					}
-					const selected = keySelector(element.value);
-					const key = isPromiseLike(selected) ? await selected : selected;
-					yield withRoutedKey(element, key);
-				}
-			})(),
-		];
+		return tagSingleSubtaskRecords
+			? [withRoutedKeys(input, keySelector, signal)]
+			: [input];
 	}
-	const partitionKey = createKeyPartitioner(parallelism, maxParallelism);
-
-	return exchangeRecords(input, parallelism, signal, (element) => {
-		const selected = keySelector(element.value);
-		const route = (key: K) => {
-			return {
-				index: partitionKey(key),
-				element: withRoutedKey(element, key),
-			};
-		};
-		return isPromiseLike(selected) ? selected.then(route) : route(selected);
+	return exchangeRecords(input, parallelism, signal, {
+		keyed: {
+			selectKey: keySelector as (value: T) => MaybePromise<unknown>,
+			partitionKey: createKeyPartitioner(parallelism, maxParallelism),
+			tagKey: true,
+		},
 	});
+}
+
+/** Attaches the selected key to each record of a single keyed subtask. */
+async function* withRoutedKeys<T, K>(
+	input: AsyncIterable<StreamElement<T>>,
+	keySelector: (value: T) => MaybePromise<K>,
+	signal: AbortSignal,
+): AsyncGenerator<StreamElement<T>, void, unknown> {
+	const iterator = input[Symbol.asyncIterator]();
+	const abortSafe = isAbortSafeForRead(input);
+	let completed = false;
+	try {
+		while (true) {
+			const result = await readWithAbort(iterator, signal, abortSafe);
+			if (result.done) {
+				completed = true;
+				return;
+			}
+			const element = result.value;
+			if (isStreamControlElement(element)) {
+				yield element;
+				continue;
+			}
+			const selected = keySelector(element.value);
+			const key = isPromiseLike(selected) ? await selected : selected;
+			yield withRoutedKey(element, key);
+		}
+	} finally {
+		if (!completed) closeAsyncIteratorWithoutWaiting(iterator);
+	}
 }
 
 export function workerKeyedShuffle<T, K>(
@@ -629,80 +699,15 @@ function workerDistributeStreams<T>(
 		let failed = false;
 		try {
 			await Promise.all(
-				partitionedInputs.map(async (partition, subtaskIndex) => {
-					const target = targetTasks[subtaskIndex]!;
-					let batch: StreamElement<T>[] = [];
-					const flushBatch = async (): Promise<void> => {
-						if (batch.length === 0) return;
-						const elements = batch;
-						batch = [];
-						await workerRuntime.exchange.sendBatch(
-							exchangeId,
-							0,
-							target.workerIndex,
-							target.subtaskIndex,
-							elements,
-						);
-					};
-					const inputIterator = withAbort(partition, producerController.signal)[
-						Symbol.asyncIterator
-					]();
-					let inputCompleted = false;
-					let nextInput = readWorkerExchangeInput(inputIterator);
-					try {
-						while (true) {
-							producerController.signal.throwIfAborted();
-							let event: WorkerExchangeInputEvent<T> | { kind: "flush" };
-							if (batch.length === 0) {
-								event = await nextInput;
-							} else {
-								let timer: ReturnType<typeof setTimeout> | undefined;
-								const flushTimeout = new Promise<{ kind: "flush" }>(
-									(resolve) => {
-										timer = setTimeout(
-											() => resolve({ kind: "flush" }),
-											workerExchangeBatchFlushIntervalMs,
-										);
-									},
-								);
-								event = await Promise.race([nextInput, flushTimeout]);
-								if (timer !== undefined) clearTimeout(timer);
-							}
-							if (event.kind === "flush") {
-								await flushBatch();
-								continue;
-							}
-							if (event.kind === "error") throw event.error;
-							if (event.result.done) {
-								inputCompleted = true;
-								break;
-							}
-							nextInput = readWorkerExchangeInput(inputIterator);
-							const element = event.result.value;
-							producerController.signal.throwIfAborted();
-							if (isStreamControlElement(element)) {
-								await flushBatch();
-								await workerRuntime.exchange.send(
-									exchangeId,
-									0,
-									target.workerIndex,
-									target.subtaskIndex,
-									element,
-								);
-							} else {
-								batch.push(element);
-								if (batch.length === MAX_WORKER_EXCHANGE_BATCH_SIZE) {
-									await flushBatch();
-								}
-							}
-						}
-					} finally {
-						if (!inputCompleted) {
-							closeAsyncIteratorWithoutWaiting(inputIterator);
-						}
-					}
-					await flushBatch();
-				}),
+				partitionedInputs.map((partition, subtaskIndex) =>
+					sendPartitionToWorker(
+						partition,
+						targetTasks[subtaskIndex]!,
+						producerController.signal,
+						workerRuntime,
+						exchangeId,
+					),
+				),
 			);
 		} catch (error) {
 			failed = true;
@@ -711,8 +716,8 @@ function workerDistributeStreams<T>(
 		} finally {
 			signal.removeEventListener("abort", abortProducer);
 			await Promise.allSettled(
-				targetTasks.map((target) => {
-					const end = failed
+				targetTasks.map((target) =>
+					failed
 						? workerRuntime.exchange.fail(
 								exchangeId,
 								0,
@@ -725,9 +730,8 @@ function workerDistributeStreams<T>(
 								0,
 								target.workerIndex,
 								target.subtaskIndex,
-							);
-					return end;
-				}),
+							),
+				),
 			);
 		}
 		if (failed) throw failure;
@@ -741,6 +745,93 @@ function workerDistributeStreams<T>(
 			await producer;
 		})(),
 	);
+}
+
+/** Sends one partition to the worker that runs its target subtask. */
+async function sendPartitionToWorker<T>(
+	partition: AsyncIterable<StreamElement<T>>,
+	target: WorkerTargetTask,
+	signal: AbortSignal,
+	workerRuntime: WorkerRuntimeContext,
+	exchangeId: string,
+): Promise<void> {
+	const exchange = workerRuntime.exchange;
+	let batch: StreamElement<T>[] = [];
+	const flushBatch = async (): Promise<void> => {
+		if (batch.length === 0) return;
+		const elements = batch;
+		batch = [];
+		await exchange.sendBatch(
+			exchangeId,
+			0,
+			target.workerIndex,
+			target.subtaskIndex,
+			elements,
+		);
+	};
+	const inputIterator = partition[Symbol.asyncIterator]();
+	const abortSafe = isAbortSafeForRead(partition);
+	const readInput = () =>
+		readWorkerExchangeInput(inputIterator, signal, abortSafe);
+	let inputCompleted = false;
+	let nextInput = readInput();
+	try {
+		while (true) {
+			signal.throwIfAborted();
+			const event =
+				batch.length === 0 ? await nextInput : await raceBatchFlush(nextInput);
+			if (event.kind === "flush") {
+				await flushBatch();
+				continue;
+			}
+			if (event.kind === "error") throw event.error;
+			if (event.result.done) {
+				inputCompleted = true;
+				break;
+			}
+			nextInput = readInput();
+			const element = event.result.value;
+			signal.throwIfAborted();
+			if (isStreamControlElement(element)) {
+				await flushBatch();
+				await exchange.send(
+					exchangeId,
+					0,
+					target.workerIndex,
+					target.subtaskIndex,
+					element,
+				);
+			} else {
+				batch.push(element);
+				if (batch.length === MAX_WORKER_EXCHANGE_BATCH_SIZE) {
+					await flushBatch();
+				}
+			}
+		}
+	} finally {
+		if (!inputCompleted) {
+			closeAsyncIteratorWithoutWaiting(inputIterator);
+		}
+	}
+	await flushBatch();
+}
+
+/** Waits for the next input, or for the time to flush a partial batch. */
+async function raceBatchFlush<T>(
+	nextInput: Promise<WorkerExchangeInputEvent<T>>,
+): Promise<WorkerExchangeInputEvent<T> | { readonly kind: "flush" }> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const flushTimeout = new Promise<{ readonly kind: "flush" }>((resolve) => {
+		timer = setTimeout(
+			() => resolve({ kind: "flush" }),
+			workerExchangeBatchFlushIntervalMs,
+		);
+	});
+	try {
+		return await Promise.race([nextInput, flushTimeout]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 async function* emptyStream<T>(): AsyncGenerator<
@@ -758,9 +849,11 @@ type WorkerExchangeInputEvent<T> =
 
 function readWorkerExchangeInput<T>(
 	iterator: AsyncIterator<StreamElement<T>>,
+	signal: AbortSignal,
+	abortSafe: boolean,
 ): Promise<WorkerExchangeInputEvent<T>> {
 	return Promise.resolve()
-		.then(() => iterator.next())
+		.then(() => readWithAbort(iterator, signal, abortSafe))
 		.then(
 			(result) => ({ kind: "input" as const, result }),
 			(error: unknown) => ({ kind: "error" as const, error }),
@@ -778,257 +871,93 @@ export function roundRobinShuffle<T>(
 	}
 
 	let nextIndex = 0;
-	return exchangeRecords(input, parallelism, signal, (element) => {
-		const index = nextIndex;
-		nextIndex = (nextIndex + 1) % parallelism;
-		return { index, element };
+	return exchangeRecords(input, parallelism, signal, {
+		routeRecord: () => {
+			const index = nextIndex;
+			nextIndex = index + 1 === parallelism ? 0 : index + 1;
+			return index;
+		},
 	});
 }
+
+/** Picks the target subtask of a record. */
+type RecordRouter<T> = (record: StreamRecord<T>) => MaybePromise<number>;
+
+interface KeyedRecordRoute<T> {
+	readonly selectKey: (value: T) => MaybePromise<unknown>;
+	readonly partitionKey: (key: unknown) => number;
+	/** Attach the key to each record so the keyed operator can reuse it. */
+	readonly tagKey: boolean;
+}
+
+type ExchangeRoute<T> =
+	| { readonly routeRecord: RecordRouter<T>; readonly keyed?: undefined }
+	| { readonly keyed: KeyedRecordRoute<T>; readonly routeRecord?: undefined };
 
 function exchangeRecords<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	parallelism: number,
 	signal: AbortSignal,
-	routeRecord:
-		| ((element: StreamRecord<T>) => MaybePromise<
-				| number
-				| {
-						readonly index: number;
-						readonly element: StreamRecord<T>;
-				  }
-		  >)
-		| undefined,
-	keyedRoute?: {
-		readonly selectKey: (value: T) => MaybePromise<unknown>;
-		readonly partitionKey: (key: unknown) => number;
-		readonly smallIntegerPartitions: Int32Array;
-	},
+	route: ExchangeRoute<T>,
 ): readonly AsyncIterable<StreamElement<T>>[] {
-	const queues = Array.from(
-		{ length: parallelism },
-		() => new ExchangeQueue<StreamElement<T>>(exchangeQueueCapacity),
-	);
-	const producerController = new AbortController();
-	const producerSignal = producerController.signal;
-	let outputRecordsOnly = false;
-	const abortProducer = () => {
-		producerController.abort(signal.reason);
-		for (const queue of queues) {
-			queue.close(signal.reason, true);
+	return new RecordExchange(input, parallelism, signal, route).start();
+}
+
+type FastStreamIterator<T> = AsyncIterator<StreamElement<T>> &
+	StreamFastNextIterator<StreamElement<T>>;
+
+/**
+ * Moves records from one input into a bounded queue per target subtask.
+ * Records go to the subtask their route picks; control elements go to all.
+ */
+class RecordExchange<T> {
+	private readonly queues: ExchangeQueue<StreamElement<T>>[];
+	private readonly producerController = new AbortController();
+	private readonly producerSignal: AbortSignal;
+	private readonly routeRecord: RecordRouter<T> | undefined;
+	private readonly keyed: KeyedRecordRoute<T> | undefined;
+	private outputRecordsOnly = false;
+	private returnedConsumers = 0;
+	private readonly abortProducer = (): void => {
+		this.producerController.abort(this.signal.reason);
+		for (const queue of this.queues) {
+			queue.close(this.signal.reason, true);
 		}
 	};
-	signal.addEventListener("abort", abortProducer, { once: true });
-	if (signal.aborted) {
-		abortProducer();
+
+	constructor(
+		private readonly input: AsyncIterable<StreamElement<T>>,
+		parallelism: number,
+		private readonly signal: AbortSignal,
+		route: ExchangeRoute<T>,
+	) {
+		this.queues = Array.from(
+			{ length: parallelism },
+			() => new ExchangeQueue<StreamElement<T>>(exchangeQueueCapacity),
+		);
+		this.producerSignal = this.producerController.signal;
+		this.routeRecord = route.routeRecord;
+		this.keyed = route.keyed;
 	}
 
-	const producer = (async () => {
+	start(): readonly AsyncIterable<StreamElement<T>>[] {
+		this.signal.addEventListener("abort", this.abortProducer, { once: true });
+		if (this.signal.aborted) {
+			this.abortProducer();
+		}
+		this.produce().catch(() => {});
+		return this.queues.map((queue) => this.consumer(queue));
+	}
+
+	private async produce(): Promise<void> {
 		let failure: unknown;
 		let failed = false;
 		try {
-			const iterator = input[Symbol.asyncIterator]();
-			const fastIterator = iterator as AsyncIterator<StreamElement<T>> &
-				StreamFastNextIterator<StreamElement<T>>;
-			const fastNext = fastIterator[STREAM_FAST_NEXT];
-			const fastNextChecksAbort =
-				fastIterator[STREAM_FAST_NEXT_CHECKS_ABORT] === true;
-			let fastNextNoFallback =
-				fastIterator[STREAM_FAST_NEXT_NO_FALLBACK] === true;
-			outputRecordsOnly = keyedRoute !== undefined && fastNextNoFallback;
-			let probeFastNextNoFallback = !fastNextNoFallback;
+			const iterator = this.input[Symbol.asyncIterator]();
 			let completed = false;
 			try {
-				while (true) {
-					if (fastNextNoFallback && keyedRoute) {
-						const fastReaders = fastIterator[STREAM_FAST_NEXT_READERS];
-						if (fastReaders) {
-							const readerCount = fastReaders.readers.length;
-							const endedReaders = new Uint8Array(readerCount);
-							let endedReaderCount = 0;
-							let nextReader = fastReaders.nextIndex;
-							let prefetchedCount = fastReaders.prefetchedCount;
-							while (endedReaderCount < readerCount) {
-								if (producerSignal.aborted) throw producerSignal.reason;
-								let readerIndex = nextReader;
-								let fastElement:
-									| StreamElement<T>
-									| typeof STREAM_FAST_NEXT_DONE
-									| undefined;
-								if (prefetchedCount > 0) {
-									let foundPrefetched = false;
-									for (let attempt = 0; attempt < readerCount; attempt += 1) {
-										readerIndex = nextReader;
-										nextReader = (readerIndex + 1) % readerCount;
-										const prefetched = fastReaders.takePrefetched(readerIndex);
-										if (prefetched !== undefined) {
-											fastElement = prefetched;
-											prefetchedCount -= 1;
-											foundPrefetched = true;
-											break;
-										}
-									}
-									if (!foundPrefetched) {
-										throw new Error(
-											"A direct source reader lost a prefetched record",
-										);
-									}
-								} else {
-									while (endedReaders[nextReader]) {
-										nextReader = (nextReader + 1) % readerCount;
-									}
-									readerIndex = nextReader;
-									nextReader = (readerIndex + 1) % readerCount;
-									fastElement = fastReaders.readers[readerIndex]!(
-										producerSignal,
-										true,
-									);
-								}
-								if (fastElement === STREAM_FAST_NEXT_DONE) {
-									endedReaders[readerIndex] = 1;
-									endedReaderCount += 1;
-									continue;
-								}
-								if (fastElement === undefined) {
-									throw new Error(
-										"A no-fallback source reader returned no record",
-									);
-								}
-								const record = fastElement as StreamRecord<T>;
-								const selected = keyedRoute.selectKey(record.value);
-								let index: number;
-								if (typeof selected === "number") {
-									const smallIntegers = keyedRoute.smallIntegerPartitions;
-									index =
-										selected >= 0 &&
-										selected < smallIntegers.length &&
-										(selected | 0) === selected &&
-										(selected !== 0 || !Object.is(selected, -0))
-											? smallIntegers[selected]!
-											: keyedRoute.partitionKey(selected);
-								} else {
-									const key = isPromiseLike(selected)
-										? await selected
-										: selected;
-									index = keyedRoute.partitionKey(key);
-								}
-								const pushed = queues[index]!.push(record);
-								if (pushed) await pushed;
-							}
-							completed = true;
-							break;
-						}
-						while (true) {
-							if (!fastNextChecksAbort && producerSignal.aborted) {
-								throw producerSignal.reason;
-							}
-							const fastElement = fastNext!(producerSignal);
-							if (fastElement === STREAM_FAST_NEXT_DONE) {
-								completed = true;
-								break;
-							}
-							const record = fastElement as StreamRecord<T>;
-							const selected = keyedRoute.selectKey(record.value);
-							let index: number;
-							if (typeof selected === "number") {
-								const smallIntegers = keyedRoute.smallIntegerPartitions;
-								index =
-									selected >= 0 &&
-									selected < smallIntegers.length &&
-									(selected | 0) === selected &&
-									(selected !== 0 || !Object.is(selected, -0))
-										? smallIntegers[selected]!
-										: keyedRoute.partitionKey(selected);
-							} else {
-								const key = isPromiseLike(selected) ? await selected : selected;
-								index = keyedRoute.partitionKey(key);
-							}
-							const pushed = queues[index]!.push(record);
-							if (pushed) await pushed;
-						}
-						break;
-					}
-					if (!fastNextChecksAbort && producerSignal.aborted) {
-						throw producerSignal.reason;
-					}
-					let element: StreamElement<T>;
-					if (fastNextNoFallback) {
-						const fastElement = fastNext!(producerController.signal);
-						if (fastElement === STREAM_FAST_NEXT_DONE) {
-							completed = true;
-							break;
-						}
-						element = fastElement as StreamElement<T>;
-					} else {
-						let synchronousRead = true;
-						const fastElement = fastNext?.(producerController.signal);
-						if (probeFastNextNoFallback) {
-							fastNextNoFallback =
-								fastIterator[STREAM_FAST_NEXT_NO_FALLBACK] === true;
-							outputRecordsOnly =
-								keyedRoute !== undefined && fastNextNoFallback;
-							probeFastNextNoFallback = false;
-						}
-						if (fastElement === STREAM_FAST_NEXT_DONE) {
-							completed = true;
-							break;
-						}
-						if (fastNextNoFallback) {
-							element = fastElement as StreamElement<T>;
-						} else if (fastElement !== undefined) {
-							element = fastElement;
-						} else {
-							const next = readStreamIteratorNext(iterator);
-							let result: IteratorResult<StreamElement<T>>;
-							if (isPromiseLike(next)) {
-								synchronousRead = false;
-								result = isAbortSafeForRead(input)
-									? await next
-									: await awaitWithAbort(next, producerSignal);
-							} else {
-								result = next;
-							}
-							if (result.done) {
-								completed = true;
-								break;
-							}
-							element = result.value;
-						}
-						if (!synchronousRead && producerSignal.aborted) {
-							throw producerSignal.reason;
-						}
-					}
-					const elementKind = (
-						element as StreamElement<T> & {
-							readonly kind?: unknown;
-						}
-					).kind;
-					if (elementKind === undefined) {
-						let index: number;
-						const record = element as StreamRecord<T>;
-						let routedElement = record;
-						if (keyedRoute) {
-							const selected = keyedRoute.selectKey(record.value);
-							if (typeof selected === "number") {
-								index = keyedRoute.partitionKey(selected);
-							} else {
-								const key = isPromiseLike(selected) ? await selected : selected;
-								index = keyedRoute.partitionKey(key);
-							}
-						} else {
-							const selected = routeRecord!(record);
-							const route = isPromiseLike(selected) ? await selected : selected;
-							index = typeof route === "number" ? route : route.index;
-							routedElement =
-								typeof route === "number" ? record : route.element;
-						}
-						const pushed = queues[index]!.push(routedElement);
-						if (pushed) await pushed;
-					} else if (elementKind === "side-output") {
-						await queues[0]?.push(element);
-					} else {
-						await Promise.all(queues.map((queue) => queue.push(element)));
-					}
-				}
+				await this.pumpElements(iterator as FastStreamIterator<T>);
+				completed = true;
 			} finally {
 				if (!completed) {
 					try {
@@ -1042,57 +971,208 @@ function exchangeRecords<T>(
 			failed = true;
 			failure = error;
 		} finally {
-			signal.removeEventListener("abort", abortProducer);
-			for (const queue of queues) {
+			this.signal.removeEventListener("abort", this.abortProducer);
+			for (const queue of this.queues) {
 				queue.close(failure, false, failed);
 			}
 		}
 		if (failed) {
 			throw failure;
 		}
-	})();
-	producer.catch(() => {});
+	}
 
-	let returnedConsumers = 0;
-	return queues.map((queue) =>
-		markAbortSafe(
-			{
-				[Symbol.asyncIterator]() {
-					const next = ():
-						| IteratorResult<StreamElement<T>>
-						| Promise<IteratorResult<StreamElement<T>>> => {
-						const result = queue.next();
-						const process = (
-							ready: IteratorResult<StreamElement<T>>,
-						): IteratorResult<StreamElement<T>> => ready;
-						return isPromiseLike(result)
-							? Promise.resolve(result).then(process)
-							: process(result);
-					};
-					return asMaybeAsyncIterator({
-						next,
-						[STREAM_FAST_NEXT]: () => queue.fastNext(),
-						get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
-							return outputRecordsOnly;
-						},
-						return: async () => {
-							queue.close(undefined, true);
-							returnedConsumers += 1;
-							if (returnedConsumers === queues.length) {
-								producerController.abort(
-									new Error("All keyed subtasks have stopped"),
-								);
-							}
-							return { value: undefined, done: true } as IteratorResult<
-								StreamElement<T>
-							>;
-						},
-					});
-				},
+	/** Routes every input element, switching to a record-only loop if it can. */
+	private async pumpElements(iterator: FastStreamIterator<T>): Promise<void> {
+		const signal = this.producerSignal;
+		const fastNext = iterator[STREAM_FAST_NEXT];
+		const fastNextChecksAbort =
+			iterator[STREAM_FAST_NEXT_CHECKS_ABORT] === true;
+		let noFallback = iterator[STREAM_FAST_NEXT_NO_FALLBACK] === true;
+		let probeNoFallback = !noFallback;
+		this.outputRecordsOnly = this.keyed !== undefined && noFallback;
+		while (true) {
+			if (noFallback && this.keyed) {
+				await this.pumpKeyedRecords(iterator, fastNextChecksAbort);
+				return;
+			}
+			if (!fastNextChecksAbort && signal.aborted) {
+				throw signal.reason;
+			}
+			const fastElement = fastNext?.(signal);
+			if (probeNoFallback) {
+				// A source reports that it has no fallback once it is open.
+				noFallback = iterator[STREAM_FAST_NEXT_NO_FALLBACK] === true;
+				this.outputRecordsOnly = this.keyed !== undefined && noFallback;
+				probeNoFallback = false;
+			}
+			if (fastElement === STREAM_FAST_NEXT_DONE) return;
+			let element = fastElement as StreamElement<T>;
+			if (fastElement === undefined) {
+				const next = readStreamIteratorNext(iterator);
+				const asynchronous = isPromiseLike(next);
+				const result = asynchronous ? await this.awaitRead(next) : next;
+				if (result.done) return;
+				element = result.value;
+				if (asynchronous && signal.aborted) {
+					throw signal.reason;
+				}
+			}
+			const kind = (element as StreamElement<T> & { readonly kind?: unknown })
+				.kind;
+			if (kind === undefined) {
+				const pushed = this.pushRecord(element as StreamRecord<T>);
+				if (pushed) await pushed;
+			} else if (kind === "side-output") {
+				await this.queues[0]!.push(element);
+			} else {
+				await Promise.all(this.queues.map((queue) => queue.push(element)));
+			}
+		}
+	}
+
+	private awaitRead(
+		next: PromiseLike<IteratorResult<StreamElement<T>>>,
+	): Promise<IteratorResult<StreamElement<T>>> {
+		if (isAbortSafeForRead(this.input)) return Promise.resolve(next);
+		if (this.producerSignal.aborted) {
+			// The read aborted the exchange itself, so nothing else awaits it.
+			Promise.resolve(next).catch(() => {});
+			throw this.producerSignal.reason;
+		}
+		return awaitWithAbort(next, this.producerSignal);
+	}
+
+	/** Reads a records-only input through its fast path and routes by key. */
+	private async pumpKeyedRecords(
+		iterator: FastStreamIterator<T>,
+		fastNextChecksAbort: boolean,
+	): Promise<void> {
+		const readers = iterator[STREAM_FAST_NEXT_READERS];
+		if (readers) {
+			await this.pumpDirectReaders(readers);
+			return;
+		}
+		const signal = this.producerSignal;
+		const fastNext = iterator[STREAM_FAST_NEXT]!;
+		while (true) {
+			if (!fastNextChecksAbort && signal.aborted) {
+				throw signal.reason;
+			}
+			const fastElement = fastNext(signal);
+			if (fastElement === STREAM_FAST_NEXT_DONE) return;
+			const pushed = this.pushKeyedRecord(fastElement as StreamRecord<T>);
+			if (pushed) await pushed;
+		}
+	}
+
+	/** Reads the subtask readers of a parallel source in turn. */
+	private async pumpDirectReaders(
+		readerSet: StreamFastNextReaderSet<StreamElement<T>>,
+	): Promise<void> {
+		const signal = this.producerSignal;
+		const readers = readerSet.readers;
+		const readerCount = readers.length;
+		const endedReaders = new Uint8Array(readerCount);
+		let endedReaderCount = 0;
+		let nextReader = readerSet.nextIndex;
+		let prefetchedCount = readerSet.prefetchedCount;
+		while (endedReaderCount < readerCount) {
+			if (signal.aborted) throw signal.reason;
+			let readerIndex = -1;
+			let element: StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined;
+			if (prefetchedCount > 0) {
+				// Records read ahead while the source opened come first.
+				for (let attempt = 0; attempt < readerCount; attempt += 1) {
+					const candidate = nextReader;
+					nextReader = (candidate + 1) % readerCount;
+					element = readerSet.takePrefetched(candidate);
+					if (element !== undefined) {
+						readerIndex = candidate;
+						break;
+					}
+				}
+				if (readerIndex < 0) {
+					throw new Error("A direct source reader lost a prefetched record");
+				}
+				prefetchedCount -= 1;
+			} else {
+				while (endedReaders[nextReader]) {
+					nextReader = (nextReader + 1) % readerCount;
+				}
+				readerIndex = nextReader;
+				nextReader = (readerIndex + 1) % readerCount;
+				element = readers[readerIndex]!(signal, true);
+			}
+			if (element === STREAM_FAST_NEXT_DONE) {
+				endedReaders[readerIndex] = 1;
+				endedReaderCount += 1;
+				continue;
+			}
+			if (element === undefined) {
+				throw new Error("A no-fallback source reader returned no record");
+			}
+			const pushed = this.pushKeyedRecord(element as StreamRecord<T>);
+			if (pushed) await pushed;
+		}
+	}
+
+	private pushRecord(record: StreamRecord<T>): void | Promise<void> {
+		const routeRecord = this.routeRecord;
+		if (routeRecord === undefined) return this.pushKeyedRecord(record);
+		const index = routeRecord(record);
+		return isPromiseLike(index)
+			? Promise.resolve(index).then((resolved) =>
+					this.queues[resolved]!.push(record),
+				)
+			: this.queues[index]!.push(record);
+	}
+
+	private pushKeyedRecord(record: StreamRecord<T>): void | Promise<void> {
+		const key = this.keyed!.selectKey(record.value);
+		return isPromiseLike(key)
+			? Promise.resolve(key).then((resolved) =>
+					this.pushWithKey(record, resolved),
+				)
+			: this.pushWithKey(record, key);
+	}
+
+	private pushWithKey(
+		record: StreamRecord<T>,
+		key: unknown,
+	): void | Promise<void> {
+		const keyed = this.keyed!;
+		const queue = this.queues[keyed.partitionKey(key)]!;
+		return queue.push(keyed.tagKey ? withRoutedKey(record, key) : record);
+	}
+
+	private consumer(
+		queue: ExchangeQueue<StreamElement<T>>,
+	): AsyncIterable<StreamElement<T>> {
+		const exchange = this;
+		const iterator = asMaybeAsyncIterator({
+			next: () => queue.next(),
+			[STREAM_FAST_NEXT]: () => queue.fastNext(),
+			get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
+				return exchange.outputRecordsOnly;
 			},
+			return: async () => {
+				queue.close(undefined, true);
+				exchange.returnedConsumers += 1;
+				if (exchange.returnedConsumers === exchange.queues.length) {
+					exchange.producerController.abort(
+						new Error("All keyed subtasks have stopped"),
+					);
+				}
+				return { value: undefined, done: true } as IteratorResult<
+					StreamElement<T>
+				>;
+			},
+		});
+		return markAbortSafe(
+			{ [Symbol.asyncIterator]: () => iterator },
 			() => true,
-		),
-	);
+		);
+	}
 }
 
 export function readRoutedKey<T, K>(

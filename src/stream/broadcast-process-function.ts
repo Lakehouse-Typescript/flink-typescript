@@ -24,33 +24,66 @@ import {
 import type { SourceContext, StreamElement, StreamRecord } from "./types.js";
 import { isStreamCheckpointBarrier, isStreamControlElement } from "./types.js";
 
+/**
+ * Context of a `processElement()` call for a record of the non-broadcast
+ * input: the record's timestamp, and broadcast state to read.
+ */
 export interface BroadcastProcessReadOnlyContext {
+	/** Returns the timestamp of the record, if it has one. */
 	timestamp(): number | undefined;
+	/** Returns the current time, `Date.now()`. */
 	currentProcessingTime(): number;
+	/**
+	 * Returns the broadcast state of `descriptor`, read-only.
+	 *
+	 * @throws Error when the descriptor was not passed to `broadcast()`.
+	 */
 	getBroadcastState<K, V>(
 		descriptor: MapStateDescriptor<K, V>,
 	): ReadOnlyBroadcastState<K, V>;
 }
 
+/** Context of a `processBroadcastElement()` call, with writable broadcast state. */
 export interface BroadcastProcessContext
 	extends BroadcastProcessReadOnlyContext {
+	/**
+	 * Returns the broadcast state of `descriptor`, writable.
+	 *
+	 * @throws Error when the descriptor was not passed to `broadcast()`.
+	 */
 	getBroadcastState<K, V>(
 		descriptor: MapStateDescriptor<K, V>,
 	): BroadcastState<K, V>;
 }
 
+/**
+ * Processes a non-keyed stream connected to a broadcast stream. Every
+ * subtask receives every broadcast record and keeps its own copy of the
+ * broadcast state, so broadcast records must update it the same way
+ * everywhere. The runtime calls `open()` before the first record,
+ * `processElement()` for each record of the first input,
+ * `processBroadcastElement()` for each broadcast record, and `close()` at
+ * the end. Broadcast and operator state are included in checkpoints.
+ */
 export interface BroadcastProcessFunction<IN1, IN2, OUT> {
+	/** Called once per attempt before the first record, with operator state. */
 	open?(context: OperatorRuntimeContext): void | PromiseLike<void>;
+	/** Called for each record of the non-broadcast input. */
 	processElement(
 		value: IN1,
 		context: BroadcastProcessReadOnlyContext,
 		output: StreamCollector<OUT>,
 	): void | PromiseLike<void>;
+	/** Called for each broadcast record. */
 	processBroadcastElement(
 		value: IN2,
 		context: BroadcastProcessContext,
 		output: StreamCollector<OUT>,
 	): void | PromiseLike<void>;
+	/**
+	 * Called once when the inputs end or the attempt fails. When the attempt
+	 * is already failing, an error from `close()` is ignored.
+	 */
 	close?(): void | PromiseLike<void>;
 }
 

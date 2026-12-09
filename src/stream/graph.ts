@@ -54,6 +54,12 @@ export type StreamNodeFactory = (
 	context: SourceContext,
 ) => AsyncIterable<StreamElement<unknown>>;
 
+/**
+ * Redistributes a node's saved states, by subtask index or under
+ * `undefined` at parallelism 1, when restored state was saved at another
+ * parallelism, max parallelism, or key-group hash. Returns the new states
+ * by subtask index.
+ */
 export type StreamNodeStateRescaler = (
 	states: ReadonlyMap<number | undefined, unknown>,
 	oldParallelism: number,
@@ -65,6 +71,11 @@ export type StreamNodeStateRescaler = (
 	newKeyGroupHashAlgorithm?: KeyGroupHashAlgorithm,
 ) => MaybePromise<ReadonlyMap<number | undefined, unknown>>;
 
+/**
+ * How records reach a node's subtasks in the execution plan: a partitioner
+ * kind such as `"rebalance"`, `"forward"`, or `"custom"`, `"keyed"` for
+ * keyed inputs, or `"broadcast"`.
+ */
 export type StreamInputPartitioning =
 	| StreamEdgePartitioner["kind"]
 	| "broadcast"
@@ -191,21 +202,39 @@ export interface StreamSinkRegistration {
 	) => Promise<unknown>;
 }
 
+/** A source or operator in a {@link StreamExecutionPlan}. */
 export interface ExecutionPlanNode {
+	/** The node's ID in the job graph. */
 	readonly id: number;
+	/** The operator name. */
 	readonly name: string;
+	/** The UID set with `uid()`, or a generated `auto-<id>` UID. */
 	readonly uid: string;
+	/** Number of subtasks that run the node. */
 	readonly parallelism: number;
+	/** The node's max parallelism: the number of key groups for keyed state. */
 	readonly maxParallelism?: number;
+	/** IDs of the nodes that feed this one, in input order. */
 	readonly inputs: readonly number[];
+	/** `"worker-zero"` for a split source: its subtask 0 runs on worker 0. */
 	readonly coordinatorPlacement?: "worker-zero";
+	/**
+	 * How records reach the node's subtasks from its first input, when an
+	 * operator or partitioning method sets it. Absent for the default.
+	 */
 	readonly inputPartitioning?: StreamInputPartitioning;
+	/** How records reach a two-input node, for each input in order. */
 	readonly inputPartitionings?: readonly (
 		| StreamInputPartitioning
 		| undefined
 	)[];
 }
 
+/**
+ * How one input of a two-input node reaches its subtasks: partitioned, by
+ * an optional partitioner (rebalanced by default), broadcast to every
+ * subtask, or routed by the key that `keySelector` returns.
+ */
 export type StreamInputDistribution =
 	| {
 			readonly kind: "partition";
@@ -217,8 +246,17 @@ export type StreamInputDistribution =
 			readonly keySelector: (value: unknown) => MaybePromise<unknown>;
 	  };
 
+/**
+ * The job graph that `execute()` would run, from `executionPlan()`, as
+ * `scheduleExecutionPlan()` takes it.
+ */
 export interface StreamExecutionPlan {
+	/** Sources and operators that feed a sink. */
 	readonly nodes: readonly ExecutionPlanNode[];
+	/**
+	 * Each sink's ID, name, input node ID, parallelism, and the partitioning
+	 * of its input when set.
+	 */
 	readonly sinks: readonly {
 		readonly id: number;
 		readonly name: string;

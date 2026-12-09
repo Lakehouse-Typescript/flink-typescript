@@ -19,8 +19,14 @@ const jsonFrame = 1;
 const structuredFrame = 2;
 const legacyStructuredFrameTag = 0xff;
 
+/** Options for a {@link WorkerSocketChannel}. */
 export interface WorkerSocketChannelOptions {
+	/** Largest frame payload, in bytes, once authenticated. Defaults to 64 MiB. */
 	readonly maxFrameBytes?: number;
+	/**
+	 * Largest frame payload, in bytes, before authentication. Defaults to
+	 * `maxFrameBytes` and must not exceed it.
+	 */
 	readonly maxUnauthenticatedFrameBytes?: number;
 	/**
 	 * Unauthenticated channels exchange only JSON frames. Structured (v8)
@@ -64,6 +70,12 @@ export class WorkerSocketChannel<TMessage> {
 	private heartbeatTimer: NodeJS.Timeout | undefined;
 	private lastReceivedAt = performance.now();
 
+	/**
+	 * Start reading frames from `socket` and enable TCP keepalive on it. An
+	 * authenticated channel starts its heartbeat at once.
+	 *
+	 * @throws RangeError if a frame size or heartbeat setting is invalid.
+	 */
 	constructor(
 		private readonly socket: Duplex,
 		options: WorkerSocketChannelOptions = {},
@@ -98,6 +110,12 @@ export class WorkerSocketChannel<TMessage> {
 		if (this.authenticated) this.startHeartbeat();
 	}
 
+	/**
+	 * Call `listener` with each decoded message, and return a function that
+	 * removes it. A listener that throws or rejects closes the channel.
+	 *
+	 * @throws The channel's failure if it is already closed.
+	 */
 	onMessage(listener: (message: TMessage) => void | Promise<void>): () => void {
 		if (this.closed) {
 			throw this.failure!;
@@ -106,6 +124,10 @@ export class WorkerSocketChannel<TMessage> {
 		return () => this.messageListeners.delete(listener);
 	}
 
+	/**
+	 * Call `listener` once with the reason when the channel closes, at once if
+	 * it is already closed, and return a function that removes it.
+	 */
 	onClose(listener: (error: Error) => void): () => void {
 		if (this.closed) {
 			try {
@@ -157,6 +179,10 @@ export class WorkerSocketChannel<TMessage> {
 		);
 	}
 
+	/**
+	 * Close the channel at once with `error`: reject pending sends, notify the
+	 * close listeners, and destroy the socket. Does nothing if already closed.
+	 */
 	close(error: unknown = new Error("Worker network connection closed")): void {
 		if (this.closed) return;
 		this.fail(asError(error));

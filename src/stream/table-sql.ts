@@ -23,6 +23,7 @@ export interface ParsedSelectQuery {
  * evaluate to a boolean for a row.
  */
 export class TableQueryError extends Error {
+	/** Create the error; the message ends with ` at position <n>` when `position` is given. */
 	constructor(
 		message: string,
 		/**

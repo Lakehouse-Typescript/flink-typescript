@@ -46,7 +46,9 @@ export interface KafkaMessage {
 
 /** A position in one topic partition. */
 export interface KafkaOffset {
+	/** The topic name. */
 	readonly topic: string;
+	/** The partition number within the topic. */
 	readonly partition: number;
 	/** The offset of the next record to consume. */
 	readonly offset: string;
@@ -54,7 +56,9 @@ export interface KafkaOffset {
 
 /** A record fetched by the Kafka source, as `deserialize` receives it. */
 export interface KafkaSourceRecord {
+	/** The topic the record was read from. */
 	readonly topic: string;
+	/** The partition the record was read from. */
 	readonly partition: number;
 	/** The record, with its offset as a decimal string. */
 	readonly message: KafkaMessage & { readonly offset: string };

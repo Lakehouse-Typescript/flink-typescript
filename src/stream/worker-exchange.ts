@@ -235,6 +235,12 @@ export class WorkerExchangeCoordinator {
 	private readonly pending = new Map<string, PendingDelivery>();
 	private closed = false;
 
+	/**
+	 * Create the coordinator for a group of `workerCount` workers, which
+	 * sends its messages to a worker through `sendToWorker`.
+	 *
+	 * @throws RangeError if `workerCount` is not a positive safe integer.
+	 */
 	constructor(
 		private readonly workerCount: number,
 		private readonly sendToWorker: (
@@ -245,6 +251,15 @@ export class WorkerExchangeCoordinator {
 		validateWorkerCount(workerCount);
 	}
 
+	/**
+	 * Route a message from worker `workerIndex`: deliver published records to
+	 * their target worker and track them until it acknowledges consumption,
+	 * and relay source split calls to and from worker 0. A publish that is
+	 * invalid, or arrives after `close()`, is rejected to its sender; other
+	 * invalid messages are dropped.
+	 *
+	 * @throws RangeError if `workerIndex` is outside the group.
+	 */
 	async handleMessage(
 		workerIndex: number,
 		message: WorkerExchangeMessage,
@@ -325,6 +340,12 @@ export class WorkerExchangeCoordinator {
 		}
 	}
 
+	/**
+	 * Fail the unacknowledged deliveries to and from a worker that failed:
+	 * their senders' publishes and their targets' inputs fail with `error`.
+	 *
+	 * @throws RangeError if `workerIndex` is outside the group.
+	 */
 	failWorker(workerIndex: number, error: unknown): void {
 		validateWorkerIndex(workerIndex, this.workerCount, "Worker index");
 		const failureMessage = describeExchangeError(error);
@@ -351,6 +372,10 @@ export class WorkerExchangeCoordinator {
 		}
 	}
 
+	/**
+	 * Fail every unacknowledged delivery, on both its sender and its target,
+	 * with `error`, and reject later publishes. Does nothing if already closed.
+	 */
 	close(
 		error: unknown = new Error("Worker exchange coordinator closed"),
 	): void {
@@ -514,8 +539,18 @@ export class WorkerExchangeClient {
 	private readonly exchangeFailures: unknown[] = [];
 	private closed = false;
 
+	/**
+	 * Create the client for worker `workerIndex` of a group of `workerCount`
+	 * workers, sending its messages through `transport`.
+	 *
+	 * @throws RangeError if `workerCount` is not a positive safe integer,
+	 * `workerIndex` is outside the group, or a timeout is not a positive safe
+	 * integer.
+	 */
 	constructor(
+		/** Zero-based position of this worker in the group. */
 		readonly workerIndex: number,
+		/** Number of workers in the group. */
 		readonly workerCount: number,
 		private readonly transport: WorkerExchangeTransport,
 		options: WorkerExchangeClientOptions = {},
@@ -537,6 +572,16 @@ export class WorkerExchangeClient {
 					);
 	}
 
+	/**
+	 * Ask the split enumerator of source `sourceId` on worker 0 for a split
+	 * for reader `subtaskIndex`. Resolves when the enumerator has handled the
+	 * request; splits reach the reader's handler from
+	 * {@link WorkerExchangeClient.registerSourceReader}. Only workers other
+	 * than worker 0 call it. The call fails after the request timeout, or
+	 * when `signal` aborts.
+	 *
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	requestSourceSplit(
 		sourceId: number,
 		subtaskIndex: number,
@@ -554,6 +599,14 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Tell the split enumerator on worker 0 that reader `subtaskIndex` on the
+	 * worker with ID `workerId` has started, relayed as
+	 * {@link WorkerExchangeClient.requestSourceSplit} relays a request.
+	 * Rejects with a `TypeError` for an empty `workerId`.
+	 *
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	registerSourceReaderAtEnumerator(
 		sourceId: number,
 		subtaskIndex: number,
@@ -573,6 +626,13 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Send a source event from reader `subtaskIndex` to the split enumerator
+	 * on worker 0, relayed as {@link WorkerExchangeClient.requestSourceSplit}
+	 * relays a request. The event is copied with `structuredClone`.
+	 *
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	sendSourceEventToEnumerator(
 		sourceId: number,
 		subtaskIndex: number,
@@ -587,6 +647,13 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Ask worker 0 to have reader `subtaskIndex` pause and resume the given
+	 * splits, as source watermark alignment does, relayed as
+	 * {@link WorkerExchangeClient.requestSourceSplit} relays a request.
+	 *
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	requestSourceReaderControl(
 		sourceId: number,
 		subtaskIndex: number,
@@ -675,6 +742,15 @@ export class WorkerExchangeClient {
 		});
 	}
 
+	/**
+	 * Worker 0: send `action`, such as a split assignment, to reader
+	 * `targetSubtask` of source `sourceId` on another worker. Resolves when
+	 * the reader's handler has run; fails after the request timeout, or when
+	 * `signal` aborts.
+	 *
+	 * @throws RangeError if `sourceId`, `targetWorker`, or `targetSubtask` is
+	 * invalid.
+	 */
 	assignSourceSplit(
 		sourceId: number,
 		targetWorker: number,
@@ -714,6 +790,11 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Worker 0: send a source event to a reader on another worker, as
+	 * {@link WorkerExchangeClient.assignSourceSplit} sends an action. The
+	 * event is copied with `structuredClone`.
+	 */
 	sendSourceEventToReader(
 		sourceId: number,
 		targetWorker: number,
@@ -730,6 +811,14 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Worker 0: handle the requests that readers on other workers send to
+	 * the split enumerator of source `sourceId`, including requests that
+	 * arrived earlier. Returns a function that removes the handler.
+	 *
+	 * @throws Error on another worker, or if the source already has a handler.
+	 * @throws RangeError if `sourceId` is invalid.
+	 */
 	registerSourceEnumerator(
 		sourceId: number,
 		handler: (
@@ -756,6 +845,14 @@ export class WorkerExchangeClient {
 		};
 	}
 
+	/**
+	 * Worker 0: handle the finished readers of source `sourceId` that other
+	 * workers report, including earlier reports. Returns a function that
+	 * removes the handler.
+	 *
+	 * @throws Error on another worker, or if the source already has a handler.
+	 * @throws RangeError if `sourceId` is invalid.
+	 */
 	registerSourceReaderFinished(
 		sourceId: number,
 		handler: (subtaskIndex: number) => Promise<void> | void,
@@ -782,6 +879,13 @@ export class WorkerExchangeClient {
 		};
 	}
 
+	/**
+	 * Report to worker 0 that reader `subtaskIndex` of source `sourceId`
+	 * finished. Resolves once the report is sent. Rejects outside a worker
+	 * group.
+	 *
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	reportSourceReaderFinished(
 		sourceId: number,
 		subtaskIndex: number,
@@ -800,6 +904,14 @@ export class WorkerExchangeClient {
 		});
 	}
 
+	/**
+	 * Handle the actions that worker 0 sends to reader `subtaskIndex` of
+	 * source `sourceId` on this worker, including actions that arrived
+	 * earlier. Returns a function that removes the handler.
+	 *
+	 * @throws Error if the reader already has a handler.
+	 * @throws RangeError if `sourceId` or `subtaskIndex` is invalid.
+	 */
 	registerSourceReader(
 		sourceId: number,
 		subtaskIndex: number,
@@ -822,6 +934,14 @@ export class WorkerExchangeClient {
 		};
 	}
 
+	/**
+	 * Publish one stream element from this worker's subtask `sourceSubtask`
+	 * to input `targetSubtask` of exchange `exchangeId` on `targetWorker`.
+	 * Resolves when the target has consumed it, which applies backpressure.
+	 * Rejects if the delivery fails, or outlasts `deliveryTimeoutMs` when that
+	 * option is set, if the client closes, or if this output was already
+	 * ended with `end()` or `fail()`.
+	 */
 	send<T>(
 		exchangeId: string,
 		sourceSubtask: number,
@@ -852,6 +972,12 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Publish up to 1,024 elements as {@link WorkerExchangeClient.send}
+	 * publishes one. When the transport sets `maxFrameBytes` and `measure`,
+	 * the batch is split into messages that fit. Rejects with a `RangeError`
+	 * for an empty or larger batch.
+	 */
 	sendBatch<T>(
 		exchangeId: string,
 		sourceSubtask: number,
@@ -890,6 +1016,7 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/** Track a running exchange so {@link WorkerExchangeClient.waitForExchanges} waits for it. */
 	trackExchange(exchange: Promise<void>): void {
 		const tracked = exchange
 			.then(
@@ -902,6 +1029,10 @@ export class WorkerExchangeClient {
 		this.activeExchanges.add(tracked);
 	}
 
+	/**
+	 * Wait until every tracked exchange settles, then reject with the oldest
+	 * failure not reported yet, if any.
+	 */
 	async waitForExchanges(): Promise<void> {
 		while (this.activeExchanges.size > 0) {
 			await Promise.all([...this.activeExchanges]);
@@ -912,6 +1043,11 @@ export class WorkerExchangeClient {
 		}
 	}
 
+	/**
+	 * End this subtask's output to an exchange input: the target's input from
+	 * this producer finishes after the elements sent before. Resolves when the
+	 * target has read the end; rejects if the output already ended or failed.
+	 */
 	end(
 		exchangeId: string,
 		sourceSubtask: number,
@@ -939,6 +1075,11 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * End this subtask's output to an exchange input with a failure: the
+	 * target's input throws an error with `error`'s message. Rejects if the
+	 * output already ended or failed.
+	 */
 	fail(
 		exchangeId: string,
 		sourceSubtask: number,
@@ -968,6 +1109,18 @@ export class WorkerExchangeClient {
 		);
 	}
 
+	/**
+	 * Read the elements that `producers` send to input `targetSubtask` of
+	 * exchange `exchangeId` on this worker, merged, until every producer has
+	 * ended. Each delivery is acknowledged, which resolves the producer's
+	 * send, once the reader moves past its elements. A producer's failure, or
+	 * aborting `signal`, fails the input. By default the producers are
+	 * subtask 0 of every worker.
+	 *
+	 * @throws Error if an input already has a consumer, or a producer is
+	 * listed twice.
+	 * @throws RangeError or TypeError if an index or `exchangeId` is invalid.
+	 */
 	input<T>(
 		exchangeId: string,
 		targetSubtask: number,
@@ -1023,6 +1176,12 @@ export class WorkerExchangeClient {
 		})();
 	}
 
+	/**
+	 * Handle a message from the group coordinator: deliveries for this
+	 * worker's inputs, acknowledgements and failures of its publishes, and
+	 * source relay calls and replies. Messages addressed to another worker are
+	 * ignored.
+	 */
 	handleMessage(message: WorkerExchangeMessage): void {
 		if (message.type === "source-split-request") {
 			if (this.workerIndex !== 0) return;
@@ -1167,6 +1326,11 @@ export class WorkerExchangeClient {
 		else pending.resolve();
 	}
 
+	/**
+	 * Close the client with `error`: reject pending publishes and source
+	 * calls, fail open inputs, and drop the source handlers. Later deliveries
+	 * are acknowledged and dropped. Does nothing if already closed.
+	 */
 	close(error: unknown = new Error("Worker exchange client closed")): void {
 		if (this.closed) return;
 		this.closed = true;

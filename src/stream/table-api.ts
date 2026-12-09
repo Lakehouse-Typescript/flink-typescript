@@ -8,12 +8,29 @@ import {
 } from "./table-sql.js";
 import type { SqlColumnProjection } from "./table-sql.js";
 
+/**
+ * An append-only table of object rows backed by a {@link DataStream}. Each
+ * operation adds an operator to the stream and returns a new `Table`; call
+ * {@link Table.toDataStream} to attach a sink or other stream operators.
+ * Create one with {@link TableEnvironment.fromDataStream},
+ * {@link TableEnvironment.from}, or {@link TableEnvironment.sqlQuery}.
+ */
 export class Table<Row extends object> {
+	/**
+	 * Wrap `stream` as a table of `environment`. Prefer
+	 * {@link TableEnvironment.fromDataStream}, which checks that the stream
+	 * belongs to the environment.
+	 */
 	constructor(
+		/** The execution environment the table's stream belongs to. */
 		readonly environment: StreamExecutionEnvironment,
 		private readonly stream: DataStream<Row>,
 	) {}
 
+	/**
+	 * Keep the rows for which `predicate` returns or resolves to `true`. Adds
+	 * a filter operator named `name`.
+	 */
 	where(
 		predicate: (row: Row) => MaybePromise<boolean>,
 		name = "Table Filter",
@@ -21,6 +38,7 @@ export class Table<Row extends object> {
 		return new Table(this.environment, this.stream.filter(predicate, name));
 	}
 
+	/** Same as {@link Table.where}. */
 	filter(
 		predicate: (row: Row) => MaybePromise<boolean>,
 		name = "Table Filter",
@@ -28,6 +46,10 @@ export class Table<Row extends object> {
 		return this.where(predicate, name);
 	}
 
+	/**
+	 * Map each row to the object that `project` returns or resolves to, for
+	 * renamed or computed columns. Adds a map operator named `name`.
+	 */
 	select<Selected extends object>(
 		project: (row: Row) => MaybePromise<Selected>,
 		name = "Table Select",
@@ -35,6 +57,14 @@ export class Table<Row extends object> {
 		return new Table(this.environment, this.stream.map(project, name));
 	}
 
+	/**
+	 * Keep only the named columns of each row, with their types. Each output
+	 * row has every named column as an own property, `undefined` when the
+	 * input row lacks it.
+	 *
+	 * @throws TypeError if no column or a duplicate column is named. The job
+	 * fails with a `TypeError` for a row that is not an object record.
+	 */
 	selectColumns<const Column extends keyof Row & string>(
 		...columns: readonly Column[]
 	): Table<Pick<Row, Column>> {
@@ -58,6 +88,7 @@ export class Table<Row extends object> {
 		);
 	}
 
+	/** The stream of this table's rows, to attach sinks or operators to. */
 	toDataStream(): DataStream<Row> {
 		return this.stream;
 	}
@@ -78,19 +109,31 @@ interface TemporaryView {
 	readonly columns: ReadonlySet<string> | undefined;
 }
 
+/**
+ * Converts the streams of one execution environment to tables, keeps a
+ * catalog of temporary views, and plans SQL queries over them. Create one
+ * with {@link TableEnvironment.create}.
+ */
 export class TableEnvironment {
 	private readonly views = new Map<string, TemporaryView>();
 
 	private constructor(
+		/** The execution environment whose streams this environment converts. */
 		readonly executionEnvironment: StreamExecutionEnvironment,
 	) {}
 
+	/** Create a table environment for the streams of `executionEnvironment`. */
 	static create(
 		executionEnvironment: StreamExecutionEnvironment,
 	): TableEnvironment {
 		return new TableEnvironment(executionEnvironment);
 	}
 
+	/**
+	 * Wrap a stream of object rows as a table.
+	 *
+	 * @throws Error if `stream` belongs to another execution environment.
+	 */
 	fromDataStream<Row extends object>(stream: DataStream<Row>): Table<Row> {
 		if (stream.environment !== this.executionEnvironment) {
 			throw new Error(
@@ -100,10 +143,28 @@ export class TableEnvironment {
 		return new Table(this.executionEnvironment, stream);
 	}
 
+	/**
+	 * Return the table of the temporary view `name`. View names ignore case
+	 * and surrounding whitespace. `Row` is not checked against the view.
+	 *
+	 * @throws TableQueryError if no view has that name.
+	 * @throws TypeError if `name` is empty.
+	 */
 	from<Row extends object = Record<string, unknown>>(name: string): Table<Row> {
 		return this.view(name).table as Table<Row>;
 	}
 
+	/**
+	 * Register `source` as a temporary view that {@link TableEnvironment.from}
+	 * and {@link TableEnvironment.sqlQuery} can name. View names ignore case
+	 * and surrounding whitespace. With `options.columns`, a query that names
+	 * any other column fails when it is planned.
+	 *
+	 * @throws Error if a view with that name exists, or `source` belongs to
+	 * another execution environment.
+	 * @throws TypeError if `name` is empty, or `options` or its columns are
+	 * invalid.
+	 */
 	createTemporaryView<Row extends object>(
 		name: string,
 		source: DataStream<Row> | Table<Row>,
@@ -124,10 +185,24 @@ export class TableEnvironment {
 		this.views.set(normalizedName, { table, columns });
 	}
 
+	/**
+	 * Remove the temporary view `name`, and return whether one was removed.
+	 *
+	 * @throws TypeError if `name` is empty.
+	 */
 	dropTemporaryView(name: string): boolean {
 		return this.views.delete(normalizeViewName(name));
 	}
 
+	/**
+	 * Plan a single `SELECT` over a temporary view and return its rows as a
+	 * table. The query selects `*` or named columns with optional aliases,
+	 * and may filter with a `WHERE` clause. A column that a row lacks reads
+	 * as SQL NULL.
+	 *
+	 * @throws TableQueryError if the query is empty or invalid, names an
+	 * unknown view, or names a column outside the view's declared columns.
+	 */
 	sqlQuery(statement: string): Table<Record<string, unknown>> {
 		const query = parseSelectQuery(statement);
 		const view = this.view(query.viewName);

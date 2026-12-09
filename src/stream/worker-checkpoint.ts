@@ -114,8 +114,11 @@ export type WorkerWatermarkAlignmentOperation =
 
 /** An error sent between workers, rebuilt as an `Error` by the receiver. */
 export interface WorkerCheckpointError {
+	/** The error's `name`, such as `"Error"` or `"TypeError"`. */
 	readonly name: string;
+	/** The error's message. */
 	readonly message: string;
+	/** The error's stack trace, when it had one. */
 	readonly stack?: string;
 }
 

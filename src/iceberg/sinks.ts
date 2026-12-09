@@ -181,7 +181,9 @@ export interface IcebergCheckpointedAppendOptions<
 
 /** Result of a checkpointed Iceberg sink when its input ends. */
 export interface IcebergCheckpointedSinkResult {
+	/** The `jobId` option the sink was created with. */
 	readonly jobId: string;
+	/** The `sinkId` option the sink was created with. */
 	readonly sinkId: string;
 	/**
 	 * Last checkpoint the sink published, or `undefined` if it has published

@@ -67,3 +67,43 @@ test("published join and pattern streams have no public constructors", async () 
 		);
 	}
 });
+
+/** The declaration of interface `name` in `source`. */
+function interfaceDeclaration(source, name) {
+	const match = new RegExp(`^export interface ${name}\\b`, "mu").exec(source);
+	assert.ok(match, `${name} is declared`);
+	const end = source.indexOf("\n}", match.index);
+	return source.slice(match.index, end);
+}
+
+test("published source contexts leave out the runtime's hooks", async () => {
+	const context = interfaceDeclaration(
+		await declarations("types"),
+		"SourceContext",
+	);
+	for (const name of [
+		"createStateValueStorage",
+		"sourceReaderControl",
+		"watermarkAlignment",
+	]) {
+		assert.doesNotMatch(
+			context,
+			new RegExp(`^\\s+readonly ${name}\\b`, "mu"),
+			`${name} is internal`,
+		);
+	}
+	// Sources may read the worker they run on, as the Iceberg sources do.
+	assert.match(context, /^\s+readonly workerRuntime\?:/mu);
+});
+
+test("the data stream module does not re-export runtime helpers", async () => {
+	const dataStream = await declarations("data-stream");
+	for (const name of [
+		"parallelKeyedOperator",
+		"rescaleKeyedCountWindowState",
+		"rescaleKeyedReduceState",
+		"rescaleWindowState",
+	]) {
+		assert.doesNotMatch(dataStream, new RegExp(`\\b${name}\\b`, "u"), name);
+	}
+});

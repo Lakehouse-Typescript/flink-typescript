@@ -109,12 +109,6 @@ import type { KeyedComparableValue } from "./window-runtime.js";
 import { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 import { parallelKeyedOperator } from "./parallel-keyed-operator.js";
 import { rescaleKeyedReduceState } from "./state-rescaling.js";
-export { parallelKeyedOperator };
-export {
-	rescaleKeyedCountWindowState,
-	rescaleKeyedReduceState,
-	rescaleWindowState,
-} from "./state-rescaling.js";
 export { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 
 /**

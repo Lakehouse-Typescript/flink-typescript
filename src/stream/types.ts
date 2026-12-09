@@ -204,17 +204,23 @@ export interface SourceContext {
 	readonly checkpointIntervalMs?: number;
 	/** The environment's periodic watermark interval in milliseconds. */
 	readonly autoWatermarkIntervalMs?: number;
-	/** Watermark alignment runtime, set when a strategy aligns watermarks. */
+	/**
+	 * @internal Watermark alignment runtime, set when a strategy aligns
+	 * watermarks.
+	 */
 	readonly watermarkAlignment?: import("./watermark-alignment.js").WatermarkAlignmentRuntime;
 	/** Metric group of the job, operator, or subtask the context belongs to. */
 	readonly metricGroup?: import("./metrics.js").MetricGroup;
-	/** Factory for optional off-heap managed-state storage scoped to an operator task. */
+	/**
+	 * @internal Factory for optional off-heap managed-state storage scoped to
+	 * an operator task.
+	 */
 	readonly createStateValueStorage?: (
 		operatorId: number,
 		subtaskIndex: number | undefined,
 		storeName: string,
 	) => import("./managed-state.js").StateValueStorage;
-	/** Runtime routing for watermark alignment controls on source splits. */
+	/** @internal Runtime routing for watermark alignment controls on source splits. */
 	readonly sourceReaderControl?: SourceReaderControlRuntime;
 }
 

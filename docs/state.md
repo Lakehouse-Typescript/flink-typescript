@@ -197,8 +197,25 @@ env.enableCheckpointing(1_000, {
 ```
 
 The backend stores managed keyed, operator, and process-window state outside
-the JavaScript heap between state calls. State values are loaded for each
-handle operation and written atomically after updates. The execution runtime
-scopes files by job, operator, worker, and subtask, then removes the execution
-directory after the job ends. Checkpoint storage controls recovery across
-process restarts.
+the JavaScript heap between state calls. Each handle operation reads the value
+it needs from disk, and updates are written atomically. Map state reads and
+writes single entries. What stays in memory:
+
+- **Between checkpoints:** an index of the keys that have state and the names
+  of their states, but no state values. After a checkpoint is stored, the
+  checkpoint coordinator and `FileCheckpointStorage` release the state they
+  wrote and keep only state keys and content digests. The exception is state
+  of finished tasks, which the coordinator keeps to carry into later
+  checkpoints.
+- **During a checkpoint:** each operator materializes all of its state in the
+  heap to build its snapshot. The snapshots of all operators stay in memory
+  until the checkpoint storage has written the checkpoint, so plan heap for
+  the job's full state while a checkpoint runs.
+
+The execution runtime scopes files by job, operator, worker, and subtask, then
+removes the execution directory after the job ends. If a process exits without
+cleaning up, for example because it was killed, the next backend that starts
+in the same directory removes the execution directories whose owning process
+is no longer running. Each live operator needs its own scope: opening a scope
+that is already open invalidates the earlier store, and using that store
+throws. Checkpoint storage controls recovery across process restarts.

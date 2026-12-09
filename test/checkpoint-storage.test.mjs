@@ -682,15 +682,14 @@ test("file checkpoint storage ignores older corruption and rejects malformed env
 		}
 
 		await writeFile(path, serialize({ formatVersion: 2, snapshot: valid }));
+		// Loaded state is freshly deserialized, so it is returned without
+		// another full clone.
 		const clone = globalThis.structuredClone;
 		try {
 			globalThis.structuredClone = () => {
 				throw new Error("snapshot clone failed");
 			};
-			await assert.rejects(
-				storage.load("malformed"),
-				/Invalid checkpoint file/u,
-			);
+			assert.equal((await storage.load("malformed"))?.checkpointId, 1n);
 		} finally {
 			globalThis.structuredClone = clone;
 		}

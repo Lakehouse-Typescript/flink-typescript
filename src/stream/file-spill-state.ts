@@ -8,13 +8,27 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { deserialize, serialize } from "node:v8";
 import type {
 	StateBackend,
 	StateStorageScope,
 	StateValueStorage,
 } from "./managed-state.js";
+import {
+	isOwnerProcessAlive,
+	ownerFileContents,
+	parseProcessOwner,
+} from "./process-owner.js";
+
+/** Names the process that owns an execution directory. */
+const executionOwnerFile = ".owner";
+
+/**
+ * Open stores by directory, shared by every backend in this process, so a
+ * second owner of the same scope is detected even across backend instances.
+ */
+const openStateStores = new Map<string, FileStateValueStorage>();
 
 interface MapStateMetadata {
 	readonly size: number;
@@ -33,6 +47,7 @@ export interface FileSpillStateBackendOptions {
 
 export class FileSpillStateBackend implements StateBackend {
 	private readonly directory: string;
+	private started = false;
 
 	constructor(options: FileSpillStateBackendOptions) {
 		if (!options.directory.trim()) {
@@ -41,8 +56,15 @@ export class FileSpillStateBackend implements StateBackend {
 		this.directory = resolve(options.directory);
 	}
 
+	/**
+	 * Opens the store for one state scope. Opening a scope again (for example,
+	 * when a job restarts) clears its files and invalidates the previous store:
+	 * any later use of the previous store throws instead of reading or
+	 * overwriting the new owner's state.
+	 */
 	createStateStorage(scope: StateStorageScope): StateValueStorage {
 		validateStateStorageScope(scope);
+		this.start();
 		const executionDirectory = join(
 			this.directory,
 			stateScopeDigest(scope.storageExecutionId ?? scope.executionId),
@@ -59,20 +81,85 @@ export class FileSpillStateBackend implements StateBackend {
 				]),
 			),
 		);
+		openStateStores
+			.get(storeDirectory)
+			?.invalidate(
+				`File spill state store for ${describeScope(scope)} was opened ` +
+					"again; two live operators must not share one state scope",
+			);
+		claimExecutionDirectory(executionDirectory);
 		rmSync(storeDirectory, { force: true, recursive: true });
 		mkdirSync(storeDirectory, { recursive: true, mode: 0o700 });
-		return new FileStateValueStorage(storeDirectory);
+		const storage = new FileStateValueStorage(storeDirectory);
+		openStateStores.set(storeDirectory, storage);
+		return storage;
 	}
 
 	cleanupExecution(
 		executionId: string,
 		storageExecutionId = executionId,
 	): void {
-		rmSync(join(this.directory, stateScopeDigest(storageExecutionId)), {
-			force: true,
-			recursive: true,
-		});
+		const executionDirectory = join(
+			this.directory,
+			stateScopeDigest(storageExecutionId),
+		);
+		for (const [storeDirectory, storage] of openStateStores) {
+			if (storeDirectory.startsWith(`${executionDirectory}${sep}`)) {
+				storage.invalidate("File spill state store was closed");
+				openStateStores.delete(storeDirectory);
+			}
+		}
+		rmSync(executionDirectory, { force: true, recursive: true });
 	}
+
+	/**
+	 * Removes execution directories left by processes that exited without
+	 * cleaning up, such as a killed job.
+	 */
+	private start(): void {
+		if (this.started) return;
+		this.started = true;
+		let entries: string[];
+		try {
+			entries = readdirSync(this.directory);
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (!/^[a-f0-9]{64}$/u.test(entry)) continue;
+			const executionDirectory = join(this.directory, entry);
+			let owner: string;
+			try {
+				owner = readFileSync(
+					join(executionDirectory, executionOwnerFile),
+					"utf8",
+				);
+			} catch {
+				// A directory without an owner file may still be starting up.
+				continue;
+			}
+			if (!isOwnerProcessAlive(parseProcessOwner(owner))) {
+				rmSync(executionDirectory, { force: true, recursive: true });
+			}
+		}
+	}
+}
+
+/** Records this process as the owner of an execution directory. */
+function claimExecutionDirectory(executionDirectory: string): void {
+	const ownerPath = join(executionDirectory, executionOwnerFile);
+	if (existsSync(ownerPath)) return;
+	mkdirSync(executionDirectory, { recursive: true, mode: 0o700 });
+	writeFileSync(ownerPath, ownerFileContents(), { mode: 0o600 });
+}
+
+function describeScope(scope: StateStorageScope): string {
+	return (
+		`job ${scope.jobName} operator ${scope.operatorId}` +
+		(scope.subtaskIndex === undefined ? "" : ` subtask ${scope.subtaskIndex}`) +
+		(scope.workerIndex === undefined ? "" : ` worker ${scope.workerIndex}`) +
+		` store ${scope.storeName}`
+	);
 }
 
 class FileStateValueStorage implements StateValueStorage {
@@ -91,7 +178,13 @@ class FileStateValueStorage implements StateValueStorage {
 		size: (keyToken, stateName) => this.mapStateSize(keyToken, stateName),
 	};
 
+	private invalidation: string | undefined;
+
 	constructor(private readonly directory: string) {}
+
+	invalidate(reason: string): void {
+		this.invalidation ??= reason;
+	}
 
 	read(keyToken: string, stateName: string): unknown {
 		return deserialize(readFileSync(this.pathFor(keyToken, stateName)));
@@ -359,6 +452,9 @@ class FileStateValueStorage implements StateValueStorage {
 	}
 
 	private pathFor(keyToken: string, stateName: string): string {
+		// Every operation resolves its files here, so an invalidated store
+		// cannot touch the files of the store that replaced it.
+		if (this.invalidation !== undefined) throw new Error(this.invalidation);
 		return join(
 			this.directory,
 			`${stateScopeDigest(`${keyToken}\u0000${stateName}`)}.bin`,

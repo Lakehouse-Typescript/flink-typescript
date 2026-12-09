@@ -1,4 +1,6 @@
 import {
+	type CheckpointOptions,
+	FileCheckpointStorage,
 	FileSpillStateBackend,
 	StreamExecutionEnvironment,
 	type StateBackend,
@@ -20,5 +22,19 @@ const snapshot: unknown = storage.read("key-token", "state-name");
 storage.delete("key-token", "state-name");
 backend.cleanupExecution?.("state-api-1");
 
+const checkpointOptions: CheckpointOptions = {
+	intervalMs: 1_000,
+	storage: new FileCheckpointStorage("./checkpoints"),
+	checkpointTimeoutMs: 60_000,
+	tolerableCheckpointFailures: 2,
+};
+environment.enableCheckpointing(checkpointOptions);
+const invalidTimeout: CheckpointOptions = {
+	intervalMs: 1,
+	// @ts-expect-error The checkpoint timeout is a number of milliseconds.
+	checkpointTimeoutMs: "1m",
+};
+
 void environment;
 void snapshot;
+void invalidTimeout;

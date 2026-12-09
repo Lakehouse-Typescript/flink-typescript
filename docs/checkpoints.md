@@ -142,6 +142,7 @@ removed automatically; see
 Loading a damaged checkpoint fails with `InvalidCheckpointFileError`, which
 names the job and keeps the underlying error, when there is one, as its `cause`. On Windows, the store skips flushing directory
 entries, which the platform does not support.
+[Protect the checkpoint directory](security.md#protect-checkpoint-and-state-files)
 
 ## Restore from a savepoint
 

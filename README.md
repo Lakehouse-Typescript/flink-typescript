@@ -82,6 +82,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Project and filter rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
 | Set parallelism and run worker processes | [Parallelism and workers](docs/workers.md) |
 | See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
+| Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |
 | Find public types and methods | [API reference](docs/api-reference.md) |
 
 ## Choose an import

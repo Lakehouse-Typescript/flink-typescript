@@ -438,6 +438,7 @@ match certificates to worker IDs; the tokens tie each connection to
 one worker. A worker without a certificate fails its TLS handshake. A
 worker whose certificate the relay does not accept sees the connection
 close and tries again until `connectTimeoutMs`.
+[What the relay and its workers trust](security.md)
 
 ## Share checkpoint storage between hosts
 

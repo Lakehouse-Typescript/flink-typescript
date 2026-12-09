@@ -18,14 +18,21 @@ import type { SqlColumnProjection } from "./table-sql.js";
 export class Table<Row extends object> {
 	/**
 	 * Wrap `stream` as a table of `environment`. Prefer
-	 * {@link TableEnvironment.fromDataStream}, which checks that the stream
-	 * belongs to the environment.
+	 * {@link TableEnvironment.fromDataStream}.
+	 *
+	 * @throws Error if `stream` belongs to another execution environment.
 	 */
 	constructor(
 		/** The execution environment the table's stream belongs to. */
 		readonly environment: StreamExecutionEnvironment,
 		private readonly stream: DataStream<Row>,
-	) {}
+	) {
+		if (stream.environment !== environment) {
+			throw new Error(
+				"Table and DataStream must belong to the same execution environment",
+			);
+		}
+	}
 
 	/**
 	 * Keep the rows for which `predicate` returns or resolves to `true`. Adds
@@ -79,9 +86,16 @@ export class Table<Row extends object> {
 			this.environment,
 			this.stream.mapSync((row) => {
 				assertTableRow(row);
-				const selected: Partial<Pick<Row, Column>> = {};
+				// Own properties only, defined rather than assigned, so a column
+				// named `__proto__` or `constructor` is copied as plain data.
+				const selected: Record<string, unknown> = {};
 				for (const column of columns) {
-					selected[column] = row[column];
+					Object.defineProperty(selected, column, {
+						configurable: true,
+						enumerable: true,
+						value: Object.hasOwn(row, column) ? row[column] : undefined,
+						writable: true,
+					});
 				}
 				return selected as Pick<Row, Column>;
 			}, "Table Select"),

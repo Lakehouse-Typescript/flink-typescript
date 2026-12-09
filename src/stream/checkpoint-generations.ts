@@ -103,9 +103,12 @@ export async function selectStoredCheckpoint(
 	}
 	const legacyError = legacy.error();
 	if (legacyError && corrupt.length > 0) {
-		throw new AggregateError(
-			[legacyError, ...corrupt.map(({ error }) => error)],
-			`Checkpoint files for job ${jobName} are invalid`,
+		throw new InvalidCheckpointFileError(
+			jobName,
+			new AggregateError(
+				[legacyError, ...corrupt.map(({ error }) => error)],
+				`Checkpoint files for job ${jobName} are invalid`,
+			),
 		);
 	}
 	if (legacyError) throw legacyError;
@@ -194,9 +197,12 @@ class LegacyCheckpointCopies {
 		const primary = this.errors.get("primary");
 		const backup = this.errors.get("backup");
 		if (primary && backup) {
-			return new AggregateError(
-				[primary, backup],
-				`Checkpoint and backup files for job ${this.jobName} are invalid`,
+			return new InvalidCheckpointFileError(
+				this.jobName,
+				new AggregateError(
+					[primary, backup],
+					`Checkpoint and backup files for job ${this.jobName} are invalid`,
+				),
 			);
 		}
 		return primary ?? backup;

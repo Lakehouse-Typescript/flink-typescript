@@ -3,6 +3,7 @@ import test from "node:test";
 import {
 	collectSink,
 	StreamExecutionEnvironment,
+	Table,
 	TableEnvironment,
 	TableQueryError,
 } from "../dist/index.js";
@@ -353,5 +354,39 @@ test("Table column projection rejects non-record rows at runtime", async () => {
 	await assert.rejects(
 		environment.execute("table-invalid-row"),
 		/object records/u,
+	);
+});
+
+test("selectColumns copies columns named like Object properties as data", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const tables = new TableEnvironment(environment);
+	const row = JSON.parse('{"__proto__": {"polluted": true}, "id": 1}');
+	const sink = tables
+		.fromDataStream(environment.fromElements(row))
+		.selectColumns("__proto__", "id", "constructor")
+		.toDataStream()
+		.sinkTo(collectSink());
+	const [selected] = sink
+		.valueFrom(await environment.execute("select special columns"))
+		.map((record) => record.value);
+	assert.equal(Object.getPrototypeOf(selected), Object.prototype);
+	assert.equal(selected.polluted, undefined);
+	assert.deepEqual(
+		Object.getOwnPropertyDescriptor(selected, "__proto__")?.value,
+		{
+			polluted: true,
+		},
+	);
+	assert.equal(selected.id, 1);
+	assert.ok(Object.hasOwn(selected, "constructor"));
+	assert.equal(selected.constructor, undefined);
+});
+
+test("a table cannot wrap a stream of another environment", () => {
+	const environment = new StreamExecutionEnvironment();
+	const other = new StreamExecutionEnvironment();
+	assert.throws(
+		() => new Table(environment, other.fromElements({ id: 1 })),
+		/same execution environment/u,
 	);
 });

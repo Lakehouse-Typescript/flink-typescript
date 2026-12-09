@@ -60,6 +60,22 @@ function savepoint(checkpointId = 1n) {
 	};
 }
 
+/**
+ * Matches the error for a checkpoint whose every stored copy is damaged: an
+ * InvalidCheckpointFileError whose cause lists one error per copy.
+ */
+function invalidWithCopies(count) {
+	return (error) => {
+		assert.ok(error instanceof InvalidCheckpointFileError);
+		assert.ok(error.cause instanceof AggregateError);
+		assert.equal(error.cause.errors.length, count);
+		for (const copyError of error.cause.errors) {
+			assert.ok(copyError instanceof InvalidCheckpointFileError);
+		}
+		return true;
+	};
+}
+
 async function withTempDirectory(run) {
 	const directory = await mkdtemp(join(tmpdir(), "flink-ts-checkpoint-"));
 	try {
@@ -569,10 +585,10 @@ test("file checkpoint storage rejects missing and unreadable state chunks", asyn
 		await writeFile(join(chunkDirectory, `${digest}.bin`), bytes);
 		await writeFile(checkpointPath, serialize(envelope));
 		await writeFile(join(history, "1-complete.bin"), serialize(envelope));
-		await assert.rejects(storage.load(jobName), /Checkpoint files for job/u);
+		await assert.rejects(storage.load(jobName), invalidWithCopies(2));
 
 		await rm(join(chunkDirectory, `${digest}.bin`));
-		await assert.rejects(storage.load(jobName), /Checkpoint files for job/u);
+		await assert.rejects(storage.load(jobName), invalidWithCopies(2));
 	});
 });
 
@@ -707,7 +723,7 @@ test("file checkpoint storage reports corrupt history with and without legacy fi
 	await withTempDirectory(async (directory) => {
 		const storage = new FileCheckpointStorage(directory);
 		for (const [jobName, expectedError] of [
-			["combined-corruption", AggregateError],
+			["combined-corruption", invalidWithCopies(2)],
 			["history-only-corruption", /Invalid checkpoint file/u],
 		]) {
 			const path = join(directory, `${jobName}.checkpoint`);
@@ -729,7 +745,7 @@ test("file checkpoint storage reports invalid primary and backup files", async (
 		await writeFile(file, "bad primary");
 		await assert.rejects(storage.load("broken"), /Invalid checkpoint file/u);
 		await writeFile(`${file}.previous`, "bad backup");
-		await assert.rejects(storage.load("broken"), AggregateError);
+		await assert.rejects(storage.load("broken"), invalidWithCopies(2));
 		await assert.rejects(
 			storage.save(checkpoint("broken", 0)),
 			/Invalid checkpoint snapshot/u,
@@ -936,7 +952,7 @@ test("file checkpoint storage rejects when both current and backup are corrupt",
 		await rm(`${file}.history`, { recursive: true });
 		await writeFile(file, "bad primary");
 		await writeFile(`${file}.previous`, "bad backup");
-		await assert.rejects(storage.load("both-bad"), AggregateError);
+		await assert.rejects(storage.load("both-bad"), invalidWithCopies(2));
 	});
 });
 

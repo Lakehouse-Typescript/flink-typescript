@@ -139,7 +139,7 @@ save left behind for more than 10 minutes. A lock from another host is never
 removed automatically; see
 [Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
 Loading a damaged checkpoint fails with `InvalidCheckpointFileError`, which
-names the job and keeps the reason as its `cause`. On Windows, the store skips flushing directory
+names the job and keeps the underlying error, when there is one, as its `cause`. On Windows, the store skips flushing directory
 entries, which the platform does not support.
 
 ## Restore from a savepoint

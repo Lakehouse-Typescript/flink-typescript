@@ -210,7 +210,7 @@ const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
 | `requestTimeoutMs` | 5 min | local jobs and groups, remote workers |
 | `registrationTimeoutMs` | 60 s | remote relays |
 | `heartbeatIntervalMs` | 5 s | remote relays and workers |
-| `heartbeatTimeoutMs` | 30 s | remote relays and workers |
+| `heartbeatTimeoutMs` | 30 s, or twice `heartbeatIntervalMs` if longer | remote relays and workers |
 | `connectTimeoutMs` | 30 s | remote workers |
 
 ## Connect workers on separate hosts

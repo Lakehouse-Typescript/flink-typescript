@@ -14,6 +14,10 @@ import {
 	WorkerCheckpointClient,
 	isWorkerCheckpointMessage,
 } from "./worker-checkpoint.js";
+import {
+	WORKER_SETTINGS_ENV,
+	type WorkerProcessSettings,
+} from "./worker-protocol.js";
 
 type JobModuleExports = {
 	readonly createStreamExecutionEnvironment?: (
@@ -43,17 +47,26 @@ type WorkerError = {
 
 let runningJob: RunningStreamJob | undefined;
 let parentDisconnected = false;
+let jobSucceeded = false;
+let workerFailure: Error | undefined;
 const queuedControls: WorkerControlMessage[] = [];
+const settings = readWorkerSettings(process.env[WORKER_SETTINGS_ENV]);
 const workerIndex = readWorkerIndex(process.argv[4], 0, "Worker index");
 const workerCount = readWorkerIndex(process.argv[5], 1, "Worker count");
 const workerId = process.argv[6] ?? `worker-${workerIndex}`;
 const scheduledWorkerGroup = process.argv[6] !== undefined;
-const exchange = new WorkerExchangeClient(workerIndex, workerCount, {
-	send: sendMessage,
-});
-const checkpoints = new WorkerCheckpointClient(workerIndex, workerCount, {
-	send: sendMessage,
-});
+const exchange = new WorkerExchangeClient(
+	workerIndex,
+	workerCount,
+	{ send: sendMessage },
+	{ requestTimeoutMs: settings.requestTimeoutMs },
+);
+const checkpoints = new WorkerCheckpointClient(
+	workerIndex,
+	workerCount,
+	{ send: sendMessage },
+	{ requestTimeoutMs: settings.requestTimeoutMs },
+);
 let taskSchedule: StreamTaskSchedule | undefined;
 let resolveSchedule!: (schedule: StreamTaskSchedule) => void;
 let rejectSchedule!: (error: Error) => void;
@@ -76,16 +89,15 @@ const workerRuntime: WorkerRuntimeContext = {
 
 process.on("message", (message: unknown) => {
 	if (isWorkerCheckpointMessage(message)) {
-		void checkpoints.handleMessage(message).catch((error) => {
-			runningJob?.cancel(error);
-			void sendMessage({ type: "failed", error: describeError(error) }).catch(
-				() => {},
-			);
-		});
+		void checkpoints.handleMessage(message).catch(failWorker);
 		return;
 	}
 	if (isWorkerExchangeMessage(message)) {
-		exchange.handleMessage(message);
+		try {
+			exchange.handleMessage(message);
+		} catch (error) {
+			failWorker(error);
+		}
 		return;
 	}
 	if (isWorkerScheduleMessage(message)) {
@@ -113,6 +125,11 @@ process.on("message", (message: unknown) => {
 
 process.on("disconnect", () => {
 	parentDisconnected = true;
+	// A job that ignores cancellation must not outlive its parent forever.
+	setTimeout(
+		() => process.exit(jobSucceeded ? 0 : 1),
+		settings.orphanTimeoutMs,
+	).unref();
 	const error = new Error("Worker parent disconnected");
 	if (!scheduleSettled && scheduledWorkerGroup) {
 		scheduleSettled = true;
@@ -167,9 +184,12 @@ async function runWorkerJob(): Promise<void> {
 		if (parentDisconnected) {
 			runningJob.cancel(new Error("Worker parent disconnected"));
 		}
+		if (workerFailure) runningJob.cancel(workerFailure);
 		for (const control of queuedControls.splice(0)) handleControl(control);
 		const result = await runningJob.completion;
+		if (workerFailure) throw workerFailure;
 		await sendMessage({ type: "completed", payload: serialize(result) });
+		jobSucceeded = true;
 	} catch (error) {
 		process.exitCode = 1;
 		try {
@@ -182,6 +202,20 @@ async function runWorkerJob(): Promise<void> {
 		checkpoints.close(new Error("Worker job completed"));
 		if (process.connected) process.disconnect();
 	}
+}
+
+/**
+ * Fail this worker for a local protocol or coordination error: report it to
+ * the parent first so the group sees the real cause, then cancel the job.
+ */
+function failWorker(error: unknown): void {
+	if (workerFailure) return;
+	workerFailure = error instanceof Error ? error : new Error(String(error));
+	void sendMessage({
+		type: "failed",
+		error: describeError(workerFailure),
+	}).catch(() => {});
+	runningJob?.cancel(workerFailure);
 }
 
 function handleControl(message: WorkerControlMessage): void {
@@ -270,6 +304,31 @@ function isWorkerScheduleMessage(
 function isWorkerControlMessage(value: unknown): value is WorkerControlMessage {
 	if (!value || typeof value !== "object" || !("type" in value)) return false;
 	return value.type === "cancel" || value.type === "savepoint";
+}
+
+function readWorkerSettings(value: string | undefined): WorkerProcessSettings {
+	const defaults: WorkerProcessSettings = {
+		requestTimeoutMs: 300_000,
+		orphanTimeoutMs: 15_000,
+	};
+	if (value === undefined) return defaults;
+	const parsed = JSON.parse(value) as Partial<WorkerProcessSettings>;
+	return {
+		requestTimeoutMs: positiveOr(
+			parsed.requestTimeoutMs,
+			defaults.requestTimeoutMs,
+		),
+		orphanTimeoutMs: positiveOr(
+			parsed.orphanTimeoutMs,
+			defaults.orphanTimeoutMs,
+		),
+	};
+}
+
+function positiveOr(value: unknown, fallback: number): number {
+	return Number.isSafeInteger(value) && (value as number) > 0
+		? (value as number)
+		: fallback;
 }
 
 function readWorkerIndex(

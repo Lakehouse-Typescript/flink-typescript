@@ -52,13 +52,25 @@ const defaultMaxFrameBytes = 64 * 1024 * 1024;
 const maxUnauthenticatedFrameBytes = 16 * 1024;
 const maxWorkerIdLength = 1_024;
 const maxTokenLength = 512;
-/** Time one connection has to register after it is accepted. */
-const workerRegistrationTimeoutMs = 10_000;
+/**
+ * Time one connection has to send its registration after it is accepted
+ * (after its TLS handshake). Workers register as soon as they connect.
+ */
+const registrationFrameTimeoutMs = 5_000;
 const defaultGroupRegistrationTimeoutMs = 60_000;
 const defaultHeartbeatIntervalMs = 5_000;
 const defaultHeartbeatTimeoutMs = 30_000;
 const defaultTlsHandshakeTimeoutMs = 10_000;
 const defaultConnectTimeoutMs = 30_000;
+const initialRegistrationRetryDelayMs = 50;
+const maxRegistrationRetryDelayMs = 2_000;
+/** Connection errors after which a worker tries to register again. */
+const retryableConnectionErrors = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ECONNABORTED",
+	"EPIPE",
+]);
 
 export interface RemoteWorkerEndpoint {
 	readonly host: string;
@@ -88,7 +100,11 @@ export interface RemoteWorkerGroupOptions {
 	 */
 	readonly tls?: TlsOptions;
 	readonly maxFrameBytes?: number;
-	/** Maximum simultaneous worker connections awaiting registration. */
+	/**
+	 * Connections that may wait for registration at once. Defaults to
+	 * `max(16, 2 × worker count)`. When the limit is reached, the relay
+	 * closes an older waiting connection instead of refusing a new one.
+	 */
 	readonly maxUnauthenticatedConnections?: number;
 	/** Every worker must register within this many milliseconds. Defaults to 60 seconds. */
 	readonly registrationTimeoutMs?: number;
@@ -110,7 +126,10 @@ export interface RemoteWorkerConnectionOptions {
 	 * this on a network that already authenticates and encrypts traffic.
 	 */
 	readonly allowInsecure?: boolean;
-	/** Bound on TCP connect plus TLS handshake. Defaults to 30 seconds. */
+	/**
+	 * Bound on connecting and registering with the relay, including
+	 * retries after a refused or reset connection. Defaults to 30 seconds.
+	 */
 	readonly connectTimeoutMs?: number;
 	/** Defaults to the endpoint's value, then 5 seconds. */
 	readonly heartbeatIntervalMs?: number;
@@ -133,36 +152,93 @@ export interface RemoteRelaySettings {
 }
 
 /**
- * @internal Admits raw relay connections. A connection counts toward the
- * unauthenticated limit from the moment it is accepted, including while its
- * TLS handshake runs, until it registers a worker or closes.
+ * @internal Admits raw relay connections. A connection waits for
+ * registration from the moment it is accepted, including while its TLS
+ * handshake runs, until it registers a worker or closes.
+ *
+ * A new connection is never refused. When one address already holds half
+ * of the waiting slots, its own oldest waiting connection is closed; when
+ * every slot is taken, the oldest waiting connection of the address that
+ * holds the most is closed. Clients that connect and stay silent therefore
+ * cannot keep a worker from registering, and clients at one address cannot
+ * displace workers connecting from another.
  */
 export class RelayAdmission {
-	private openSockets = 0;
-	private registeredSockets = 0;
+	/** Waiting connections and the order they arrived in. */
+	private readonly waiting = new Map<
+		Duplex,
+		{ readonly address: string; readonly arrival: number }
+	>();
+	/** Waiting connections by peer address, oldest first. */
+	private readonly waitingByAddress = new Map<string, Set<Duplex>>();
+	private readonly maxWaitingPerAddress: number;
+	private arrivals = 0;
+	private evictions = 0;
 
-	constructor(private readonly maxUnauthenticatedConnections: number) {}
-
-	admit(socket: Duplex): boolean {
-		if (
-			this.openSockets - this.registeredSockets >=
-			this.maxUnauthenticatedConnections
-		) {
-			socket.destroy();
-			return false;
-		}
-		this.openSockets += 1;
-		socket.once("close", () => {
-			this.openSockets -= 1;
-		});
-		return true;
+	constructor(private readonly maxWaiting: number) {
+		this.maxWaitingPerAddress = Math.ceil(maxWaiting / 2);
 	}
 
-	registered(channel: WorkerSocketChannel<WorkerNetworkEnvelope>): void {
-		this.registeredSockets += 1;
-		channel.onClose(() => {
-			this.registeredSockets -= 1;
-		});
+	/** Waiting connections closed so far to make room for newer ones. */
+	get evictedConnections(): number {
+		return this.evictions;
+	}
+
+	admit(socket: Socket): void {
+		const address = peerAddress(socket);
+		const sameAddress = this.waitingByAddress.get(address);
+		if (sameAddress && sameAddress.size >= this.maxWaitingPerAddress) {
+			this.evict(sameAddress.values().next().value!);
+		} else if (this.waiting.size >= this.maxWaiting) {
+			this.evict(this.oldestOfBusiestAddress());
+		}
+		this.waiting.set(socket, { address, arrival: this.arrivals++ });
+		let fromAddress = this.waitingByAddress.get(address);
+		if (!fromAddress) {
+			fromAddress = new Set();
+			this.waitingByAddress.set(address, fromAddress);
+		}
+		fromAddress.add(socket);
+		socket.once("close", () => this.release(socket));
+	}
+
+	/** Stop counting an accepted connection once it registers a worker. */
+	registered(socket: Duplex): void {
+		this.release(socket);
+	}
+
+	private evict(socket: Duplex): void {
+		this.release(socket);
+		this.evictions += 1;
+		socket.destroy();
+	}
+
+	private oldestOfBusiestAddress(): Duplex {
+		let oldest: Duplex | undefined;
+		let count = 0;
+		let arrival = Number.POSITIVE_INFINITY;
+		for (const sockets of this.waitingByAddress.values()) {
+			const candidate = sockets.values().next().value!;
+			const candidateArrival = this.waiting.get(candidate)!.arrival;
+			if (
+				sockets.size > count ||
+				(sockets.size === count && candidateArrival < arrival)
+			) {
+				oldest = candidate;
+				count = sockets.size;
+				arrival = candidateArrival;
+			}
+		}
+		return oldest!;
+	}
+
+	private release(socket: Duplex): void {
+		const entry = this.waiting.get(socket);
+		if (!entry) return;
+		this.waiting.delete(socket);
+		const sockets = this.waitingByAddress.get(entry.address)!;
+		sockets.delete(socket);
+		if (sockets.size === 0) this.waitingByAddress.delete(entry.address);
 	}
 }
 
@@ -227,8 +303,11 @@ export class RunningRemoteWorkerGroup {
 		this.shutdown();
 	}
 
-	/** @internal Accepts a socket from the bound server. */
-	acceptSocket(socket: Duplex): void {
+	/**
+	 * @internal Accepts a socket from the bound server. `admitted` is the
+	 * raw connection the relay admitted, which a TLS socket wraps.
+	 */
+	acceptSocket(socket: Duplex, admitted: Duplex = socket): void {
 		if (this.closed) {
 			socket.destroy();
 			return;
@@ -253,14 +332,14 @@ export class RunningRemoteWorkerGroup {
 			if (workerIndex === undefined) {
 				channel.close(new Error("Remote worker registration timed out"));
 			}
-		}, workerRegistrationTimeoutMs);
+		}, registrationFrameTimeoutMs);
 		registrationTimer.unref();
 		this.channels.add(channel);
 		this.unauthenticatedChannels.add(channel);
 		let workerIndex: number | undefined;
 		const stopMessages = channel.onMessage((envelope) => {
 			if (workerIndex === undefined) {
-				workerIndex = this.register(channel, envelope);
+				workerIndex = this.register(channel, admitted, envelope);
 				if (workerIndex !== undefined) clearTimeout(registrationTimer);
 				return;
 			}
@@ -295,6 +374,7 @@ export class RunningRemoteWorkerGroup {
 	/** Validate a registration frame; returns the worker index on success. */
 	private register(
 		channel: RemoteChannel,
+		admitted: Duplex,
 		envelope: WorkerNetworkEnvelope,
 	): number | undefined {
 		const problem = this.checkRegistration(envelope);
@@ -314,7 +394,7 @@ export class RunningRemoteWorkerGroup {
 			})
 			.catch((error) => channel.close(error));
 		channel.markAuthenticated();
-		this.settings.admission?.registered(channel);
+		this.settings.admission?.registered(admitted);
 		this.unauthenticatedChannels.delete(channel);
 		this.workerChannels.set(workerIndex, channel);
 		this.registeredWorkers.add(workerIndex);
@@ -402,25 +482,31 @@ export async function startRemoteWorkerGroup(
 		),
 	});
 	void coordinator.completion.catch(() => {});
-	const pendingSockets: Duplex[] = [];
+	const pendingSockets: [socket: Duplex, admitted: Duplex][] = [];
 	let runningGroup: RunningRemoteWorkerGroup | undefined;
-	const server = createRelayServer(options.tls, admission, (socket) => {
-		if (runningGroup) runningGroup.acceptSocket(socket);
-		else pendingSockets.push(socket);
-	});
+	const server = createRelayServer(
+		options.tls,
+		admission,
+		(socket, admitted) => {
+			if (runningGroup) runningGroup.acceptSocket(socket, admitted);
+			else pendingSockets.push([socket, admitted]);
+		},
+	);
+	// Waiting connections never exceed their limit, so this bound refuses
+	// connections only once every worker has registered.
 	server.maxConnections =
 		workers.length + settings.maxUnauthenticatedConnections;
 	server.on("error", (error) => coordinator.close(error));
 	try {
 		await listen(server, settings.port, settings.host, options.signal);
 	} catch (error) {
-		for (const socket of pendingSockets) socket.destroy();
+		for (const [socket] of pendingSockets) socket.destroy();
 		coordinator.close(error);
 		throw error;
 	}
 	const address = server.address() as AddressInfo;
 	if (options.signal?.aborted) {
-		for (const socket of pendingSockets) socket.destroy();
+		for (const [socket] of pendingSockets) socket.destroy();
 		server.close();
 		coordinator.close(options.signal.reason);
 		options.signal.throwIfAborted();
@@ -441,34 +527,72 @@ export async function startRemoteWorkerGroup(
 		{ ...settings, admission },
 		options.signal,
 	);
-	for (const socket of pendingSockets.splice(0))
-		runningGroup.acceptSocket(socket);
+	for (const [socket, admitted] of pendingSockets.splice(0))
+		runningGroup.acceptSocket(socket, admitted);
 	return runningGroup;
 }
 
-/** Create the relay listener; TLS handshakes are bounded by default. */
+/**
+ * Create the relay listener; TLS handshakes are bounded by default.
+ * `onSocket` receives the socket to speak on and the raw connection that
+ * was admitted for it.
+ */
 function createRelayServer(
 	tls: TlsOptions | undefined,
 	admission: RelayAdmission,
-	onSocket: (socket: Duplex) => void,
+	onSocket: (socket: Duplex, admitted: Socket) => void,
 ): Server {
-	let server: Server;
-	if (tls) {
-		const tlsServer = createTlsServer(
-			{ handshakeTimeout: defaultTlsHandshakeTimeoutMs, ...tls },
-			onSocket,
-		);
-		// Node reports a failed or timed-out handshake without closing the
-		// socket, which would keep its unauthenticated slot taken.
-		tlsServer.on("tlsClientError", (_error, socket) => socket.destroy());
-		server = tlsServer;
-	} else {
-		server = createTcpServer();
+	if (!tls) {
+		const server = createTcpServer();
+		server.on("connection", (socket: Socket) => {
+			admission.admit(socket);
+			onSocket(socket, socket);
+		});
+		return server;
 	}
+	// A TLS socket shares its addresses with the raw connection it wraps.
+	const handshaking = new Map<string, Socket>();
+	const server = createTlsServer(
+		{ handshakeTimeout: defaultTlsHandshakeTimeoutMs, ...tls },
+		(socket) => {
+			const key = connectionKey(socket);
+			const admitted = handshaking.get(key);
+			if (!admitted) {
+				// The raw connection closed while the handshake finished.
+				socket.destroy();
+				return;
+			}
+			handshaking.delete(key);
+			onSocket(socket, admitted);
+		},
+	);
+	// Node reports a failed or timed-out handshake without closing the
+	// socket, which would keep its waiting slot taken.
+	server.on("tlsClientError", (_error, socket) => socket.destroy());
 	server.on("connection", (socket: Socket) => {
-		if (admission.admit(socket) && !tls) onSocket(socket);
+		admission.admit(socket);
+		const key = connectionKey(socket);
+		handshaking.set(key, socket);
+		socket.once("close", () => {
+			if (handshaking.get(key) === socket) handshaking.delete(key);
+		});
 	});
 	return server;
+}
+
+function connectionKey(socket: Socket): string {
+	return [
+		socket.localAddress,
+		socket.localPort,
+		socket.remoteAddress,
+		socket.remotePort,
+	].join(" ");
+}
+
+/** The peer's address, with IPv4-mapped IPv6 addresses in IPv4 form. */
+function peerAddress(socket: Socket): string {
+	const address = socket.remoteAddress ?? "";
+	return address.startsWith("::ffff:") ? address.slice(7) : address;
 }
 
 /** Connect a remote worker process to a running worker-group relay. */
@@ -478,7 +602,62 @@ export async function runRemoteWorkerModule(
 ): Promise<StreamExecutionResult> {
 	options.signal?.throwIfAborted();
 	const settings = resolveRemoteWorkerSettings(options);
+	const moduleFile = resolveModuleFile(modulePath);
+	const { session, assignment } = await registerWithRelay(options, settings);
+	return session.run(moduleFile, assignment);
+}
+
+interface RegisteredSession {
+	readonly session: RemoteWorkerSession;
+	readonly assignment: RemoteAssignment;
+}
+
+/** Marks a registration attempt that ran into the connect deadline. */
+class RegistrationDeadlineError extends Error {}
+
+/** The relay closed or reset a connection before assigning the worker. */
+class RelayClosedBeforeAssignmentError extends Error {}
+
+/**
+ * Connect to the relay and register this worker. A connection that is
+ * refused, reset, or closed before the relay assigns the worker is tried
+ * again with backoff until the connect deadline. A rejection is final.
+ */
+async function registerWithRelay(
+	options: RemoteWorkerConnectionOptions,
+	settings: RemoteWorkerSettings,
+): Promise<RegisteredSession> {
+	const deadline = performance.now() + settings.connectTimeoutMs;
+	let retryDelayMs = initialRegistrationRetryDelayMs;
+	let lastFailure: unknown;
+	for (let attempts = 1; ; attempts += 1) {
+		try {
+			return await registerOnce(options, settings, deadline);
+		} catch (error) {
+			if (error instanceof RegistrationDeadlineError) {
+				throw registrationFailure(options, settings, attempts, lastFailure);
+			}
+			if (!isRetryableRegistrationFailure(error)) throw error;
+			lastFailure = error;
+		}
+		const delayMs = retryDelayMs * (0.5 + Math.random() / 2);
+		if (performance.now() + delayMs >= deadline) {
+			throw registrationFailure(options, settings, attempts, lastFailure);
+		}
+		await waitBeforeRetry(delayMs, options.signal);
+		retryDelayMs = Math.min(retryDelayMs * 2, maxRegistrationRetryDelayMs);
+	}
+}
+
+/** One connection attempt, bounded by the connect deadline. */
+async function registerOnce(
+	options: RemoteWorkerConnectionOptions,
+	settings: RemoteWorkerSettings,
+	deadline: number,
+): Promise<RegisteredSession> {
 	const { endpoint } = options;
+	const remainingMs = () =>
+		Math.max(1, Math.ceil(deadline - performance.now()));
 	const socket = endpoint.tls
 		? connectTls({ ...options.tls, host: endpoint.host, port: endpoint.port })
 		: connectTcp({ host: endpoint.host, port: endpoint.port });
@@ -494,13 +673,62 @@ export async function runRemoteWorkerModule(
 	});
 	await waitForSocketConnect(
 		socket,
-		endpoint,
-		settings.connectTimeoutMs,
+		endpoint.tls,
+		remainingMs(),
 		options.signal,
 	);
-	return new RemoteWorkerSession(channel, options, settings).run(
-		resolveModuleFile(modulePath),
+	const session = new RemoteWorkerSession(channel, options, settings);
+	const timer = startTimeout(remainingMs(), () =>
+		channel.close(new RegistrationDeadlineError()),
 	);
+	try {
+		return { session, assignment: await session.register() };
+	} catch (error) {
+		session.dispose();
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function isRetryableRegistrationFailure(error: unknown): boolean {
+	return (
+		error instanceof RelayClosedBeforeAssignmentError ||
+		retryableConnectionErrors.has(
+			(error as NodeJS.ErrnoException | undefined)?.code ?? "",
+		)
+	);
+}
+
+function registrationFailure(
+	options: RemoteWorkerConnectionOptions,
+	settings: RemoteWorkerSettings,
+	attempts: number,
+	lastFailure: unknown,
+): Error {
+	const { endpoint } = options;
+	return new Error(
+		`Could not register worker ${options.workerId} with remote worker relay ` +
+			`${endpoint.host}:${endpoint.port} within ${settings.connectTimeoutMs} ms` +
+			(attempts > 1 ? ` (${attempts} attempts)` : "") +
+			(lastFailure === undefined ? "" : `: ${asError(lastFailure).message}`),
+		lastFailure === undefined ? undefined : { cause: lastFailure },
+	);
+}
+
+function waitBeforeRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(asError(signal!.reason));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, delayMs);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
+	});
 }
 
 interface RemoteWorkerSettings {
@@ -513,6 +741,7 @@ interface RemoteWorkerSettings {
 /** One remote worker's connection to the relay and the job it runs. */
 class RemoteWorkerSession {
 	private assignmentReceived = false;
+	private connectionClosed = false;
 	private scheduleSettled = false;
 	private taskSchedule: StreamTaskSchedule | undefined;
 	private runningJob: RunningStreamJob | undefined;
@@ -542,12 +771,15 @@ class RemoteWorkerSession {
 		if (options.signal?.aborted) this.abort();
 	}
 
-	async run(moduleFile: string): Promise<StreamExecutionResult> {
+	async run(
+		moduleFile: string,
+		assigned: RemoteAssignment,
+	): Promise<StreamExecutionResult> {
 		let result: StreamExecutionResult | undefined;
 		let failure: unknown;
 		let hasFailure = false;
 		try {
-			result = await this.execute(moduleFile);
+			result = await this.execute(moduleFile, assigned);
 			await this.channel.send({
 				type: "completed",
 				payload: serialize(result),
@@ -570,8 +802,10 @@ class RemoteWorkerSession {
 		return result!;
 	}
 
-	private async execute(moduleFile: string): Promise<StreamExecutionResult> {
-		const assigned = await this.register();
+	private async execute(
+		moduleFile: string,
+		assigned: RemoteAssignment,
+	): Promise<StreamExecutionResult> {
 		const runtime = this.createRuntime(assigned);
 		await this.channel.send({ type: "ready" });
 		const environment = await loadJobEnvironment(moduleFile, runtime);
@@ -596,13 +830,19 @@ class RemoteWorkerSession {
 		return result;
 	}
 
-	private async register(): Promise<RemoteAssignment> {
-		await this.channel.send({
-			type: "remote-register",
-			protocolVersion: WORKER_NETWORK_PROTOCOL_VERSION,
-			workerId: this.options.workerId,
-			token: this.options.endpoint.token,
-		});
+	/** Send the registration and wait for the relay's assignment. */
+	async register(): Promise<RemoteAssignment> {
+		try {
+			await this.channel.send({
+				type: "remote-register",
+				protocolVersion: WORKER_NETWORK_PROTOCOL_VERSION,
+				workerId: this.options.workerId,
+				token: this.options.endpoint.token,
+			});
+		} catch (error) {
+			// A closed connection settles the assignment with the reason.
+			if (!this.connectionClosed) throw error;
+		}
 		return this.assignment.promise;
 	}
 
@@ -762,11 +1002,12 @@ class RemoteWorkerSession {
 	}
 
 	private handleClose(error: Error): void {
+		this.connectionClosed = true;
 		this.stopMessages();
 		const reason =
 			!this.assignmentReceived &&
 			error.message === "Worker network connection closed"
-				? new Error(
+				? new RelayClosedBeforeAssignmentError(
 						"Remote worker relay closed the connection before assigning this " +
 							"worker; check that it accepts this worker and uses worker " +
 							`network protocol version ${WORKER_NETWORK_PROTOCOL_VERSION}`,
@@ -779,7 +1020,7 @@ class RemoteWorkerSession {
 		this.checkpoints?.close(reason);
 	}
 
-	private dispose(): void {
+	dispose(): void {
 		this.options.signal?.removeEventListener("abort", this.abort);
 		this.stopMessages();
 		this.exchange?.close(new Error("Remote worker job completed"));
@@ -1013,13 +1254,14 @@ function listen(
 	});
 }
 
+/** Wait for the TCP connection and TLS handshake; times out at the deadline. */
 function waitForSocketConnect(
 	socket: Socket,
-	endpoint: RemoteWorkerEndpoint,
+	tls: boolean,
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const connectEvent = endpoint.tls ? "secureConnect" : "connect";
+	const connectEvent = tls ? "secureConnect" : "connect";
 	return new Promise((resolve, reject) => {
 		const fail = (error: Error) => {
 			cleanup();
@@ -1036,12 +1278,7 @@ function waitForSocketConnect(
 		};
 		const onAbort = () => fail(asError(signal!.reason));
 		const timer = startTimeout(timeoutMs, () =>
-			fail(
-				new Error(
-					`Could not connect to remote worker relay ${endpoint.host}:${endpoint.port} ` +
-						`within ${timeoutMs} ms`,
-				),
-			),
+			fail(new RegistrationDeadlineError()),
 		);
 		const cleanup = () => {
 			clearTimeout(timer);

@@ -1172,9 +1172,52 @@ test("remote worker surfaces connection failures and malformed rejection payload
 				maxFrameBytes: 1024,
 			},
 			workerId: "remote-0",
+			connectTimeoutMs: 200,
 		}),
-		/ECONNREFUSED|connect/u,
+		(error) => {
+			assert.match(
+				error.message,
+				/^Could not register worker remote-0 with remote worker relay 127\.0\.0\.1:1 within 200 ms \(\d+ attempts\): connect ECONNREFUSED/u,
+			);
+			assert.equal(error.cause.code, "ECONNREFUSED");
+			return true;
+		},
 	);
+});
+
+test("remote worker fails at once when its registration does not fit a frame", async () => {
+	const group = await connectedGroup();
+	try {
+		await assert.rejects(
+			runRemoteWorkerModule(modulePath, {
+				endpoint: group.endpoint,
+				workerId: "x".repeat(20_000),
+			}),
+			/^RangeError: Worker message is \d+ bytes; maximum frame size is 16384$/u,
+		);
+	} finally {
+		const completion = assert.rejects(group.completion, /oversized cleanup/u);
+		group.close(new Error("oversized cleanup"));
+		await completion;
+	}
+});
+
+test("remote worker cancellation stops registration retries", async () => {
+	const abort = new AbortController();
+	const reason = new Error("stopped while retrying");
+	const pending = runRemoteWorkerModule(modulePath, {
+		endpoint: {
+			host: "127.0.0.1",
+			port: 1,
+			token: "token",
+			tls: false,
+			maxFrameBytes: 1024,
+		},
+		workerId: "remote-0",
+		signal: abort.signal,
+	});
+	setTimeout(() => abort.abort(reason), 100);
+	await assert.rejects(pending, (error) => error === reason);
 });
 
 test("remote worker cancellation closes a connection before assignment", async () => {
@@ -1286,8 +1329,12 @@ test("remote worker cancellation interrupts an unfinished TLS handshake", async 
 test("remote worker registration timeout closes a socket without a worker message", async () => {
 	const group = await connectedGroup();
 	const originalSetTimeout = globalThis.setTimeout;
-	globalThis.setTimeout = (callback, delay, ...args) =>
-		originalSetTimeout(callback, delay === 10_000 ? 0 : delay, ...args);
+	// Shorten only the relay's registration deadline for the next connection.
+	globalThis.setTimeout = (callback, delay, ...args) => {
+		if (delay !== 5_000) return originalSetTimeout(callback, delay, ...args);
+		globalThis.setTimeout = originalSetTimeout;
+		return originalSetTimeout(callback, 0, ...args);
+	};
 	const socket = connect(group.endpoint.port, group.endpoint.host);
 	try {
 		await new Promise((resolve, reject) => {

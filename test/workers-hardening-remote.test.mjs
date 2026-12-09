@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { connect } from "node:net";
+import { connect, createServer } from "node:net";
 import test from "node:test";
 import { deserialize, serialize } from "node:v8";
 import {
@@ -11,12 +11,64 @@ import { WorkerSocketChannel } from "../dist/stream/worker-network.js";
 const workers = [{ id: "remote-a", slots: 1 }];
 const jobModule = new URL("./worker-entry-control-job.mjs", import.meta.url);
 
-function openSocket(endpoint) {
+/** Open a TCP connection, optionally from another loopback address. */
+function openSocket(endpoint, localAddress) {
 	return new Promise((resolve, reject) => {
-		const socket = connect(endpoint.port, endpoint.host);
+		const socket = connect({
+			host: endpoint.host,
+			port: endpoint.port,
+			...(localAddress && { localAddress }),
+		});
 		socket.once("connect", () => resolve(socket));
 		socket.once("error", reject);
 	});
+}
+
+/** Resolve true once the socket closes, or false if it is still open. */
+function closesWithin(socket, limitMs) {
+	return new Promise((resolve) => {
+		if (socket.destroyed) {
+			resolve(true);
+			return;
+		}
+		const timer = setTimeout(() => resolve(false), limitMs);
+		socket.on("error", () => {});
+		socket.once("close", () => {
+			clearTimeout(timer);
+			resolve(true);
+		});
+	});
+}
+
+/** Start a plain TCP server; resolves with it and its port. */
+async function listenOnLoopback(onConnection) {
+	const server = createServer(onConnection);
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	return { server, port: server.address().port };
+}
+
+/** Send a registration frame on a raw socket and resolve with the reply. */
+function register(socket, workerId, token) {
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+	});
+	const reply = new Promise((resolve, reject) => {
+		channel.onMessage((message) => {
+			if (message.type === "remote-assigned") channel.markAuthenticated();
+			resolve(message);
+		});
+		channel.onClose(reject);
+	});
+	void channel.send({
+		type: "remote-register",
+		protocolVersion: 2,
+		workerId,
+		token,
+	});
+	return { channel, reply };
 }
 
 /** Resolve with how long the socket stayed open, or reject after `limitMs`. */
@@ -109,21 +161,22 @@ test("a remote group drops a registered worker that stops sending heartbeats", a
 
 test("a TLS relay bounds handshakes and counts them as unauthenticated connections", async () => {
 	const group = await startRemoteWorkerGroup(workers, {
-		tls: { handshakeTimeout: 100 },
+		tls: { handshakeTimeout: 500 },
 		maxUnauthenticatedConnections: 1,
 	});
 	assert.equal(group.server.maxConnections, 2);
-	// The first connection never starts its TLS handshake.
+	// A connection that never starts its TLS handshake is dropped in time.
 	const stalled = await openSocket(group.endpoint);
-	const stalledLifetime = socketLifetime(stalled);
-	// While it waits, a second connection is over the limit and is dropped.
-	const extra = await openSocket(group.endpoint);
-	assert.ok((await socketLifetime(extra, 500)) < 100);
-	const lifetime = await stalledLifetime;
-	assert.ok(lifetime >= 50 && lifetime < 1_000, `${lifetime} ms`);
-	// Once the stalled handshake is gone, a new connection is admitted.
-	const next = await openSocket(group.endpoint);
-	assert.ok((await socketLifetime(next)) >= 50);
+	const lifetime = await socketLifetime(stalled);
+	assert.ok(lifetime >= 250 && lifetime < 2_000, `${lifetime} ms`);
+	// A handshake in progress holds the only waiting slot, so a newer
+	// connection takes the slot and the older one is closed.
+	const older = await openSocket(group.endpoint);
+	const olderLifetime = socketLifetime(older);
+	const newer = await openSocket(group.endpoint);
+	const newerLifetime = socketLifetime(newer);
+	assert.ok((await olderLifetime) < 250);
+	assert.ok((await newerLifetime) >= 250);
 	await closeGroup(group);
 });
 
@@ -226,4 +279,181 @@ test("a relay never decodes structured frames before a worker registers", async 
 	});
 	await group.completion;
 	await run;
+});
+
+test("idle connections that never register cannot lock a worker out of the relay", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers, {
+		registrationTimeoutMs: 5_000,
+	});
+	// As many idle connections as the relay lets wait for registration.
+	const idle = [];
+	for (let index = 0; index < 16; index += 1) {
+		idle.push(await openSocket(group.endpoint));
+	}
+	try {
+		const result = await runRemoteWorkerModule(jobModule, {
+			endpoint: group.endpoint,
+			workerId: "remote-a",
+		});
+		assert.equal(result.jobName, "typescript-flink-job");
+		await group.completion;
+		// The relay made room by closing the oldest idle connections.
+		assert.equal(await closesWithin(idle[0], 1_000), true);
+	} finally {
+		for (const socket of idle) socket.destroy();
+		await closeGroup(group);
+	}
+});
+
+test("connections from one address cannot crowd out connections from another", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers, {
+		maxUnauthenticatedConnections: 4,
+	});
+	try {
+		const early = await openSocket(group.endpoint, "127.0.0.1");
+		const flood = [];
+		for (let index = 0; index < 12; index += 1) {
+			const localAddress = index % 2 === 0 ? "127.0.0.2" : "127.0.0.3";
+			flood.push(await openSocket(group.endpoint, localAddress));
+		}
+		// Each flooding address keeps at most its share of the waiting slots,
+		// and the busiest address loses its oldest connection first.
+		const open = [];
+		for (const socket of flood) {
+			if (!(await closesWithin(socket, 50))) open.push(socket);
+		}
+		assert.ok(open.length <= 3, `${open.length} flooding connections open`);
+		assert.equal(early.destroyed, false);
+		const { channel, reply } = register(
+			early,
+			"remote-a",
+			group.endpoint.token,
+		);
+		assert.equal((await reply).type, "remote-assigned");
+		channel.close();
+		for (const socket of flood) socket.destroy();
+	} finally {
+		await closeGroup(group);
+	}
+});
+
+test("a remote worker retries until a relay starts listening", {
+	timeout: 20_000,
+}, async () => {
+	const { server, port } = await listenOnLoopback(() => {});
+	await new Promise((resolve) => server.close(resolve));
+	const run = runRemoteWorkerModule(jobModule, {
+		endpoint: {
+			host: "127.0.0.1",
+			port,
+			token: "late-relay",
+			tls: false,
+			maxFrameBytes: 1024 * 1024,
+		},
+		workerId: "remote-a",
+		connectTimeoutMs: 10_000,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	const group = await startRemoteWorkerGroup(workers, {
+		port,
+		token: "late-relay",
+	});
+	assert.equal((await run).jobName, "typescript-flink-job");
+	await group.completion;
+});
+
+test("a remote worker retries a connection the relay closes before assigning it", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers);
+	let connections = 0;
+	// Closes the first connection, then forwards later ones to the relay.
+	const { server, port } = await listenOnLoopback((socket) => {
+		connections += 1;
+		if (connections === 1) {
+			socket.destroy();
+			return;
+		}
+		const upstream = connect(group.endpoint.port, group.endpoint.host);
+		socket.pipe(upstream).pipe(socket);
+		socket.on("error", () => upstream.destroy());
+		upstream.on("error", () => socket.destroy());
+	});
+	try {
+		const result = await runRemoteWorkerModule(jobModule, {
+			endpoint: { ...group.endpoint, port },
+			workerId: "remote-a",
+		});
+		assert.equal(result.jobName, "typescript-flink-job");
+		assert.equal(connections, 2);
+		await group.completion;
+	} finally {
+		server.close();
+	}
+});
+
+test("a remote worker gives up at its connect deadline and names the cause", {
+	timeout: 20_000,
+}, async () => {
+	let connections = 0;
+	const { server, port } = await listenOnLoopback((socket) => {
+		connections += 1;
+		socket.destroy();
+	});
+	const started = Date.now();
+	try {
+		const error = await runRemoteWorkerModule(jobModule, {
+			endpoint: {
+				host: "127.0.0.1",
+				port,
+				token: "token",
+				tls: false,
+				maxFrameBytes: 1024,
+			},
+			workerId: "remote-a",
+			connectTimeoutMs: 400,
+		}).then(
+			() => assert.fail("registration should fail"),
+			(failure) => failure,
+		);
+		assert.ok(Date.now() - started < 2_000);
+		assert.ok(connections > 1, `${connections} connections`);
+		assert.match(
+			error.message,
+			new RegExp(
+				`^Could not register worker remote-a with remote worker relay 127\\.0\\.0\\.1:${port} ` +
+					`within 400 ms \\(${connections} attempts\\): `,
+				"u",
+			),
+		);
+		assert.match(
+			error.message,
+			/closed the connection before assigning this worker|ECONNRESET/u,
+		);
+	} finally {
+		server.close();
+	}
+});
+
+test("a remote worker does not retry a relay's explicit rejection", {
+	timeout: 20_000,
+}, async () => {
+	const group = await startRemoteWorkerGroup(workers, { token: "right" });
+	let connections = 0;
+	group.server.on("connection", () => {
+		connections += 1;
+	});
+	await assert.rejects(
+		runRemoteWorkerModule(jobModule, {
+			endpoint: { ...group.endpoint, token: "wrong" },
+			workerId: "remote-a",
+		}),
+		/^Error: Worker identity or registration token is invalid$/u,
+	);
+	assert.equal(connections, 1);
+	await closeGroup(group);
 });

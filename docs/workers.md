@@ -237,14 +237,8 @@ const group = await startRemoteWorkerGroup(
 
 The relay's `group.endpoint` contains its address and registration
 token. Pass it as JSON through your deployment's secret configuration
-and supply each worker's configured ID. The relay limits simultaneous
-connections awaiting registration to `max(16, 2 × worker count)` by default;
-set `maxUnauthenticatedConnections` to choose another positive limit.
-Connections count toward this limit from the moment they are accepted,
-including while their TLS handshake runs, and handshakes that do not
-finish within 10 seconds are dropped. Set `tls.handshakeTimeout` to
-change that bound. After starting the worker processes, await
-`group.completion` on the coordinator.
+and supply each worker's configured ID. After starting the worker
+processes, await `group.completion` on the coordinator.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -265,6 +259,31 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 `runRemoteWorkerModule()` refuses a plaintext connection to a relay
 outside loopback. On a network that already authenticates and encrypts
 traffic, set `allowInsecure: true` to connect without TLS.
+
+A worker tries again when the relay refuses or resets its connection,
+or closes it before assigning the worker, for example while the relay
+is still starting. It waits between attempts, from 50 ms up to 2
+seconds, until `connectTimeoutMs` has passed since the call started. A
+relay that rejects the registration, for example for an unknown worker
+ID or a wrong token, fails the call at once.
+
+Until a connection registers a worker, it holds one of
+`maxUnauthenticatedConnections` waiting slots, `max(16, 2 × worker
+count)` by default. It takes the slot when the relay accepts it, before
+its TLS handshake. Handshakes that do not finish within 10 seconds are
+dropped; set `tls.handshakeTimeout` to change that bound. After the
+handshake, a connection has 5 seconds to send its registration. The
+relay does not turn new connections away when the slots are full:
+
+- When one address already holds half of the slots, the relay closes
+  that address's oldest waiting connection.
+- When every slot is taken, it closes the oldest waiting connection
+  from the address that holds the most.
+
+Clients that connect and stay silent therefore cannot keep a worker
+from registering, and clients at one address cannot push out workers
+connecting from another. A worker whose connection is closed this way
+tries again.
 
 The relay fails the group when a worker has not registered within
 `registrationTimeoutMs`, or when a connected worker sends nothing for

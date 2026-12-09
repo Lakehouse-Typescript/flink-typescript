@@ -92,6 +92,14 @@ expired checkpoint fails the job, and the restart strategy restores the
 latest completed checkpoint. A stalled pipeline rarely recovers on its
 own, so a restart is the safe default.
 
+A restart or cancellation first stops the running attempt, so operators
+and sinks must return when the `signal` in their context aborts. Sources
+get five seconds to close. If an operator or sink is still running six
+seconds after the job fails or is cancelled, the job stops waiting for
+it: the attempt fails with an error that names the operator or sink,
+and the restart or cancellation goes ahead. The abandoned call keeps
+running in the background. A sink's `close()` also gets six seconds.
+
 ```js
 env.enableCheckpointing({
   intervalMs: 1_000,
@@ -212,5 +220,8 @@ stores the merged checkpoint and shares restored state across the group
 before execution resumes. Configure `FileCheckpointStorage` on worker 0
 to keep that checkpoint across process restarts. The group aligns
 barriers across source readers and lets sink owners commit after storage
-succeeds. Use the group's `triggerSavepoint(path)` for a savepoint while
-the group is running. [Worker setup](workers.md#run-a-local-worker-group)
+succeeds. Worker 0 also completes the final checkpoint for sinks on
+every worker, so each worker waits for the whole group to finish before
+it exits, whatever order the workers finish in. Use the group's
+`triggerSavepoint(path)` for a savepoint while the group is running.
+[Worker setup](workers.md#run-a-local-worker-group)

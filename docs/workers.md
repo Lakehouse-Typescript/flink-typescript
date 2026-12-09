@@ -189,7 +189,9 @@ exits on its own after the cancel and kill timeouts.
 Request/reply calls between workers, such as sink commits and source
 split requests, fail after `requestTimeoutMs`. Calls that wait for
 other workers to make progress, such as exchange acknowledgements
-under backpressure and checkpoint barriers, are not timed out.
+under backpressure and checkpoint barriers, are not timed out. They
+still end: a call fails with an error when the worker that owes the
+reply finishes first, and stops when its own job is cancelled or fails.
 
 ```js
 const job = submitWorkerGroup(moduleUrl, workers, 'orders', {

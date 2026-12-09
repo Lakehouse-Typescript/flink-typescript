@@ -11,6 +11,10 @@ const defaultRequestTimeoutMs = 300_000;
 /**
  * Requests whose reply depends on job progress (checkpoint completion,
  * watermark alignment, or every worker finishing) wait without a deadline.
+ * They still end: worker 0 answers when the checkpoint completes, expires,
+ * or fails; the group coordinator answers with an error when the worker
+ * that owes the reply completes first; and the caller's abort signal
+ * cancels the wait.
  */
 const progressDependentRequests = new Set<WorkerCheckpointRequest["type"]>([
 	"checkpoint-ack-request",
@@ -146,6 +150,7 @@ export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 		checkpointSinkId: number,
 		barrier: StreamCheckpointBarrier,
 		committable: unknown,
+		signal?: AbortSignal,
 	): Promise<void>;
 	registerAcknowledger(
 		handler: (
@@ -411,6 +416,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		checkpointSinkId: number,
 		barrier: StreamCheckpointBarrier,
 		committable: unknown,
+		signal?: AbortSignal,
 	): Promise<void> {
 		if (this.workerIndex === 0) {
 			if (!this.acknowledger) {
@@ -419,12 +425,15 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			await this.acknowledger(checkpointSinkId, barrier, committable);
 			return;
 		}
-		const response = await this.request({
-			type: "checkpoint-ack-request",
-			checkpointSinkId,
-			barrier,
-			committable,
-		});
+		const response = await this.request(
+			{
+				type: "checkpoint-ack-request",
+				checkpointSinkId,
+				barrier,
+				committable,
+			},
+			signal,
+		);
 		if (response.type !== "checkpoint-ack-result") {
 			throw new Error(
 				"Worker received an invalid checkpoint acknowledgement response",

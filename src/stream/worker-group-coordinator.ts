@@ -46,6 +46,13 @@ type CheckpointMessage<TType extends WorkerCheckpointMessage["type"]> = Extract<
 	{ type: TType }
 >;
 
+/** Requests the coordinator relays to another worker and routes the reply back. */
+type RelayedRequestType =
+	| "checkpoint-ack-request"
+	| "checkpoint-commit-request"
+	| "watermark-alignment-wait-request"
+	| "watermark-alignment-state-request";
+
 export interface WorkerGroupExecutionResult {
 	readonly workers: readonly {
 		readonly workerIndex: number;
@@ -184,10 +191,13 @@ export class WorkerGroupCoordinator {
 				this.rejectSavepoint(message.requestId, toError(message.error));
 				return;
 			case "completed":
-				this.receiveResult(state, message.payload);
+				this.receiveResult(workerIndex, state, message.payload);
 				return;
 			case "failed":
-				this.finish(toError(message.error));
+				// A worker's result is final once it completes. A late failure, for
+				// example from a message that arrived during its shutdown, must not
+				// fail a group whose other workers may still succeed.
+				if (state.result === undefined) this.finish(toError(message.error));
 		}
 	}
 
@@ -287,7 +297,11 @@ export class WorkerGroupCoordinator {
 		}
 	}
 
-	private receiveResult(state: WorkerGroupState, payload: Uint8Array): void {
+	private receiveResult(
+		workerIndex: number,
+		state: WorkerGroupState,
+		payload: Uint8Array,
+	): void {
 		try {
 			state.result = deserialize(Buffer.from(payload)) as StreamExecutionResult;
 		} catch (error) {
@@ -302,6 +316,49 @@ export class WorkerGroupCoordinator {
 					result: worker.result!,
 				})),
 			});
+			return;
+		}
+		this.rejectRequestsTo(workerIndex);
+		this.releaseGroupFinishWhenReady();
+	}
+
+	/**
+	 * A completed worker answers nothing more, and the messages sent to it are
+	 * dropped. Answer the requests it still owed with an error, so the workers
+	 * that wait for them fail instead of waiting forever.
+	 */
+	private rejectRequestsTo(workerIndex: number): void {
+		const reject = (type: RelayedRequestType, requestId: string) =>
+			this.rejectRequest(
+				type,
+				requestId,
+				new Error(
+					`Worker ${workerIndex} completed before it answered ${type} ${requestId}`,
+				),
+			);
+		if (workerIndex === 0) {
+			for (const requestId of [...this.pendingSavepoints.keys()]) {
+				this.rejectSavepoint(
+					requestId,
+					new Error("Worker 0 completed before the savepoint finished"),
+				);
+			}
+			for (const requestId of [
+				...this.pendingCheckpointAcknowledgements.keys(),
+			]) {
+				reject("checkpoint-ack-request", requestId);
+			}
+			for (const requestId of [...this.pendingWatermarkAlignmentWaits.keys()]) {
+				reject("watermark-alignment-wait-request", requestId);
+			}
+			for (const requestId of [
+				...this.pendingWatermarkAlignmentStates.keys(),
+			]) {
+				reject("watermark-alignment-state-request", requestId);
+			}
+		}
+		for (const [requestId, owner] of [...this.pendingCheckpointCommits]) {
+			if (owner === workerIndex) reject("checkpoint-commit-request", requestId);
 		}
 	}
 
@@ -310,7 +367,17 @@ export class WorkerGroupCoordinator {
 		message: WorkerGroupControlMessage,
 	): void {
 		const state = this.states[workerIndex]!;
-		if (state.result !== undefined) return;
+		if (state.result !== undefined) {
+			// Broadcasts and replies to a completed worker have no effect, but a
+			// request it will never answer must not leave its sender waiting.
+			const error = new Error(`Worker ${workerIndex} has already completed`);
+			if (message.type === "savepoint") {
+				this.rejectSavepoint(message.requestId, error);
+			} else if (isRelayedRequest(message)) {
+				this.rejectRequest(message.type, message.requestId, error);
+			}
+			return;
+		}
 		if (!state.ready) {
 			state.queuedControls.push(message);
 			return;
@@ -376,7 +443,24 @@ export class WorkerGroupCoordinator {
 			throw new Error(`Worker ${workerIndex} reported group completion twice`);
 		}
 		this.pendingWorkerGroupFinishes.set(workerIndex, message.requestId);
-		if (this.pendingWorkerGroupFinishes.size < this.states.length) return;
+		this.releaseGroupFinishWhenReady();
+	}
+
+	/**
+	 * Let the waiting workers finish once every worker has asked to finish or
+	 * has already completed: a completed worker has no work left either.
+	 */
+	private releaseGroupFinishWhenReady(): void {
+		if (
+			this.pendingWorkerGroupFinishes.size === 0 ||
+			!this.states.every(
+				(state, workerIndex) =>
+					state.result !== undefined ||
+					this.pendingWorkerGroupFinishes.has(workerIndex),
+			)
+		) {
+			return;
+		}
 		for (const [targetWorker, requestId] of this.pendingWorkerGroupFinishes) {
 			this.sendControl(targetWorker, {
 				type: "worker-group-finish-result",
@@ -544,58 +628,57 @@ export class WorkerGroupCoordinator {
 		message: WorkerCheckpointMessage,
 		error: Error,
 	): void {
+		if (isRelayedRequest(message)) {
+			this.rejectRequest(message.type, message.requestId, error);
+			return;
+		}
+		this.failWorker(
+			targetWorker,
+			describeUndeliverable(message.type, targetWorker) ?? error,
+		);
+	}
+
+	/** Answer a relayed request with an error on behalf of its target. */
+	private rejectRequest(
+		type: RelayedRequestType,
+		requestId: string,
+		error: Error,
+	): void {
 		const workerError: WorkerError = {
 			name: error.name,
 			message: error.message,
 			...(error.stack && { stack: error.stack }),
 		};
-		switch (message.type) {
+		switch (type) {
 			case "checkpoint-ack-request":
-				this.replyWithError(
-					this.pendingCheckpointAcknowledgements,
-					message.requestId,
-					{
-						type: "checkpoint-ack-result",
-						requestId: message.requestId,
-						error: workerError,
-					},
-				);
+				this.replyWithError(this.pendingCheckpointAcknowledgements, requestId, {
+					type: "checkpoint-ack-result",
+					requestId,
+					error: workerError,
+				});
 				return;
 			case "checkpoint-commit-request":
-				this.pendingCheckpointCommits.delete(message.requestId);
+				// Only worker 0 requests sink commits.
+				this.pendingCheckpointCommits.delete(requestId);
 				this.sendControl(0, {
 					type: "checkpoint-commit-result",
-					requestId: message.requestId,
+					requestId,
 					error: workerError,
 				});
 				return;
 			case "watermark-alignment-wait-request":
-				this.replyWithError(
-					this.pendingWatermarkAlignmentWaits,
-					message.requestId,
-					{
-						type: "watermark-alignment-wait-result",
-						requestId: message.requestId,
-						error: workerError,
-					},
-				);
+				this.replyWithError(this.pendingWatermarkAlignmentWaits, requestId, {
+					type: "watermark-alignment-wait-result",
+					requestId,
+					error: workerError,
+				});
 				return;
 			case "watermark-alignment-state-request":
-				this.replyWithError(
-					this.pendingWatermarkAlignmentStates,
-					message.requestId,
-					{
-						type: "watermark-alignment-state-result",
-						requestId: message.requestId,
-						error: workerError,
-					},
-				);
-				return;
-			default:
-				this.failWorker(
-					targetWorker,
-					describeUndeliverable(message.type, targetWorker) ?? error,
-				);
+				this.replyWithError(this.pendingWatermarkAlignmentStates, requestId, {
+					type: "watermark-alignment-state-result",
+					requestId,
+					error: workerError,
+				});
 		}
 	}
 
@@ -681,6 +764,20 @@ function describeUndeliverable(
 			return new Error("Could not return sink commit result to worker 0");
 		default:
 			return undefined;
+	}
+}
+
+function isRelayedRequest(message: {
+	readonly type: string;
+}): message is CheckpointMessage<RelayedRequestType> {
+	switch (message.type) {
+		case "checkpoint-ack-request":
+		case "checkpoint-commit-request":
+		case "watermark-alignment-wait-request":
+		case "watermark-alignment-state-request":
+			return true;
+		default:
+			return false;
 	}
 }
 

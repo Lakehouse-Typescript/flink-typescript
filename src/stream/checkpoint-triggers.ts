@@ -175,11 +175,10 @@ export class CheckpointTriggerCoordinator {
 	}
 
 	trigger(checkpointId: bigint): void {
-		if (this.closed) {
-			throw (
-				this.failure ?? new Error("Checkpoint trigger coordinator is closed")
-			);
-		}
+		// Worker 0 keeps triggering until its own attempt ends, so a trigger can
+		// reach a worker whose attempt already finished. There is nothing left
+		// to checkpoint, and failing here would fail a successful worker.
+		if (this.closed) return;
 		if (this.activeCheckpointId === checkpointId) return;
 		if (checkpointId !== this.nextCheckpointId) {
 			throw new Error(
@@ -220,6 +219,12 @@ export class CheckpointTriggerCoordinator {
 		if (checkpointId > this.lastCompletedCheckpointId) {
 			this.lastCompletedCheckpointId = checkpointId;
 			this.consecutiveFailures = 0;
+		}
+		// In a worker group, a worker whose sources finish requests its final
+		// checkpoint itself. Worker 0 learns of that ID only when the checkpoint
+		// completes, and must not trigger the same ID again.
+		if (checkpointId >= this.nextCheckpointId) {
+			this.nextCheckpointId = checkpointId + 1n;
 		}
 		const waiters = this.completionWaiters.get(checkpointId);
 		this.completionWaiters.delete(checkpointId);

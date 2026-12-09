@@ -233,6 +233,18 @@ export class CheckpointTriggerCoordinator {
 	}
 
 	async notifyCheckpointAborted(checkpointId: bigint): Promise<void> {
+		// An aborted checkpoint will not complete: let the next trigger start a
+		// new one, and tell anyone waiting for this one.
+		if (this.activeCheckpointId === checkpointId) {
+			this.activeCheckpointId = undefined;
+			this.clearExpiry();
+		}
+		const waiters = this.completionWaiters.get(checkpointId);
+		this.completionWaiters.delete(checkpointId);
+		if (waiters) {
+			const error = new Error(`Checkpoint ${checkpointId} was aborted`);
+			for (const waiter of waiters) waiter.reject(error);
+		}
 		await this.notifyCheckpointListeners(
 			"notifyCheckpointAborted",
 			checkpointId,

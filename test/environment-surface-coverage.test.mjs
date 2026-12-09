@@ -205,10 +205,13 @@ test("sequence source snapshots checkpointed reader positions and restores compl
 
 	const restored = await createEnvironment().execute("sequence-checkpoint");
 	assert.deepEqual(restored.sinks[0]?.value, []);
-	assert.equal(
-		(await storage.load("sequence-checkpoint"))?.checkpointId,
-		snapshot.checkpointId + 1n,
-	);
+	// The restored run completes at least one more checkpoint. A subtask may
+	// answer a pending checkpoint before it finds its input empty, and then
+	// takes the next checkpoint for its final barrier.
+	const restoredSnapshot = await storage.load("sequence-checkpoint");
+	assert.ok(restoredSnapshot.checkpointId > snapshot.checkpointId);
+	assert.equal(restoredSnapshot.states.get("source:1:0")?.nextValue, 1n);
+	assert.equal(restoredSnapshot.states.get("source:1:1")?.nextValue, 4n);
 
 	const sparse = new StreamExecutionEnvironment();
 	sparse.fromSequence(1n, 2n).setParallelism(3).sinkTo(collectSink());

@@ -1179,18 +1179,6 @@ function isParallelCheckpointableStreamSource<T>(
 	);
 }
 
-function finalCheckpointId(
-	pendingCheckpointId: bigint | undefined,
-	reader: ReturnType<CheckpointTriggerCoordinator["subscribe"]> | undefined,
-	coordinator: CheckpointTriggerCoordinator,
-): bigint {
-	return (
-		pendingCheckpointId ??
-		reader?.pendingCheckpointId ??
-		coordinator.requestCheckpoint()
-	);
-}
-
 async function raceSourceWithCheckpoint<T>(
 	source: Promise<IteratorResult<T>>,
 	triggerReader: CheckpointTriggerReader,
@@ -1537,6 +1525,8 @@ class SourceCheckpointSession<T> {
 	private safeState: unknown;
 	private hasSafeState = false;
 	private recordsSinceSafeState = false;
+	/** The checkpoint of the last barrier this source emitted. */
+	private lastBarrierId: bigint | undefined;
 
 	private constructor(
 		private readonly read: SourceRead<T>,
@@ -1677,11 +1667,7 @@ class SourceCheckpointSession<T> {
 
 	/** Snapshots the finished source and emits its final barrier. */
 	async terminalBarrier(): Promise<StreamElement<T>> {
-		const checkpointId = finalCheckpointId(
-			this.pendingCheckpointId,
-			this.triggerReader,
-			this.triggerCoordinator!,
-		);
+		const checkpointId = await this.finalCheckpointId();
 		const state = await this.read.checkpointable!.snapshotState(
 			this.read.context,
 			checkpointId,
@@ -1694,6 +1680,34 @@ class SourceCheckpointSession<T> {
 		return element;
 	}
 
+	/**
+	 * Picks the checkpoint for the final barrier. A source emits at most one
+	 * barrier per checkpoint, so when the active checkpoint is one it already
+	 * emitted (another source started it), the final barrier waits for that
+	 * checkpoint to settle and joins the next one.
+	 */
+	private async finalCheckpointId(): Promise<bigint> {
+		const pending =
+			this.pendingCheckpointId ?? this.triggerReader?.pendingCheckpointId;
+		if (pending !== undefined) return pending;
+		const coordinator = this.triggerCoordinator!;
+		let checkpointId = coordinator.requestCheckpoint();
+		while (
+			this.lastBarrierId !== undefined &&
+			checkpointId <= this.lastBarrierId
+		) {
+			try {
+				await coordinator.waitForCompletion(checkpointId);
+			} catch (error) {
+				// An expired or aborted checkpoint makes room for the next one;
+				// a closed coordinator fails the source.
+				if (!coordinator.isOpen()) throw error;
+			}
+			checkpointId = coordinator.requestCheckpoint();
+		}
+		return checkpointId;
+	}
+
 	private emitBarrier(
 		checkpointId: bigint,
 		state: unknown,
@@ -1703,6 +1717,7 @@ class SourceCheckpointSession<T> {
 			this.triggerReader.markHandled(checkpointId);
 		}
 		this.pendingCheckpointId = undefined;
+		this.lastBarrierId = checkpointId;
 		return this.output({
 			kind: "checkpoint",
 			checkpointId,

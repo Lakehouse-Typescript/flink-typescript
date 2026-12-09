@@ -97,18 +97,23 @@ test("count windows checkpoint, restore, rescale, and emit sliding reductions", 
 		nextWindowEnd: 3n,
 		values: [2, 4],
 	});
-	const rescaled = windowed.registration.rescaleState(
-		new Map([[undefined, saved]]),
-		1,
-		2,
-	);
+	const rescaled = windowed.registration.rescaleState({
+		states: new Map([[undefined, saved]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+	});
 	assert.deepEqual([...rescaled.keys()], [0, 1]);
 	assert.equal(
 		[...rescaled.values()].reduce((count, state) => count + state.size, 0),
 		1,
 	);
 	assert.throws(
-		() => windowed.registration.rescaleState(new Map(), 1, 2),
+		() =>
+			windowed.registration.rescaleState({
+				states: new Map(),
+				oldParallelism: 1,
+				newParallelism: 2,
+			}),
 		/every saved subtask/u,
 	);
 

@@ -2,7 +2,7 @@ import type {
 	StreamExecutionEnvironment,
 	StreamExecutionResult,
 } from "./execution-environment.js";
-import type { StreamNodeStateRescaler } from "./graph.js";
+import type { StateRescaler } from "./graph.js";
 import { transformAsyncIterable } from "./async-iterable.js";
 import type {
 	MaybePromise,
@@ -18,8 +18,8 @@ import type {
 	StreamTransform,
 } from "./types.js";
 import {
+	asyncWaitStateRescaler,
 	asyncWaitTransform,
-	rescaleAsyncWaitState,
 	validateAsyncWaitOptions,
 } from "./async-io.js";
 import type { AsyncFunction, AsyncWaitOptions } from "./async-io.js";
@@ -39,7 +39,6 @@ import { cloneCheckpointState } from "./checkpoint-values.js";
 import {
 	keyedProcessTransform,
 	keyedRichOperatorTransform,
-	rescaleKeyedProcessState as rescaleKeyedProcessSnapshots,
 } from "./keyed-process-function.js";
 import type { KeyedProcessFunction } from "./keyed-process-function.js";
 import {
@@ -49,7 +48,6 @@ import {
 } from "./managed-state.js";
 import {
 	defaultMaxParallelism,
-	FLINK_KEY_GROUP_HASH_ALGORITHM,
 	keyPartitionForToken,
 	readRoutedKey,
 	validateParallelism,
@@ -66,7 +64,7 @@ import type {
 	RichMapFunction,
 } from "./rich-functions.js";
 import {
-	rescaleRichOperatorState,
+	richOperatorStateRescaler,
 	richOperatorTransform,
 } from "./rich-functions.js";
 import type { WatermarkStrategy } from "./watermarks.js";
@@ -108,7 +106,11 @@ import type { KeyedComparableValue } from "./window-runtime.js";
 
 import { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 import { parallelKeyedOperator } from "./parallel-keyed-operator.js";
-import { rescaleKeyedReduceState } from "./state-rescaling.js";
+import {
+	parallelismStateRescaler,
+	rescaleKeyedProcessNodeState,
+	rescaleKeyedReduceState,
+} from "./state-rescaling.js";
 export { CountWindowedStream, TimeWindowedStream } from "./windowed-stream.js";
 
 /**
@@ -450,14 +452,7 @@ export class DataStream<T> {
 			),
 			{
 				parallelizable: true,
-				rescaleState: (states, oldParallelism, newParallelism, context) =>
-					rescaleRichOperatorState(
-						createFunction,
-						states,
-						oldParallelism,
-						newParallelism,
-						context,
-					),
+				rescaleState: richOperatorStateRescaler(createFunction),
 				inputPartitioner: this.inputPartitioner,
 			},
 		);
@@ -533,14 +528,7 @@ export class DataStream<T> {
 			),
 			{
 				parallelizable: true,
-				rescaleState: (states, oldParallelism, newParallelism, context) =>
-					rescaleRichOperatorState(
-						createFunction,
-						states,
-						oldParallelism,
-						newParallelism,
-						context,
-					),
+				rescaleState: richOperatorStateRescaler(createFunction),
 				inputPartitioner: this.inputPartitioner,
 			},
 		);
@@ -624,26 +612,7 @@ export class DataStream<T> {
 			),
 			{
 				parallelizable: true,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-					_oldMax,
-					newMax,
-					_oldHash,
-					newHash,
-				) =>
-					rescaleAsyncWaitState<T>(
-						createFunction,
-						states,
-						oldParallelism,
-						newParallelism,
-						context,
-						undefined,
-						newMax ?? newParallelism,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: asyncWaitStateRescaler<T>(createFunction),
 				inputPartitioner: this.inputPartitioner,
 			},
 		);
@@ -686,23 +655,7 @@ export class DataStream<T> {
 			),
 			{
 				parallelizable: true,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-					_oldMax,
-					_newMax,
-					_oldHash,
-					_newHash,
-				) =>
-					rescaleRichOperatorState(
-						createFunction,
-						states,
-						oldParallelism,
-						newParallelism,
-						context,
-					),
+				rescaleState: richOperatorStateRescaler(createFunction),
 				inputPartitioner: this.inputPartitioner,
 			},
 		);
@@ -746,23 +699,7 @@ export class DataStream<T> {
 			processFunctionTransform(createProcessor, () => nodeId, name, !isFactory),
 			{
 				parallelizable: true,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-					_oldMax,
-					_newMax,
-					_oldHash,
-					_newHash,
-				) =>
-					rescaleRichOperatorState(
-						createProcessor,
-						states,
-						oldParallelism,
-						newParallelism,
-						context,
-					),
+				rescaleState: richOperatorStateRescaler(createProcessor),
 				inputPartitioner: this.inputPartitioner,
 				sideOutputMode: "emit",
 			},
@@ -895,7 +832,7 @@ export class DataStream<T> {
 				generateSplitAwareWatermarks(input, context, strategy, nodeId),
 			{
 				parallelizable: true,
-				rescaleState: rescaleWatermarkGeneratorState,
+				rescaleState: parallelismStateRescaler(rescaleWatermarkGeneratorState),
 				inputPartitioner: this.inputPartitioner,
 				watermarkAlignment: strategy.watermarkAlignment,
 			},
@@ -1466,7 +1403,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					name,
 					transformRecord,
 				)(input, context),
-			rescaleKeyedNodeState,
+			rescaleKeyedProcessNodeState,
 			true,
 		);
 	}
@@ -1510,32 +1447,16 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					{ ...options },
 					!isFactory,
 				)(input, context),
-			(
-				states,
-				oldParallelism,
-				newParallelism,
-				context,
-				_oldMax,
-				newMax,
-				_oldHash,
-				newHash,
-			) =>
-				rescaleAsyncWaitState<T>(
-					createFunction,
-					states,
-					oldParallelism,
-					newParallelism,
-					context,
-					async (record, parallelism, maxParallelism, hashAlgorithm) =>
-						keyPartitionForToken(
-							keyedValueToken(await selector(record.value)),
-							parallelism,
-							maxParallelism,
-							hashAlgorithm,
-						),
-					newMax ?? newParallelism,
-					newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-				),
+			asyncWaitStateRescaler<T>(
+				createFunction,
+				async (record, parallelism, maxParallelism, hashAlgorithm) =>
+					keyPartitionForToken(
+						keyedValueToken(await selector(record.value)),
+						parallelism,
+						maxParallelism,
+						hashAlgorithm,
+					),
+			),
 			true,
 		);
 	}
@@ -1860,25 +1781,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			{
 				parallelism,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					_context,
-					oldMaxParallelism,
-					newMaxParallelism,
-					oldHash,
-					newHash,
-				) =>
-					rescaleKeyedReduceState<K, T>(
-						states,
-						oldParallelism,
-						newParallelism,
-						oldMaxParallelism ?? oldParallelism,
-						newMaxParallelism ?? newParallelism,
-						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: rescaleKeyedReduceState<K, T>,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 			},
@@ -2117,7 +2020,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			context: SourceContext,
 			getOperatorId: () => number,
 		) => AsyncIterable<StreamElement<U>>,
-		rescaleState?: StreamNodeStateRescaler,
+		rescaleState?: StateRescaler,
 		keyedStateful = false,
 	): DataStream<U> {
 		const selector = this.selector;
@@ -2212,7 +2115,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				),
 			{
 				parallelism,
-				rescaleState: rescaleKeyedNodeState,
+				rescaleState: rescaleKeyedProcessNodeState,
 				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 				sideOutputMode: "emit",
@@ -2573,25 +2476,3 @@ export class DataStreamSink<T = unknown, TValue = unknown> {
 		return entry.value as TValue;
 	}
 }
-
-/** Rescales keyed process snapshots (keyed state and timers) by key group. */
-const rescaleKeyedNodeState: StreamNodeStateRescaler = (
-	states,
-	oldParallelism,
-	newParallelism,
-	_context,
-	oldMaxParallelism = oldParallelism,
-	newMaxParallelism = newParallelism,
-	oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-	newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
-) =>
-	rescaleKeyedProcessSnapshots(
-		states,
-		oldParallelism,
-		newParallelism,
-		undefined,
-		oldMaxParallelism,
-		newMaxParallelism,
-		oldKeyGroupHashAlgorithm,
-		newKeyGroupHashAlgorithm,
-	);

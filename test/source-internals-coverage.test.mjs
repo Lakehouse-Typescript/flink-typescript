@@ -43,14 +43,14 @@ test("sequence sources validate bounds and redistribute completed ranges", async
 		{ from: 2n, to: 2n },
 		{ from: 3n, to: 4n },
 	];
-	const state = await node.rescaleState(
-		new Map([
+	const state = await node.rescaleState({
+		states: new Map([
 			[0, sequenceState(1n, 5n, 3n, completed)],
 			[1, sequenceState(6n, 9n, 8n, completed)],
 		]),
-		2,
-		3,
-	);
+		oldParallelism: 2,
+		newParallelism: 3,
+	});
 	assert.deepEqual([...state.keys()], [0, 1, 2]);
 	assert.deepEqual(
 		[...state.values()].map(
@@ -92,56 +92,63 @@ test("sequence sources validate bounds and redistribute completed ranges", async
 		],
 	);
 
-	await assert.rejects(node.rescaleState(new Map(), 2, 3), /every reader/u);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map(),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
+		/every reader/u,
+	);
+	await assert.rejects(
+		node.rescaleState({
+			states: new Map([
 				[0, sequenceState(1n, 5n, 2n)],
 				[1, sequenceState(6n, 9n, 7n, [{ from: 1n, to: 1n }])],
 			]),
-			2,
-			2,
-		),
+			oldParallelism: 2,
+			newParallelism: 2,
+		}),
 		/inconsistent completed ranges/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[0, sequenceState(1n, 5n, 0n)],
 				[1, sequenceState(6n, 9n, 7n)],
 			]),
-			2,
-			2,
-		),
+			oldParallelism: 2,
+			newParallelism: 2,
+		}),
 		/Invalid restored sequence source checkpoint/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[0, "not a sequence checkpoint"],
 				[1, sequenceState(6n, 9n, 7n)],
 			]),
-			2,
-			2,
-		),
+			oldParallelism: 2,
+			newParallelism: 2,
+		}),
 		/Invalid restored sequence source checkpoint/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[undefined, sequenceState(1n, 9n, 1n)],
 				[1, sequenceState(1n, 9n, 1n)],
 			]),
-			2,
-			2,
-		),
+			oldParallelism: 2,
+			newParallelism: 2,
+		}),
 		/invalid reader index/u,
 	);
-	const fromMissingCheckpoint = await node.rescaleState(
-		new Map([[undefined, undefined]]),
-		1,
-		2,
-	);
+	const fromMissingCheckpoint = await node.rescaleState({
+		states: new Map([[undefined, undefined]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+	});
 	assert.deepEqual(
 		[...fromMissingCheckpoint.values()].map(({ splitFrom, splitTo }) => ({
 			splitFrom,
@@ -178,8 +185,8 @@ test("collection sources redistribute reader positions and merged completion mod
 	const node = sourceNode(environment, source);
 	const progress = { parallelism: 2, positions: [1, 2] };
 	const widerProgress = { parallelism: 3, positions: [0, 2, 1] };
-	const state = await node.rescaleState(
-		new Map([
+	const state = await node.rescaleState({
+		states: new Map([
 			[0, { version: 2, position: 2, completed: [progress, widerProgress] }],
 			[
 				1,
@@ -193,9 +200,9 @@ test("collection sources redistribute reader positions and merged completion mod
 				},
 			],
 		]),
-		2,
-		3,
-	);
+		oldParallelism: 2,
+		newParallelism: 3,
+	});
 	assert.deepEqual([...state.keys()], [0, 1, 2]);
 	assert.deepEqual(
 		[...state.values()].map(({ version, position, completed }) => ({
@@ -231,21 +238,28 @@ test("collection sources redistribute reader positions and merged completion mod
 		],
 	);
 
-	await assert.rejects(node.rescaleState(new Map(), 2, 3), /every reader/u);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map(),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
+		/every reader/u,
+	);
+	await assert.rejects(
+		node.rescaleState({
+			states: new Map([
 				[0, { version: 2, position: -1, completed: [] }],
 				[1, { version: 2, position: 0, completed: [] }],
 			]),
-			2,
-			3,
-		),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
 		/Invalid restored collection source checkpoint/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[
 					0,
 					{
@@ -256,14 +270,14 @@ test("collection sources redistribute reader positions and merged completion mod
 				],
 				[1, { version: 2, position: 0, completed: [] }],
 			]),
-			2,
-			3,
-		),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
 		/reader positions/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[
 					0,
 					{
@@ -274,31 +288,31 @@ test("collection sources redistribute reader positions and merged completion mod
 				],
 				[1, { version: 2, position: 0, completed: [] }],
 			]),
-			2,
-			3,
-		),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
 		/reader position/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[undefined, { version: 2, position: 0, completed: [] }],
 				[1, { version: 2, position: 0, completed: [] }],
 			]),
-			2,
-			3,
-		),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
 		/invalid reader index/u,
 	);
 	await assert.rejects(
-		node.rescaleState(
-			new Map([
+		node.rescaleState({
+			states: new Map([
 				[0, "not a collection checkpoint"],
 				[1, { version: 2, position: 0, completed: [] }],
 			]),
-			2,
-			3,
-		),
+			oldParallelism: 2,
+			newParallelism: 3,
+		}),
 		/Invalid restored collection source checkpoint/u,
 	);
 
@@ -308,11 +322,11 @@ test("collection sources redistribute reader positions and merged completion mod
 		singleReaderEnvironment,
 		singleReaderSource,
 	);
-	const singleReaderState = await singleReaderNode.rescaleState(
-		new Map([[undefined, { version: 2, position: 1, completed: [] }]]),
-		1,
-		2,
-	);
+	const singleReaderState = await singleReaderNode.rescaleState({
+		states: new Map([[undefined, { version: 2, position: 1, completed: [] }]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+	});
 	assert.deepEqual([...singleReaderState.keys()], [0, 1]);
 });
 
@@ -339,7 +353,11 @@ test("collection source rescaling rejects a single-use iterable", async () => {
 	);
 	const node = sourceNode(environment, source);
 	await assert.rejects(
-		node.rescaleState(new Map(), 1, 2),
+		node.rescaleState({
+			states: new Map(),
+			oldParallelism: 1,
+			newParallelism: 2,
+		}),
 		/repeatable iterable/u,
 	);
 });

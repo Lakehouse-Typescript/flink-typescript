@@ -24,6 +24,7 @@ import {
 import { MetricRegistry } from "./metrics.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";
+import type { StateRescaler } from "./graph.js";
 import type {
 	ListStateDescriptor,
 	MapStateDescriptor,
@@ -170,6 +171,23 @@ export async function rescaleRichOperatorState(
 			context,
 		);
 	}
+}
+
+/**
+ * The state rescaler of a node that runs a rich function, as
+ * {@link rescaleRichOperatorState} rescales it.
+ */
+export function richOperatorStateRescaler(
+	createFunction: () => RichFunction,
+): StateRescaler {
+	return ({ states, oldParallelism, newParallelism, context }) =>
+		rescaleRichOperatorState(
+			createFunction,
+			states,
+			oldParallelism,
+			newParallelism,
+			context,
+		);
 }
 
 function createRuntimeContextInfo(

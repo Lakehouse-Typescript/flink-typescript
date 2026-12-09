@@ -312,25 +312,44 @@ test("keyed reduce forwards controls, restores accumulators, and validates resca
 
 	const rescale = reduced.registration.rescaleState;
 	assert.equal(typeof rescale, "function");
-	assert.throws(() => rescale(new Map(), 1, 2), /every saved subtask/u);
+	assert.throws(
+		() => rescale({ states: new Map(), oldParallelism: 1, newParallelism: 2 }),
+		/every saved subtask/u,
+	);
 	assert.throws(
 		() =>
-			rescale(
-				new Map([[undefined, new Map([["bad", { key: "a", value: 1 }]])]]),
-				1,
-				2,
-			),
+			rescale({
+				states: new Map([
+					[undefined, new Map([["bad", { key: "a", value: 1 }]])],
+				]),
+				oldParallelism: 1,
+				newParallelism: 2,
+			}),
 		/invalid key entry/u,
 	);
 	assert.throws(
-		() => rescale(new Map([[undefined, []]]), 1, 1),
+		() =>
+			rescale({
+				states: new Map([[undefined, []]]),
+				oldParallelism: 1,
+				newParallelism: 1,
+			}),
 		/requires map state/u,
 	);
 	assert.throws(
-		() => rescale(new Map([[0, restoredState]]), 1, 2),
+		() =>
+			rescale({
+				states: new Map([[0, restoredState]]),
+				oldParallelism: 1,
+				newParallelism: 2,
+			}),
 		/invalid saved subtask index/u,
 	);
-	const rescaled = rescale(new Map([[undefined, restoredState]]), 1, 2);
+	const rescaled = rescale({
+		states: new Map([[undefined, restoredState]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+	});
 	assert.deepEqual([...rescaled.keys()], [0, 1]);
 	assert.equal(
 		[...rescaled.values()].reduce((total, state) => total + state.size, 0),
@@ -378,10 +397,17 @@ test("window checkpoints restore fired windows for late updates and rescale", as
 	]);
 
 	const rescale = windowed.registration.rescaleState;
-	const split = rescale(new Map([[undefined, saved]]), 1, 2);
+	const split = rescale({
+		states: new Map([[undefined, saved]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+	});
 	assert.deepEqual([...split.keys()], [0, 1]);
 	assert.ok([...split.values()].every((state) => state.currentWatermark === 9));
-	assert.throws(() => rescale(new Map(), 1, 2), /every saved subtask/u);
+	assert.throws(
+		() => rescale({ states: new Map(), oldParallelism: 1, newParallelism: 2 }),
+		/every saved subtask/u,
+	);
 	const emptyWindowState = {
 		version: 2,
 		windows: new Map(),
@@ -389,26 +415,26 @@ test("window checkpoints restore fired windows for late updates and rescale", as
 	};
 	assert.throws(
 		() =>
-			rescale(
-				new Map([
+			rescale({
+				states: new Map([
 					[0, emptyWindowState],
 					[1, { ...emptyWindowState, currentWatermark: 1 }],
 				]),
-				2,
-				1,
-			),
+				oldParallelism: 2,
+				newParallelism: 1,
+			}),
 		/different saved watermarks/u,
 	);
 	assert.throws(
 		() =>
-			rescale(
-				new Map([
+			rescale({
+				states: new Map([
 					[0, emptyWindowState],
 					[2, emptyWindowState],
 				]),
-				2,
-				1,
-			),
+				oldParallelism: 2,
+				newParallelism: 1,
+			}),
 		/invalid saved subtask index/u,
 	);
 	for (const invalid of [
@@ -434,7 +460,12 @@ test("window checkpoints restore fired windows for late updates and rescale", as
 		},
 	]) {
 		assert.throws(
-			() => rescale(new Map([[undefined, invalid]]), 1, 2),
+			() =>
+				rescale({
+					states: new Map([[undefined, invalid]]),
+					oldParallelism: 1,
+					newParallelism: 2,
+				}),
 			/event-time window/iu,
 		);
 	}

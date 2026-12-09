@@ -12,6 +12,7 @@ import type { RichFunction } from "./rich-functions.js";
 import { OperatorStateBackend } from "./managed-state.js";
 import { FLINK_KEY_GROUP_HASH_ALGORITHM } from "./local-exchange.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
+import type { StateRescaler } from "./graph.js";
 import type {
 	MaybePromise,
 	SourceContext,
@@ -336,6 +337,40 @@ export async function rescaleAsyncWaitState<IN>(
 		} satisfies AsyncWaitOperatorSnapshot<IN>);
 	}
 	return result;
+}
+
+/**
+ * The state rescaler of an async wait node, as
+ * {@link rescaleAsyncWaitState} rescales it. `partitionRecord` places the
+ * records in flight, as for a keyed stream; without it they go round-robin.
+ */
+export function asyncWaitStateRescaler<IN>(
+	createFunction: () => RichFunction,
+	partitionRecord?: (
+		record: StreamRecord<IN>,
+		newParallelism: number,
+		newMaxParallelism: number,
+		newKeyGroupHashAlgorithm: KeyGroupHashAlgorithm,
+	) => MaybePromise<number>,
+): StateRescaler {
+	return ({
+		states,
+		oldParallelism,
+		newParallelism,
+		context,
+		newMaxParallelism,
+		newKeyGroupHashAlgorithm,
+	}) =>
+		rescaleAsyncWaitState<IN>(
+			createFunction,
+			states,
+			oldParallelism,
+			newParallelism,
+			context,
+			partitionRecord,
+			newMaxParallelism ?? newParallelism,
+			newKeyGroupHashAlgorithm ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
+		);
 }
 
 export function validateAsyncWaitOptions<OUT>(

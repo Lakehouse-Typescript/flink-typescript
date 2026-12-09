@@ -1,9 +1,10 @@
-import {
-	FLINK_KEY_GROUP_HASH_ALGORITHM,
-	validateParallelism,
-} from "./local-exchange.js";
+import { validateParallelism } from "./local-exchange.js";
 import { rescaleOperatorState } from "./managed-state.js";
-import { rescaleKeyedProcessState as rescaleKeyedProcessSnapshots } from "./keyed-process-function.js";
+import {
+	parallelismStateRescaler,
+	rescaleKeyedBroadcastNodeState,
+	rescaleKeyedProcessNodeState,
+} from "./state-rescaling.js";
 import { broadcastProcessTransform } from "./broadcast-process-function.js";
 import type { BroadcastProcessFunction } from "./broadcast-process-function.js";
 import {
@@ -19,10 +20,7 @@ import type {
 	CoMapFunction,
 	CoProcessFunction,
 } from "./co-process-function.js";
-import {
-	keyedBroadcastProcessTransform,
-	rescaleKeyedBroadcastProcessState,
-} from "./keyed-broadcast-process-function.js";
+import { keyedBroadcastProcessTransform } from "./keyed-broadcast-process-function.js";
 import type { KeyedBroadcastProcessFunction } from "./keyed-broadcast-process-function.js";
 import type { BroadcastStream, DataStream } from "./data-stream.js";
 import type { MaybePromise } from "./types.js";
@@ -205,7 +203,7 @@ export class ConnectedStreams<IN1, IN2> {
 				!isFactory,
 			),
 			{
-				rescaleState: rescaleCoProcessState,
+				rescaleState: parallelismStateRescaler(rescaleCoProcessState),
 				inputDistributions: connectedInputDistributions(
 					this.firstStream,
 					this.secondStream,
@@ -391,26 +389,7 @@ export class KeyedConnectedStreams<K, IN1, IN2> {
 				!isFactory,
 			),
 			{
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					_context,
-					oldMaxParallelism,
-					newMaxParallelism,
-					oldHash,
-					newHash,
-				) =>
-					rescaleKeyedProcessSnapshots<K>(
-						states,
-						oldParallelism,
-						newParallelism,
-						undefined,
-						oldMaxParallelism ?? oldParallelism,
-						newMaxParallelism ?? newParallelism,
-						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: rescaleKeyedProcessNodeState,
 				inputDistributions: keyedConnectedInputDistributions(
 					this.firstKeySelector,
 					this.secondKeySelector,
@@ -486,8 +465,7 @@ export class BroadcastConnectedStreams<IN1, IN2> {
 				!isFactory,
 			),
 			{
-				rescaleState: (states, oldParallelism, newParallelism) =>
-					rescaleOperatorState(states, oldParallelism, newParallelism),
+				rescaleState: parallelismStateRescaler(rescaleOperatorState),
 				inputDistributions: [
 					{
 						kind: "partition",
@@ -596,25 +574,7 @@ export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 			),
 			{
 				parallelism: this.parallelism,
-				rescaleState: (
-					states,
-					oldParallelism,
-					newParallelism,
-					_context,
-					oldMaxParallelism,
-					newMaxParallelism,
-					oldHash,
-					newHash,
-				) =>
-					rescaleKeyedBroadcastProcessState(
-						states,
-						oldParallelism,
-						newParallelism,
-						oldMaxParallelism ?? oldParallelism,
-						newMaxParallelism ?? newParallelism,
-						oldHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-						newHash ?? FLINK_KEY_GROUP_HASH_ALGORITHM,
-					),
+				rescaleState: rescaleKeyedBroadcastNodeState,
 				inputDistributions: [
 					{
 						kind: "keyed",

@@ -513,16 +513,16 @@ async function restoreRescaledOperatorState(
 	}
 	let rescaled: ReadonlyMap<number | undefined, unknown>;
 	try {
-		rescaled = await node.rescaleState(
-			saved.states,
-			saved.parallelism,
-			node.parallelism,
-			restore.context,
-			savedMaxParallelism,
-			node.maxParallelism!,
-			savedHashAlgorithm,
-			FLINK_KEY_GROUP_HASH_ALGORITHM,
-		);
+		rescaled = await node.rescaleState({
+			states: saved.states,
+			oldParallelism: saved.parallelism,
+			newParallelism: node.parallelism,
+			context: restore.context,
+			oldMaxParallelism: savedMaxParallelism,
+			newMaxParallelism: node.maxParallelism!,
+			oldKeyGroupHashAlgorithm: savedHashAlgorithm,
+			newKeyGroupHashAlgorithm: FLINK_KEY_GROUP_HASH_ALGORITHM,
+		});
 	} catch (error) {
 		if (
 			allowNonRestoredState &&
@@ -653,16 +653,16 @@ export async function migrateLegacyKeyedCheckpointSnapshot(
 		const oldMaxParallelism = snapshot.graphSignature.startsWith("v7:")
 			? node.parallelism
 			: node.maxParallelism!;
-		const rescaled = await node.rescaleState(
-			nodeStates,
-			node.parallelism,
-			node.parallelism,
+		const rescaled = await node.rescaleState({
+			states: nodeStates,
+			oldParallelism: node.parallelism,
+			newParallelism: node.parallelism,
 			context,
 			oldMaxParallelism,
-			node.maxParallelism!,
-			"token-fnv-v1",
-			FLINK_KEY_GROUP_HASH_ALGORITHM,
-		);
+			newMaxParallelism: node.maxParallelism!,
+			oldKeyGroupHashAlgorithm: "token-fnv-v1",
+			newKeyGroupHashAlgorithm: FLINK_KEY_GROUP_HASH_ALGORITHM,
+		});
 		for (const key of oldStateKeys) states.delete(key);
 		for (const [subtaskIndex, state] of rescaled) {
 			if (

@@ -528,9 +528,12 @@ test("stream wrapper rescalers cover rich, process, and async operators", async 
 	]);
 	const rescale = async (register, saved = states) => {
 		register();
-		const result = await h.registrations
-			.at(-1)
-			.rescaleState(saved, 1, 2, context());
+		const result = await h.registrations.at(-1).rescaleState({
+			states: saved,
+			oldParallelism: 1,
+			newParallelism: 2,
+			context: context(),
+		});
 		assert.equal(result.size, 2);
 	};
 
@@ -577,9 +580,12 @@ test("stream wrapper rescalers cover rich, process, and async operators", async 
 			{ capacity: 1, timeoutMs: 10 },
 		);
 	asyncRegistration();
-	const rescaledAsync = await h.registrations
-		.at(-1)
-		.rescaleState(new Map([[undefined, asyncState]]), 1, 2, context());
+	const rescaledAsync = await h.registrations.at(-1).rescaleState({
+		states: new Map([[undefined, asyncState]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+		context: context(),
+	});
 	assert.equal(rescaledAsync.size, 2);
 
 	h.input
@@ -602,9 +608,12 @@ test("stream wrapper rescalers cover rich, process, and async operators", async 
 			}),
 			{ capacity: 1, timeoutMs: 10 },
 		);
-	const rescaledKeyedAsync = await h.registrations
-		.at(-1)
-		.rescaleState(new Map([[undefined, asyncState]]), 1, 2, context());
+	const rescaledKeyedAsync = await h.registrations.at(-1).rescaleState({
+		states: new Map([[undefined, asyncState]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+		context: context(),
+	});
 	assert.equal(rescaledKeyedAsync.size, 2);
 });
 
@@ -939,12 +948,12 @@ test("connected, keyed-connected, and broadcast wrappers execute their public AP
 	assert.ok(savedKeyedState);
 	assert.equal(
 		(
-			await keyedProcessRegistration.rescaleState(
-				new Map([[undefined, savedKeyedState]]),
-				1,
-				2,
-				context(),
-			)
+			await keyedProcessRegistration.rescaleState({
+				states: new Map([[undefined, savedKeyedState]]),
+				oldParallelism: 1,
+				newParallelism: 2,
+				context: context(),
+			})
 		).size,
 		2,
 	);
@@ -971,11 +980,11 @@ test("connected, keyed-connected, and broadcast wrappers execute their public AP
 	const regularBroadcastRegistration = h.registrations.at(-1);
 	assert.equal(
 		(
-			await regularBroadcastRegistration.rescaleState(
-				new Map([[undefined, new OperatorStateBackend().snapshot()]]),
-				1,
-				2,
-			)
+			await regularBroadcastRegistration.rescaleState({
+				states: new Map([[undefined, new OperatorStateBackend().snapshot()]]),
+				oldParallelism: 1,
+				newParallelism: 2,
+			})
 		).size,
 		2,
 	);
@@ -1027,11 +1036,11 @@ test("connected, keyed-connected, and broadcast wrappers execute their public AP
 	assert.ok(checkpointState);
 	assert.equal(
 		(
-			await keyedBroadcastRegistration.rescaleState(
-				new Map([[undefined, checkpointState]]),
-				1,
-				2,
-			)
+			await keyedBroadcastRegistration.rescaleState({
+				states: new Map([[undefined, checkpointState]]),
+				oldParallelism: 1,
+				newParallelism: 2,
+			})
 		).size,
 		2,
 	);
@@ -1573,12 +1582,12 @@ test("keyed process and window APIs execute their configured transforms", async 
 	assert.ok(processSnapshot);
 	assert.equal(
 		(
-			await processRegistration.rescaleState(
-				new Map([[undefined, processSnapshot]]),
-				1,
-				2,
-				context(),
-			)
+			await processRegistration.rescaleState({
+				states: new Map([[undefined, processSnapshot]]),
+				oldParallelism: 1,
+				newParallelism: 2,
+				context: context(),
+			})
 		).size,
 		2,
 	);
@@ -1728,14 +1737,14 @@ test("window process checkpoints rescale global and per-window managed state", a
 	assert.equal(checkpoint.globalState.entries.size, 1);
 	assert.equal(checkpoint.windowState.entries.size, 1);
 
-	const rescaled = await registration.rescaleState(
-		new Map([[undefined, checkpoint]]),
-		1,
-		2,
-		context(),
-		128,
-		128,
-	);
+	const rescaled = await registration.rescaleState({
+		states: new Map([[undefined, checkpoint]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+		context: context(),
+		oldMaxParallelism: 128,
+		newMaxParallelism: 128,
+	});
 	assert.deepEqual([...rescaled.keys()], [0, 1]);
 	assert.equal(
 		[...rescaled.values()].reduce(
@@ -1780,14 +1789,14 @@ test("window process checkpoints rescale global and per-window managed state", a
 	]);
 	assert.throws(
 		() =>
-			registration.rescaleState(
-				inconsistentSnapshots,
-				2,
-				2,
-				context(),
-				128,
-				128,
-			),
+			registration.rescaleState({
+				states: inconsistentSnapshots,
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+				oldMaxParallelism: 128,
+				newMaxParallelism: 128,
+			}),
 		/inconsistent descriptor kinds/u,
 	);
 });
@@ -1972,8 +1981,8 @@ test("window edge paths rebuild deadlines, process controls, and handle terminal
 		.windowTumblingProcessingTime(5)
 		.reduce((left, right) => left + right.value);
 	const processingRegistration = processingHarness.registrations.at(-1);
-	const processingRescaled = processingRegistration.rescaleState(
-		new Map([
+	const processingRescaled = processingRegistration.rescaleState({
+		states: new Map([
 			[
 				undefined,
 				{
@@ -1983,12 +1992,12 @@ test("window edge paths rebuild deadlines, process controls, and handle terminal
 				},
 			],
 		]),
-		1,
-		2,
-		context(),
-		128,
-		128,
-	);
+		oldParallelism: 1,
+		newParallelism: 2,
+		context: context(),
+		oldMaxParallelism: 128,
+		newMaxParallelism: 128,
+	});
 	assert.equal(
 		processingRescaled.get(0)?.currentWatermark,
 		Number.NEGATIVE_INFINITY,
@@ -2731,21 +2740,21 @@ test("window restore and rescaling reject malformed saved state", async () => {
 			"window",
 		),
 	};
-	const rescaledWindows = windowRegistration.rescaleState(
-		new Map([[undefined, managedCheckpoint]]),
-		1,
-		2,
-		context(),
-	);
+	const rescaledWindows = windowRegistration.rescaleState({
+		states: new Map([[undefined, managedCheckpoint]]),
+		oldParallelism: 1,
+		newParallelism: 2,
+		context: context(),
+	});
 	assert.deepEqual([...rescaledWindows.keys()], [0, 1]);
 	assert.throws(
 		() =>
-			windowRegistration.rescaleState(
-				new Map([[undefined, managedCheckpoint]]),
-				2,
-				2,
-				context(),
-			),
+			windowRegistration.rescaleState({
+				states: new Map([[undefined, managedCheckpoint]]),
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+			}),
 		/every saved subtask/u,
 	);
 	const keyedToken = keyedValueToken("a");
@@ -2788,14 +2797,14 @@ test("window restore and rescaling reject malformed saved state", async () => {
 	]);
 	assert.throws(
 		() =>
-			windowRegistration.rescaleState(
-				misplacedManagedState,
-				2,
-				2,
-				context(),
-				128,
-				128,
-			),
+			windowRegistration.rescaleState({
+				states: misplacedManagedState,
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+				oldMaxParallelism: 128,
+				newMaxParallelism: 128,
+			}),
 		/saved under the wrong subtask/u,
 	);
 
@@ -2832,28 +2841,34 @@ test("window restore and rescaling reject malformed saved state", async () => {
 	);
 
 	const windowRescaler = windowRegistration.rescaleState;
-	const unchangedParallelism = await windowRegistration.rescaleState(
-		new Map([[undefined, managedCheckpoint]]),
-		1,
-		1,
-		context(),
-	);
+	const unchangedParallelism = await windowRegistration.rescaleState({
+		states: new Map([[undefined, managedCheckpoint]]),
+		oldParallelism: 1,
+		newParallelism: 1,
+		context: context(),
+	});
 	assert.deepEqual([...unchangedParallelism.keys()], [undefined]);
 	assert.throws(
-		() => windowRescaler(new Map(), 2, 2, context()),
+		() =>
+			windowRescaler({
+				states: new Map(),
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+			}),
 		/every saved subtask/u,
 	);
 	assert.throws(
 		() =>
-			windowRescaler(
-				new Map([
+			windowRescaler({
+				states: new Map([
 					[0, { version: 2, windows: new Map(), currentWatermark: 0 }],
 					[1, { version: 2, windows: new Map(), currentWatermark: 1 }],
 				]),
-				2,
-				2,
-				context(),
-			),
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+			}),
 		/different saved watermarks/u,
 	);
 	const token = keyedValueToken("a");
@@ -2866,8 +2881,8 @@ test("window restore and rescaling reject malformed saved state", async () => {
 	};
 	assert.throws(
 		() =>
-			windowRescaler(
-				new Map([
+			windowRescaler({
+				states: new Map([
 					[wrongOwner, misplacedWindowState],
 					[
 						owner,
@@ -2878,10 +2893,10 @@ test("window restore and rescaling reject malformed saved state", async () => {
 						},
 					],
 				]),
-				2,
-				2,
-				context(),
-			),
+				oldParallelism: 2,
+				newParallelism: 2,
+				context: context(),
+			}),
 		/saved under the wrong subtask/u,
 	);
 
@@ -2893,37 +2908,49 @@ test("window restore and rescaling reject malformed saved state", async () => {
 	const countRescale = countHarness.registrations.at(-1).rescaleState;
 	const countToken = keyedValueToken("a");
 	assert.throws(
-		() => countRescale(new Map(), 1, 1, context()),
+		() =>
+			countRescale({
+				states: new Map(),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/every saved subtask/u,
 	);
 	assert.throws(
-		() => countRescale(new Map([[undefined, []]]), 1, 1, context()),
+		() =>
+			countRescale({
+				states: new Map([[undefined, []]]),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/map state/u,
 	);
 	assert.throws(
 		() =>
-			countRescale(
-				new Map([[undefined, new Map([["s:a", {}]])]]),
-				1,
-				1,
-				context(),
-			),
+			countRescale({
+				states: new Map([[undefined, new Map([["s:a", {}]])]]),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/invalid key entry/u,
 	);
 	assert.throws(
 		() =>
-			countRescale(
-				new Map([[undefined, new Map([["s:a", null]])]]),
-				1,
-				1,
-				context(),
-			),
+			countRescale({
+				states: new Map([[undefined, new Map([["s:a", null]])]]),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/invalid key entry/u,
 	);
 	assert.throws(
 		() =>
-			countRescale(
-				new Map([
+			countRescale({
+				states: new Map([
 					[
 						undefined,
 						new Map([
@@ -2931,14 +2958,14 @@ test("window restore and rescaling reject malformed saved state", async () => {
 						]),
 					],
 				]),
-				1,
-				1,
-				context(),
-			),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/invalid key entry/u,
 	);
-	const sameParallelismCount = countRescale(
-		new Map([
+	const sameParallelismCount = countRescale({
+		states: new Map([
 			[
 				undefined,
 				new Map([
@@ -2946,10 +2973,10 @@ test("window restore and rescaling reject malformed saved state", async () => {
 				]),
 			],
 		]),
-		1,
-		1,
-		context(),
-	);
+		oldParallelism: 1,
+		newParallelism: 1,
+		context: context(),
+	});
 	assert.deepEqual([...sameParallelismCount.keys()], [undefined]);
 
 	const reduceHarness = harness();
@@ -2958,17 +2985,25 @@ test("window restore and rescaling reject malformed saved state", async () => {
 		.reduce((_left, right) => right);
 	const reduceRescale = reduceHarness.registrations.at(-1).rescaleState;
 	assert.throws(
-		() => reduceRescale(new Map([[undefined, []]]), 1, 1, context()),
+		() =>
+			reduceRescale({
+				states: new Map([[undefined, []]]),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/map state/u,
 	);
 	assert.throws(
 		() =>
-			reduceRescale(
-				new Map([[undefined, new Map([["s:a", { key: "b", value: 1 }]])]]),
-				1,
-				1,
-				context(),
-			),
+			reduceRescale({
+				states: new Map([
+					[undefined, new Map([["s:a", { key: "b", value: 1 }]])],
+				]),
+				oldParallelism: 1,
+				newParallelism: 1,
+				context: context(),
+			}),
 		/invalid key entry/u,
 	);
 });

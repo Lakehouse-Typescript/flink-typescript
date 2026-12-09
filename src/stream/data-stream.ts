@@ -61,7 +61,7 @@ import {
 	rescaleRichOperatorState,
 	richOperatorTransform,
 } from "./rich-functions.js";
-import { WatermarkStrategy } from "./watermarks.js";
+import type { WatermarkStrategy } from "./watermarks.js";
 import {
 	generateSplitAwareWatermarks,
 	rescaleWatermarkGeneratorState,
@@ -489,9 +489,9 @@ export class DataStream<T> {
 					newParallelism,
 					context,
 					_oldMax,
-					newMax,
+					_newMax,
 					_oldHash,
-					newHash,
+					_newHash,
 				) =>
 					rescaleRichOperatorState(
 						createFunction,
@@ -538,9 +538,9 @@ export class DataStream<T> {
 					newParallelism,
 					context,
 					_oldMax,
-					newMax,
+					_newMax,
 					_oldHash,
-					newHash,
+					_newHash,
 				) =>
 					rescaleRichOperatorState(
 						createProcessor,
@@ -1724,6 +1724,7 @@ export class BroadcastStream<T> extends DataStream<T> {
 	}
 }
 
+// biome-ignore lint/correctness/noUnusedVariables: T types the sink for callers.
 export class DataStreamSink<T = unknown> {
 	constructor(
 		readonly id: number,

@@ -160,7 +160,9 @@ test("parallel sequence readers emit non-overlapping inclusive ranges, including
 	environment
 		.fromSequence(-2n, 2n)
 		.setParallelism(8)
-		.forEach((value) => values.push(value));
+		.forEach((value) => {
+			values.push(value);
+		});
 	await environment.execute("parallel-sequence-source");
 	assert.deepEqual(
 		values.sort((left, right) => (left < right ? -1 : 1)),
@@ -320,7 +322,9 @@ test("parallel collection source partitions values across readers", async () => 
 	environment
 		.fromCollection(["a", "b", "c", "d", "e"])
 		.setParallelism(3)
-		.forEach((value) => values.push(value));
+		.forEach((value) => {
+			values.push(value);
+		});
 	await environment.execute("parallel-collection-source");
 	assert.deepEqual(values.sort(), ["a", "b", "c", "d", "e"]);
 });

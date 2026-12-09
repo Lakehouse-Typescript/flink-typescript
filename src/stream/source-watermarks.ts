@@ -20,7 +20,7 @@ import {
 } from "./types.js";
 import {
 	boundedOutOfOrdernessWatermark,
-	WatermarkStrategy,
+	type WatermarkStrategy,
 } from "./watermarks.js";
 import type { WatermarkGenerator, WatermarkOutput } from "./watermarks.js";
 import { watermarkAlignmentParticipantId } from "./watermark-alignment.js";

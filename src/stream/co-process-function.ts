@@ -47,7 +47,7 @@ import {
 	isStreamCheckpointBarrier,
 	isStreamControlElement,
 	isStreamWatermark,
-	OutputTag,
+	type OutputTag,
 } from "./types.js";
 import { readRoutedKey, validateParallelism } from "./local-exchange.js";
 

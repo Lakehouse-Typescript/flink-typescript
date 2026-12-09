@@ -349,7 +349,7 @@ test("partitioned sink edges validate custom routing and keep every record", asy
 	environment
 		.fromElements({ id: 1 }, { id: 2 })
 		.partitionCustom(
-			(key, partitions) => {
+			(_key, partitions) => {
 				partitionCounts.push(partitions);
 				return 0;
 			},
@@ -1510,7 +1510,7 @@ test("parallel sink checkpoints aggregate writer state and savepoints can rescal
 	first.setSavepointStorage(savepointStorage);
 	const firstWriterStates = [];
 	const createParallelSink = (
-		parallelism,
+		_parallelism,
 		restoredWriterStates,
 		rescaleCalls,
 	) => ({
@@ -1613,9 +1613,9 @@ test("parallel sink checkpoints aggregate writer state and savepoints can rescal
 test("savepoint restore can skip parallel sink state when its writer count changes", async () => {
 	const savepointStorage = new MemorySavepointStorage();
 	const stateKey = "sink:parallel-without-rescaler";
-	const createSink = (parallelism, observedWriterState = []) => ({
+	const createSink = (_parallelism, observedWriterState = []) => ({
 		stateKey,
-		createWriter(context) {
+		createWriter(_context) {
 			return {
 				open(writerContext) {
 					observedWriterState.push([
@@ -1734,7 +1734,7 @@ test("savepoint restore redistributes keyed reduce state across parallelism chan
 			{
 				async write(records) {
 					let count = 0;
-					for await (const record of records) {
+					for await (const _record of records) {
 						count += 1;
 						if (count === 2) receivedTwoRows.resolve();
 					}
@@ -1941,6 +1941,7 @@ test("savepoint restore redistributes pending event-time windows across parallel
 			.windowTumbling(10)
 			.setParallelism(parallelism)
 			.reduce((previous, current) => ({
+				// biome-ignore lint/performance/noAccumulatingSpread: a keyed stream reduce, not Array#reduce.
 				...previous,
 				value: previous.value + current.value,
 			}))
@@ -1989,6 +1990,7 @@ test("savepoint restore validates keyed operator max parallelism and can skip it
 			.fromElements({ key: "a", value: 1 })
 			.keyBy(({ key }) => key)
 			.reduce((previous, current) => ({
+				// biome-ignore lint/performance/noAccumulatingSpread: a keyed stream reduce, not Array#reduce.
 				...previous,
 				value: previous.value + current.value,
 			}))

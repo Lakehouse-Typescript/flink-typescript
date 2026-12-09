@@ -87,7 +87,9 @@ test("parallel keyed process functions restore spilled value, list, and map stat
 						},
 					};
 				})
-				.forEach((value) => output.push(value));
+				.forEach((value) => {
+					output.push(value);
+				});
 			await environment.execute("spill-keyed-process");
 			return output.sort(byKey);
 		};
@@ -141,7 +143,9 @@ test("parallel keyed co-process functions restore spilled state for every key", 
 					};
 				})
 				.setParallelism(2)
-				.forEach((value) => output.push(value));
+				.forEach((value) => {
+					output.push(value);
+				});
 			await environment.execute("spill-keyed-co-process");
 			return output.sort(byKey);
 		};

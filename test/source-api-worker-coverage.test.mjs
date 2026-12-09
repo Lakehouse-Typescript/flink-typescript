@@ -30,19 +30,19 @@ function mockRuntime(workerIndex, calls) {
 		workerId: `worker-${workerIndex}`,
 		schedule: schedule(),
 		exchange: {
-			registerSourceEnumerator(sourceId, handler) {
+			registerSourceEnumerator(_sourceId, handler) {
 				calls.enumerator = handler;
 				return () => {
 					calls.enumeratorUnregistered = true;
 				};
 			},
-			registerSourceReaderFinished(sourceId, handler) {
+			registerSourceReaderFinished(_sourceId, handler) {
 				calls.readerFinished = handler;
 				return () => {
 					calls.finishedUnregistered = true;
 				};
 			},
-			registerSourceReader(sourceId, subtaskIndex, handler) {
+			registerSourceReader(_sourceId, _subtaskIndex, handler) {
 				calls.readerAction = handler;
 				return () => {
 					calls.readerUnregistered = true;
@@ -61,7 +61,8 @@ function mockRuntime(workerIndex, calls) {
 				calls.remoteControlRequest = args;
 			},
 			async assignSourceSplit(...args) {
-				(calls.remoteAssignments ??= []).push(args);
+				calls.remoteAssignments ??= [];
+				calls.remoteAssignments.push(args);
 			},
 			async sendSourceEventToReader(...args) {
 				calls.remoteReaderEvent = args;

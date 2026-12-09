@@ -15,18 +15,12 @@
 	},
 	"linter": {
 		"rules": {
-			"preset": "none",
-			"correctness": {
-				"noUnreachable": "error",
-				"noUnusedImports": "error"
+			"preset": "recommended",
+			"style": {
+				"noNonNullAssertion": "off"
 			},
 			"suspicious": {
-				"noDebugger": "error",
-				"noDuplicateParameters": "error",
 				"noExplicitAny": "error"
-			},
-			"security": {
-				"noGlobalEval": "error"
 			}
 		}
 	}

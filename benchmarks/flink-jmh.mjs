@@ -215,7 +215,7 @@ function checkpointedRangeSource(recordCount) {
 
 function generatedParallelSource(recordCount, createValue, keyCount, keyShape) {
 	return {
-		open(context) {
+		open(_context) {
 			return createRangeSource(0, recordCount, createValue, keyCount, keyShape);
 		},
 		snapshotState() {
@@ -225,7 +225,7 @@ function generatedParallelSource(recordCount, createValue, keyCount, keyShape) {
 		createSubtaskSources(parallelism) {
 			return Array.from({ length: parallelism }, () => {
 				return {
-					open(context) {
+					open(_context) {
 						return createRangeSource(
 							0,
 							recordCount,
@@ -355,17 +355,6 @@ function sumRecords(previous, current) {
 	return { key: previous.key, value: previous.value + current.value };
 }
 
-function discardingSink() {
-	return {
-		name: "Benchmark Discarding Sink",
-		async write(records, context) {
-			for await (const _record of records) {
-				context.signal.throwIfAborted();
-			}
-		},
-	};
-}
-
 function benchmarkParallelSink(collect) {
 	return {
 		name: collect ? "Benchmark Collect Sink" : "Benchmark Discarding Sink",
@@ -427,8 +416,6 @@ function summarize(name, records, metrics) {
 	}
 	let keySum = 0;
 	let valueSum = 0;
-	let windowStartSum = 0;
-	let windowEndSum = 0;
 	for (const record of records) {
 		if (name === "mapFilterKeyByReduce") {
 			keySum += record.value.key;
@@ -449,8 +436,8 @@ function summarize(name, records, metrics) {
 		outputRecords: records.length,
 		keySum,
 		valueSum,
-		windowStartSum,
-		windowEndSum,
+		windowStartSum: 0,
+		windowEndSum: 0,
 		...(name === "globalWindow" && {
 			inputRecords: sumOperatorInputRecords(metrics, "Global Window"),
 		}),

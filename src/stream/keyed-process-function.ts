@@ -29,7 +29,7 @@ import {
 	isStreamSideOutput,
 	isStreamWatermark,
 	isStreamWatermarkStatus,
-	OutputTag,
+	type OutputTag,
 } from "./types.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
@@ -842,7 +842,7 @@ function validateSavedSubtaskIndex(
 
 function validateKeyedStateOwner<K>(
 	token: string,
-	key: K,
+	_key: K,
 	subtaskIndex: number | undefined,
 	parallelism: number,
 	maxParallelism = parallelism,

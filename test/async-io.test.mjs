@@ -455,6 +455,7 @@ test("async wait closes retry timers at end of input and reports callback failur
 		"input-failure",
 		{ capacity: 1, timeoutMs: 1_000 },
 	);
+	// biome-ignore lint/correctness/useYield: the input fails before its first record.
 	const brokenInput = (async function* () {
 		throw inputFailure;
 	})();

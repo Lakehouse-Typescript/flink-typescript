@@ -979,7 +979,7 @@ test("key tokens are stable for supported values and reject unsafe keys", () => 
 	cyclic.self = cyclic;
 	assert.throws(() => keyedValueToken(cyclic), /must not contain cycles/u);
 	assert.throws(
-		() => keyedValueToken(new RegExp("x")),
+		() => keyedValueToken(/x/),
 		/plain objects or supported collections/u,
 	);
 	assert.equal(

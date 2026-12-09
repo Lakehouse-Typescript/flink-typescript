@@ -12,7 +12,7 @@ import type {
 	StreamCollector,
 } from "./keyed-process-function.js";
 import {
-	KeyedStateBackend,
+	type KeyedStateBackend,
 	OperatorStateBackend,
 	rescaleOperatorState,
 } from "./managed-state.js";
@@ -33,7 +33,7 @@ import {
 } from "./co-process-function.js";
 import { rejectSharedParallelInstance } from "./rich-functions.js";
 import type { MaybePromise, SourceContext, StreamElement } from "./types.js";
-import { OutputTag } from "./types.js";
+import type { OutputTag } from "./types.js";
 
 export interface KeyedBroadcastProcessReadOnlyContext<K> {
 	timestamp(): number | undefined;
@@ -198,7 +198,7 @@ export function keyedBroadcastProcessTransform<K, IN1, IN2, OUT>(
 	};
 }
 
-export function rescaleKeyedBroadcastProcessState<K>(
+export function rescaleKeyedBroadcastProcessState(
 	states: ReadonlyMap<number | undefined, unknown>,
 	oldParallelism: number,
 	newParallelism: number,

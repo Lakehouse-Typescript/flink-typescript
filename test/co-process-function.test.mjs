@@ -527,7 +527,7 @@ test("keyed co-process exposes keys, keyed timers, state, and side outputs", asy
 			open(state) {
 				counter = state.getState(count);
 			},
-			processElement1(value, callback, output) {
+			processElement1(_value, callback, output) {
 				counter.update((counter.value() ?? 0) + 1);
 				assert.equal(
 					typeof callback.timerService().currentProcessingTime(),

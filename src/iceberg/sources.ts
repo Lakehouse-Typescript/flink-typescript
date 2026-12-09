@@ -471,7 +471,7 @@ function icebergBranchHead(
 			: parseIcebergSourceSnapshotId(value, "current snapshot ID");
 	}
 	const ref = metadata.refs?.[branch];
-	if (!ref || ref.type !== "branch") {
+	if (ref?.type !== "branch") {
 		throw new Error(`Iceberg branch ${branch} does not exist`);
 	}
 	return parseIcebergSourceSnapshotId(ref["snapshot-id"], "branch snapshot ID");

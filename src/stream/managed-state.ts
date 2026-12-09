@@ -167,6 +167,7 @@ export interface ManagedStateContext {
 	getMapState<UK, UV>(descriptor: MapStateDescriptor<UK, UV>): MapState<UK, UV>;
 }
 
+// biome-ignore lint/correctness/noUnusedVariables: K names the key type for callers.
 export interface KeyedStateContext<K> extends ManagedStateContext {
 	getMetricGroup(): MetricGroup;
 }

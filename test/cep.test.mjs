@@ -22,7 +22,9 @@ async function runPattern(
 		.keyBy(keySelector)
 		.match(pattern)
 		.select((match) => match)
-		.forEach((match) => matches.push(match));
+		.forEach((match) => {
+			matches.push(match);
+		});
 	await env.execute("cep-test");
 	return matches;
 }
@@ -183,7 +185,9 @@ test("CEP processes out-of-order input in event-time order", async () => {
 			start: match.start?.[0]?.id,
 			end: match.end?.[0]?.id,
 		}))
-		.forEach((match) => matches.push(match));
+		.forEach((match) => {
+			matches.push(match);
+		});
 
 	await environment.execute("cep-event-time-order");
 	assert.deepEqual(matches, [{ start: "start", end: "end" }]);
@@ -209,7 +213,9 @@ test("CEP DataStream match treats input records as one key", async () => {
 				.within(5),
 		)
 		.select((match) => [match.start?.[0]?.account, match.end?.[0]?.account])
-		.forEach((match) => matches.push(match));
+		.forEach((match) => {
+			matches.push(match);
+		});
 
 	await env.execute("cep-unkeyed");
 
@@ -287,7 +293,9 @@ test("CEP partial matches survive savepoint restore", async () => {
 				start: match.start?.[0]?.id,
 				end: match.end?.[0]?.id,
 			}))
-			.forEach((match) => matches.push(match));
+			.forEach((match) => {
+				matches.push(match);
+			});
 	};
 	const first = new StreamExecutionEnvironment().enableCheckpointing(20);
 	first.setSavepointStorage({

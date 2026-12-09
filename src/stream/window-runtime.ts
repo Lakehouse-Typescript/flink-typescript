@@ -28,7 +28,7 @@ import {
 	keyedValueToken,
 } from "./managed-state.js";
 import type { KeyedStateSnapshot } from "./managed-state.js";
-import { ProcessingTimeTimerScheduler } from "./processing-time.js";
+import type { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import type { AggregateFunction } from "./aggregate-function.js";
 import type {
 	ProcessWindowContext,

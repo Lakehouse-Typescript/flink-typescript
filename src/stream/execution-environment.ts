@@ -241,12 +241,14 @@ function twoInPlaceStagesTransform(
 	const finishSecond = (record: StreamRecord<unknown>): FusedResult => {
 		second.metrics.recordRecordInput();
 		const secondResult = processSecond(record, second.context);
-		return isPromiseLike(secondResult)
-			? Promise.resolve(secondResult).then(() => {
-					second.metrics.recordRecordOutput();
-					return record;
-				})
-			: (second.metrics.recordRecordOutput(), record);
+		if (isPromiseLike(secondResult)) {
+			return Promise.resolve(secondResult).then(() => {
+				second.metrics.recordRecordOutput();
+				return record;
+			});
+		}
+		second.metrics.recordRecordOutput();
+		return record;
 	};
 	return (element) => {
 		if ("kind" in element) return processFusedStages(stages, element, 0);

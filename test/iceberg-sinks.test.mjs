@@ -233,7 +233,11 @@ test("finite event-time windows flush into the final Iceberg checkpoint", async 
 		.assignTimestamps(({ timestamp }) => timestamp)
 		.keyBy(({ key }) => key)
 		.windowTumbling(100)
-		.reduce((left, right) => ({ ...left, value: left.value + right.value }))
+		.reduce((left, right) => ({
+			// biome-ignore lint/performance/noAccumulatingSpread: a window reduce, not Array#reduce.
+			...left,
+			value: left.value + right.value,
+		}))
 		.sinkTo(
 			icebergCheckpointedAppendSink(table, {
 				jobId: "finite-windows",

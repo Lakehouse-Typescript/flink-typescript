@@ -993,7 +993,7 @@ test("connected, keyed-connected, and broadcast wrappers execute their public AP
 		/created by a factory/u,
 	);
 	keyedBroadcast.process(() => ({
-		processElement(value, callback, collector) {
+		processElement(_value, callback, collector) {
 			collector.collect(
 				`keyed:${callback.getCurrentKey()}:${callback.getBroadcastState(descriptor).get("enabled")}`,
 			);
@@ -1216,7 +1216,7 @@ test("window API overloads validate options and run aggregate and process callba
 	assert.ok(aggregated.some((element) => element.value === 4));
 	assert.ok(aggregateRegistration.name.includes("aggregate-only"));
 
-	const lateAggregate = h.input
+	h.input
 		.keyBy((value) => value.key)
 		.windowTumbling(10)
 		.sideOutputLateData(new OutputTag("aggregate-late"))
@@ -1336,7 +1336,7 @@ test("keyed aggregate overloads support numeric and comparable selectors", async
 	const h = harness();
 	const keyedNumbers = h.input.keyBy((value) => value % 2);
 
-	const sum = keyedNumbers.sum();
+	keyedNumbers.sum();
 	const sumOutput = await collect(
 		h.registrations.at(-1).transform(records([2, 4, 3]), context()),
 	);
@@ -1368,7 +1368,7 @@ test("keyed aggregate overloads support numeric and comparable selectors", async
 	assert.equal(total.nodeId, 4);
 	assert.equal(totalOutput.at(-1)?.value.amount, 7);
 
-	const minimum = h.input.keyBy((value) => value % 2).min();
+	h.input.keyBy((value) => value % 2).min();
 	const minimumOutput = await collect(
 		h.registrations.at(-1).transform(records([8, 2, 7]), context()),
 	);
@@ -1868,7 +1868,7 @@ test("window edge paths rebuild deadlines, process controls, and handle terminal
 	const keyedReduceHarness = harness();
 	keyedReduceHarness.input
 		.keyBy((value) => value.key)
-		.reduce((left, right) => right);
+		.reduce((_left, right) => right);
 	const keyedReduceControls = [
 		{ kind: "watermark", timestamp: 6 },
 		{ kind: "watermark-status", status: "idle" },
@@ -2866,7 +2866,7 @@ test("window restore and rescaling reject malformed saved state", async () => {
 	const reduceHarness = harness();
 	reduceHarness.input
 		.keyBy((value) => value.key)
-		.reduce((left, right) => right);
+		.reduce((_left, right) => right);
 	const reduceRescale = reduceHarness.registrations.at(-1).rescaleState;
 	assert.throws(
 		() => reduceRescale(new Map([[undefined, []]]), 1, 1, context()),

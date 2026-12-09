@@ -293,6 +293,7 @@ test("task group scan failures remain primary when planner cleanup also fails", 
 	let cleanupCalls = 0;
 	const table = {
 		scan() {
+			// biome-ignore lint/correctness/useYield: the scan fails before its first row.
 			return (async function* () {
 				throw scanFailure;
 			})();
@@ -722,6 +723,7 @@ test("continuous sources preserve inclusive and exclusive snapshot boundaries", 
 		async refresh() {
 			return {
 				metadata,
+				// biome-ignore lint/correctness/useYield: an empty append scan.
 				async *scanAppends(bounds) {
 					scans.push(bounds);
 				},
@@ -1311,7 +1313,7 @@ test("parallel task readers stop scans when the execution signal aborts", async 
 	const table = {
 		scan(options) {
 			return (async function* () {
-				await new Promise((resolve, reject) => {
+				await new Promise((_resolve, reject) => {
 					options.signal.addEventListener(
 						"abort",
 						() => {
@@ -2094,6 +2096,7 @@ test("parallel task readers preserve ordinary scan failures", async () => {
 	const source = icebergTableSource(
 		{
 			scan() {
+				// biome-ignore lint/correctness/useYield: the scan fails before its first row.
 				return (async function* () {
 					throw scanFailure;
 				})();

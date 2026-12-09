@@ -24,7 +24,7 @@ import {
 	cloneCheckpointState,
 } from "./checkpoint-storage.js";
 import {
-	CheckpointTriggerCoordinator,
+	type CheckpointTriggerCoordinator,
 	checkpointTriggersFromContext,
 } from "./checkpoint-triggers.js";
 import type { CheckpointTriggerReader } from "./checkpoint-triggers.js";

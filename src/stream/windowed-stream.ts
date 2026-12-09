@@ -353,8 +353,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 	constructor(
 		private readonly input: DataStream<T>,
 		private readonly selector: ((value: T) => MaybePromise<K>) | undefined,
-		private readonly sizeMs: number,
-		private readonly offsetMs: number,
+		sizeMs: number,
+		offsetMs: number,
 		private readonly assigner: WindowAssigner<T> = {
 			kind: "tumbling",
 			sizeMs,

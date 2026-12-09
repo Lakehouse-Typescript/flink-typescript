@@ -230,7 +230,6 @@ export class RunningWorkerJob {
 export class RunningWorkerGroup {
 	readonly completion: Promise<GroupExecutionResult>;
 	private readonly coordinator: WorkerGroupCoordinator;
-	private readonly children: readonly ChildProcess[];
 	private readonly terminations: readonly ChildTermination[];
 
 	constructor(
@@ -243,7 +242,6 @@ export class RunningWorkerGroup {
 			throw new RangeError("A worker group must contain at least one process");
 		}
 		const settings = resolveWorkerProcessOptions(options);
-		this.children = children;
 		this.coordinator = new WorkerGroupCoordinator(workers, undefined, {
 			cancelTimeoutMs: settings.cancelTimeoutMs,
 		});

@@ -13,25 +13,12 @@ import { richOperatorTransform } from "../dist/stream/rich-functions.js";
 import { keyedProcessTransform } from "../dist/stream/keyed-process-function.js";
 import { keyedValueToken } from "../dist/stream/managed-state.js";
 
-function deferred() {
+function _deferred() {
 	let resolve;
 	const promise = new Promise((done) => {
 		resolve = done;
 	});
 	return { promise, resolve };
-}
-
-class MemorySavepointStorage {
-	snapshots = new Map();
-
-	async load(path) {
-		const snapshot = this.snapshots.get(path);
-		return snapshot === undefined ? undefined : structuredClone(snapshot);
-	}
-
-	async save(path, snapshot) {
-		this.snapshots.set(path, structuredClone(snapshot));
-	}
 }
 
 test("rich map, flat map, and filter operators open, process, close, and retain state", async () => {

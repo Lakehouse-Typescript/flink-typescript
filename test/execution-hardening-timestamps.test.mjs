@@ -132,7 +132,7 @@ test("stream timestamp assigners receive the previous record timestamp", async (
 			seen.async.push(previousTimestamp);
 			return previousTimestamp + value;
 		})
-		.assignTimestampsSync((value, previousTimestamp) => {
+		.assignTimestampsSync((_value, previousTimestamp) => {
 			seen.sync.push(previousTimestamp);
 			return previousTimestamp + 1;
 		})

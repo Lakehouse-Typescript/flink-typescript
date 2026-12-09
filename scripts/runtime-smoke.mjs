@@ -5,7 +5,9 @@ const env = new StreamExecutionEnvironment();
 env
 	.fromElements(1, 2, 3)
 	.mapSync((value) => value * 2)
-	.forEach((value) => actual.push(value));
+	.forEach((value) => {
+		actual.push(value);
+	});
 
 await env.execute("runtime-smoke");
 

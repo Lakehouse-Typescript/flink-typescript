@@ -147,7 +147,7 @@ test("count-window aggregates emit at each completed window", async () => {
 	};
 	const windowed = harness((stream) =>
 		stream
-			.keyBy((value) => "all")
+			.keyBy((_value) => "all")
 			.countWindow(2, 2)
 			.aggregate(aggregate),
 	);

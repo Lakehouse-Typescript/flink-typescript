@@ -249,6 +249,7 @@ function normalizeSequenceIntervals(
 		if (previous && interval.from <= previous.to + 1n) {
 			result[result.length - 1] = {
 				from: previous.from,
+				// biome-ignore lint/complexity/useMathMinMax: Math.max rejects bigint values.
 				to: interval.to > previous.to ? interval.to : previous.to,
 			};
 		} else {

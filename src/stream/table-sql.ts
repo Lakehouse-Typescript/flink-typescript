@@ -333,5 +333,5 @@ export function readSqlColumn(
 	row: Readonly<Record<string, unknown>>,
 	column: string,
 ): SqlValue {
-	return Object.prototype.hasOwnProperty.call(row, column) ? row[column] : null;
+	return Object.hasOwn(row, column) ? row[column] : null;
 }

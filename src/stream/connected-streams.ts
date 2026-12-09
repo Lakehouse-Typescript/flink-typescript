@@ -509,7 +509,7 @@ export class KeyedBroadcastConnectedStreams<K, IN1, IN2> {
 					oldHash,
 					newHash,
 				) =>
-					rescaleKeyedBroadcastProcessState<K>(
+					rescaleKeyedBroadcastProcessState(
 						states,
 						oldParallelism,
 						newParallelism,

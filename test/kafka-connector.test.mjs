@@ -316,7 +316,9 @@ test("Kafka offset commit failures do not fail checkpoints or the job", {
 				onCommitError: (error, details) => reported.push({ error, details }),
 			}),
 		)
-		.forEach((value) => seen.push(value));
+		.forEach((value) => {
+			seen.push(value);
+		});
 
 	await assert.rejects(
 		env.execute("kafka-commit-failure", { signal: stop.signal }),

@@ -1035,10 +1035,7 @@ export function rescaleSplitSourceStates(
 	}
 
 	const firstSnapshot = snapshots[0]!;
-	const hasEnumeratorState = Object.prototype.hasOwnProperty.call(
-		firstSnapshot,
-		"enumeratorState",
-	);
+	const hasEnumeratorState = Object.hasOwn(firstSnapshot, "enumeratorState");
 	const returnedSplits = [...returnedSplitsOf(snapshots)].map(
 		({ subtaskIndex, split }) => ({
 			subtaskIndex: subtaskIndex % newParallelism,

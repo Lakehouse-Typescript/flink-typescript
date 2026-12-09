@@ -379,7 +379,7 @@ test("checkpoint handlers serialize errors, abort remote waits, and close pendin
 		reportStatus() {},
 		finish() {},
 		async waitUntilAllowed(_id, signal) {
-			await new Promise((resolve, reject) => {
+			await new Promise((_resolve, reject) => {
 				signal.addEventListener("abort", () => reject(signal.reason), {
 					once: true,
 				});

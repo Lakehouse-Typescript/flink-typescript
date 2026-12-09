@@ -75,6 +75,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Keep running totals, state, and timers | [State and process functions](docs/state.md) |
 | Join inputs or share rules across subtasks | [Combine streams](docs/joins.md) |
 | Resume a job or restore state after a graph change | [Checkpoints and savepoints](docs/checkpoints.md) |
+| Write a checkpointable source, split source, or two-phase commit sink | [Write sources and sinks](docs/extending.md) |
 | Read or write an Iceberg table | [Iceberg connector](docs/iceberg.md) |
 | Read or write Kafka records | [Kafka connector](docs/kafka.md) |
 | Detect a sequence of events | [Complex event processing](docs/cep.md) |

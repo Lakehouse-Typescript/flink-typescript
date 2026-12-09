@@ -61,6 +61,7 @@ object, fails with an error instead of finishing without records.
   split sources, and Iceberg sources can save their progress. For custom
   input, implement `CheckpointableStreamSource` or the
   [split source API](streams.md#build-a-split-source).
+  [Examples](extending.md)
 - Store values that support structured cloning.
 - Use transactional or idempotent sink commits for exactly-once output.
   A logging sink can print a record again if recovery replays it.

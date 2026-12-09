@@ -6,6 +6,7 @@ import type {
 	SourceContext,
 	StreamCheckpointBarrier,
 	StreamSinkFactory,
+	StreamSourceEvent,
 } from "./types.js";
 
 export type KafkaByteValue = string | Uint8Array | null;
@@ -302,23 +303,7 @@ export function kafkaSource<T>(
 				throw error;
 			}
 
-			return (async function* () {
-				try {
-					for await (const item of runtime.queue) {
-						const key = offsetKey(item.offset);
-						runtime.emittedOffsets.set(key, item.offset);
-						yield {
-							kind: "record" as const,
-							value: item.value,
-							...(item.timestamp !== undefined && {
-								timestamp: item.timestamp,
-							}),
-						};
-					}
-				} finally {
-					runtime.queue.close();
-				}
-			})();
+			return kafkaSourceEvents(runtime);
 		},
 		snapshotState(_context, checkpointId) {
 			const runtime = runtimeFor(runtimes, _context);
@@ -575,6 +560,46 @@ function findRuntime<T>(
 		throw new Error("Kafka checkpoint callback requires its source context");
 	}
 	return undefined;
+}
+
+/**
+ * Read queued Kafka records as source events. Unlike an async generator, the
+ * iterator's `return()` does not wait for a pending `next()`: it closes the
+ * queue, which also ends that pending read, so an idle source can be cancelled.
+ */
+function kafkaSourceEvents<T>(
+	runtime: KafkaSourceRuntime<T>,
+): AsyncIterableIterator<StreamSourceEvent<T>> {
+	const records = runtime.queue[Symbol.asyncIterator]();
+	const done = (): IteratorResult<StreamSourceEvent<T>> => ({
+		value: undefined,
+		done: true,
+	});
+	const events: AsyncIterableIterator<StreamSourceEvent<T>> = {
+		async next() {
+			// The queue only rejects after it has failed and closed itself.
+			const result = await records.next();
+			if (result.done) return done();
+			const item = result.value;
+			runtime.emittedOffsets.set(offsetKey(item.offset), item.offset);
+			return {
+				value: {
+					kind: "record",
+					value: item.value,
+					...(item.timestamp !== undefined && { timestamp: item.timestamp }),
+				},
+				done: false,
+			};
+		},
+		async return() {
+			runtime.queue.close();
+			return done();
+		},
+		[Symbol.asyncIterator]() {
+			return events;
+		},
+	};
+	return events;
 }
 
 /**

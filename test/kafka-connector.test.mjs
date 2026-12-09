@@ -220,6 +220,61 @@ test("Kafka source forwards deserialization and consumer-run failures", async ()
 	await failedSource.close(failedContext);
 });
 
+test("Kafka source jobs cancel while the consumer is idle", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new FakeConsumer();
+	const stop = new AbortController();
+	const reason = new Error("cancel idle Kafka job");
+	const seen = [];
+	const originalRun = consumer.run.bind(consumer);
+	consumer.run = (options) => {
+		const running = originalRun(options);
+		void consumer.emit([kafkaMessage(1, "only")]);
+		return running;
+	};
+	const env = new StreamExecutionEnvironment().enableCheckpointing(20);
+	env
+		.fromSource(
+			kafkaSource({
+				createConsumer: () => consumer,
+				topics: ["events"],
+				deserialize: ({ message }) => message.value.toString(),
+			}),
+		)
+		.forEach((value) => {
+			seen.push(value);
+			setTimeout(() => stop.abort(reason), 50);
+		});
+
+	await assert.rejects(
+		env.execute("kafka-idle-cancel", { signal: stop.signal }),
+		(error) => error === reason,
+	);
+	assert.deepEqual(seen, ["only"]);
+	assert.equal(consumer.stopped, 1);
+	assert.equal(consumer.disconnected, 1);
+});
+
+test("Kafka source iterator return ends a pending read", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new FakeConsumer();
+	const context = sourceContext("kafka-iterator-return");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	assert.equal(input[Symbol.asyncIterator](), input);
+	const pending = input.next();
+	assert.deepEqual(await input.return(), { value: undefined, done: true });
+	assert.deepEqual(await pending, { value: undefined, done: true });
+	await source.close(context);
+});
+
 test("Kafka offset commit failures do not fail checkpoints or the job", {
 	timeout: 10_000,
 }, async () => {

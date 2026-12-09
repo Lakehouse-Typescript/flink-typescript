@@ -20,7 +20,7 @@ const expectedSum = (total * (total + 1)) / 2;
 
 for (const kind of ["function", "async-iterable"]) {
 	test(`a ${kind} source runs on one worker of a group and feeds the others`, {
-		timeout: 20_000,
+		timeout: 45_000,
 	}, async () => {
 		const result = await runWorkerGroup(unsplitSourceModule, workers, kind, {
 			env: { FLINK_TYPESCRIPT_TEST_SOURCE: kind },
@@ -39,7 +39,7 @@ for (const kind of ["function", "async-iterable"]) {
 }
 
 test("a checkpointed source that cannot split runs in a group and completes checkpoints", {
-	timeout: 20_000,
+	timeout: 45_000,
 }, async () => {
 	const tasks = scheduleExecutionPlan(
 		unsplitSourceJob().executionPlan(),

@@ -58,7 +58,8 @@ nonmatching records and selects the first later record that matches.
 `within(milliseconds)` to bound a sequence by the event timestamps; the input
 needs assigned timestamps for bounded patterns. The upper bound is exclusive:
 the final event timestamp must be earlier than the first event timestamp plus
-the configured duration.
+the configured duration. Calling `within()` more than once keeps the shortest
+bound, as Flink applies the smallest time constraint of a pattern.
 
 Bounded patterns run in event time. Each record waits until the watermark
 passes its timestamp, and then records are matched in timestamp order, so the

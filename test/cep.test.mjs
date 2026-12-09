@@ -165,6 +165,26 @@ test("CEP within excludes events at the exact deadline", async () => {
 	assert.deepEqual(await runPattern(events, pattern), []);
 });
 
+test("CEP keeps the shortest bound when within() is called more than once", async () => {
+	const events = [
+		{ account: "a", id: "start", kind: "start", timestamp: 100 },
+		{ account: "a", id: "end", kind: "end", timestamp: 120 },
+	];
+	const pattern = (first, second) =>
+		Pattern.begin("start")
+			.where((event) => event.kind === "start")
+			.followedBy("end")
+			.where((event) => event.kind === "end")
+			.within(first)
+			.within(second);
+
+	// The events are 20 ms apart, so a 10 ms bound rejects them in either
+	// order of the calls, and two bounds above 20 ms keep the match.
+	assert.deepEqual(await runPattern(events, pattern(10, 50)), []);
+	assert.deepEqual(await runPattern(events, pattern(50, 10)), []);
+	assert.equal((await runPattern(events, pattern(50, 30))).length, 1);
+});
+
 test("CEP processes out-of-order input in event-time order", async () => {
 	const matches = [];
 	const environment = new StreamExecutionEnvironment();

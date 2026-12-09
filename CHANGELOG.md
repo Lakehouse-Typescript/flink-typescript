@@ -132,6 +132,10 @@
 
 ### Documentation
 
+- New page, [Differences from Flink and known limitations](docs/limitations.md).
+- The README says TypeScript projects need `@types/node`, and README and
+  CONTRIBUTING list Node.js 26 among the CI versions.
+- docs/cep.md says a repeated `within()` keeps the shortest bound.
 - `docs/security.md` describes the trust model: worker relay
   authentication and TLS, what an authenticated worker can do, why
   checkpoint and savepoint storage must be trusted, and how SQL is run.

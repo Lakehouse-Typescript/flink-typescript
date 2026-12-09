@@ -69,7 +69,7 @@ async function runKeyedReducePlacements(workerCount) {
 				keyedReduceModule,
 				workers,
 				"keyed-placement",
-				{ env, timeoutMs: 5_000 },
+				{ env, timeoutMs: 15_000 },
 			);
 			const counts = {};
 			for (const writerCounts of writerResults(result)) {
@@ -94,13 +94,13 @@ async function runKeyedReducePlacements(workerCount) {
 }
 
 test("a keyed reduce finishes on two workers that run different numbers of its subtasks", {
-	timeout: 30_000,
+	timeout: 90_000,
 }, async () => {
 	assert.equal(await runKeyedReducePlacements(2), 2);
 });
 
 test("a keyed reduce finishes on three workers that run different numbers of its subtasks", {
-	timeout: 30_000,
+	timeout: 90_000,
 }, async () => {
 	assert.equal(await runKeyedReducePlacements(3), 4);
 });

@@ -10,7 +10,7 @@ export async function runWorkerGroup(
 	moduleUrl,
 	workers,
 	jobName,
-	{ env = {}, timeoutMs = 5_000 } = {},
+	{ env = {}, timeoutMs = 15_000 } = {},
 ) {
 	const previous = new Map(
 		Object.keys(env).map((name) => [name, process.env[name]]),

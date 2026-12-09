@@ -84,6 +84,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
 | Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |
 | Find public types and methods | [API reference](docs/api-reference.md) |
+| See how it differs from Flink and what it does not do yet | [Differences and limitations](docs/limitations.md) |
 
 ## Choose an import
 
@@ -94,6 +95,8 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | `flink-typescript/worker` | Worker processes, scheduling, and remote execution |
 
 The package supports Node.js 22.15+, where CI runs the full test suite.
+TypeScript projects also need `@types/node` 22 or later, because the
+declarations refer to Node.js types.
 CI also runs a smoke test of the core runtime on Bun 1.4.5+ and Deno
 2.9.6+. The worker walkthrough uses Node.js.
 
@@ -112,8 +115,8 @@ later, which strips types. On 22.15 to 22.17, run them with
 - `npm run check:docs` typechecks the examples in README.md and docs/
   against the build and runs those that show their output. Run
   `npm run build` first.
-- CI checks Node.js 22.15 and 24, and runs a stream smoke job on Bun 1.4.5
-  and Deno 2.9.6.
+- CI checks Node.js 22.15, 24, and 26, and runs a stream smoke job on Bun
+  1.4.5 and Deno 2.9.6.
 
 See the [roadmap](ROADMAP.md) for the implementation checklist.
 

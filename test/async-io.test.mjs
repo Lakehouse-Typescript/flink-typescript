@@ -364,6 +364,46 @@ test("async wait supports unordered output, restore, and terminal checkpoint fen
 	assert.deepEqual(resumed, [{ value: "restored:pending", timestamp: 12 }]);
 });
 
+test("async retry strategies retry maxAttempts times and then fail", async () => {
+	const strategies = {
+		fixed: fixedDelayAsyncRetryStrategy({
+			maxAttempts: 2,
+			backoffTimeMs: 1,
+			exceptionPredicate: () => true,
+		}),
+		exponential: exponentialBackoffAsyncRetryStrategy({
+			maxAttempts: 2,
+			initialDelayMs: 1,
+			maxDelayMs: 2,
+			multiplier: 2,
+			exceptionPredicate: () => true,
+		}),
+	};
+	for (const [name, strategy] of Object.entries(strategies)) {
+		// The first call is attempt 1; maxAttempts counts the retries after it.
+		assert.equal(strategy.canRetry(2), true, name);
+		assert.equal(strategy.canRetry(3), false, name);
+		let attempts = 0;
+		const transform = asyncWaitTransform(
+			() => ({
+				asyncInvoke(_value, future) {
+					attempts += 1;
+					future.completeExceptionally(new Error(`attempt ${attempts}`));
+				},
+			}),
+			() => 1,
+			`retry-until-exhausted-${name}`,
+			{ capacity: 1, timeoutMs: 1_000, retryStrategy: strategy },
+		);
+		await assert.rejects(
+			collect(transform(from([{ value: "x", timestamp: 1 }]), context())),
+			/attempt 3/,
+			name,
+		);
+		assert.equal(attempts, 3, name);
+	}
+});
+
 test("async wait retries results and exceptions, then handles timeout", async () => {
 	const resultStrategy = fixedDelayAsyncRetryStrategy({
 		maxAttempts: 2,

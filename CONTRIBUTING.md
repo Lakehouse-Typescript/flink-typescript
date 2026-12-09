@@ -34,7 +34,7 @@ npm run check
 | `npm run check:package` | Packs the package as publishing would, installs the tarball into an empty project outside the repository, and confirms that each entry point imports, a job runs, and typed code compiles there. |
 | `npm run check:docs` | Typechecks every example in the README and `docs/` that imports `flink-typescript`, and runs each example that shows its output to confirm it prints exactly that. |
 
-CI runs these on Node.js 22.15 and 24 on Linux. On macOS and Windows it runs
+CI runs these on Node.js 22.15, 24, and 26 on Linux. On macOS and Windows it runs
 `check:structure`, `npm test`, `check:types`, and `check:package`. A job
 runs the Iceberg tests, `check:types`, and `check:package` against
 iceberg-typescript 0.1.2, the lowest version the package accepts. Bun 1.4.5

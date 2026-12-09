@@ -368,13 +368,6 @@ async function matchPatternRecord<K, T>(
 		const stage = definition.stages[nextIndex];
 		if (!stage) throw new Error("CEP state refers to an unknown pattern stage");
 		if (
-			partial.expiresAt !== undefined &&
-			timestamp !== undefined &&
-			timestamp > partial.expiresAt
-		) {
-			continue;
-		}
-		if (
 			partial.startedAt !== undefined &&
 			timestamp !== undefined &&
 			timestamp < partial.startedAt

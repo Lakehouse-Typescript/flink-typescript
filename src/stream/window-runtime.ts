@@ -706,20 +706,24 @@ async function fireAndClearWindows<K, ACC, OUT>(
 	functionWatermark: number,
 ): Promise<StreamElement<OUT>[]> {
 	const outputs: StreamElement<OUT>[] = [];
+	// Append in a loop: a window function can emit more records than a call
+	// can take as spread arguments.
 	for (const item of due.ready) {
-		outputs.push(
-			...(await runtime.fire(
-				item.key,
-				item.window,
-				item.value,
-				functionWatermark,
-			)),
+		const fired = await runtime.fire(
+			item.key,
+			item.window,
+			item.value,
+			functionWatermark,
 		);
+		for (const output of fired) outputs.push(output);
 	}
 	for (const item of due.cleanup) {
-		outputs.push(
-			...(await runtime.clear(item.key, item.window, functionWatermark)),
+		const cleared = await runtime.clear(
+			item.key,
+			item.window,
+			functionWatermark,
 		);
+		for (const output of cleared) outputs.push(output);
 	}
 	return outputs;
 }

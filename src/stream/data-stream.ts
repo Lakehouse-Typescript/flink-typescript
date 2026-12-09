@@ -25,7 +25,6 @@ import {
 import type { AsyncFunction, AsyncWaitOptions } from "./async-io.js";
 import {
 	isStreamCheckpointBarrier,
-	isStreamControlElement,
 	isStreamSideOutput,
 	isStreamWatermark,
 	isStreamWatermarkStatus,
@@ -48,7 +47,6 @@ import {
 } from "./managed-state.js";
 import {
 	defaultMaxParallelism,
-	keyPartitionForToken,
 	readRoutedKey,
 	validateParallelism,
 } from "./local-exchange.js";
@@ -67,6 +65,26 @@ import {
 	richOperatorStateRescaler,
 	richOperatorTransform,
 } from "./rich-functions.js";
+import {
+	assignTimestampsOperator,
+	assignTimestampsSyncOperator,
+	type ElementOperator,
+	filterElement,
+	filterRichRecord,
+	flatMapRichRecord,
+	flatMapTransform,
+	forEachRecordSink,
+	forwardElements,
+	keyedAssignTimestampsTransform,
+	keyedFlatMapRichRecord,
+	keyedForEachSink,
+	keyedMapElement,
+	keyedRecordPartitioner,
+	mapOperator,
+	mapRichRecord,
+	mapSyncOperator,
+	sideOutputTransform,
+} from "./stream-operators.js";
 import type { WatermarkStrategy } from "./watermarks.js";
 import {
 	generateSplitAwareWatermarks,
@@ -86,7 +104,6 @@ import {
 	numericAggregateValue,
 	recordElement,
 	sessionWindowAssigner,
-	timestampMilliseconds,
 	validateSlidingWindow,
 	validateWindow,
 } from "./window-runtime.js";
@@ -353,6 +370,31 @@ export class DataStream<T> {
 	}
 
 	/**
+	 * Adds an operator that a fused chain runs one element at a time through
+	 * `operator`, and that otherwise runs `processElement` over its input.
+	 * `processElementInPlaceSync` says that the in-place form never returns a
+	 * promise. Returns the operator's node ID.
+	 */
+	private addElementOperator<U>(
+		name: string,
+		{ processElement, processElementInPlace }: ElementOperator<T, U>,
+		processElementInPlaceSync = false,
+	): number {
+		return this.environment.addTransform<T, U>(
+			this.nodeId,
+			name,
+			(input) => transformAsyncIterable(input, processElement),
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processElementInPlace,
+				processElementInPlaceSync,
+			},
+		);
+	}
+
+	/**
 	 * Returns a stream of `mapper`'s result for each record, with the record's
 	 * timestamp. Records are mapped one at a time, so a mapper that returns a
 	 * promise holds up the next record; use `asyncWait()` to overlap calls.
@@ -364,37 +406,9 @@ export class DataStream<T> {
 	 * ```
 	 */
 	map<U>(mapper: StreamTransform<T, U>, name = "Map"): DataStream<U> {
-		const processElement = (
-			element: StreamElement<T>,
-		): MaybePromise<StreamElement<U>> => {
-			if (isStreamControlElement(element)) return element as StreamElement<U>;
-			const mapped = mapper(element.value);
-			const createRecord = (value: U) => recordElement({ ...element, value });
-			return isPromiseLike(mapped)
-				? mapped.then(createRecord)
-				: createRecord(mapped);
-		};
-		const processElementInPlace = (
-			element: StreamRecord<T>,
-		): MaybePromise<void> => {
-			const mapped = mapper(element.value);
-			const assign = (value: U): void => {
-				(element as { value: unknown }).value = value;
-			};
-			return isPromiseLike(mapped) ? mapped.then(assign) : assign(mapped);
-		};
-		const nodeId = this.environment.addTransform<T, U>(
-			this.nodeId,
-			name,
-			(input) => transformAsyncIterable(input, processElement),
-			{
-				parallelizable: true,
-				inputPartitioner: this.inputPartitioner,
-				processElement,
-				processElementInPlace,
-			},
+		return this.environment.stream<U>(
+			this.addElementOperator(name, mapOperator(mapper)),
 		);
-		return this.environment.stream<U>(nodeId);
 	}
 
 	/**
@@ -403,26 +417,9 @@ export class DataStream<T> {
 	 * `"Map"`.
 	 */
 	mapSync<U>(mapper: (value: T) => U, name = "Map"): DataStream<U> {
-		const processElement = (element: StreamElement<T>): StreamElement<U> => {
-			if (isStreamControlElement(element)) return element as StreamElement<U>;
-			return recordElement({ ...element, value: mapper(element.value) });
-		};
-		const processElementInPlace = (element: StreamRecord<T>): void => {
-			(element as { value: unknown }).value = mapper(element.value);
-		};
-		const nodeId = this.environment.addTransform<T, U>(
-			this.nodeId,
-			name,
-			(input) => transformAsyncIterable(input, processElement),
-			{
-				parallelizable: true,
-				inputPartitioner: this.inputPartitioner,
-				processElement,
-				processElementInPlace,
-				processElementInPlaceSync: true,
-			},
+		return this.environment.stream<U>(
+			this.addElementOperator(name, mapSyncOperator(mapper), true),
 		);
-		return this.environment.stream<U>(nodeId);
 	}
 
 	/**
@@ -435,28 +432,7 @@ export class DataStream<T> {
 		createFunction: () => RichMapFunction<T, U>,
 		name = "Rich Map",
 	): DataStream<U> {
-		let nodeId = 0;
-		nodeId = this.environment.addTransform<T, U>(
-			this.nodeId,
-			name,
-			richOperatorTransform(
-				createFunction,
-				() => nodeId,
-				name,
-				async function* (operator, element) {
-					yield recordElement({
-						...element,
-						value: await operator.map(element.value),
-					});
-				},
-			),
-			{
-				parallelizable: true,
-				rescaleState: richOperatorStateRescaler(createFunction),
-				inputPartitioner: this.inputPartitioner,
-			},
-		);
-		return this.environment.stream<U>(nodeId);
+		return this.richTransform(name, createFunction, mapRichRecord<T, U>);
 	}
 
 	/**
@@ -468,27 +444,7 @@ export class DataStream<T> {
 		const nodeId = this.environment.addTransform<T, U>(
 			this.nodeId,
 			name,
-			async function* (input) {
-				for await (const element of input) {
-					if (isStreamControlElement(element)) {
-						yield element;
-						continue;
-					}
-					const mapped = mapper(element.value);
-					const values = isPromiseLike(mapped) ? await mapped : mapped;
-					if (!Array.isArray(values)) {
-						for await (const value of values) {
-							yield recordElement({ ...element, value });
-						}
-						continue;
-					}
-					// As `for await` would, but without its awaits for plain values.
-					for (const item of values as readonly MaybePromise<U>[]) {
-						const value = isPromiseLike(item) ? await item : item;
-						yield recordElement({ ...element, value });
-					}
-				}
-			},
+			flatMapTransform(mapper),
 			{ parallelizable: true, inputPartitioner: this.inputPartitioner },
 		);
 		return this.environment.stream<U>(nodeId);
@@ -503,36 +459,7 @@ export class DataStream<T> {
 		createFunction: () => RichFlatMapFunction<T, U>,
 		name = "Rich Flat Map",
 	): DataStream<U> {
-		let nodeId = 0;
-		nodeId = this.environment.addTransform<T, U>(
-			this.nodeId,
-			name,
-			richOperatorTransform(
-				createFunction,
-				() => nodeId,
-				name,
-				async function* (operator, element) {
-					const mapped = operator.flatMap(element.value);
-					const values = isPromiseLike(mapped) ? await mapped : mapped;
-					if (!Array.isArray(values)) {
-						for await (const value of values) {
-							yield recordElement({ ...element, value });
-						}
-						return;
-					}
-					for (const item of values as readonly MaybePromise<U>[]) {
-						const value = isPromiseLike(item) ? await item : item;
-						yield recordElement({ ...element, value });
-					}
-				},
-			),
-			{
-				parallelizable: true,
-				rescaleState: richOperatorStateRescaler(createFunction),
-				inputPartitioner: this.inputPartitioner,
-			},
-		);
-		return this.environment.stream<U>(nodeId);
+		return this.richTransform(name, createFunction, flatMapRichRecord<T, U>);
 	}
 
 	/**
@@ -549,17 +476,7 @@ export class DataStream<T> {
 		const nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
 			name,
-			(input) =>
-				transformAsyncIterable(input, (element) => {
-					if (isStreamControlElement(element)) return element;
-					const accepted = predicate(element.value);
-					if (isPromiseLike(accepted)) {
-						return Promise.resolve(accepted).then((shouldEmit) =>
-							shouldEmit ? element : undefined,
-						);
-					}
-					return accepted ? element : undefined;
-				}),
+			(input) => transformAsyncIterable(input, filterElement(predicate)),
 			{ parallelizable: true, inputPartitioner: this.inputPartitioner },
 		);
 		return this.environment.stream<T>(nodeId);
@@ -639,19 +556,30 @@ export class DataStream<T> {
 		createFunction: () => RichFilterFunction<T>,
 		name = "Rich Filter",
 	): DataStream<T> {
+		return this.richTransform(name, createFunction, filterRichRecord<T>);
+	}
+
+	/**
+	 * Adds an operator that runs a rich function, created for each subtask on
+	 * each execution attempt, on each record. Its state is operator state.
+	 */
+	private richTransform<U, F extends RichFunction>(
+		name: string,
+		createFunction: () => F,
+		transformRecord: (
+			operator: F,
+			record: StreamRecord<T>,
+		) => AsyncIterable<StreamElement<U>>,
+	): DataStream<U> {
 		let nodeId = 0;
-		nodeId = this.environment.addTransform<T, T>(
+		nodeId = this.environment.addTransform<T, U>(
 			this.nodeId,
 			name,
 			richOperatorTransform(
 				createFunction,
 				() => nodeId,
 				name,
-				async function* (operator, element) {
-					if (await operator.filter(element.value)) {
-						yield element;
-					}
-				},
+				transformRecord,
 			),
 			{
 				parallelizable: true,
@@ -659,7 +587,7 @@ export class DataStream<T> {
 				inputPartitioner: this.inputPartitioner,
 			},
 		);
-		return this.environment.stream<T>(nodeId);
+		return this.environment.stream<U>(nodeId);
 	}
 
 	/**
@@ -718,40 +646,9 @@ export class DataStream<T> {
 		assigner: TimestampAssigner<T>,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
-		const processElement = (
-			element: StreamElement<T>,
-		): MaybePromise<StreamElement<T>> => {
-			if (isStreamControlElement(element)) return element;
-			const assigned = assigner(element.value, element.timestamp);
-			const assign = (value: number | Date) =>
-				recordElement({
-					...element,
-					timestamp: timestampMilliseconds(value),
-				});
-			return isPromiseLike(assigned) ? assigned.then(assign) : assign(assigned);
-		};
-		const processElementInPlace = (
-			element: StreamRecord<T>,
-		): MaybePromise<void> => {
-			const assigned = assigner(element.value, element.timestamp);
-			const assign = (value: number | Date): void => {
-				(element as { timestamp: number | undefined }).timestamp =
-					timestampMilliseconds(value);
-			};
-			return isPromiseLike(assigned) ? assigned.then(assign) : assign(assigned);
-		};
-		const nodeId = this.environment.addTransform<T, T>(
-			this.nodeId,
-			name,
-			(input) => transformAsyncIterable(input, processElement),
-			{
-				parallelizable: true,
-				inputPartitioner: this.inputPartitioner,
-				processElement,
-				processElementInPlace,
-			},
+		return this.eventTimeStream(
+			this.addElementOperator(name, assignTimestampsOperator(assigner)),
 		);
-		return this.eventTimeStream(nodeId);
 	}
 
 	/**
@@ -765,32 +662,13 @@ export class DataStream<T> {
 		) => number | Date,
 		name = "Timestamp Assigner",
 	): DataStream<T> {
-		const processElement = (element: StreamElement<T>): StreamElement<T> => {
-			if (isStreamControlElement(element)) return element;
-			return recordElement({
-				...element,
-				timestamp: timestampMilliseconds(
-					assigner(element.value, element.timestamp),
-				),
-			});
-		};
-		const processElementInPlace = (element: StreamRecord<T>): void => {
-			(element as { timestamp: number | undefined }).timestamp =
-				timestampMilliseconds(assigner(element.value, element.timestamp));
-		};
-		const nodeId = this.environment.addTransform<T, T>(
-			this.nodeId,
-			name,
-			(input) => transformAsyncIterable(input, processElement),
-			{
-				parallelizable: true,
-				inputPartitioner: this.inputPartitioner,
-				processElement,
-				processElementInPlace,
-				processElementInPlaceSync: true,
-			},
+		return this.eventTimeStream(
+			this.addElementOperator(
+				name,
+				assignTimestampsSyncOperator(assigner),
+				true,
+			),
 		);
-		return this.eventTimeStream(nodeId);
 	}
 
 	/**
@@ -1093,22 +971,7 @@ export class DataStream<T> {
 		const nodeId = this.environment.addTransform<T, U>(
 			this.nodeId,
 			`Side Output ${tag.id}`,
-			async function* (input) {
-				for await (const element of input) {
-					if (
-						isStreamCheckpointBarrier(element) ||
-						isStreamWatermark(element) ||
-						isStreamWatermarkStatus(element)
-					) {
-						yield element;
-					} else if (isStreamSideOutput(element) && element.tagId === tag.id) {
-						yield recordElement({
-							value: element.value as U,
-							timestamp: element.timestamp,
-						});
-					}
-				}
-			},
+			sideOutputTransform<T, U>(tag),
 			{ inputPartitioner: this.inputPartitioner, sideOutputMode: "accept" },
 		);
 		return this.environment.stream<U>(nodeId);
@@ -1182,21 +1045,7 @@ export class DataStream<T> {
 		) => MaybePromise<void>,
 		name = "For Each Sink",
 	): DataStreamSink<T, number> {
-		return this.sinkTo(
-			{
-				name,
-				async write(records, context) {
-					let count = 0;
-					for await (const { value, timestamp } of records) {
-						context.signal.throwIfAborted();
-						await consume(value, timestamp, context);
-						count += 1;
-					}
-					return count;
-				},
-			},
-			name,
-		);
+		return this.sinkTo(forEachRecordSink(consume, name), name);
 	}
 }
 
@@ -1237,16 +1086,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * on this stream first. The default operator name is `"Keyed Map"`.
 	 */
 	map<U>(mapper: StreamTransform<T, U>, name = "Keyed Map"): DataStream<U> {
-		const processElement = (
-			element: StreamElement<T>,
-		): MaybePromise<StreamElement<U>> => {
-			if (isStreamControlElement(element)) return element as StreamElement<U>;
-			const mapped = mapper(element.value);
-			const createRecord = (value: U) => recordElement({ ...element, value });
-			return isPromiseLike(mapped)
-				? Promise.resolve(mapped).then(createRecord)
-				: createRecord(mapped);
-		};
+		const processElement = keyedMapElement(mapper);
 		// Records stay synchronous while the mapper is, as in DataStream.map.
 		return this.transform<U>(name, (input) =>
 			transformAsyncIterable(input, processElement),
@@ -1262,27 +1102,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		mapper: StreamFlatMap<T, U>,
 		name = "Keyed Flat Map",
 	): DataStream<U> {
-		return this.transform<U>(name, async function* (input) {
-			for await (const element of input) {
-				if (isStreamControlElement(element)) {
-					yield element;
-					continue;
-				}
-				const mapped = mapper(element.value);
-				const values = isPromiseLike(mapped) ? await mapped : mapped;
-				if (!Array.isArray(values)) {
-					for await (const value of values) {
-						yield recordElement({ ...element, value });
-					}
-					continue;
-				}
-				// As `for await` would, but without its awaits for plain values.
-				for (const item of values as readonly MaybePromise<U>[]) {
-					const value = isPromiseLike(item) ? await item : item;
-					yield recordElement({ ...element, value });
-				}
-			}
-		});
+		return this.transform<U>(name, flatMapTransform(mapper));
 	}
 
 	/**
@@ -1298,16 +1118,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	filter(predicate: StreamPredicate<T>, name = "Keyed Filter"): DataStream<T> {
 		// Records stay synchronous while the predicate is, as in DataStream.filter.
 		return this.transform(name, (input) =>
-			transformAsyncIterable(input, (element) => {
-				if (isStreamControlElement(element)) return element;
-				const accepted = predicate(element.value);
-				if (isPromiseLike(accepted)) {
-					return Promise.resolve(accepted).then((shouldEmit) =>
-						shouldEmit ? element : undefined,
-					);
-				}
-				return accepted ? element : undefined;
-			}),
+			transformAsyncIterable(input, filterElement(predicate)),
 		);
 	}
 
@@ -1323,16 +1134,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		createFunction: () => KeyedRichMapFunction<K, T, U>,
 		name = "Keyed Rich Map",
 	): DataStream<U> {
-		return this.richTransform<U, KeyedRichMapFunction<K, T, U>>(
-			name,
-			createFunction,
-			async function* (operator, element) {
-				yield recordElement({
-					...element,
-					value: await operator.map(element.value),
-				});
-			},
-		);
+		return this.richTransform(name, createFunction, mapRichRecord<T, U>);
 	}
 
 	/**
@@ -1343,15 +1145,10 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		createFunction: () => KeyedRichFlatMapFunction<K, T, U>,
 		name = "Keyed Rich Flat Map",
 	): DataStream<U> {
-		return this.richTransform<U, KeyedRichFlatMapFunction<K, T, U>>(
+		return this.richTransform(
 			name,
 			createFunction,
-			async function* (operator, element) {
-				const values = await operator.flatMap(element.value);
-				for await (const value of values) {
-					yield recordElement({ ...element, value });
-				}
-			},
+			keyedFlatMapRichRecord<T, U>,
 		);
 	}
 
@@ -1374,13 +1171,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		createFunction: () => KeyedRichFilterFunction<K, T>,
 		name = "Keyed Rich Filter",
 	): DataStream<T> {
-		return this.richTransform<T, KeyedRichFilterFunction<K, T>>(
-			name,
-			createFunction,
-			async function* (operator, element) {
-				if (await operator.filter(element.value)) yield element;
-			},
-		);
+		return this.richTransform(name, createFunction, filterRichRecord<T>);
 	}
 
 	/** Runs a rich function whose runtime context exposes keyed state. */
@@ -1449,13 +1240,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				)(input, context),
 			asyncWaitStateRescaler<T>(
 				createFunction,
-				async (record, parallelism, maxParallelism, hashAlgorithm) =>
-					keyPartitionForToken(
-						keyedValueToken(await selector(record.value)),
-						parallelism,
-						maxParallelism,
-						hashAlgorithm,
-					),
+				keyedRecordPartitioner(selector),
 			),
 			true,
 		);
@@ -1470,19 +1255,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		assigner: TimestampAssigner<T>,
 		name = "Keyed Timestamp Assigner",
 	): DataStream<T> {
-		return this.transform(name, async function* (input) {
-			for await (const element of input) {
-				if (isStreamControlElement(element)) {
-					yield element;
-					continue;
-				}
-				const assigned = assigner(element.value, element.timestamp);
-				const timestamp = timestampMilliseconds(
-					isPromiseLike(assigned) ? await assigned : assigned,
-				);
-				yield recordElement({ ...element, timestamp });
-			}
-		});
+		return this.transform(name, keyedAssignTimestampsTransform(assigner));
 	}
 
 	/**
@@ -1495,12 +1268,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		strategy: WatermarkStrategy<T>,
 		name = "Keyed Watermark Generator",
 	): DataStream<T> {
-		const routed = this.transform<T>(
-			"Keyed Watermark Input",
-			async function* (input) {
-				yield* input;
-			},
-		);
+		const routed = this.transform<T>("Keyed Watermark Input", forwardElements);
 		return routed
 			.withWatermarks(strategy, name)
 			.setParallelism(this.parallelism);
@@ -1590,25 +1358,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		) => MaybePromise<void>,
 		name = "Keyed For Each Sink",
 	): DataStreamSink<T, SinkFactoryValue<number>> {
-		return this.sinkTo(
-			{
-				name,
-				createWriter(context) {
-					return {
-						async write(records) {
-							let count = 0;
-							for await (const { value, timestamp } of records) {
-								context.signal.throwIfAborted();
-								await consume(value, timestamp, context);
-								count += 1;
-							}
-							return count;
-						},
-					};
-				},
-			},
-			name,
-		);
+		return this.sinkTo(keyedForEachSink(consume, name), name);
 	}
 
 	/**

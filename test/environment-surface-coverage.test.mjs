@@ -331,3 +331,19 @@ test("a sink reads its own value from the job result", async () => {
 		/Sink Unrun has no value in job sink-values/u,
 	);
 });
+
+test("the package exports its named error classes", async () => {
+	const api = await import("../dist/index.js");
+	for (const name of [
+		"CheckpointExpiredError",
+		"InvalidCheckpointFileError",
+		"TableQueryError",
+		"UnsupportedOperatorStateRedistributionError",
+	]) {
+		assert.equal(typeof api[name], "function", `${name} is exported`);
+		assert.ok(api[name].prototype instanceof Error, `${name} is an Error`);
+	}
+	const expired = new api.CheckpointExpiredError(3n, 50);
+	assert.equal(expired.name, "CheckpointExpiredError");
+	assert.equal(expired.checkpointId, 3n);
+});

@@ -46,9 +46,14 @@ interface ChunkedCheckpointManifest {
 	readonly workerGroupWorkerCount?: number;
 }
 
+/** A stored checkpoint file that cannot be read; `cause` says why. */
 export class InvalidCheckpointFileError extends Error {
-	constructor(jobName: string, cause?: unknown) {
+	constructor(
+		readonly jobName: string,
+		cause?: unknown,
+	) {
 		super(`Invalid checkpoint file for job ${jobName}`, { cause });
+		this.name = "InvalidCheckpointFileError";
 	}
 }
 

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deserialize, serialize } from "node:v8";
 import { closeFileHandleQuietly } from "../dist/stream/checkpoint-file-io.js";
+import { InvalidCheckpointFileError } from "../dist/index.js";
 import {
 	checkpointStateKey,
 	cloneCheckpointState,
@@ -135,7 +136,13 @@ test("file checkpoint storage advances, uses history, and reads legacy backups",
 		const latestGeneration = join(`${file}.history`, "2-complete.bin");
 		const validGeneration = await readFile(latestGeneration);
 		await writeFile(latestGeneration, "broken checkpoint generation");
-		await assert.rejects(storage.load(jobName), /Invalid checkpoint file/u);
+		await assert.rejects(storage.load(jobName), (error) => {
+			assert.ok(error instanceof InvalidCheckpointFileError);
+			assert.equal(error.name, "InvalidCheckpointFileError");
+			assert.equal(error.jobName, jobName);
+			assert.match(error.message, /Invalid checkpoint file/u);
+			return true;
+		});
 		await writeFile(latestGeneration, validGeneration);
 		await rm(`${file}.history`, { recursive: true });
 		assert.equal((await storage.load(jobName))?.checkpointId, 1n);

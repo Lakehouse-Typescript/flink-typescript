@@ -18,6 +18,8 @@ export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
 export type { TemporaryViewOptions } from "./stream/table-api.js";
 export { TableQueryError } from "./stream/table-sql.js";
+export { CheckpointExpiredError } from "./stream/checkpoint-triggers.js";
+export { InvalidCheckpointFileError } from "./stream/checkpoint-file-format.js";
 export {
 	FileCheckpointStorage,
 	FileSavepointStorage,
@@ -127,6 +129,7 @@ export {
 	FileSpillStateBackend,
 	ListStateDescriptor,
 	MapStateDescriptor,
+	UnsupportedOperatorStateRedistributionError,
 	ValueStateDescriptor,
 } from "./stream/managed-state.js";
 export {

@@ -224,6 +224,7 @@ export interface OperatorStateSnapshot extends KeyedStateSnapshot<undefined> {
 	readonly broadcastStateNames?: ReadonlySet<string>;
 }
 
+/** Operator state of a kind that cannot move to a different parallelism. */
 export class UnsupportedOperatorStateRedistributionError extends Error {
 	constructor(stateName: string, kind: KeyedStateKind) {
 		super(`Operator ${kind} state ${stateName} cannot be redistributed`);

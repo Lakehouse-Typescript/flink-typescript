@@ -420,16 +420,18 @@ test("WAP summaries ignore other sink identities and reject malformed matching I
 		`flink-typescript:v3:job:sink:main:1:1:${"a".repeat(64)}:9007199254740992`,
 		`flink-typescript:v3:job:sink:main:1:1:${"a".repeat(64)}:1:`,
 	]) {
-		assert.throws(() =>
-			readIcebergSinkCheckpoint(
-				{
-					"current-snapshot-id": 1,
-					snapshots: [snapshot(1, undefined, { "wap.id": wapId })],
-				},
-				"main",
-				checkpoint.jobId,
-				checkpoint.sinkId,
-			),
+		assert.throws(
+			() =>
+				readIcebergSinkCheckpoint(
+					{
+						"current-snapshot-id": 1,
+						snapshots: [snapshot(1, undefined, { "wap.id": wapId })],
+					},
+					"main",
+					checkpoint.jobId,
+					checkpoint.sinkId,
+				),
+			/Iceberg (sink checkpoint|WAP ID)|Invalid Flink Iceberg WAP ID/u,
 		);
 	}
 });

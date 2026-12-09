@@ -433,7 +433,10 @@ test("window checkpoints restore fired windows for late updates and rescale", as
 			currentWatermark: 0,
 		},
 	]) {
-		assert.throws(() => rescale(new Map([[undefined, invalid]]), 1, 2));
+		assert.throws(
+			() => rescale(new Map([[undefined, invalid]]), 1, 2),
+			/event-time window/iu,
+		);
 	}
 	await assert.rejects(
 		collect(

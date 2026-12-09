@@ -153,7 +153,12 @@ test("a worker that ignores SIGTERM is killed after the kill timeout", async () 
 	group.cancel("stop now");
 	await assert.rejects(group.completion, /stop now/u);
 	await Promise.all(children.map((child) => waitForExit(child)));
-	assert.equal(children[0].signalCode, "SIGKILL");
+	// Windows has no SIGTERM handler to ignore: the first signal ends the
+	// process, so escalation never needs SIGKILL there.
+	assert.equal(
+		children[0].signalCode,
+		process.platform === "win32" ? "SIGTERM" : "SIGKILL",
+	);
 });
 
 test("cancelling a hung single-process job terminates it with a clear error", async () => {

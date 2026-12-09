@@ -204,10 +204,13 @@ test("interval join matches either arrival order, ignores late records, and vali
 		[{ value: { left: "left", right: "right", time: 10 }, timestamp: 10 }],
 	);
 
+	// Each late record would join the buffered record on the other input,
+	// which the watermark at 10 has not cleaned up yet, if it were accepted.
 	const late = await collect(
 		registration.transform(
 			[
 				(async function* () {
+					yield { value: { key: "a", label: "left" }, timestamp: 10 };
 					yield { kind: "watermark", timestamp: 10 };
 					await new Promise((resolve) => setTimeout(resolve, 30));
 				})(),
@@ -234,6 +237,7 @@ test("interval join matches either arrival order, ignores late records, and vali
 					yield { value: { key: "a", label: "late-left" }, timestamp: 9 };
 				})(),
 				(async function* () {
+					yield { value: { key: "a", label: "right" }, timestamp: 10 };
 					yield { kind: "watermark", timestamp: 10 };
 					await new Promise((resolve) => setTimeout(resolve, 30));
 				})(),

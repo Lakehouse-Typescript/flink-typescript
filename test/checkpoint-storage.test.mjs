@@ -779,7 +779,9 @@ test("file checkpoint storage removes legacy temporary files after write failure
 		await mkdir(`${path}.previous`);
 		const storage = new FileCheckpointStorage(directory);
 
-		await assert.rejects(storage.save(checkpoint(jobName, 2)));
+		await assert.rejects(storage.save(checkpoint(jobName, 2)), {
+			code: "EISDIR",
+		});
 		assert.equal(
 			(await readdir(directory)).some((filename) => filename.endsWith(".tmp")),
 			false,
@@ -799,7 +801,7 @@ test("failed checkpoint writes release queued saves and remove temporary files",
 		);
 		const next = storage.save(checkpoint("queued-after-failure", 1));
 
-		await assert.rejects(failed);
+		await assert.rejects(failed, /could not be cloned/u);
 		await next;
 
 		const loaded = await storage.load("queued-after-failure");
@@ -954,7 +956,7 @@ test("file savepoint storage round trips snapshots and validates paths and data"
 		);
 		assert.equal((await storage.load(path))?.checkpointId, 2n);
 		await writeFile(path, "not v8 data");
-		await assert.rejects(storage.load(path));
+		await assert.rejects(storage.load(path), /deserialize/u);
 
 		const blockedParent = join(directory, "blocked-parent");
 		await writeFile(blockedParent, "not a directory");
@@ -964,7 +966,9 @@ test("file savepoint storage round trips snapshots and validates paths and data"
 
 		const occupiedPath = join(directory, "occupied-savepoint");
 		await mkdir(occupiedPath);
-		await assert.rejects(storage.save(occupiedPath, savepoint()));
+		await assert.rejects(storage.save(occupiedPath, savepoint()), {
+			code: "EISDIR",
+		});
 		assert.deepEqual(await readdir(occupiedPath), []);
 	});
 });

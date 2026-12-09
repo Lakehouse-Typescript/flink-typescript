@@ -792,7 +792,10 @@ test("continuous sources validate settings, checkpoint positions, and snapshot a
 		{ startingStrategy: { snapshotId: true } },
 		{ startingStrategy: { snapshotId: 1n, inclusive: "yes" } },
 	]) {
-		assert.throws(() => icebergTableContinuousAppendSource(table, options));
+		assert.throws(
+			() => icebergTableContinuousAppendSource(table, options),
+			/Iceberg (continuous )?source/u,
+		);
 	}
 
 	const source = icebergTableContinuousAppendSource(table, {

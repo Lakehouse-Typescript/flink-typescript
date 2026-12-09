@@ -355,7 +355,11 @@ class SplitEnumeratorCoordinator<SplitT, EnumeratorState, SourceEventT> {
 		this.latestCheckpointId = checkpointId;
 		const assignmentsInFlight: InFlightAssignment[] = [];
 		for (const outbox of this.outboxes.values()) {
-			assignmentsInFlight.push(...outbox.inFlightAssignments());
+			// A loop, not push(...): spread arguments overflow the stack when
+			// many assignments are in flight.
+			for (const assignment of outbox.inFlightAssignments()) {
+				assignmentsInFlight.push(assignment);
+			}
 			outbox.closeValve(checkpointId);
 		}
 		const checkpoint: EnumeratorCheckpoint = {

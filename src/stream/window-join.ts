@@ -669,8 +669,14 @@ function addSessionRecord<K, IN1, IN2>(
 	for (const [existingStart, existingEnd] of [...merged].sort(
 		([a], [b]) => a - b,
 	)) {
-		leftValues.push(...(buffers.leftBuffer.get(existingStart) ?? []));
-		rightValues.push(...(buffers.rightBuffer.get(existingStart) ?? []));
+		// Loops, not push(...values): spread arguments overflow the stack for
+		// large sessions.
+		for (const value of buffers.leftBuffer.get(existingStart) ?? []) {
+			leftValues.push(value);
+		}
+		for (const value of buffers.rightBuffer.get(existingStart) ?? []) {
+			rightValues.push(value);
+		}
 		buffers.leftBuffer.remove(existingStart);
 		buffers.rightBuffer.remove(existingStart);
 		buffers.sessionEnds.remove(existingStart);

@@ -430,7 +430,9 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				}
 				const stored = this.currentStateValue(descriptor.name);
 				const list = stored === undefined ? [] : (stored as T[]);
-				list.push(...additions);
+				// A loop, not push(...additions): spread arguments overflow the
+				// stack for large batches.
+				for (const addition of additions) list.push(addition);
 				this.setCurrentStateValue(descriptor.name, list);
 			},
 			update: (items) => {

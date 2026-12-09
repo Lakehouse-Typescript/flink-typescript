@@ -5,10 +5,12 @@ import { Duplex, PassThrough } from "node:stream";
 import { deserialize, serialize } from "node:v8";
 import { WorkerSocketChannel } from "../dist/stream/worker-network.js";
 
-function frame(value) {
-	const payload = serialize(value);
-	const header = Buffer.alloc(4);
+function frame(value, kind = 2) {
+	const payload =
+		kind === 1 ? Buffer.from(JSON.stringify(value)) : serialize(value);
+	const header = Buffer.alloc(5);
 	header.writeUInt32BE(payload.byteLength);
+	header.writeUInt8(kind, 4);
 	return Buffer.concat([header, payload]);
 }
 
@@ -118,7 +120,7 @@ test("worker socket channels validate frames, listener lifecycle, and close erro
 	const firstListener = () => {};
 	const removeMessage = channel.onMessage(firstListener);
 	removeMessage();
-	socket.push(Buffer.from([0, 0, 0, 0]));
+	socket.push(Buffer.from([0, 0, 0, 0, 2]));
 	await tick();
 	assert.deepEqual(closes, ["Worker message frame has invalid size 0"]);
 	assert.throws(
@@ -144,8 +146,9 @@ test("worker socket channels cap frames until authentication succeeds", async ()
 	const close = new Promise((resolve) => rejected.onClose(resolve));
 	const messages = [];
 	rejected.onMessage((message) => messages.push(message));
-	const header = Buffer.alloc(4);
+	const header = Buffer.alloc(5);
 	header.writeUInt32BE(5);
+	header.writeUInt8(1, 4);
 	rejectedSocket.push(header);
 	assert.match((await close).message, /invalid size 5/u);
 	assert.deepEqual(messages, []);
@@ -169,9 +172,7 @@ test("worker socket channels surface decode, write, and listener failures", asyn
 	const decodeFailure = new Promise((resolve) =>
 		decode.onClose((error) => resolve(error)),
 	);
-	decodeSocket.push(
-		Buffer.concat([Buffer.from([0, 0, 0, 1]), Buffer.from([255])]),
-	);
+	decodeSocket.push(Buffer.from([0, 0, 0, 1, 2, 255]));
 	assert.match(
 		(await decodeFailure).message,
 		/Could not decode worker message/u,
@@ -277,4 +278,223 @@ test("worker socket channels ignore empty data chunks", () => {
 	socket.emit("data", Buffer.alloc(0));
 	assert.deepEqual(closed, []);
 	channel.close();
+});
+
+function linkedPair(leftOptions = {}, rightOptions = {}) {
+	const leftSocket = new LinkedSocket();
+	const rightSocket = new LinkedSocket();
+	leftSocket.peer = rightSocket;
+	rightSocket.peer = leftSocket;
+	return [
+		new WorkerSocketChannel(leftSocket, leftOptions),
+		new WorkerSocketChannel(rightSocket, rightOptions),
+	];
+}
+
+test("worker socket channels exchange JSON registration frames before authentication", async () => {
+	const [left, right] = linkedPair(
+		{ initiallyAuthenticated: false },
+		{ initiallyAuthenticated: false },
+	);
+	const received = [];
+	right.onMessage((message) => {
+		received.push(message);
+		// Registration listeners run synchronously, so the switch applies
+		// before the structured frame that follows in the same chunk.
+		if (message.type === "register") right.markAuthenticated();
+	});
+	const registration = left.send({ type: "register", workerId: "w" });
+	left.markAuthenticated();
+	await registration;
+	await left.send({ type: "structured", value: 10n });
+	await tick();
+	assert.deepEqual(received, [
+		{ type: "register", workerId: "w" },
+		{ type: "structured", value: 10n },
+	]);
+	left.close();
+	right.close();
+
+	const [jsonSender, jsonReceiver] = linkedPair({
+		initiallyAuthenticated: false,
+	});
+	await assert.rejects(jsonSender.send({ value: 1n }), /BigInt/u);
+	await assert.rejects(
+		jsonSender.send(undefined),
+		/Registration messages must be JSON values/u,
+	);
+	jsonSender.close();
+	jsonReceiver.close();
+});
+
+test("worker socket channels reject frames that do not match the authentication state", async () => {
+	const legacyKind = frame({ value: 1 }, 1);
+	legacyKind.writeUInt8(0xff, 4);
+	const cases = [
+		[false, frame({ value: 1 }), /structured frame before authentication/u],
+		[true, frame({ value: 1 }, 1), /registration frame after authentication/u],
+		[
+			false,
+			frame([1, 2], 1),
+			/registration frames must contain a JSON object/u,
+		],
+		[false, Buffer.from([0, 0, 0, 1, 1, 0x7b]), /Could not decode/u],
+		[false, Buffer.from([0, 0, 0, 0, 0]), /invalid size 0/u],
+		[true, Buffer.from([0, 0, 0, 1, 0, 0]), /invalid size 1/u],
+		[true, Buffer.from([0, 0, 0, 1, 7, 0]), /unknown kind 7/u],
+		[true, legacyKind, /protocol version 1/u],
+	];
+	for (const [authenticated, bytes, expected] of cases) {
+		const socket = new PassThrough();
+		const channel = new WorkerSocketChannel(socket, {
+			initiallyAuthenticated: authenticated,
+		});
+		const closed = new Promise((resolve) => channel.onClose(resolve));
+		channel.onMessage(() => {});
+		socket.push(bytes);
+		assert.match((await closed).message, expected);
+	}
+
+	const throwingSocket = new PassThrough();
+	const throwing = new WorkerSocketChannel(throwingSocket, {
+		initiallyAuthenticated: false,
+	});
+	const throwingClosed = new Promise((resolve) => throwing.onClose(resolve));
+	throwing.onMessage(() => {
+		throw new Error("registration listener failed");
+	});
+	throwingSocket.push(frame({ type: "register" }, 1));
+	assert.match((await throwingClosed).message, /registration listener failed/u);
+
+	const rejectingSocket = new PassThrough();
+	const rejecting = new WorkerSocketChannel(rejectingSocket, {
+		initiallyAuthenticated: false,
+	});
+	const rejectingClosed = new Promise((resolve) => rejecting.onClose(resolve));
+	rejecting.onMessage(async () => {
+		throw new Error("async registration listener failed");
+	});
+	rejectingSocket.push(frame({ type: "register" }, 1));
+	assert.match(
+		(await rejectingClosed).message,
+		/async registration listener failed/u,
+	);
+});
+
+test("worker socket channels answer protocol version 1 peers in their framing", async () => {
+	const socket = new PassThrough();
+	const written = [];
+	socket.write = (chunk, callback) => {
+		written.push(Buffer.from(chunk));
+		callback?.();
+		return true;
+	};
+	const channel = new WorkerSocketChannel(socket, {
+		initiallyAuthenticated: false,
+		legacyPeerRejection: { type: "remote-rejected", reason: "upgrade" },
+	});
+	const closed = new Promise((resolve) => channel.onClose(resolve));
+	const legacyPayload = serialize({ type: "remote-register" });
+	const legacyFrame = Buffer.alloc(4 + legacyPayload.byteLength);
+	legacyFrame.writeUInt32BE(legacyPayload.byteLength);
+	legacyPayload.copy(legacyFrame, 4);
+	socket.push(legacyFrame);
+	assert.match((await closed).message, /protocol version 1/u);
+	const reply = written[0];
+	assert.equal(reply.readUInt32BE(0), reply.byteLength - 4);
+	assert.deepEqual(deserialize(reply.subarray(4)), {
+		type: "remote-rejected",
+		reason: "upgrade",
+	});
+	socket.destroy();
+});
+
+test("worker socket channels exchange heartbeats and close silent peers", async () => {
+	assert.throws(
+		() => new WorkerSocketChannel(new PassThrough(), { heartbeatTimeoutMs: 5 }),
+		/requires a heartbeat interval/u,
+	);
+	assert.throws(
+		() =>
+			new WorkerSocketChannel(new PassThrough(), { heartbeatIntervalMs: 0 }),
+		/heartbeat interval must be a positive safe integer/u,
+	);
+	assert.throws(
+		() =>
+			new WorkerSocketChannel(new PassThrough(), {
+				heartbeatIntervalMs: 10,
+				heartbeatTimeoutMs: 10,
+			}),
+		/greater than the interval/u,
+	);
+
+	const [left, right] = linkedPair(
+		{ heartbeatIntervalMs: 10, heartbeatTimeoutMs: 60 },
+		{ heartbeatIntervalMs: 10, heartbeatTimeoutMs: 60 },
+	);
+	const received = [];
+	right.onMessage((message) => received.push(message));
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	await left.send({ type: "still-alive" });
+	await tick();
+	assert.deepEqual(received, [{ type: "still-alive" }]);
+	left.close();
+	right.close();
+
+	const silentSocket = new Duplex({
+		read() {},
+		write(_chunk, _encoding, callback) {
+			callback();
+		},
+	});
+	const silent = new WorkerSocketChannel(silentSocket, {
+		heartbeatIntervalMs: 5,
+	});
+	const started = Date.now();
+	const closed = await new Promise((resolve) => silent.onClose(resolve));
+	assert.match(closed.message, /sent nothing for 30 ms/u);
+	assert.ok(Date.now() - started >= 25);
+
+	const pendingSocket = new PassThrough();
+	const pending = new WorkerSocketChannel(pendingSocket, {
+		initiallyAuthenticated: false,
+		heartbeatIntervalMs: 5,
+		heartbeatTimeoutMs: 10,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	assert.doesNotThrow(() => pending.onMessage(() => {}));
+	pending.close();
+});
+
+test("worker socket channels enable keepalive and bound graceful closes", async () => {
+	class KeepAliveSocket extends EventEmitter {
+		keepAlive = [];
+		destroyed = false;
+		ended = false;
+		setKeepAlive(enable) {
+			this.keepAlive.push(enable);
+			if (this.keepAlive.length > 1) throw new Error("keepalive failed");
+		}
+		write(_frame, callback) {
+			callback?.();
+			return true;
+		}
+		end() {
+			this.ended = true;
+		}
+		destroy() {
+			this.destroyed = true;
+			this.emit("close");
+		}
+	}
+	const socket = new KeepAliveSocket();
+	const channel = new WorkerSocketChannel(socket);
+	assert.deepEqual(socket.keepAlive, [true]);
+	assert.doesNotThrow(() => new WorkerSocketChannel(socket));
+	channel.closeGracefully(new Error("closing"), 5);
+	assert.equal(socket.ended, true);
+	assert.equal(socket.destroyed, false);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(socket.destroyed, true);
+	channel.closeGracefully();
 });

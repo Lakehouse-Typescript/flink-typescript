@@ -251,9 +251,12 @@ export function keyedProcessTransform<K, I, O>(
 		const stateBackend = new KeyedStateBackend<K>(
 			snapshot?.state,
 			subtaskMetricGroup(context.metricGroup, subtaskIndex),
+			// Use this subtask's index, not the operator context's: parallel keyed
+			// subtasks share one context, and a shared index would make them
+			// share (and wipe) one spill directory.
 			context.createStateValueStorage?.(
 				getOperatorId(),
-				context.subtaskIndex,
+				subtaskIndex,
 				"keyed-state",
 			),
 		);

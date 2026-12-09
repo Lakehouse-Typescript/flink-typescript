@@ -942,8 +942,17 @@ export class KeyedStream<K, T> {
 					yield element;
 					continue;
 				}
-				const values = await mapper(element.value);
-				for await (const value of values) {
+				const mapped = mapper(element.value);
+				const values = isPromiseLike(mapped) ? await mapped : mapped;
+				if (!Array.isArray(values)) {
+					for await (const value of values) {
+						yield recordElement({ ...element, value });
+					}
+					continue;
+				}
+				// As `for await` would, but without its awaits for plain values.
+				for (const item of values as readonly MaybePromise<U>[]) {
+					const value = isPromiseLike(item) ? await item : item;
 					yield recordElement({ ...element, value });
 				}
 			}

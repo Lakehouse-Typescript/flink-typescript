@@ -2435,6 +2435,41 @@ test("keyed map and filter take synchronous and asynchronous callbacks", async (
 	await assert.rejects(run(), /keyed filter failed/u);
 });
 
+test("keyed flatMap takes arrays, iterables, and promises of either", async () => {
+	const h = harness();
+	const keyed = h.input.keyBy((row) => row.key);
+	const run = () =>
+		collect(
+			h.registrations
+				.at(-1)
+				.transform(
+					[
+						...records([{ key: "a", value: 1 }]),
+						{ kind: "watermark", timestamp: 5 },
+					],
+					context(),
+				),
+		);
+	const flattened = [
+		{ value: 1, timestamp: 0 },
+		{ value: 2, timestamp: 0 },
+		{ kind: "watermark", timestamp: 5 },
+	];
+	keyed.flatMap((row) => [row.value, Promise.resolve(row.value + 1)]);
+	assert.deepEqual(await run(), flattened);
+	keyed.flatMap(async (row) => [row.value, row.value + 1]);
+	assert.deepEqual(await run(), flattened);
+	keyed.flatMap((row) => new Set([row.value, row.value + 1]));
+	assert.deepEqual(await run(), flattened);
+	keyed.flatMap(async function* (row) {
+		yield row.value;
+		yield row.value + 1;
+	});
+	assert.deepEqual(await run(), flattened);
+	keyed.flatMap(() => [Promise.reject(new Error("keyed flatMap failed"))]);
+	await assert.rejects(run(), /keyed flatMap failed/u);
+});
+
 test("keyed stream wrappers forward controls and expose their delegated APIs", async () => {
 	const h = harness();
 	const keyed = h.input.keyBy((value) => value.key);

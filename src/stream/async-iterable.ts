@@ -391,11 +391,18 @@ export async function* withAbort<T>(
 	}
 }
 
+/**
+ * Wait for a read unless the signal aborts first. The read is always
+ * observed, so a rejection that arrives after the abort is not unhandled.
+ */
 export function awaitWithAbort<T>(
 	value: T | PromiseLike<T>,
 	signal: AbortSignal,
 ): Promise<T> {
-	signal.throwIfAborted();
+	if (signal.aborted) {
+		observeRejection(value);
+		signal.throwIfAborted();
+	}
 	return new Promise<T>((resolve, reject) => {
 		let settled = false;
 		const cleanup = () => signal.removeEventListener("abort", onAbort);
@@ -414,13 +421,13 @@ export function awaitWithAbort<T>(
 		const onAbort = () => {
 			rejectOnce(signal.reason ?? new Error("Stream execution aborted"));
 		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		if (signal.aborted) {
-			onAbort();
-			return;
-		}
 		Promise.resolve(value).then(resolveOnce, rejectOnce);
+		signal.addEventListener("abort", onAbort, { once: true });
 	});
+}
+
+function observeRejection(value: unknown): void {
+	if (isPromiseLike(value)) Promise.resolve(value).then(undefined, () => {});
 }
 
 export function isAbortSafeForRead(input: AsyncIterable<unknown>): boolean {

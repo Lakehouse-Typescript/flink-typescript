@@ -92,6 +92,14 @@ expired checkpoint fails the job, and the restart strategy restores the
 latest completed checkpoint. A stalled pipeline rarely recovers on its
 own, so a restart is the safe default.
 
+A restart or cancellation first stops the running attempt, so operators
+and sinks must return when the `signal` in their context aborts. Sources
+get five seconds to close. If an operator or sink is still running six
+seconds after the job fails or is cancelled, the job stops waiting for
+it: the attempt fails with an error that names the operator or sink,
+and the restart or cancellation goes ahead. The abandoned call keeps
+running in the background. A sink's `close()` also gets six seconds.
+
 ```js
 env.enableCheckpointing({
   intervalMs: 1_000,

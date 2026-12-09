@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { AsyncBroadcast } from "./async-broadcast.js";
 import {
+	DETACHED_CLEANUP_GRACE_MS,
+	isAbortSafeForRead,
+	markAbortSafe,
 	mergeStreamElements,
 	STREAM_FAST_NEXT,
 	STREAM_FAST_NEXT_DONE,
@@ -111,7 +114,67 @@ export interface StreamExecutionOptions {
 	readonly workerRuntime?: WorkerRuntimeContext;
 }
 
+/**
+ * How long an aborted attempt waits for its operators and sinks. Work still
+ * running by then ignores its abort signal, and the attempt stops waiting for
+ * it. Sources get the cleanup grace period to close, and the work that reads
+ * them may wait that long, so this allows one second more.
+ */
+const STOP_GRACE_MS = DETACHED_CLEANUP_GRACE_MS + 1_000;
+
+/** The latest read of one stream, to find the work a stuck attempt waits for. */
+interface StreamReadProbe {
+	/** The node whose output is read, or undefined for a broadcast copy. */
+	readonly producer: number | undefined;
+	latestRead: unknown;
+}
+
+/**
+ * Records each read of `input` in `probe`. Readers get the iterator that
+ * `input` opens, fast paths included, with only `next()` wrapped.
+ */
+function probeReads(
+	input: AsyncIterable<StreamElement<unknown>>,
+	probe: StreamReadProbe,
+): AsyncIterable<StreamElement<unknown>> {
+	const probed: AsyncIterable<StreamElement<unknown>> = {
+		[Symbol.asyncIterator]() {
+			const iterator = input[Symbol.asyncIterator]();
+			const next = iterator.next;
+			Reflect.set(iterator, "next", (...args: [] | [unknown]) => {
+				const read = next.apply(iterator, args);
+				probe.latestRead = read;
+				return read;
+			});
+			return iterator;
+		},
+	};
+	return markAbortSafe(probed, () => isAbortSafeForRead(input));
+}
+
+function readProbe(producer: number | undefined): StreamReadProbe {
+	return { producer, latestRead: undefined };
+}
+
+/** Returns the values that are still pending promises after a macrotask. */
+async function pendingPromises(
+	values: Iterable<unknown>,
+): Promise<ReadonlySet<unknown>> {
+	const pending = new Set<unknown>();
+	for (const value of values) {
+		if (!isPromiseLike(value) || pending.has(value)) continue;
+		pending.add(value);
+		const settle = () => pending.delete(value);
+		void Promise.resolve(value).then(settle, settle);
+	}
+	await new Promise((resolve) => setImmediate(resolve));
+	return pending;
+}
+
 class FusedRecordStream implements AsyncIterable<StreamElement<unknown>> {
+	/** The stages of each opened iterator, to tell which one is stuck. */
+	readonly openedStages: (readonly FusedStage[])[] = [];
+
 	constructor(
 		readonly input: AsyncIterable<StreamElement<unknown>>,
 		readonly stages: readonly StreamNode[],
@@ -120,6 +183,7 @@ class FusedRecordStream implements AsyncIterable<StreamElement<unknown>> {
 
 	[Symbol.asyncIterator](): FusedRecordIterator {
 		const stages = this.stages.map((node) => fusedStage(node, this.context));
+		this.openedStages.push(stages);
 		return fusedRecordIterator(this.input[Symbol.asyncIterator](), stages);
 	}
 }
@@ -129,11 +193,14 @@ type FusedRecordIterator = AsyncIterator<StreamElement<unknown>> &
 
 /** One operator of a fused chain, with its context and I/O metrics. */
 interface FusedStage {
+	readonly node: StreamNode;
 	readonly processElement: NonNullable<StreamNode["processElement"]>;
 	readonly processElementInPlace?: StreamNode["processElementInPlace"];
 	readonly processElementInPlaceSync: boolean;
 	readonly context: SourceContext;
 	readonly metrics: ReturnType<typeof createOperatorIoMetrics>;
+	/** The latest asynchronous call into the operator. */
+	pendingCall: unknown;
 }
 
 type FusedResult =
@@ -152,6 +219,7 @@ function fusedStage(node: StreamNode, context: SourceContext): FusedStage {
 		metricGroup: operatorMetricGroup(context.metricGroup, node.id, node.name),
 	};
 	return {
+		node,
 		processElement: node.processElement!,
 		...(node.processElementInPlace && {
 			processElementInPlace: node.processElementInPlace,
@@ -162,6 +230,7 @@ function fusedStage(node: StreamNode, context: SourceContext): FusedStage {
 			subtaskMetricGroup(operatorContext.metricGroup, 0),
 			1,
 		),
+		pendingCall: undefined,
 	};
 }
 
@@ -188,6 +257,7 @@ function processFusedStages(
 				continue;
 			}
 			if (isPromiseLike(processed)) {
+				stage.pendingCall = processed;
 				return Promise.resolve(processed).then(() => {
 					stage.metrics.recordRecordOutput();
 					return processFusedStages(stages, record, index + 1);
@@ -198,6 +268,7 @@ function processFusedStages(
 		}
 		const processed = stage.processElement(current, stage.context);
 		if (isPromiseLike(processed)) {
+			stage.pendingCall = processed;
 			return Promise.resolve(processed).then((next) => {
 				if (next === undefined) return undefined;
 				if ("kind" in next) stage.metrics.recordOutput(next);
@@ -242,6 +313,7 @@ function twoInPlaceStagesTransform(
 		second.metrics.recordRecordInput();
 		const secondResult = processSecond(record, second.context);
 		if (isPromiseLike(secondResult)) {
+			second.pendingCall = secondResult;
 			return Promise.resolve(secondResult).then(() => {
 				second.metrics.recordRecordOutput();
 				return record;
@@ -256,6 +328,7 @@ function twoInPlaceStagesTransform(
 		first.metrics.recordRecordInput();
 		const firstResult = processFirst(record, first.context);
 		if (isPromiseLike(firstResult)) {
+			first.pendingCall = firstResult;
 			return Promise.resolve(firstResult).then(() => {
 				first.metrics.recordRecordOutput();
 				return finishSecond(record);
@@ -1093,6 +1166,18 @@ class ExecutionAttempt {
 	/** Set once the attempt has created its checkpoint coordinator. */
 	private checkpointCoordinator: CheckpointCoordinator | undefined;
 	private hasPrimaryFailure = false;
+	// What the attempt tracks to name an operator or sink that does not stop.
+	/** The reads each node makes; a fused chain shares the reads of its input. */
+	private readonly inputReads = new Map<number, readonly StreamReadProbe[]>();
+	/** Reads of node outputs, which show that a reader waits for the node. */
+	private readonly outputReads: StreamReadProbe[] = [];
+	private readonly fusedStreams = new Map<number, FusedRecordStream>();
+	private readonly sinkRuns = new Map<
+		StreamSinkRegistration,
+		{ readonly task: Promise<unknown>; readonly input: StreamReadProbe }
+	>();
+	/** The sink whose setup the attempt awaits before the sinks run. */
+	private openingSink: StreamSinkRegistration | undefined;
 
 	constructor(private readonly settings: ExecutionAttemptSettings) {
 		const { workerRuntime } = settings;
@@ -1121,14 +1206,8 @@ class ExecutionAttempt {
 		let executionResult: StreamExecutionResult | undefined;
 		try {
 			this.controller.signal.throwIfAborted();
-			await this.restoreSinks(runtime);
-			const streams = this.wireStreams(runtime.sourceContext);
-			await runtime.metricReporterRuntime.start();
-			if (this.leadsCheckpoints) {
-				runtime.checkpointTriggers?.start();
-			}
-			const settled = await Promise.allSettled(
-				graph.sinks.map((sink) => this.runSink(runtime, sink, streams)),
+			const settled = await this.untilStoppedAfterAbort(
+				this.runSinks(runtime, graph),
 			);
 			executionResult = await this.finish(runtime, settled);
 		} catch (error) {
@@ -1139,6 +1218,124 @@ class ExecutionAttempt {
 		}
 		if (this.hasPrimaryFailure) throw this.primaryFailure;
 		return executionResult!;
+	}
+
+	/** Opens the sinks, wires the graph, and runs every sink to the end. */
+	private async runSinks(
+		runtime: AttemptRuntime,
+		graph: ExecutionGraph,
+	): Promise<PromiseSettledResult<SinkExecutionResult | undefined>[]> {
+		await this.restoreSinks(runtime);
+		const streams = this.wireStreams(runtime.sourceContext);
+		await runtime.metricReporterRuntime.start();
+		if (this.leadsCheckpoints) {
+			runtime.checkpointTriggers?.start();
+		}
+		return Promise.allSettled(
+			graph.sinks.map((sink) => {
+				const stream = streams.get(sink.nodeId);
+				const input = readProbe(
+					stream instanceof AsyncBroadcast ? undefined : sink.nodeId,
+				);
+				const task = this.runSink(runtime, sink, streams, input);
+				this.sinkRuns.set(sink, { task, input });
+				return task;
+			}),
+		);
+	}
+
+	/** Lets a stuck attempt tell whether the reader of `stream` waits for it. */
+	private probe(
+		stream: AsyncIterable<StreamElement<unknown>>,
+		probe: StreamReadProbe,
+	): AsyncIterable<StreamElement<unknown>> {
+		if (probe.producer !== undefined) this.outputReads.push(probe);
+		return probeReads(stream, probe);
+	}
+
+	/**
+	 * Waits for `work`, but for no longer than the stop grace period once the
+	 * attempt aborts. An operator or sink that ignores its abort signal would
+	 * otherwise block a restart or cancellation forever. The abandoned work
+	 * keeps running, and its failure is still observed.
+	 */
+	private async untilStoppedAfterAbort<T>(work: Promise<T>): Promise<T> {
+		const { signal } = this.controller;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const abandoned = Symbol("abandoned");
+		const startGrace = () => {
+			timer = setTimeout(() => expire(abandoned), STOP_GRACE_MS);
+		};
+		let expire!: (value: typeof abandoned) => void;
+		const expired = new Promise<typeof abandoned>((resolve) => {
+			expire = resolve;
+		});
+		if (signal.aborted) startGrace();
+		else signal.addEventListener("abort", startGrace, { once: true });
+		let outcome: T | typeof abandoned;
+		try {
+			outcome = await Promise.race([work, expired]);
+		} finally {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", startGrace);
+		}
+		if (outcome !== abandoned) return outcome as T;
+		work.catch(() => {});
+		const stuck = await this.describeStuckWork();
+		throw new Error(
+			`The job stopped waiting for ${stuck}, which did not stop within ` +
+				`${STOP_GRACE_MS} ms after the job was aborted. Operators and ` +
+				"sinks must return when their abort signal fires.",
+			{ cause: signal.reason },
+		);
+	}
+
+	/**
+	 * Names the operators and sinks that a stuck attempt still waits for. A
+	 * node is stuck when a reader waits for its output while it waits for
+	 * none of its inputs; a sink is stuck when it runs without waiting for
+	 * its input.
+	 */
+	private async describeStuckWork(): Promise<string> {
+		const stages = [...this.fusedStreams.values()].flatMap((stream) =>
+			stream.openedStages.flat(),
+		);
+		const pending = await pendingPromises([
+			...this.outputReads.map((probe) => probe.latestRead),
+			...[...this.inputReads.values()].flat().map((probe) => probe.latestRead),
+			...[...this.sinkRuns.values()].flatMap(({ task, input }) => [
+				task,
+				input.latestRead,
+			]),
+			...stages.map((stage) => stage.pendingCall),
+		]);
+		const waits = (probe: StreamReadProbe) => pending.has(probe.latestRead);
+		const stuck = new Set<string>();
+		if (this.openingSink) stuck.add(`sink "${this.openingSink.name}"`);
+		for (const node of this.settings.graph.nodes) {
+			const awaited = this.outputReads.some(
+				(probe) => probe.producer === node.id && waits(probe),
+			);
+			if (!awaited || this.inputReads.get(node.id)?.some(waits)) continue;
+			const fused = this.fusedStreams.get(node.id);
+			if (!fused) {
+				const kind = node.parents.length === 0 ? "source" : "operator";
+				stuck.add(`${kind} "${node.name}"`);
+				continue;
+			}
+			const calls = fused.openedStages
+				.flat()
+				.filter((stage) => pending.has(stage.pendingCall));
+			// A chain that waits on no call of its own names all its operators.
+			const culprits =
+				calls.length > 0 ? calls.map(({ node }) => node) : fused.stages;
+			for (const culprit of culprits) stuck.add(`operator "${culprit.name}"`);
+		}
+		for (const [sink, { task, input }] of this.sinkRuns) {
+			if (pending.has(task) && !waits(input)) stuck.add(`sink "${sink.name}"`);
+		}
+		if (stuck.size === 0) return "an operator or sink";
+		return new Intl.ListFormat("en", { type: "conjunction" }).format(stuck);
 	}
 
 	/** Restores checkpoint state and builds the runtime the sinks run in. */
@@ -1582,6 +1779,7 @@ class ExecutionAttempt {
 			}
 			if (!this.hasLocalSinkSubtasks(sink)) continue;
 			const context = sinkContexts.get(sink.id)!;
+			this.openingSink = sink;
 			await sink.initialize?.(context);
 			if (!sink.restoreState) {
 				continue;
@@ -1597,6 +1795,7 @@ class ExecutionAttempt {
 				restoredState.set(sink.stateKey!, state);
 			}
 		}
+		this.openingSink = undefined;
 
 		if (this.workerGroup && checkpointOptions) {
 			registerWorkerGroupCommitter(this.workerGroup, graph.sinks, sinkContexts);
@@ -1630,8 +1829,10 @@ class ExecutionAttempt {
 		for (const sink of graph.sinks) {
 			if (!this.hasLocalSinkSubtasks(sink)) continue;
 			const context = sinkContexts.get(sink.id)!;
+			this.openingSink = sink;
 			await sink.open?.(context);
 		}
+		this.openingSink = undefined;
 	}
 
 	/**
@@ -1665,24 +1866,43 @@ class ExecutionAttempt {
 				!(parentStream instanceof AsyncBroadcast);
 			let output: AsyncIterable<StreamElement<unknown>>;
 			if (canFuse) {
-				output =
-					parentStream instanceof FusedRecordStream
-						? new FusedRecordStream(
-								parentStream.input,
-								[...parentStream.stages, node],
-								sourceContext,
-							)
-						: new FusedRecordStream(parentStream, [node], sourceContext);
+				let fused: FusedRecordStream;
+				if (parentStream instanceof FusedRecordStream) {
+					fused = new FusedRecordStream(
+						parentStream.input,
+						[...parentStream.stages, node],
+						sourceContext,
+					);
+					this.inputReads.set(node.id, this.inputReads.get(node.parents[0]!)!);
+				} else {
+					const input = readProbe(node.parents[0]!);
+					fused = new FusedRecordStream(
+						this.probe(parentStream, input),
+						[node],
+						sourceContext,
+					);
+					this.inputReads.set(node.id, [input]);
+				}
+				this.fusedStreams.set(node.id, fused);
+				output = fused;
 			} else {
+				const reads: StreamReadProbe[] = [];
 				const inputs = node.parents.map((parent) => {
 					const stream = streams.get(parent)!;
-					const input =
-						stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
-					return streamsMayHaveSideOutputs.get(parent) === true &&
-						node.sideOutputMode !== "accept"
-						? dropSideOutputElements(input)
-						: input;
+					const broadcast = stream instanceof AsyncBroadcast;
+					const input = broadcast ? stream.subscribe() : stream;
+					// A broadcast copy can wait on another reader of the same output.
+					const probe = readProbe(broadcast ? undefined : parent);
+					reads.push(probe);
+					return this.probe(
+						streamsMayHaveSideOutputs.get(parent) === true &&
+							node.sideOutputMode !== "accept"
+							? dropSideOutputElements(input)
+							: input,
+						probe,
+					);
 				});
+				this.inputReads.set(node.id, reads);
 				output = node.create(inputs, sourceContext);
 			}
 			streamsMayHaveSideOutputs.set(node.id, node.sideOutputMode === "emit");
@@ -1690,7 +1910,11 @@ class ExecutionAttempt {
 			streams.set(
 				node.id,
 				consumers > 1
-					? new AsyncBroadcast(output, consumers, this.controller.signal)
+					? new AsyncBroadcast(
+							this.probe(output, readProbe(node.id)),
+							consumers,
+							this.controller.signal,
+						)
 					: output,
 			);
 		}
@@ -1706,13 +1930,16 @@ class ExecutionAttempt {
 		runtime: AttemptRuntime,
 		sink: StreamSinkRegistration,
 		streams: ReadonlyMap<number, AttemptStream>,
+		input: StreamReadProbe,
 	): Promise<SinkExecutionResult | undefined> {
 		const { coordinator, checkpointTriggers } = runtime;
 		const stream = streams.get(sink.nodeId)!;
 		const context = runtime.sinkContexts.get(sink.id)!;
 		try {
-			const subscribed =
-				stream instanceof AsyncBroadcast ? stream.subscribe() : stream;
+			const subscribed = this.probe(
+				stream instanceof AsyncBroadcast ? stream.subscribe() : stream,
+				input,
+			);
 			const inputs = this.partitionSinkInput(sink, subscribed, context);
 			const distributed = this.workerGroup !== undefined;
 			const hasLocalSubtasks = this.hasLocalSinkSubtasks(sink);
@@ -1859,7 +2086,7 @@ class ExecutionAttempt {
 			this.settings.graph.sinks.map(async (sink) => {
 				if (!this.hasLocalSinkSubtasks(sink)) return;
 				const context = runtime.sinkContexts.get(sink.id);
-				if (context) await sink.close?.(context);
+				if (context) await closeSinkWithin(sink, sink.close?.(context));
 			}),
 		);
 		await runtime.metricReporterRuntime.close();
@@ -1870,6 +2097,35 @@ class ExecutionAttempt {
 			);
 			if (closeFailure) throw closeFailure.reason;
 		}
+	}
+}
+
+/**
+ * Waits for a sink to close, for no longer than the stop grace period. A
+ * close that hangs keeps running, and its failure is still observed.
+ */
+async function closeSinkWithin(
+	sink: StreamSinkRegistration,
+	closing: unknown,
+): Promise<void> {
+	if (!isPromiseLike(closing)) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(
+			() =>
+				reject(
+					new Error(
+						`The job stopped waiting for sink "${sink.name}", which did ` +
+							`not close within ${STOP_GRACE_MS} ms`,
+					),
+				),
+			STOP_GRACE_MS,
+		);
+	});
+	try {
+		await Promise.race([closing, expired]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 

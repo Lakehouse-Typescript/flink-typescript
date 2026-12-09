@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers";
 import { mergeCheckpointStates } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamSinkRegistration } from "./graph.js";
@@ -453,6 +454,40 @@ async function writeParallelSink<T, TResult>(
 	}
 }
 
+/** Sink reads between checks of how long the job has held the event loop. */
+const READS_PER_CLOCK_CHECK = 128;
+/**
+ * How long a sink keeps reading before it lets timers and I/O run. Records
+ * move between operators through promise callbacks alone, so without this a
+ * job whose source never waits would starve every timer: periodic
+ * checkpoints, cancellation, processing-time timers, and heartbeats.
+ */
+const EVENT_LOOP_SLICE_MS = 5;
+
+/**
+ * Tells a sink when to give the event loop a turn. Every pipeline is pulled
+ * by its sinks, and the exchanges between operators are bounded, so while a
+ * sink waits the whole pipeline upstream of it does too.
+ */
+class EventLoopSlicer {
+	private readsUntilClockCheck = READS_PER_CLOCK_CHECK;
+	private sliceStart = performance.now();
+
+	/** Counts one read, and returns whether the slice has run out. */
+	due(): boolean {
+		if (--this.readsUntilClockCheck > 0) return false;
+		this.readsUntilClockCheck = READS_PER_CLOCK_CHECK;
+		return performance.now() - this.sliceStart >= EVENT_LOOP_SLICE_MS;
+	}
+
+	/** Waits for one macrotask, then starts a new slice. */
+	yield(): Promise<void> {
+		return new Promise<void>((resolve) => setImmediate(resolve)).then(() => {
+			this.sliceStart = performance.now();
+		});
+	}
+}
+
 function recordsWithMetrics<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	metrics: OperatorInputMetrics,
@@ -470,6 +505,8 @@ function recordsWithMetrics<T>(
 				] === true;
 			const recordInput = metrics.recordInput;
 			const recordRecordInput = metrics.recordRecordInput;
+			const slicer = new EventLoopSlicer();
+			let yieldDue = false;
 			let prefetchedElement: StreamElement<T> | undefined;
 			let hasPrefetchedElement = false;
 			const done = (): IteratorResult<StreamRecord<T>> => ({
@@ -518,6 +555,15 @@ function recordsWithMetrics<T>(
 			const next = ():
 				| IteratorResult<StreamRecord<T>>
 				| Promise<IteratorResult<StreamRecord<T>>> => {
+				if (yieldDue || slicer.due()) {
+					yieldDue = false;
+					return slicer.yield().then(read);
+				}
+				return read();
+			};
+			const read = ():
+				| IteratorResult<StreamRecord<T>>
+				| Promise<IteratorResult<StreamRecord<T>>> => {
 				const result = hasPrefetchedElement
 					? (() => {
 							hasPrefetchedElement = false;
@@ -532,6 +578,11 @@ function recordsWithMetrics<T>(
 				next: next as AsyncIterator<StreamRecord<T>>["next"],
 				[STREAM_FAST_NEXT]() {
 					if (!fastNext || hasPrefetchedElement) return undefined;
+					if (slicer.due()) {
+						// The caller falls back to next(), which yields first.
+						yieldDue = true;
+						return undefined;
+					}
 					const element = fastNext();
 					if (element === undefined || element === STREAM_FAST_NEXT_DONE)
 						return element;

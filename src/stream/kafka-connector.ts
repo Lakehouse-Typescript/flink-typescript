@@ -143,21 +143,7 @@ interface KafkaSourceRuntime<T> {
 export function kafkaSource<T>(
 	options: KafkaSourceOptions<T>,
 ): CheckpointableStreamSource<T> {
-	validateTopics(options.topics);
-	const bufferCapacity = options.maxBufferedRecords ?? 256;
-	if (!Number.isSafeInteger(bufferCapacity) || bufferCapacity < 1) {
-		throw new RangeError("maxBufferedRecords must be a positive safe integer");
-	}
-	if (
-		options.partitionsConsumedConcurrently !== undefined &&
-		(!Number.isSafeInteger(options.partitionsConsumedConcurrently) ||
-			options.partitionsConsumedConcurrently < 1)
-	) {
-		throw new RangeError(
-			"partitionsConsumedConcurrently must be a positive safe integer",
-		);
-	}
-
+	const bufferCapacity = validateKafkaSourceOptions(options);
 	const restoredStates = new Map<string, KafkaSourceState>();
 	const runtimes = new Map<string, KafkaSourceRuntime<T>>();
 
@@ -179,122 +165,20 @@ export function kafkaSource<T>(
 			const restored = restoredStates.get(context.executionId);
 			const isRestoring =
 				restored !== undefined || context.restoredCheckpointId !== undefined;
-			const fromBeginning = isRestoring ? true : options.fromBeginning;
-			const restoredOffsets = restored?.offsets ?? [];
-			const initialOffsets = new Map(
-				restoredOffsets.map((offset) => [offsetKey(offset), offset]),
-			);
-			const runtime: KafkaSourceRuntime<T> = {
+			const runtime = createKafkaSourceRuntime<T>(
 				context,
 				consumer,
-				queue: new AsyncBoundedQueue(bufferCapacity),
-				restoreOffsets: initialOffsets,
-				restoreSeekedPartitions: new Set(),
-				emittedOffsets: new Map(initialOffsets),
-				queuedOffsets: new Map(initialOffsets),
-				checkpointStates: new Map(),
-				commitsSucceeded: context.metricGroup?.counter("commitsSucceeded"),
-				commitsFailed: context.metricGroup?.counter("commitsFailed"),
-				lastCompletedCheckpointId: context.restoredCheckpointId ?? -1n,
-				pendingCommit: undefined,
-				committing: false,
-				commitLoop: undefined,
-				stopped: false,
-			};
+				bufferCapacity,
+				restored?.offsets ?? [],
+			);
 			runtimes.set(context.executionId, runtime);
 			restoredStates.delete(context.executionId);
 
 			try {
-				await consumer.connect();
-				for (const topic of options.topics) {
-					await consumer.subscribe({
-						topic,
-						...(fromBeginning !== undefined && {
-							fromBeginning,
-						}),
-					});
-				}
-				const running = consumer.run({
-					autoCommit: false,
-					eachBatchAutoResolve: false,
-					...(options.partitionsConsumedConcurrently !== undefined && {
-						partitionsConsumedConcurrently:
-							options.partitionsConsumedConcurrently,
-					}),
-					eachBatch: async (payload) => {
-						try {
-							const { batch } = payload;
-							const batchKey = offsetKey({
-								topic: batch.topic,
-								partition: batch.partition,
-							});
-							const restoreOffset = runtime.restoreOffsets.get(batchKey);
-							if (
-								restoreOffset &&
-								!runtime.restoreSeekedPartitions.has(batchKey)
-							) {
-								await consumer.seek(restoreOffset);
-								runtime.restoreSeekedPartitions.add(batchKey);
-								return;
-							}
-							for (const message of batch.messages) {
-								if (!payload.isRunning() || payload.isStale()) break;
-								const currentOffset: KafkaOffset = {
-									topic: batch.topic,
-									partition: batch.partition,
-									offset: message.offset,
-								};
-								const key = offsetKey(currentOffset);
-								const previous = runtime.queuedOffsets.get(key);
-								if (
-									previous &&
-									compareOffsets(currentOffset.offset, previous.offset) < 0
-								) {
-									payload.resolveOffset(message.offset);
-									continue;
-								}
-
-								const nextOffset: KafkaOffset = {
-									topic: batch.topic,
-									partition: batch.partition,
-									offset: incrementOffset(message.offset),
-								};
-								const value = await options.deserialize({
-									topic: batch.topic,
-									partition: batch.partition,
-									message,
-								});
-								const timestamp = parseKafkaTimestamp(message.timestamp);
-								await runtime.queue.push(
-									{
-										value,
-										offset: nextOffset,
-										...(timestamp !== undefined && { timestamp }),
-									},
-									payload.heartbeat,
-									isKafkaRebalanceError,
-								);
-								runtime.queuedOffsets.set(key, nextOffset);
-								payload.resolveOffset(message.offset);
-								await payload.heartbeat();
-							}
-						} catch (error) {
-							if (isKafkaRebalanceError(error)) return;
-							if (!runtime.stopped) {
-								runtime.stopped = true;
-								runtime.queue.fail(error);
-								void Promise.resolve()
-									.then(() => consumer.stop())
-									.catch(() => {});
-							}
-							throw error;
-						}
-					},
-				});
-				runtime.runPromise = Promise.resolve(running).catch(
-					(error: unknown) => {
-						if (!runtime.stopped) runtime.queue.fail(error);
-					},
+				await startKafkaConsumer(
+					runtime,
+					options,
+					isRestoring ? true : options.fromBeginning,
 				);
 			} catch (error) {
 				runtime.queue.fail(error);
@@ -347,6 +231,156 @@ export function kafkaSource<T>(
 	};
 
 	return source;
+}
+
+/** Validate source options and return the record buffer capacity. */
+function validateKafkaSourceOptions<T>(options: KafkaSourceOptions<T>): number {
+	validateTopics(options.topics);
+	const bufferCapacity = options.maxBufferedRecords ?? 256;
+	if (!Number.isSafeInteger(bufferCapacity) || bufferCapacity < 1) {
+		throw new RangeError("maxBufferedRecords must be a positive safe integer");
+	}
+	if (
+		options.partitionsConsumedConcurrently !== undefined &&
+		(!Number.isSafeInteger(options.partitionsConsumedConcurrently) ||
+			options.partitionsConsumedConcurrently < 1)
+	) {
+		throw new RangeError(
+			"partitionsConsumedConcurrently must be a positive safe integer",
+		);
+	}
+	return bufferCapacity;
+}
+
+function createKafkaSourceRuntime<T>(
+	context: SourceContext,
+	consumer: KafkaConsumerClient,
+	bufferCapacity: number,
+	restoredOffsets: readonly KafkaOffset[],
+): KafkaSourceRuntime<T> {
+	const initialOffsets = new Map(
+		restoredOffsets.map((offset) => [offsetKey(offset), offset]),
+	);
+	return {
+		context,
+		consumer,
+		queue: new AsyncBoundedQueue(bufferCapacity),
+		restoreOffsets: initialOffsets,
+		restoreSeekedPartitions: new Set(),
+		emittedOffsets: new Map(initialOffsets),
+		queuedOffsets: new Map(initialOffsets),
+		checkpointStates: new Map(),
+		commitsSucceeded: context.metricGroup?.counter("commitsSucceeded"),
+		commitsFailed: context.metricGroup?.counter("commitsFailed"),
+		lastCompletedCheckpointId: context.restoredCheckpointId ?? -1n,
+		pendingCommit: undefined,
+		committing: false,
+		commitLoop: undefined,
+		stopped: false,
+	};
+}
+
+/** Connect, subscribe, and run the consumer, feeding batches into the queue. */
+async function startKafkaConsumer<T>(
+	runtime: KafkaSourceRuntime<T>,
+	options: KafkaSourceOptions<T>,
+	fromBeginning: boolean | undefined,
+): Promise<void> {
+	const { consumer } = runtime;
+	await consumer.connect();
+	for (const topic of options.topics) {
+		await consumer.subscribe({
+			topic,
+			...(fromBeginning !== undefined && {
+				fromBeginning,
+			}),
+		});
+	}
+	const running = consumer.run({
+		autoCommit: false,
+		eachBatchAutoResolve: false,
+		...(options.partitionsConsumedConcurrently !== undefined && {
+			partitionsConsumedConcurrently: options.partitionsConsumedConcurrently,
+		}),
+		eachBatch: async (payload) => {
+			try {
+				await queueKafkaBatch(runtime, options, payload);
+			} catch (error) {
+				if (isKafkaRebalanceError(error)) return;
+				if (!runtime.stopped) {
+					runtime.stopped = true;
+					runtime.queue.fail(error);
+					void Promise.resolve()
+						.then(() => consumer.stop())
+						.catch(() => {});
+				}
+				throw error;
+			}
+		},
+	});
+	runtime.runPromise = Promise.resolve(running).catch((error: unknown) => {
+		if (!runtime.stopped) runtime.queue.fail(error);
+	});
+}
+
+/**
+ * Deserialize a fetched batch into the record queue. The first batch of a
+ * restored partition seeks to its checkpoint offset instead.
+ */
+async function queueKafkaBatch<T>(
+	runtime: KafkaSourceRuntime<T>,
+	options: KafkaSourceOptions<T>,
+	payload: KafkaEachBatchPayload,
+): Promise<void> {
+	const { batch } = payload;
+	const batchKey = offsetKey({
+		topic: batch.topic,
+		partition: batch.partition,
+	});
+	const restoreOffset = runtime.restoreOffsets.get(batchKey);
+	if (restoreOffset && !runtime.restoreSeekedPartitions.has(batchKey)) {
+		await runtime.consumer.seek(restoreOffset);
+		runtime.restoreSeekedPartitions.add(batchKey);
+		return;
+	}
+	for (const message of batch.messages) {
+		if (!payload.isRunning() || payload.isStale()) break;
+		const currentOffset: KafkaOffset = {
+			topic: batch.topic,
+			partition: batch.partition,
+			offset: message.offset,
+		};
+		const key = offsetKey(currentOffset);
+		const previous = runtime.queuedOffsets.get(key);
+		if (previous && compareOffsets(currentOffset.offset, previous.offset) < 0) {
+			payload.resolveOffset(message.offset);
+			continue;
+		}
+
+		const nextOffset: KafkaOffset = {
+			topic: batch.topic,
+			partition: batch.partition,
+			offset: incrementOffset(message.offset),
+		};
+		const value = await options.deserialize({
+			topic: batch.topic,
+			partition: batch.partition,
+			message,
+		});
+		const timestamp = parseKafkaTimestamp(message.timestamp);
+		await runtime.queue.push(
+			{
+				value,
+				offset: nextOffset,
+				...(timestamp !== undefined && { timestamp }),
+			},
+			payload.heartbeat,
+			isKafkaRebalanceError,
+		);
+		runtime.queuedOffsets.set(key, nextOffset);
+		payload.resolveOffset(message.offset);
+		await payload.heartbeat();
+	}
 }
 
 /** Structural subset of the KafkaJS Producer API used by `kafkaSink()`. */

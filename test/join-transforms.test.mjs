@@ -307,6 +307,50 @@ test("interval join matches either arrival order, ignores late records, and vali
 	);
 });
 
+test("interval join matches buffered records at timestamps -0 and 0 alike", async () => {
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.keyBy((value) => value.key)
+			.intervalJoin(right.keyBy((value) => value.key))
+			.between(-5, 5)
+			.process(() => ({
+				processElement(leftValue, rightValue, callback, output) {
+					output.collect(
+						`${leftValue.label}-${rightValue.label}@${callback.leftTimestamp()}`,
+					);
+				},
+			})),
+	);
+	let leftBuffered;
+	const leftRead = new Promise((resolve) => {
+		leftBuffered = resolve;
+	});
+	const output = await collect(
+		registration.transform(
+			[
+				(async function* () {
+					yield { value: { key: "a", label: "minus-zero" }, timestamp: -0 };
+					yield { value: { key: "a", label: "zero" }, timestamp: 0 };
+					leftBuffered();
+				})(),
+				(async function* () {
+					// The right record must find both left records in the buffer.
+					await leftRead;
+					yield { value: { key: "a", label: "right" }, timestamp: 1 };
+				})(),
+			],
+			context(),
+		),
+	);
+	assert.deepEqual(
+		output
+			.filter((element) => !("kind" in element))
+			.map((element) => element.value)
+			.sort(),
+		["minus-zero-right@0", "zero-right@0"],
+	);
+});
+
 test("interval join handles zero-width bounds and discards out-of-range pairs", async () => {
 	const { registration: exactMatch } = twoInputHarness((left, right) =>
 		left

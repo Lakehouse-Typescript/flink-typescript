@@ -455,7 +455,10 @@ function requireTimestamp(timestamp: number | undefined): number {
 			"Interval joins require safe integer millisecond timestamps",
 		);
 	}
-	return timestamp;
+	// Buffers are map state, whose keys tell -0 from 0, while the timestamp
+	// index treats them as one timestamp. Store both under 0, or records
+	// buffered under the one the index does not hold are never matched.
+	return timestamp === 0 ? 0 : timestamp;
 }
 
 function validateBounds(lowerBoundMs: number, upperBoundMs: number): void {

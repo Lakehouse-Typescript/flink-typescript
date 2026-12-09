@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 import { isPromiseLike } from "./types.js";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isDeepStrictEqual } from "node:util";
 
 export const STREAM_FAST_NEXT = Symbol("stream-fast-next");
 export const STREAM_FAST_NEXT_DONE = Symbol("stream-fast-next-done");
@@ -1169,7 +1170,9 @@ function mergeInputCheckpointStates(
 	const merged = new Map<string, unknown>();
 	for (const states of statesByInput) {
 		for (const [key, state] of states) {
-			if (merged.has(key) && !Object.is(merged.get(key), state)) {
+			// Inputs fed by worker processes carry structured clones of the same
+			// upstream state, so equal states must match by value, not identity.
+			if (merged.has(key) && !isDeepStrictEqual(merged.get(key), state)) {
 				throw new Error(
 					`Union checkpoint contains conflicting state for ${key}`,
 				);

@@ -1,7 +1,10 @@
 import {
+	type AnyListStateDescriptor,
+	type AnyMapStateDescriptor,
 	type KeyedBroadcastProcessFunction,
 	type ListState,
 	ListStateDescriptor,
+	type ManagedStateDescriptor,
 	MapStateDescriptor,
 	StreamExecutionEnvironment,
 	ValueStateDescriptor,
@@ -55,3 +58,43 @@ events
 
 // @ts-expect-error broadcast state is map state only.
 ruleUpdates.broadcast(seen);
+
+// Value and list descriptors are invariant in their state types, so a typed
+// state handle can neither write values of another type nor read its values
+// as a narrower type.
+// @ts-expect-error a number value state does not hold strings.
+const widenedCounts: ValueStateDescriptor<number | string> = counts;
+// @ts-expect-error a number value state can hold numbers other than 0.
+const narrowedCounts: ValueStateDescriptor<0> = counts;
+// @ts-expect-error a string list state does not hold numbers.
+const widenedSeen: ListStateDescriptor<string | number> = seen;
+// @ts-expect-error a string list state can hold other strings.
+const narrowedSeen: ListStateDescriptor<"r"> = seen;
+// @ts-expect-error a number map state can hold numbers other than 0.
+const narrowedLabels: MapStateDescriptor<string, 0> = labels;
+void widenedCounts;
+void narrowedCounts;
+void widenedSeen;
+void narrowedSeen;
+void narrowedLabels;
+
+// The descriptor unions still accept every typed descriptor.
+const managed: ManagedStateDescriptor[] = [
+	counts,
+	new ValueStateDescriptor<Rule | undefined>("latest"),
+	new ValueStateDescriptor<readonly string[]>("history", []),
+	seen,
+	rules,
+	labels,
+];
+const lists: AnyListStateDescriptor[] = [
+	seen,
+	new ListStateDescriptor<Rule>("r"),
+];
+const maps: AnyMapStateDescriptor[] = [rules, labels];
+void managed;
+void lists;
+void maps;
+// @ts-expect-error a value descriptor is not a list descriptor.
+const notList: AnyListStateDescriptor = counts;
+void notList;

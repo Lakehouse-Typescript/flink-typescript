@@ -9,7 +9,11 @@ import {
 	runWithDetachedCleanups,
 } from "./async-iterable.js";
 import type { StreamFastNextIterator } from "./async-iterable.js";
-import { DataStream, DataStreamSink } from "./data-stream.js";
+import {
+	DataStream,
+	DataStreamSink,
+	recordResultEnvironment,
+} from "./data-stream.js";
 import {
 	asyncIterableSource,
 	collectionSource,
@@ -898,7 +902,7 @@ export class StreamExecutionEnvironment {
 				try {
 					// Waiting for upstream cleanup also keeps a restart from
 					// overlapping the previous attempt's sources.
-					return await runWithDetachedCleanups(() =>
+					const result = await runWithDetachedCleanups(() =>
 						this.executeAttempt(
 							graph,
 							graphSignature,
@@ -913,6 +917,7 @@ export class StreamExecutionEnvironment {
 							options.workerRuntime,
 						),
 					);
+					return recordResultEnvironment(result, this);
 				} catch (error) {
 					if (options.signal?.aborted) {
 						throw error;

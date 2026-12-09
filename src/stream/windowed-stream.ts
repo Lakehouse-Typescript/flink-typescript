@@ -43,6 +43,7 @@ import {
 	bufferWindowElement,
 	checkedWindowEnd,
 	cloneWindows,
+	copyAggregateResult,
 	createAggregateResultRuntime,
 	createProcessWindowRuntime,
 	createWindowValueRuntime,
@@ -224,7 +225,10 @@ async function* runCountWindowTask<K, T, OUT>(
 		window.nextWindowEnd = ((window.count - 1n) / slideCount + 1n) * slideCount;
 		window.push(element.value, size);
 		if (window.count === window.nextWindowEnd) {
-			const value = await evaluate(window.values, window.head);
+			// The result can be a record the window still buffers.
+			const value = copyAggregateResult(
+				await evaluate(window.values, window.head),
+			);
 			window.nextWindowEnd += slideCount;
 			yield recordElement({ ...element, value });
 		}
@@ -362,10 +366,15 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			offsetMs,
 			descriptor: `tumbling:${sizeMs}:${offsetMs}`,
 		},
-		private parallelism = 1,
+		private readonly parallelism = 1,
 		private readonly timeDomain: WindowTimeDomain = "event-time",
 	) {}
 
+	/**
+	 * Returns a copy of this window stream with another parallelism. This
+	 * stream keeps its own parallelism, so its type stays accurate: a stream
+	 * typed for parallelism 1 still runs with parallelism 1.
+	 */
 	setParallelism<NEXT_PARALLELISM extends number>(
 		parallelism: NEXT_PARALLELISM,
 	): TimeWindowedStream<K, T, NEXT_PARALLELISM> {
@@ -373,8 +382,19 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		if (this.selector === undefined && validated > 1) {
 			throw new Error("Global windows require parallelism 1");
 		}
-		this.parallelism = validated;
-		return this as unknown as TimeWindowedStream<K, T, NEXT_PARALLELISM>;
+		// The size and offset arguments only build a default assigner.
+		const next = new TimeWindowedStream<K, T, NEXT_PARALLELISM>(
+			this.input,
+			this.selector,
+			0,
+			0,
+			this.assigner,
+			validated,
+			this.timeDomain,
+		);
+		next.latenessMs = this.latenessMs;
+		next.lateOutputTag = this.lateOutputTag;
+		return next;
 	}
 
 	allowedLateness(latenessMs: number): this {
@@ -457,7 +477,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					processorOrName,
 					isFactory,
 					restored,
-					(value) => [value],
+					(value) => [copyAggregateResult(value)],
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),
@@ -602,7 +622,9 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					processorOrName,
 					isFactory,
 					restored,
-					async (value) => [await aggregateFunction.getResult(value)],
+					async (value) => [
+						copyAggregateResult(await aggregateFunction.getResult(value)),
+					],
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),

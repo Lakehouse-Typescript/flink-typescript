@@ -42,6 +42,38 @@ export function recordElement<T>(record: StreamRecord<T>): StreamElement<T> {
 	return record;
 }
 
+/**
+ * Copies a result that an aggregation keeps in its state before the result
+ * leaves the operator, so code that changes the emitted record in place
+ * cannot change the state. Primitives cannot be changed and are not copied.
+ * Plain objects and arrays of primitive fields, the usual record shapes, are
+ * copied directly, which costs far less than the structured clone that
+ * checkpoints use for every other value.
+ */
+export function copyAggregateResult<T>(value: T): T {
+	if (typeof value !== "object" || value === null) return value;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype === Object.prototype) {
+		const record = value as Record<string, unknown>;
+		for (const key in record) {
+			if (isObjectValue(record[key])) return cloneCheckpointState(value);
+		}
+		return { ...record } as T;
+	}
+	if (prototype === Array.prototype) {
+		const items = value as unknown as readonly unknown[];
+		for (const item of items) {
+			if (isObjectValue(item)) return cloneCheckpointState(value);
+		}
+		return items.slice() as T;
+	}
+	return cloneCheckpointState(value);
+}
+
+function isObjectValue(value: unknown): boolean {
+	return typeof value === "object" && value !== null;
+}
+
 function watermarkElement(timestamp: number): StreamWatermark {
 	return { kind: "watermark", timestamp };
 }
@@ -674,20 +706,24 @@ async function fireAndClearWindows<K, ACC, OUT>(
 	functionWatermark: number,
 ): Promise<StreamElement<OUT>[]> {
 	const outputs: StreamElement<OUT>[] = [];
+	// Append in a loop: a window function can emit more records than a call
+	// can take as spread arguments.
 	for (const item of due.ready) {
-		outputs.push(
-			...(await runtime.fire(
-				item.key,
-				item.window,
-				item.value,
-				functionWatermark,
-			)),
+		const fired = await runtime.fire(
+			item.key,
+			item.window,
+			item.value,
+			functionWatermark,
 		);
+		for (const output of fired) outputs.push(output);
 	}
 	for (const item of due.cleanup) {
-		outputs.push(
-			...(await runtime.clear(item.key, item.window, functionWatermark)),
+		const cleared = await runtime.clear(
+			item.key,
+			item.window,
+			functionWatermark,
 		);
+		for (const output of cleared) outputs.push(output);
 	}
 	return outputs;
 }
@@ -1041,7 +1077,7 @@ export function createWindowValueRuntime<K, T>(): WindowRuntime<K, T, T> {
 		open: () => {},
 		fire: async (_key, window, value) => [
 			recordElement({
-				value,
+				value: copyAggregateResult(value),
 				timestamp: window.end - 1,
 			}),
 		],
@@ -1060,7 +1096,9 @@ export function createAggregateResultRuntime<K, T, ACC, OUT>(
 		open: () => {},
 		fire: async (_key, window, accumulator) => [
 			recordElement({
-				value: await aggregateFunction.getResult(accumulator),
+				value: copyAggregateResult(
+					await aggregateFunction.getResult(accumulator),
+				),
 				timestamp: window.end - 1,
 			}),
 		],

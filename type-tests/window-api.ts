@@ -53,3 +53,17 @@ parallelWindow.process(processor);
 parallelWindow.reduce((previous, _current) => previous, processor);
 // @ts-expect-error Parallel window processors are created per subtask.
 parallelWindow.aggregate(aggregateFunction, aggregateProcessor);
+
+// setParallelism returns a new stream; the stream it was called on keeps
+// parallelism 1 at run time, as its type says.
+const resizedWindow = singleWindow.setParallelism(4);
+singleWindow.process(processor);
+resizedWindow.process(() => processor);
+// @ts-expect-error Parallel window processors are created per subtask.
+resizedWindow.process(processor);
+// @ts-expect-error Builders that return the stream keep its parallelism.
+resizedWindow.allowedLateness(10).process(processor);
+parallelWindow.setParallelism(1).process(processor);
+const runtimeParallelism: number = 2;
+// @ts-expect-error A parallelism known only at run time needs a factory.
+singleWindow.setParallelism(runtimeParallelism).process(processor);

@@ -220,6 +220,134 @@ test("Kafka source forwards deserialization and consumer-run failures", async ()
 	await failedSource.close(failedContext);
 });
 
+/**
+ * A consumer that reports crashes like KafkaJS 2.2.4: `run()` resolves once
+ * the consumer joins, and later crashes only reach `consumer.crash` listeners.
+ */
+class CrashReportingConsumer extends FakeConsumer {
+	crashListeners = new Set();
+	subscribedEvents = [];
+
+	run(options) {
+		this.runOptions = options;
+		return Promise.resolve();
+	}
+
+	on(eventName, listener) {
+		this.subscribedEvents.push(eventName);
+		this.crashListeners.add(listener);
+		return () => this.crashListeners.delete(listener);
+	}
+
+	crash(error, restart) {
+		for (const listener of this.crashListeners) {
+			listener({ payload: { error, groupId: "group", restart } });
+		}
+	}
+}
+
+test("Kafka source keeps reading across a consumer crash that KafkaJS restarts", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new CrashReportingConsumer();
+	const context = sourceContext("kafka-source-crash-restart");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	assert.deepEqual(consumer.subscribedEvents, ["consumer.crash"]);
+	const iterator = input[Symbol.asyncIterator]();
+	await consumer.emit([kafkaMessage(4, "before-crash")]);
+	assert.equal((await iterator.next()).value?.value, "before-crash");
+
+	consumer.crash(new Error("broker connection lost"), true);
+	// The restarted consumer rejoins from the group's committed offsets, which
+	// can trail the records already read. The source seeks past them instead.
+	assert.deepEqual(await consumer.emit([kafkaMessage(2, "committed")]), []);
+	assert.deepEqual(consumer.seeks, [
+		{ topic: "events", partition: 2, offset: "5" },
+	]);
+	await consumer.emit([kafkaMessage(5, "after-restart")]);
+	assert.equal((await iterator.next()).value?.value, "after-restart");
+
+	await iterator.return();
+	await source.close(context);
+	assert.equal(consumer.crashListeners.size, 0);
+});
+
+test("Kafka source fails with a consumer crash that KafkaJS will not restart", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new CrashReportingConsumer();
+	const context = sourceContext("kafka-source-crash-fatal");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	await consumer.emit([kafkaMessage(0, "buffered")]);
+	const crash = new Error("Not authorized to access topics");
+	consumer.crash(crash, false);
+	// Records read before the crash still reach the job, then it fails.
+	assert.equal((await iterator.next()).value?.value, "buffered");
+	await assert.rejects(iterator.next(), (error) => error === crash);
+	// A crash after the source failed or closed is ignored.
+	consumer.crash(new Error("later crash"), false);
+	await source.close(context);
+	assert.equal(consumer.crashListeners.size, 0);
+	assert.equal(consumer.stopped, 1);
+	assert.equal(consumer.disconnected, 1);
+});
+
+test("Kafka source jobs fail when the consumer crashes after run() resolved", {
+	timeout: 10_000,
+}, async () => {
+	const consumer = new CrashReportingConsumer();
+	const crash = new Error("Not authorized to access topics");
+	const originalRun = consumer.run.bind(consumer);
+	consumer.run = (options) => {
+		const running = originalRun(options);
+		void consumer.emit([kafkaMessage(0, "only")]).then(() => {
+			setTimeout(() => consumer.crash(crash, false), 30);
+		});
+		return running;
+	};
+	const stop = new AbortController();
+	const gaveUp = setTimeout(
+		() => stop.abort(new Error("Kafka job kept running after the crash")),
+		3_000,
+	);
+	const seen = [];
+	const env = new StreamExecutionEnvironment().enableCheckpointing(20);
+	env
+		.fromSource(
+			kafkaSource({
+				createConsumer: () => consumer,
+				topics: ["events"],
+				deserialize: ({ message }) => message.value.toString(),
+			}),
+		)
+		.forEach((value) => {
+			seen.push(value);
+		});
+	try {
+		await assert.rejects(
+			env.execute("kafka-consumer-crash", { signal: stop.signal }),
+			(error) => error === crash,
+		);
+	} finally {
+		clearTimeout(gaveUp);
+	}
+	assert.deepEqual(seen, ["only"]);
+	assert.equal(consumer.crashListeners.size, 0);
+});
+
 test("Kafka source jobs cancel while the consumer is idle", {
 	timeout: 10_000,
 }, async () => {
@@ -420,22 +548,29 @@ test("Kafka source commits offsets in the background and keeps only the newest p
 	assert.deepEqual(metrics.commitsFailed, { type: "counter", value: 1 });
 });
 
-test("Kafka offset commit failures fall back to warnings", {
+test("Kafka offset commit failures warn once until a commit succeeds", {
 	timeout: 10_000,
 }, async () => {
-	const warnings = [];
+	const logs = [];
 	const originalWarn = console.warn;
-	console.warn = (...args) => warnings.push(args);
+	const originalInfo = console.info;
+	console.warn = (...args) => logs.push(["warn", ...args]);
+	console.info = (...args) => logs.push(["info", ...args]);
+	const brokerFailure = new Error("broker unavailable");
+	const handlerFailure = new Error("handler failed");
 	try {
 		for (const onCommitError of [
 			undefined,
 			() => {
-				throw new Error("handler failed");
+				throw handlerFailure;
 			},
 		]) {
+			logs.push(["case", onCommitError ? "throwing handler" : "no handler"]);
 			const consumer = new FakeConsumer();
-			consumer.commitOffsets = () => {
-				throw new Error("broker unavailable");
+			// Checkpoints 1-3 fail, 4 succeeds, and 5 fails again.
+			consumer.commitOffsets = (offsets) => {
+				consumer.commits.push(offsets);
+				if (consumer.commits.length !== 4) throw brokerFailure;
 			};
 			const context = sourceContext("kafka-commit-warning");
 			const source = kafkaSource({
@@ -450,28 +585,36 @@ test("Kafka offset commit failures fall back to warnings", {
 			const batch = consumer.emit([kafkaMessage(7, "row")]);
 			await iterator.next();
 			await batch;
-			source.snapshotState(context, 1n);
-			await source.notifyCheckpointComplete(1n, context);
-			// A synchronous failure must not block later commits.
-			source.snapshotState(context, 2n);
-			await source.notifyCheckpointComplete(2n, context);
+			for (let checkpointId = 1n; checkpointId <= 5n; checkpointId++) {
+				source.snapshotState(context, checkpointId);
+				// A synchronous failure must not block later commits.
+				await source.notifyCheckpointComplete(checkpointId, context);
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+			assert.equal(consumer.commits.length, 5);
 			await iterator.return();
 			await source.close(context);
 		}
 	} finally {
 		console.warn = originalWarn;
+		console.info = originalInfo;
 	}
-	assert.deepEqual(
-		warnings.map(([message]) => String(message)),
-		[
-			"Kafka offset commit for checkpoint 1 failed:",
-			"Kafka offset commit for checkpoint 2 failed:",
-			"Kafka offset commit error handler failed:",
-			"Kafka offset commit for checkpoint 1 failed:",
-			"Kafka offset commit error handler failed:",
-			"Kafka offset commit for checkpoint 2 failed:",
-		],
-	);
+	const failed = (checkpointId) =>
+		`Kafka offset commit for checkpoint ${checkpointId} failed; later failures are not logged until a commit succeeds (pass onCommitError or watch the commitsFailed metric to see each one):`;
+	const recovered =
+		"Kafka offset commit for checkpoint 4 succeeded after 3 failed commits";
+	assert.deepEqual(logs, [
+		["case", "no handler"],
+		["warn", failed(1), brokerFailure],
+		["info", recovered],
+		["warn", failed(5), brokerFailure],
+		["case", "throwing handler"],
+		["warn", "Kafka offset commit error handler failed:", handlerFailure],
+		["warn", failed(1), brokerFailure],
+		["info", recovered],
+		["warn", "Kafka offset commit error handler failed:", handlerFailure],
+		["warn", failed(5), brokerFailure],
+	]);
 });
 
 test("Kafka sink batches messages and flushes before checkpoint acknowledgement", async () => {

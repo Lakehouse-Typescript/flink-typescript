@@ -1,5 +1,9 @@
 import { Kafka } from "kafkajs";
-import { kafkaSink, kafkaSource } from "../src/index.js";
+import {
+	type KafkaConsumerClient,
+	kafkaSink,
+	kafkaSource,
+} from "../src/index.js";
 
 const kafka = new Kafka({ brokers: ["localhost:9092"] });
 
@@ -20,6 +24,27 @@ kafkaSource({
 		);
 		void [error, id, partitions];
 	},
+});
+
+// Consumers other than KafkaJS can report crashes through `on`.
+const customConsumer: KafkaConsumerClient = {
+	connect() {},
+	subscribe() {},
+	run() {},
+	commitOffsets() {},
+	seek() {},
+	stop() {},
+	disconnect() {},
+	on(eventName, listener) {
+		const name: "consumer.crash" = eventName;
+		listener({ payload: { error: new Error(name), restart: false } });
+		return () => {};
+	},
+};
+kafkaSource({
+	createConsumer: () => customConsumer,
+	topics: ["events"],
+	deserialize: ({ message }) => String(message.value),
 });
 
 kafkaSink({

@@ -71,6 +71,22 @@ export interface KafkaConsumerClient {
 	seek(offset: KafkaOffset): MaybePromise<void>;
 	stop(): MaybePromise<void>;
 	disconnect(): MaybePromise<void>;
+	/**
+	 * Subscribe to the KafkaJS `consumer.crash` instrumentation event and return
+	 * a function that removes the listener. KafkaJS `run()` resolves once the
+	 * consumer joins its group, so a later crash reaches the source only
+	 * through this event. Without `on`, the source cannot see such crashes.
+	 */
+	on?(
+		eventName: "consumer.crash",
+		listener: (event: {
+			readonly payload: {
+				readonly error: unknown;
+				/** Whether KafkaJS restarts the consumer after the crash. */
+				readonly restart: boolean;
+			};
+		}) => void,
+	): () => void;
 }
 
 export type KafkaConsumerFactory = (
@@ -95,7 +111,8 @@ export interface KafkaSourceOptions<T> {
 	 * Observe a failed offset commit. Commits only report progress to the
 	 * consumer group; recovery reads offsets from checkpoint state, so a failed
 	 * commit never fails the checkpoint or the job. Without this callback the
-	 * source logs a warning.
+	 * source logs a warning for the first failure after a successful commit,
+	 * and a note when commits succeed again.
 	 */
 	readonly onCommitError?: (
 		error: unknown,
@@ -118,8 +135,13 @@ interface KafkaSourceRuntime<T> {
 	readonly context: SourceContext;
 	readonly consumer: KafkaConsumerClient;
 	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T>>;
-	readonly restoreOffsets: ReadonlyMap<string, KafkaOffset>;
-	readonly restoreSeekedPartitions: Set<string>;
+	/**
+	 * Positions to seek to on the first batch of each partition: restored
+	 * checkpoint offsets, or the queued offsets after KafkaJS restarted a
+	 * crashed consumer from the group's committed offsets.
+	 */
+	readonly seekOffsets: Map<string, KafkaOffset>;
+	readonly seekedPartitions: Set<string>;
 	readonly emittedOffsets: Map<string, KafkaOffset>;
 	readonly queuedOffsets: Map<string, KafkaOffset>;
 	readonly checkpointStates: Map<bigint, KafkaSourceState>;
@@ -132,6 +154,11 @@ interface KafkaSourceRuntime<T> {
 	committing: boolean;
 	/** The most recent background commit loop; it never rejects. */
 	commitLoop: Promise<void> | undefined;
+	/** Failed commits since the last successful one. */
+	failedCommitsInARow: number;
+	/** Whether a warning was logged for the current run of failed commits. */
+	commitFailureLogged: boolean;
+	removeCrashListener: (() => void) | undefined;
 	runPromise?: Promise<void>;
 	stopped: boolean;
 }
@@ -265,8 +292,8 @@ function createKafkaSourceRuntime<T>(
 		context,
 		consumer,
 		queue: new AsyncBoundedQueue(bufferCapacity),
-		restoreOffsets: initialOffsets,
-		restoreSeekedPartitions: new Set(),
+		seekOffsets: new Map(initialOffsets),
+		seekedPartitions: new Set(),
 		emittedOffsets: new Map(initialOffsets),
 		queuedOffsets: new Map(initialOffsets),
 		checkpointStates: new Map(),
@@ -276,8 +303,35 @@ function createKafkaSourceRuntime<T>(
 		pendingCommit: undefined,
 		committing: false,
 		commitLoop: undefined,
+		failedCommitsInARow: 0,
+		commitFailureLogged: false,
+		removeCrashListener: undefined,
 		stopped: false,
 	};
+}
+
+/**
+ * React to a KafkaJS consumer crash. When KafkaJS gives up on the consumer,
+ * nothing else reports the crash, so the source fails with its error. When
+ * KafkaJS restarts the consumer, the restarted consumer rejoins from the
+ * group's committed offsets, which can trail the records already queued, or
+ * be missing; each partition seeks back to its next unqueued record.
+ */
+function handleKafkaConsumerCrash<T>(
+	runtime: KafkaSourceRuntime<T>,
+	error: unknown,
+	restart: boolean,
+): void {
+	if (runtime.stopped) return;
+	if (!restart) {
+		runtime.stopped = true;
+		runtime.queue.fail(error);
+		return;
+	}
+	for (const [key, offset] of runtime.queuedOffsets) {
+		runtime.seekOffsets.set(key, offset);
+	}
+	runtime.seekedPartitions.clear();
 }
 
 /** Connect, subscribe, and run the consumer, feeding batches into the queue. */
@@ -296,6 +350,9 @@ async function startKafkaConsumer<T>(
 			}),
 		});
 	}
+	runtime.removeCrashListener = consumer.on?.("consumer.crash", ({ payload }) =>
+		handleKafkaConsumerCrash(runtime, payload.error, payload.restart),
+	);
 	const running = consumer.run({
 		autoCommit: false,
 		eachBatchAutoResolve: false,
@@ -325,7 +382,8 @@ async function startKafkaConsumer<T>(
 
 /**
  * Deserialize a fetched batch into the record queue. The first batch of a
- * restored partition seeks to its checkpoint offset instead.
+ * partition with a seek position (a restored checkpoint offset, or the next
+ * unqueued offset after a consumer restart) seeks there instead.
  */
 async function queueKafkaBatch<T>(
 	runtime: KafkaSourceRuntime<T>,
@@ -337,10 +395,10 @@ async function queueKafkaBatch<T>(
 		topic: batch.topic,
 		partition: batch.partition,
 	});
-	const restoreOffset = runtime.restoreOffsets.get(batchKey);
-	if (restoreOffset && !runtime.restoreSeekedPartitions.has(batchKey)) {
-		await runtime.consumer.seek(restoreOffset);
-		runtime.restoreSeekedPartitions.add(batchKey);
+	const seekOffset = runtime.seekOffsets.get(batchKey);
+	if (seekOffset && !runtime.seekedPartitions.has(batchKey)) {
+		await runtime.consumer.seek(seekOffset);
+		runtime.seekedPartitions.add(batchKey);
 		return;
 	}
 	for (const message of batch.messages) {
@@ -662,11 +720,13 @@ async function drainOffsetCommits<T>(
 			runtime.pendingCommit = undefined;
 			try {
 				await runtime.consumer.commitOffsets(commit.offsets);
-				runtime.commitsSucceeded?.inc();
 			} catch (error) {
 				runtime.commitsFailed?.inc();
-				reportOffsetCommitFailure(error, commit, onCommitError);
+				reportOffsetCommitFailure(runtime, error, commit, onCommitError);
+				continue;
 			}
+			runtime.commitsSucceeded?.inc();
+			reportOffsetCommitSuccess(runtime, commit.checkpointId);
 		}
 	} finally {
 		// No await separates the empty-queue check from this reset, so a commit
@@ -675,28 +735,58 @@ async function drainOffsetCommits<T>(
 	}
 }
 
-function reportOffsetCommitFailure(
+/**
+ * Report a failed commit to `onCommitError`. Without a working handler, log
+ * only the first failure after a successful commit: a broker outage fails
+ * the commit of every checkpoint, and the metrics already count each one.
+ */
+function reportOffsetCommitFailure<T>(
+	runtime: KafkaSourceRuntime<T>,
 	error: unknown,
 	failure: KafkaOffsetCommitFailure,
-	onCommitError: KafkaSourceOptions<unknown>["onCommitError"],
+	onCommitError: KafkaSourceOptions<T>["onCommitError"],
 ): void {
+	runtime.failedCommitsInARow += 1;
+	let handlerFailed = false;
+	let handlerError: unknown;
 	if (onCommitError) {
 		try {
 			onCommitError(error, failure);
 			return;
 		} catch (callbackError) {
-			console.warn("Kafka offset commit error handler failed:", callbackError);
+			handlerFailed = true;
+			handlerError = callbackError;
 		}
 	}
+	if (runtime.commitFailureLogged) return;
+	runtime.commitFailureLogged = true;
+	if (handlerFailed) {
+		console.warn("Kafka offset commit error handler failed:", handlerError);
+	}
 	console.warn(
-		`Kafka offset commit for checkpoint ${failure.checkpointId} failed:`,
+		`Kafka offset commit for checkpoint ${failure.checkpointId} failed; later failures are not logged until a commit succeeds (pass onCommitError or watch the commitsFailed metric to see each one):`,
 		error,
 	);
+}
+
+function reportOffsetCommitSuccess<T>(
+	runtime: KafkaSourceRuntime<T>,
+	checkpointId: bigint,
+): void {
+	if (runtime.commitFailureLogged) {
+		console.info(
+			`Kafka offset commit for checkpoint ${checkpointId} succeeded after ${runtime.failedCommitsInARow} failed commits`,
+		);
+	}
+	runtime.failedCommitsInARow = 0;
+	runtime.commitFailureLogged = false;
 }
 
 async function stopKafkaConsumer<T>(
 	runtime: KafkaSourceRuntime<T>,
 ): Promise<void> {
+	runtime.removeCrashListener?.();
+	runtime.removeCrashListener = undefined;
 	try {
 		await runtime.consumer.stop();
 	} finally {

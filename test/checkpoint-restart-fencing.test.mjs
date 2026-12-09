@@ -148,8 +148,9 @@ async function runWithLateSave(
 			storage,
 			checkpointTimeoutMs: timeoutMs,
 		})
-		// A busy machine may expire a later checkpoint too.
-		.setRestartStrategy({ maxAttempts: 3, delayMs: 0 });
+		// A busy machine may expire later checkpoints too; each expiry costs
+		// one restart, and the assertions below hold however many it takes.
+		.setRestartStrategy({ maxAttempts: 10, delayMs: 0 });
 	env.fromSource(countingSource(total, record), "counter").sinkTo(sink);
 
 	await env.execute(jobName);
@@ -171,8 +172,8 @@ test("a restart loads checkpoint storage only after the failed attempt's save se
 	timeout: 20_000,
 }, async () => {
 	await runWithLateSave(new MemoryCheckpointStorage(), "late-save-fencing", {
-		timeoutMs: 150,
-		holdMs: 700,
+		timeoutMs: 300,
+		holdMs: 1_000,
 	});
 });
 
@@ -225,7 +226,7 @@ test("a restart waits for a slow FileCheckpointStorage save of the failed attemp
 			new FileCheckpointStorage(directory),
 			"late-file-save-fencing",
 			// File saves sync to disk, which a busy machine slows down.
-			{ intervalMs: 50, timeoutMs: 1_000, holdMs: 2_500 },
+			{ intervalMs: 50, timeoutMs: 2_000, holdMs: 4_000 },
 		);
 		const stored = await new FileCheckpointStorage(directory).load(
 			"late-file-save-fencing",

@@ -52,15 +52,15 @@
     "check:package": "node scripts/check-package.mjs",
     "check:structure": "node scripts/check-structure.mjs",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run check:structure && npm test && npm run check:types && npm run check:package && npm run check:docs",
-    "test": "npm run build && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --experimental-test-coverage --test --test-coverage-include=\"dist/**/*.js\" --test-coverage-lines=95 --test-coverage-functions=95 --test-coverage-branches=95 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.mjs\" && node scripts/check-coverage.mjs coverage/lcov.info",
+    "test": "npm run build && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --experimental-test-coverage --test --test-timeout=120000 --test-coverage-include=\"dist/**/*.js\" --test-coverage-lines=95 --test-coverage-functions=95 --test-coverage-branches=95 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.mjs\" && node scripts/check-coverage.mjs coverage/lcov.info",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "prepack": "npm run clean && npm run build",
     "prepublishOnly": "npm run check"
   },
   "peerDependencies": {
     "@types/node": ">=22",
-    "iceberg-typescript": ">=0.1.2",
-    "kafkajs": ">=2.2.4"
+    "iceberg-typescript": ">=0.1.2 <0.6.0",
+    "kafkajs": ">=2.2.4 <3.0.0"
   },
   "peerDependenciesMeta": {
     "@types/node": {

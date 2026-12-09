@@ -171,200 +171,43 @@ export function icebergCheckpointedAppendSink<
 	table: LocalIcebergCheckpointedAppendTarget<T, TWriteOptions>,
 	options: IcebergCheckpointedAppendOptions<TWriteOptions>,
 ): StreamSink<T, IcebergCheckpointedSinkResult> {
-	const settings = checkpointSettings(options);
-	const stateKey = icebergSinkStateKey(
-		settings.jobId,
-		settings.sinkId,
-		settings.branch,
+	return checkpointedAppendSink(
+		"Iceberg Checkpointed Append Sink",
+		localCheckpointedAppendTable(table),
+		options,
 	);
+}
 
-	return createCheckpointedSink({
-		name: "Iceberg Checkpointed Append Sink",
-		stateKey,
-		...settings,
-		loadCheckpoint: async (signal, context) => {
+function localCheckpointedAppendTable<
+	T extends object,
+	TWriteOptions extends IcebergCheckpointAppendControls,
+>(
+	table: LocalIcebergCheckpointedAppendTarget<T, TWriteOptions>,
+): CheckpointedAppendTable<T, TWriteOptions> {
+	return {
+		loadMetadata: async () => (await table.refresh()).metadata,
+		async transaction(work, signal) {
 			const fresh = await table.refresh();
 			signal.throwIfAborted();
-			return readIcebergSinkCheckpoint(
-				fresh.metadata,
-				settings.branch,
-				settings.jobId,
-				settings.sinkId,
-				{
-					rejectIncompleteHistory:
-						!context.restoredState.has(stateKey) &&
-						!context.hasPendingCheckpointCommit &&
-						!settings.allowFreshStartWithIncompleteHistory,
-				},
-			);
-		},
-		stageBatch: async (batch, next, context) => {
-			const writers = checkpointWriterBatches(
-				batch,
-				settings.writerParallelism,
-			);
-			return Promise.all(
-				writers.map((writerBatch) =>
-					stageWapAppend(
-						async () => (await table.refresh()).metadata,
-						async (wapId, batchHash) => {
-							const fresh = await table.refresh();
-							await fresh.transaction(
-								async (transaction) => {
-									await transaction.table.append(
-										writerBatch.rows(),
-										appendOptions(
-											options,
-											settings.branch,
-											context.signal,
-											next,
-											{ stageOnly: true, wapId, batchHash },
-										),
-									);
-								},
-								{ signal: context.signal },
-							);
+			await fresh.transaction(
+				(transaction) =>
+					work({
+						get metadata() {
+							return transaction.table.metadata;
 						},
-						writerBatch.rows,
-						writerBatch.rowCount,
-						writerBatch.hashFormatVersion,
-						next,
-						settings,
-						context,
-						writerBatch.writerId,
-					),
-				),
+						append: (rows, appendOptions) =>
+							transaction.table.append(rows, appendOptions),
+						cherryPick: (snapshotId, cherryPickOptions) =>
+							transaction.table.cherryPick(snapshotId, cherryPickOptions),
+					}),
+				{ signal },
 			);
 		},
-		commitStagedBatch: (staged, previous, next, context) => {
-			const loadMetadata = async () => (await table.refresh()).metadata;
-			const [single] = staged;
-			if (
-				single &&
-				staged.length === 1 &&
-				isIcebergSinkWapIdForCheckpoint(
-					single.wapId,
-					next,
-					settings.branch,
-					false,
-				)
-			) {
-				return commitWapAppend(
-					loadMetadata,
-					async (snapshotId) => {
-						const fresh = await table.refresh();
-						await fresh.cherryPick(snapshotId, {
-							branch: settings.branch,
-							signal: context.signal,
-							retries: settings.retries,
-						});
-					},
-					single,
-					previous,
-					next,
-					settings,
-					context,
-				);
-			}
-			return commitWapAppendGroup(
-				loadMetadata,
-				async (snapshotIds) => {
-					let lastError: unknown;
-					for (let attempt = 0; attempt <= settings.retries; attempt += 1) {
-						context.signal.throwIfAborted();
-						try {
-							const fresh = await table.refresh();
-							await fresh.transaction(
-								async (transaction) => {
-									const current = readSinkCheckpointForCommit(
-										transaction.table.metadata,
-										settings,
-										previous,
-										context,
-										attempt === 0,
-									);
-									if (
-										checkpointAlreadyCommitted(current, previous, next, {
-											metadata: transaction.table.metadata,
-											staged,
-											settings,
-											context,
-										})
-									) {
-										return;
-									}
-									for (const snapshotId of snapshotIds) {
-										await transaction.table.cherryPick(snapshotId, {
-											branch: settings.branch,
-											signal: context.signal,
-											retries: 0,
-										});
-									}
-								},
-								{ signal: context.signal },
-							);
-							return;
-						} catch (error) {
-							if (!isRetryableCommitError(error)) {
-								throw error;
-							}
-							lastError = error;
-							if (attempt < settings.retries) {
-								await waitToRetry(context.signal, attempt);
-							}
-						}
-					}
-					throw lastError;
-				},
-				staged,
-				previous,
-				next,
-				settings,
-				context,
-			);
+		async cherryPick(snapshotId, cherryPickOptions) {
+			const fresh = await table.refresh();
+			await fresh.cherryPick(snapshotId, cherryPickOptions);
 		},
-		commitBatch: async (rows, previous, next, context) => {
-			let committed = next;
-			for (let attempt = 0; ; attempt += 1) {
-				context.signal.throwIfAborted();
-				try {
-					const fresh = await table.refresh();
-					context.signal.throwIfAborted();
-					await fresh.transaction(
-						async (transaction) => {
-							const current = readSinkCheckpointForCommit(
-								transaction.table.metadata,
-								settings,
-								previous,
-								context,
-								attempt === 0,
-							);
-							const recovered = checkpointAlreadyCommitted(
-								current,
-								previous,
-								next,
-							);
-							if (recovered) {
-								committed = recovered;
-								return;
-							}
-							await transaction.table.append(
-								rows,
-								appendOptions(options, settings.branch, context.signal, next),
-							);
-						},
-						{ signal: context.signal },
-					);
-					return committed;
-				} catch (error) {
-					if (!isRetryableCommitError(error) || attempt === settings.retries) {
-						throw error;
-					}
-					await waitToRetry(context.signal, attempt);
-				}
-			}
-		},
-	});
+	};
 }
 
 export interface RestIcebergCheckpointedAppendCatalog<
@@ -420,6 +263,97 @@ export function restIcebergCheckpointedAppendSink<
 	identifier: TIdentifier,
 	options: IcebergCheckpointedAppendOptions<TWriteOptions>,
 ): StreamSink<T, IcebergCheckpointedSinkResult> {
+	return checkpointedAppendSink(
+		"REST Iceberg Checkpointed Append Sink",
+		restCheckpointedAppendTable(catalog, identifier),
+		options,
+	);
+}
+
+function restCheckpointedAppendTable<
+	T extends object,
+	TIdentifier,
+	TWriteOptions extends IcebergCheckpointAppendControls,
+>(
+	catalog: RestIcebergCheckpointedAppendCatalog<T, TIdentifier, TWriteOptions>,
+	identifier: TIdentifier,
+): CheckpointedAppendTable<T, TWriteOptions> {
+	return {
+		loadMetadata: async (signal) =>
+			(
+				await catalog.loadTableMetadata(identifier, {
+					signal,
+					snapshots: "all",
+				})
+			).metadata,
+		async transaction(work, signal) {
+			await catalog.transaction(
+				identifier,
+				(transaction) =>
+					work({
+						get metadata() {
+							return transaction.table.metadata;
+						},
+						append: (rows, appendOptions) =>
+							transaction.append(rows, appendOptions),
+						...(transaction.cherryPick && {
+							cherryPick: (
+								snapshotId: bigint,
+								cherryPickOptions: IcebergCherryPickOptions,
+							) => transaction.cherryPick!(snapshotId, cherryPickOptions),
+						}),
+					}),
+				{ signal, retries: 0 },
+			);
+		},
+		async cherryPick(snapshotId, cherryPickOptions) {
+			await catalog.cherryPick(identifier, snapshotId, cherryPickOptions);
+		},
+	};
+}
+
+/** Table operations shared by the local and REST checkpointed append sinks. */
+interface CheckpointedAppendTable<T extends object, TWriteOptions> {
+	/** Load the current table metadata with every retained snapshot. */
+	loadMetadata(signal: AbortSignal): Promise<IcebergCheckpointMetadata>;
+	/** Run `work` in one table transaction without catalog retries. */
+	transaction(
+		work: (
+			transaction: CheckpointedAppendTransaction<T, TWriteOptions>,
+		) => Promise<void>,
+		signal: AbortSignal,
+	): Promise<void>;
+	/** Publish one staged snapshot to a branch. */
+	cherryPick(
+		snapshotId: bigint,
+		options: IcebergCherryPickOptions,
+	): Promise<void>;
+}
+
+interface CheckpointedAppendTransaction<T extends object, TWriteOptions> {
+	readonly metadata: IcebergCheckpointMetadata;
+	append(rows: AppendRows<T>, options: TWriteOptions): Promise<unknown>;
+	/** Missing when the catalog can't cherry-pick inside a transaction. */
+	readonly cherryPick?: (
+		snapshotId: bigint,
+		options: IcebergCherryPickOptions,
+	) => Promise<unknown>;
+}
+
+interface IcebergCherryPickOptions {
+	readonly branch: string;
+	readonly signal: AbortSignal;
+	readonly retries: number;
+}
+
+function checkpointedAppendSink<
+	T extends object,
+	TWriteOptions extends IcebergCheckpointAppendControls,
+>(
+	name: string,
+	table: CheckpointedAppendTable<T, TWriteOptions>,
+	options: IcebergCheckpointedAppendOptions<TWriteOptions>,
+): StreamSink<T, IcebergCheckpointedSinkResult> {
 	const settings = checkpointSettings(options);
 	const stateKey = icebergSinkStateKey(
 		settings.jobId,
@@ -428,16 +362,14 @@ export function restIcebergCheckpointedAppendSink<
 	);
 
 	return createCheckpointedSink({
-		name: "REST Iceberg Checkpointed Append Sink",
+		name,
 		stateKey,
 		...settings,
 		loadCheckpoint: async (signal, context) => {
-			const table = await catalog.loadTableMetadata(identifier, {
-				signal,
-				snapshots: "all",
-			});
+			const metadata = await table.loadMetadata(signal);
+			signal.throwIfAborted();
 			return readIcebergSinkCheckpoint(
-				table.metadata,
+				metadata,
 				settings.branch,
 				settings.jobId,
 				settings.sinkId,
@@ -449,25 +381,14 @@ export function restIcebergCheckpointedAppendSink<
 				},
 			);
 		},
-		stageBatch: async (batch, next, context) => {
-			const writers = checkpointWriterBatches(
-				batch,
-				settings.writerParallelism,
-			);
-			return Promise.all(
-				writers.map((writerBatch) =>
-					stageWapAppend(
-						async () =>
-							(
-								await catalog.loadTableMetadata(identifier, {
-									signal: context.signal,
-									snapshots: "all",
-								})
-							).metadata,
-						async (wapId, batchHash) => {
-							await catalog.transaction(
-								identifier,
-								async (transaction) => {
+		stageBatch: async (batch, next, context) =>
+			Promise.all(
+				checkpointWriterBatches(batch, settings.writerParallelism).map(
+					(writerBatch) =>
+						stageWapAppend(
+							() => table.loadMetadata(context.signal),
+							(wapId, batchHash) =>
+								table.transaction(async (transaction) => {
 									await transaction.append(
 										writerBatch.rows(),
 										appendOptions(
@@ -478,157 +399,161 @@ export function restIcebergCheckpointedAppendSink<
 											{ stageOnly: true, wapId, batchHash },
 										),
 									);
-								},
-								{ signal: context.signal, retries: 0 },
-							);
-						},
-						writerBatch.rows,
-						writerBatch.rowCount,
-						writerBatch.hashFormatVersion,
-						next,
-						settings,
-						context,
-						writerBatch.writerId,
-					),
+								}, context.signal),
+							writerBatch.rows,
+							writerBatch.rowCount,
+							writerBatch.hashFormatVersion,
+							next,
+							settings,
+							context,
+							writerBatch.writerId,
+						),
 				),
-			);
-		},
-		commitStagedBatch: (staged, previous, next, context) => {
-			const loadMetadata = async () =>
-				(
-					await catalog.loadTableMetadata(identifier, {
-						signal: context.signal,
-						snapshots: "all",
-					})
-				).metadata;
-			const [single] = staged;
-			if (
-				single &&
-				staged.length === 1 &&
-				isIcebergSinkWapIdForCheckpoint(
-					single.wapId,
-					next,
-					settings.branch,
-					false,
-				)
-			) {
-				return commitWapAppend(
-					loadMetadata,
-					async (snapshotId) => {
-						await catalog.cherryPick(identifier, snapshotId, {
-							branch: settings.branch,
-							signal: context.signal,
-							retries: settings.retries,
-						});
-					},
-					single,
-					previous,
-					next,
-					settings,
-					context,
-				);
-			}
-			return commitWapAppendGroup(
-				loadMetadata,
-				async (snapshotIds) => {
-					for (let attempt = 0; ; attempt += 1) {
-						context.signal.throwIfAborted();
-						try {
-							await catalog.transaction(
-								identifier,
-								async (transaction) => {
-									const current = readSinkCheckpointForCommit(
-										transaction.table.metadata,
-										settings,
-										previous,
-										context,
-										attempt === 0,
-									);
-									if (
-										checkpointAlreadyCommitted(current, previous, next, {
-											metadata: transaction.table.metadata,
-											staged,
-											settings,
-											context,
-										})
-									) {
-										return;
-									}
-									if (!transaction.cherryPick) {
-										throw new Error(
-											"REST grouped Iceberg publication requires transactional cherry-pick support",
-										);
-									}
-									for (const snapshotId of snapshotIds) {
-										await transaction.cherryPick(snapshotId, {
-											branch: settings.branch,
-											signal: context.signal,
-											retries: 0,
-										});
-									}
-								},
-								{ signal: context.signal, retries: 0 },
-							);
-							return;
-						} catch (error) {
-							if (
-								!isRetryableCommitError(error) ||
-								attempt === settings.retries
-							) {
-								throw error;
-							}
-							await waitToRetry(context.signal, attempt);
-						}
-					}
-				},
-				staged,
+			),
+		commitStagedBatch: (staged, previous, next, context) =>
+			commitStagedAppends(table, settings, staged, previous, next, context),
+		commitBatch: (rows, previous, next, context) =>
+			commitAppendBatch(
+				table,
+				options,
+				settings,
+				rows,
 				previous,
 				next,
-				settings,
 				context,
-			);
-		},
-		commitBatch: async (rows, previous, next, context) => {
-			let committed = next;
-			for (let attempt = 0; ; attempt += 1) {
-				context.signal.throwIfAborted();
-				try {
-					await catalog.transaction(
-						identifier,
-						async (transaction) => {
-							const current = readSinkCheckpointForCommit(
-								transaction.table.metadata,
-								settings,
-								previous,
-								context,
-								attempt === 0,
-							);
-							const recovered = checkpointAlreadyCommitted(
-								current,
-								previous,
-								next,
-							);
-							if (recovered) {
-								committed = recovered;
-								return;
-							}
-							await transaction.append(
-								rows,
-								appendOptions(options, settings.branch, context.signal, next),
-							);
-						},
-						{ signal: context.signal, retries: 0 },
-					);
-					return committed;
-				} catch (error) {
-					if (!isRetryableCommitError(error) || attempt === settings.retries) {
-						throw error;
-					}
-					await waitToRetry(context.signal, attempt);
-				}
-			}
-		},
+			),
 	});
+}
+
+/** Publish the snapshots staged for one checkpoint. */
+function commitStagedAppends<T extends object, TWriteOptions>(
+	table: CheckpointedAppendTable<T, TWriteOptions>,
+	settings: CheckpointedAppendSettings,
+	staged: readonly StagedIcebergAppend[],
+	previous: IcebergSinkCheckpoint | undefined,
+	next: IcebergSinkCheckpoint,
+	context: SinkContext,
+): Promise<IcebergSinkCheckpoint> {
+	const loadMetadata = () => table.loadMetadata(context.signal);
+	const [single] = staged;
+	if (
+		single &&
+		staged.length === 1 &&
+		isIcebergSinkWapIdForCheckpoint(single.wapId, next, settings.branch, false)
+	) {
+		return commitWapAppend(
+			loadMetadata,
+			(snapshotId) =>
+				table.cherryPick(snapshotId, {
+					branch: settings.branch,
+					signal: context.signal,
+					retries: settings.retries,
+				}),
+			single,
+			previous,
+			next,
+			settings,
+			context,
+		);
+	}
+	return commitWapAppendGroup(
+		loadMetadata,
+		(snapshotIds) =>
+			withCommitRetries(settings.retries, context.signal, (attempt) =>
+				table.transaction(async (transaction) => {
+					const current = readSinkCheckpointForCommit(
+						transaction.metadata,
+						settings,
+						previous,
+						context,
+						attempt === 0,
+					);
+					if (
+						checkpointAlreadyCommitted(current, previous, next, {
+							metadata: transaction.metadata,
+							staged,
+							settings,
+							context,
+						})
+					) {
+						return;
+					}
+					if (!transaction.cherryPick) {
+						throw new Error(
+							"REST grouped Iceberg publication requires transactional cherry-pick support",
+						);
+					}
+					for (const snapshotId of snapshotIds) {
+						await transaction.cherryPick(snapshotId, {
+							branch: settings.branch,
+							signal: context.signal,
+							retries: 0,
+						});
+					}
+				}, context.signal),
+			),
+		staged,
+		previous,
+		next,
+		settings,
+		context,
+	);
+}
+
+/** Append one batch directly, for sinks that run without graph checkpoints. */
+async function commitAppendBatch<
+	T extends object,
+	TWriteOptions extends IcebergCheckpointAppendControls,
+>(
+	table: CheckpointedAppendTable<T, TWriteOptions>,
+	options: IcebergCheckpointedAppendOptions<TWriteOptions>,
+	settings: CheckpointedAppendSettings,
+	rows: readonly T[],
+	previous: IcebergSinkCheckpoint | undefined,
+	next: IcebergSinkCheckpoint,
+	context: SinkContext,
+): Promise<IcebergSinkCheckpoint> {
+	let committed = next;
+	await withCommitRetries(settings.retries, context.signal, (attempt) =>
+		table.transaction(async (transaction) => {
+			const current = readSinkCheckpointForCommit(
+				transaction.metadata,
+				settings,
+				previous,
+				context,
+				attempt === 0,
+			);
+			const recovered = checkpointAlreadyCommitted(current, previous, next);
+			if (recovered) {
+				committed = recovered;
+				return;
+			}
+			await transaction.append(
+				rows,
+				appendOptions(options, settings.branch, context.signal, next),
+			);
+		}, context.signal),
+	);
+	return committed;
+}
+
+/** Run a commit attempt, retrying retryable catalog failures. */
+async function withCommitRetries<R>(
+	retries: number,
+	signal: AbortSignal,
+	attempt: (attempt: number) => Promise<R>,
+): Promise<R> {
+	for (let index = 0; ; index += 1) {
+		signal.throwIfAborted();
+		try {
+			return await attempt(index);
+		} catch (error) {
+			if (!isRetryableCommitError(error) || index === retries) {
+				throw error;
+			}
+			await waitToRetry(signal, index);
+		}
+	}
 }
 
 interface CheckpointedSinkSettings<T extends object> {
@@ -855,86 +780,22 @@ type CheckpointedAppendSettings = Pick<
 	| "allowFreshStartWithIncompleteHistory"
 >;
 
+interface ActiveCheckpointedWrite<T extends object> {
+	batch: CheckpointBatchBuffer<T>;
+	checkpoint: IcebergSinkCheckpoint | undefined;
+}
+
 function createCheckpointedSink<T extends object>(
-	settings: Omit<CheckpointedSinkSettings<T>, "stageBatch" | "commitBatch"> & {
-		readonly stageBatch: (
-			batch: CheckpointBatch<T>,
-			next: IcebergSinkCheckpoint,
-			context: SinkContext,
-		) => Promise<readonly StagedIcebergAppend[]>;
-		readonly commitBatch: (
-			rows: readonly T[],
-			previous: IcebergSinkCheckpoint | undefined,
-			next: IcebergSinkCheckpoint,
-			context: SinkContext,
-		) => Promise<IcebergSinkCheckpoint>;
-	},
+	settings: CheckpointedSinkSettings<T>,
 ): StreamSink<T, IcebergCheckpointedSinkResult> {
 	const activeExecutions = new WeakMap<
 		SinkContext,
-		{
-			batch: CheckpointBatchBuffer<T>;
-			checkpoint: IcebergSinkCheckpoint | undefined;
-		}
+		ActiveCheckpointedWrite<T>
 	>();
 	return {
 		name: settings.name,
 		stateKey: settings.stateKey,
-		async restoreState(context) {
-			const checkpoint = await settings.loadCheckpoint(context.signal, context);
-			const restored = context.restoredState.get(settings.stateKey);
-			const restoredCheckpoint =
-				restored === undefined
-					? undefined
-					: validateRestoredCheckpoint(
-							restored,
-							settings.jobId,
-							settings.sinkId,
-						);
-			if (
-				context.checkpointingEnabled &&
-				restoredCheckpoint &&
-				!checkpoint &&
-				!context.hasPendingCheckpointCommit
-			) {
-				throw new IncompleteIcebergSinkCheckpointHistoryError(
-					settings.jobId,
-					settings.sinkId,
-				);
-			}
-			if (
-				context.checkpointingEnabled &&
-				checkpoint &&
-				(context.restoredCheckpointId === undefined ||
-					checkpoint.checkpointId > context.restoredCheckpointId)
-			) {
-				throw new Error(
-					`Iceberg sink checkpoint ${checkpoint.checkpointId} has no matching ` +
-						"source and operator checkpoint; restore the job checkpoint or use a new sink ID",
-				);
-			}
-			if (checkpoint && restoredCheckpoint) {
-				if (checkpoint.checkpointId < restoredCheckpoint.checkpointId) {
-					throw new Error(
-						"Iceberg sink progress is behind the restored graph checkpoint",
-					);
-				}
-				if (checkpoint.recordsCommitted < restoredCheckpoint.recordsCommitted) {
-					throw new Error(
-						"Iceberg sink record progress is behind the restored graph checkpoint",
-					);
-				}
-				if (
-					checkpoint.checkpointId === restoredCheckpoint.checkpointId &&
-					checkpoint.recordsCommitted !== restoredCheckpoint.recordsCommitted
-				) {
-					throw new Error(
-						"Iceberg sink progress conflicts with the restored graph checkpoint",
-					);
-				}
-			}
-			return checkpoint ?? restoredCheckpoint;
-		},
+		restoreState: (context) => restoreCheckpointedSinkState(settings, context),
 		async prepareCheckpoint(barrier, context) {
 			if (!context.checkpointingEnabled) {
 				return undefined;
@@ -944,14 +805,9 @@ function createCheckpointedSink<T extends object>(
 				throw new Error("Iceberg sink checkpoint arrived before sink startup");
 			}
 			const pendingBatch = active.batch;
-			active.batch = new CheckpointBatchBuffer(
-				settings.checkpointEveryRecords,
-				settings.writerParallelism,
-				settings.temporaryDirectory,
-			);
-			let batch: CheckpointBatch<T> | undefined;
+			active.batch = newCheckpointBatchBuffer(settings);
 			try {
-				batch = await pendingBatch.take();
+				const batch = await pendingBatch.take();
 				const next =
 					batch.recordCount === 0
 						? undefined
@@ -997,95 +853,155 @@ function createCheckpointedSink<T extends object>(
 			return checkpoint;
 		},
 		async write(records, context) {
-			const restored = context.restoredState.get(settings.stateKey);
-			const previous =
-				restored === undefined
-					? undefined
-					: validateRestoredCheckpoint(
-							restored,
-							settings.jobId,
-							settings.sinkId,
-						);
-			if (!context.checkpointingEnabled && previous) {
-				throw new Error(
-					"Resuming Iceberg sink progress requires graph checkpointing; " +
-						"restore the matching graph checkpoint",
-				);
-			}
-			if (context.checkpointingEnabled) {
-				const active = {
-					batch: new CheckpointBatchBuffer<T>(
-						settings.checkpointEveryRecords,
-						settings.writerParallelism,
-						settings.temporaryDirectory,
-					),
-					checkpoint: previous,
-				};
-				activeExecutions.set(context, active);
-				try {
-					for await (const record of records) {
-						context.signal.throwIfAborted();
-						await active.batch.append(record.value);
-					}
-					if (active.batch.size > 0) {
-						throw new Error(
-							"Iceberg sink finished with rows outside a checkpoint",
-						);
-					}
-					return {
-						jobId: settings.jobId,
-						sinkId: settings.sinkId,
-						checkpointId: active.checkpoint?.checkpointId,
-						recordsCommitted: active.checkpoint?.recordsCommitted ?? 0n,
-					};
-				} finally {
-					await active.batch.dispose();
-				}
-			}
-
-			const batch: T[] = [];
-			let checkpoint = previous;
-
-			for await (const record of records) {
-				context.signal.throwIfAborted();
-				batch.push(snapshotCheckpointRow(record.value));
-				if (batch.length === settings.checkpointEveryRecords) {
-					checkpoint = await settings.commitBatch(
-						batch,
-						checkpoint,
-						nextCheckpoint(
-							settings.jobId,
-							settings.sinkId,
-							checkpoint,
-							batch.length,
-						),
-						context,
+			const previous = restoredSinkCheckpoint(settings, context);
+			if (!context.checkpointingEnabled) {
+				if (previous) {
+					throw new Error(
+						"Resuming Iceberg sink progress requires graph checkpointing; " +
+							"restore the matching graph checkpoint",
 					);
-					batch.length = 0;
 				}
+				return writeUncheckpointedBatches(settings, records, context);
 			}
-
-			if (batch.length > 0) {
-				checkpoint = await settings.commitBatch(
-					batch,
-					checkpoint,
-					nextCheckpoint(
-						settings.jobId,
-						settings.sinkId,
-						checkpoint,
-						batch.length,
-					),
-					context,
-				);
-			}
-			return {
-				jobId: settings.jobId,
-				sinkId: settings.sinkId,
-				checkpointId: checkpoint?.checkpointId,
-				recordsCommitted: checkpoint?.recordsCommitted ?? 0n,
+			const active: ActiveCheckpointedWrite<T> = {
+				batch: newCheckpointBatchBuffer(settings),
+				checkpoint: previous,
 			};
+			activeExecutions.set(context, active);
+			try {
+				for await (const record of records) {
+					context.signal.throwIfAborted();
+					await active.batch.append(record.value);
+				}
+				if (active.batch.size > 0) {
+					throw new Error(
+						"Iceberg sink finished with rows outside a checkpoint",
+					);
+				}
+				return checkpointedSinkResult(settings, active.checkpoint);
+			} finally {
+				await active.batch.dispose();
+			}
 		},
 	};
+}
+
+function newCheckpointBatchBuffer<T extends object>(
+	settings: CheckpointedSinkSettings<T>,
+): CheckpointBatchBuffer<T> {
+	return new CheckpointBatchBuffer<T>(
+		settings.checkpointEveryRecords,
+		settings.writerParallelism,
+		settings.temporaryDirectory,
+	);
+}
+
+function restoredSinkCheckpoint<T extends object>(
+	settings: CheckpointedSinkSettings<T>,
+	context: SinkContext,
+): IcebergSinkCheckpoint | undefined {
+	const restored = context.restoredState.get(settings.stateKey);
+	return restored === undefined
+		? undefined
+		: validateRestoredCheckpoint(restored, settings.jobId, settings.sinkId);
+}
+
+function checkpointedSinkResult(
+	settings: Pick<CheckpointedAppendSettings, "jobId" | "sinkId">,
+	checkpoint: IcebergSinkCheckpoint | undefined,
+): IcebergCheckpointedSinkResult {
+	return {
+		jobId: settings.jobId,
+		sinkId: settings.sinkId,
+		checkpointId: checkpoint?.checkpointId,
+		recordsCommitted: checkpoint?.recordsCommitted ?? 0n,
+	};
+}
+
+/**
+ * Read the sink progress stored in the table and check that it agrees with
+ * the progress in the restored graph checkpoint.
+ */
+async function restoreCheckpointedSinkState<T extends object>(
+	settings: CheckpointedSinkSettings<T>,
+	context: SinkContext,
+): Promise<IcebergSinkCheckpoint | undefined> {
+	const checkpoint = await settings.loadCheckpoint(context.signal, context);
+	const restoredCheckpoint = restoredSinkCheckpoint(settings, context);
+	if (
+		context.checkpointingEnabled &&
+		restoredCheckpoint &&
+		!checkpoint &&
+		!context.hasPendingCheckpointCommit
+	) {
+		throw new IncompleteIcebergSinkCheckpointHistoryError(
+			settings.jobId,
+			settings.sinkId,
+		);
+	}
+	if (
+		context.checkpointingEnabled &&
+		checkpoint &&
+		(context.restoredCheckpointId === undefined ||
+			checkpoint.checkpointId > context.restoredCheckpointId)
+	) {
+		throw new Error(
+			`Iceberg sink checkpoint ${checkpoint.checkpointId} has no matching ` +
+				"source and operator checkpoint; restore the job checkpoint or use a new sink ID",
+		);
+	}
+	if (checkpoint && restoredCheckpoint) {
+		if (checkpoint.checkpointId < restoredCheckpoint.checkpointId) {
+			throw new Error(
+				"Iceberg sink progress is behind the restored graph checkpoint",
+			);
+		}
+		if (checkpoint.recordsCommitted < restoredCheckpoint.recordsCommitted) {
+			throw new Error(
+				"Iceberg sink record progress is behind the restored graph checkpoint",
+			);
+		}
+		if (
+			checkpoint.checkpointId === restoredCheckpoint.checkpointId &&
+			checkpoint.recordsCommitted !== restoredCheckpoint.recordsCommitted
+		) {
+			throw new Error(
+				"Iceberg sink progress conflicts with the restored graph checkpoint",
+			);
+		}
+	}
+	return checkpoint ?? restoredCheckpoint;
+}
+
+/** Commit rows in batches of checkpointEveryRecords as they arrive. */
+async function writeUncheckpointedBatches<T extends object>(
+	settings: CheckpointedSinkSettings<T>,
+	records: AsyncIterable<StreamRecord<T>>,
+	context: SinkContext,
+): Promise<IcebergCheckpointedSinkResult> {
+	const batch: T[] = [];
+	let checkpoint: IcebergSinkCheckpoint | undefined;
+	const commit = async () => {
+		checkpoint = await settings.commitBatch(
+			batch,
+			checkpoint,
+			nextCheckpoint(settings.jobId, settings.sinkId, checkpoint, batch.length),
+			context,
+		);
+	};
+
+	for await (const record of records) {
+		context.signal.throwIfAborted();
+		batch.push(snapshotCheckpointRow(record.value));
+		if (batch.length === settings.checkpointEveryRecords) {
+			await commit();
+			batch.length = 0;
+		}
+	}
+	if (batch.length > 0) {
+		await commit();
+	}
+	return checkpointedSinkResult(settings, checkpoint);
 }
 
 interface IcebergCheckpointCommittable {

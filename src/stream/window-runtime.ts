@@ -328,6 +328,7 @@ export interface WindowRuntime<K, ACC, OUT> {
 		target: TimeWindow,
 		sources: readonly TimeWindow[],
 	): MaybePromise<void>;
+	/** Returns window-function state copied away from later updates. */
 	snapshot(): WindowFunctionState<K> | undefined;
 	close(): MaybePromise<void>;
 }

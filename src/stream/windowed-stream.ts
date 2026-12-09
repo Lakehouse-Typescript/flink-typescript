@@ -1,5 +1,6 @@
 import type {
 	MaybePromise,
+	StreamCheckpointBarrier,
 	StreamElement,
 	StreamRecord,
 	OutputTag,
@@ -87,6 +88,20 @@ import {
 } from "./state-rescaling.js";
 import type { CountWindowAccumulator } from "./state-rescaling.js";
 export type { CountWindowAccumulator } from "./state-rescaling.js";
+
+/**
+ * Attaches checkpoint state that the caller already copied, so later operator
+ * updates cannot reach it, without withCheckpointState's second clone.
+ */
+function withIsolatedCheckpointState(
+	barrier: StreamCheckpointBarrier,
+	key: string,
+	state: unknown,
+): StreamCheckpointBarrier {
+	const states = new Map(barrier.states);
+	states.set(key, state);
+	return { ...barrier, states };
+}
 
 function smallIntegerKey(key: unknown): number | undefined {
 	return typeof key === "number" &&
@@ -183,11 +198,7 @@ export class CountWindowedStream<K, T> {
 
 							for await (const element of taskInput) {
 								if (isStreamCheckpointBarrier(element)) {
-									yield withCheckpointState(
-										element,
-										stateKey,
-										cloneCheckpointState(state),
-									);
+									yield withCheckpointState(element, stateKey, state);
 									continue;
 								}
 								if (isStreamControlElement(element)) {
@@ -824,9 +835,10 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 									}
 									if (!knownRecord && isStreamCheckpointBarrier(element)) {
 										const runtimeSnapshot = runtime.snapshot();
-										yield withCheckpointState(element, stateKey, {
+										// Clone the windows once; the runtime snapshot is already a copy.
+										yield withIsolatedCheckpointState(element, stateKey, {
 											version: 2,
-											windows: cloneWindows(state),
+											windows: cloneCheckpointState(state),
 											currentWatermark: eventTimeWatermark,
 											...(runtimeSnapshot && {
 												globalState: runtimeSnapshot.globalState,

@@ -154,6 +154,11 @@
 
 ### Fixed
 
+- Keyed and co-process `process()` operators, and processing-time
+  windows, no longer keep memory for every record. Each record added a
+  reaction to the pending processing-timer promise, so retained heap grew
+  by about 250 bytes per record until the job ended: 106 MB after 400,000
+  records, now 12 MB. The same jobs also run about 1.5 times faster.
 - `FileSpillStateBackend` creates its execution owner file exclusively, so
   a link at its path is not followed.
 - Keyed operators and windows in a worker group no longer hang when their

@@ -32,7 +32,10 @@ import {
 	type OutputTag,
 } from "./types.js";
 import { subtaskMetricGroup } from "./metrics.js";
-import { ProcessingTimeTimerScheduler } from "./processing-time.js";
+import {
+	ProcessingTimerRace,
+	ProcessingTimeTimerScheduler,
+} from "./processing-time.js";
 import {
 	keyPartitionForToken,
 	readRoutedKey,
@@ -297,11 +300,9 @@ class KeyedTimers<K> {
 			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
 	}
 
-	/** Resolves when the earliest processing-time timer is due. */
-	nextProcessingTimer(): Promise<{ readonly kind: "timer" }> {
-		return this.scheduler
-			.waitUntilDue()
-			.then(() => ({ kind: "timer" as const }));
+	/** Races input reads against this operator's processing-time timers. */
+	processingTimerRace(): ProcessingTimerRace {
+		return new ProcessingTimerRace(this.scheduler);
 	}
 
 	close(): void {
@@ -483,7 +484,7 @@ export function keyedProcessTransform<K, I, O>(
 			Symbol.asyncIterator
 		]();
 		let nextInput = readInputEvent(inputIterator);
-		let nextProcessingTimer: Promise<{ readonly kind: "timer" }> | undefined;
+		const processingTimer = timers.processingTimerRace();
 		let inputCompleted = false;
 		let opened = false;
 		let failing = false;
@@ -494,10 +495,8 @@ export function keyedProcessTransform<K, I, O>(
 
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
-				nextProcessingTimer ??= timers.nextProcessingTimer();
-				const next = await Promise.race([nextInput, nextProcessingTimer]);
+				const next = await processingTimer.next(nextInput);
 				if (next.kind === "timer") {
-					nextProcessingTimer = undefined;
 					yield* fireDue(Date.now(), "processing-time");
 					continue;
 				}

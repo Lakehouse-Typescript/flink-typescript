@@ -74,3 +74,74 @@ export class ProcessingTimeTimerScheduler {
 		}, boundedDelay);
 	}
 }
+
+/** What `ProcessingTimerRace.next()` resolves with when the timer wins. */
+export interface ProcessingTimerEvent {
+	readonly kind: "timer";
+}
+
+const processingTimerEvent: ProcessingTimerEvent = Object.freeze({
+	kind: "timer",
+});
+
+/**
+ * Races each input read against an operator's next processing-time timer.
+ *
+ * `Promise.race()` adds a reaction to every promise it is given on every
+ * call. A timer wait can stay pending for the whole job, so racing it once
+ * per record kept one closure per record alive. This class attaches one
+ * reaction to each timer wait and hands the timer to the read waiting at
+ * the time, or to the next read when none is.
+ */
+export class ProcessingTimerRace {
+	private armed = false;
+	private fired = false;
+	private waiter: (() => void) | undefined;
+
+	constructor(private readonly scheduler: ProcessingTimeTimerScheduler) {}
+
+	/**
+	 * Resolves with the input's result, or with the timer event when the
+	 * next timer is due first. Like `Promise.race()`, an input that already
+	 * settled wins over a timer that is already due. Without an input, waits
+	 * for the timer alone.
+	 */
+	next<T>(input?: Promise<T>): Promise<T | ProcessingTimerEvent> {
+		this.arm();
+		return new Promise<T | ProcessingTimerEvent>((resolve, reject) => {
+			let settled = false;
+			const fire = () => {
+				if (settled) return;
+				settled = true;
+				this.fired = false;
+				this.armed = false;
+				resolve(processingTimerEvent);
+			};
+			input?.then(
+				(value) => {
+					if (settled) return;
+					settled = true;
+					resolve(value);
+				},
+				(error: unknown) => {
+					if (settled) return;
+					settled = true;
+					reject(error);
+				},
+			);
+			if (this.fired) void Promise.resolve().then(fire);
+			else this.waiter = fire;
+		});
+	}
+
+	private arm(): void {
+		if (this.armed) return;
+		this.armed = true;
+		void this.scheduler.waitUntilDue().then(() => {
+			this.fired = true;
+			const waiter = this.waiter;
+			this.waiter = undefined;
+			waiter?.();
+		});
+	}
+}

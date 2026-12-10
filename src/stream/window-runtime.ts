@@ -28,7 +28,10 @@ import {
 	keyedValueToken,
 } from "./managed-state.js";
 import type { KeyedStateSnapshot } from "./managed-state.js";
-import type { ProcessingTimeTimerScheduler } from "./processing-time.js";
+import {
+	ProcessingTimerRace,
+	type ProcessingTimeTimerScheduler,
+} from "./processing-time.js";
 import type { AggregateFunction } from "./aggregate-function.js";
 import type {
 	ProcessWindowContext,
@@ -767,7 +770,7 @@ export async function* processingTimeWindowInput<T>(
 			})),
 		);
 	let nextInput = readInput();
-	let nextTimer: Promise<{ readonly kind: "timer" }> | undefined;
+	const timer = new ProcessingTimerRace(timerScheduler);
 	let inputCompleted = false;
 	let terminalCheckpoint: StreamElement<T> | undefined;
 
@@ -787,16 +790,8 @@ export async function* processingTimeWindowInput<T>(
 				}
 				break;
 			}
-			if (!nextTimer) {
-				nextTimer = timerScheduler.waitUntilDue().then(() => ({
-					kind: "timer" as const,
-				}));
-			}
-			const next = inputCompleted
-				? await nextTimer
-				: await Promise.race([nextInput, nextTimer]);
+			const next = await timer.next(inputCompleted ? undefined : nextInput);
 			if (next.kind === "timer") {
-				nextTimer = undefined;
 				const tick = watermarkElement(Date.now() - 1);
 				processingTimeTicks.add(tick);
 				yield tick;

@@ -36,7 +36,10 @@ import {
 } from "./keyed-process-function.js";
 import type { KeyedStateContext } from "./managed-state.js";
 import type { KeyedTimerService } from "./keyed-process-function.js";
-import { ProcessingTimeTimerScheduler } from "./processing-time.js";
+import {
+	ProcessingTimerRace,
+	ProcessingTimeTimerScheduler,
+} from "./processing-time.js";
 import type {
 	MaybePromise,
 	SourceContext,
@@ -444,11 +447,9 @@ class CoProcessTimers {
 			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
 	}
 
-	/** Resolves when the earliest processing-time timer is due. */
-	nextProcessingTimer(): Promise<{ readonly kind: "timer" }> {
-		return this.scheduler
-			.waitUntilDue()
-			.then(() => ({ kind: "timer" as const }));
+	/** Races input reads against this operator's processing-time timers. */
+	processingTimerRace(): ProcessingTimerRace {
+		return new ProcessingTimerRace(this.scheduler);
 	}
 
 	close(): void {
@@ -611,7 +612,7 @@ export function coProcessTransform<IN1, IN2, OUT>(
 			context.signal,
 		)[Symbol.asyncIterator]();
 		let nextInput: Promise<InputEvent<StreamElement<TaggedInput<IN1, IN2>>>>;
-		let nextProcessingTimer: Promise<{ readonly kind: "timer" }> | undefined;
+		const processingTimer = timers.processingTimerRace();
 
 		try {
 			opened = true;
@@ -627,10 +628,8 @@ export function coProcessTransform<IN1, IN2, OUT>(
 
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
-				nextProcessingTimer ??= timers.nextProcessingTimer();
-				const next = await Promise.race([nextInput, nextProcessingTimer]);
+				const next = await processingTimer.next(nextInput);
 				if (next.kind === "timer") {
-					nextProcessingTimer = undefined;
 					yield* fireDue(Date.now(), "processing-time");
 					continue;
 				}

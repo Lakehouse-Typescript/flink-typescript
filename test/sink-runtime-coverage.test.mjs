@@ -150,8 +150,9 @@ test("parallel sinks fail on writer errors and reject barriers after completion"
 	);
 	await late.initialize(lateContext);
 	const barrier = { kind: "checkpoint", checkpointId: 1n, states: new Map() };
-	assert.equal(
-		await late.writeParallel(
+	// A writer that returns without reading its input fails the sink.
+	await assert.rejects(
+		late.writeParallel(
 			[
 				(async function* () {
 					yield barrier;
@@ -159,7 +160,7 @@ test("parallel sinks fail on writer errors and reject barriers after completion"
 			],
 			lateContext,
 		),
-		"writer returned",
+		/returned from write\(\) before its input ended/u,
 	);
 	await assert.rejects(
 		(async () => {

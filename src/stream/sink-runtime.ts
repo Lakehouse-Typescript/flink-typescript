@@ -165,12 +165,38 @@ function singleSinkCallbacks<T, TResult>(
 	};
 }
 
-function writeSingleSink<T, TResult>(
+/** Whether a sink's input reached its end, as opposed to being closed early. */
+interface SinkInputProgress {
+	ended: boolean;
+}
+
+/**
+ * Fails a write that returned before its input ended. The job would
+ * otherwise succeed with the rest of the input silently unwritten, and a
+ * checkpointing job would never reach its final checkpoint.
+ */
+function requireInputRead<R>(
+	result: R,
+	progress: SinkInputProgress,
+	context: SinkContext,
+): R {
+	if (!progress.ended && !context.signal.aborted) {
+		throw new Error(
+			`Sink ${context.sinkName} returned from write() before its input ` +
+				"ended, so later records would be lost. Read the records until " +
+				"they end; the job stops reading when it is cancelled or fails.",
+		);
+	}
+	return result;
+}
+
+async function writeSingleSink<T, TResult>(
 	sink: StreamSink<T, TResult>,
 	elements: AsyncIterable<StreamElement<T>>,
 	context: SinkContext,
 ): Promise<TResult> {
-	return sink.write(
+	const progress: SinkInputProgress = { ended: false };
+	const result = await sink.write(
 		recordsWithMetrics(
 			elements,
 			createOperatorInputMetrics(context.getMetricGroup()),
@@ -181,9 +207,11 @@ function writeSingleSink<T, TResult>(
 				}
 				await context.acknowledgeCheckpoint(barrier, committable);
 			},
+			progress,
 		),
 		context,
 	);
+	return requireInputRead(result, progress, context);
 }
 
 function parallelSinkCallbacks<T, TResult>(
@@ -420,6 +448,7 @@ async function writeParallelSink<T, TResult>(
 			);
 		}
 		const writerContext = group.contexts[writerIndex]!;
+		const progress: SinkInputProgress = { ended: false };
 		const records = recordsWithMetrics(
 			input,
 			createOperatorInputMetrics(writerContext.getMetricGroup()),
@@ -434,8 +463,11 @@ async function writeParallelSink<T, TResult>(
 					committable,
 				);
 			},
+			progress,
 		);
-		return Promise.resolve().then(() => writer.write(records, writerContext));
+		return Promise.resolve()
+			.then(() => writer.write(records, writerContext))
+			.then((result) => requireInputRead(result, progress, writerContext));
 	});
 	for (const write of writes) {
 		write.catch((error: unknown) => acknowledger.fail(error));
@@ -493,6 +525,7 @@ function recordsWithMetrics<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	metrics: OperatorInputMetrics,
 	onCheckpoint: (barrier: StreamCheckpointBarrier) => Promise<void>,
+	progress: SinkInputProgress,
 ): AsyncIterable<StreamRecord<T>> {
 	return {
 		[Symbol.asyncIterator]() {
@@ -527,7 +560,10 @@ function recordsWithMetrics<T>(
 				| Promise<IteratorResult<StreamRecord<T>>> => {
 				let result = initial;
 				while (true) {
-					if (result.done) return done();
+					if (result.done) {
+						progress.ended = true;
+						return done();
+					}
 					const element = result.value;
 					const elementKind = (
 						element as StreamElement<T> & {
@@ -592,6 +628,7 @@ function recordsWithMetrics<T>(
 						return undefined;
 					}
 					const element = fastNext();
+					if (element === STREAM_FAST_NEXT_DONE) progress.ended = true;
 					if (element === undefined || element === STREAM_FAST_NEXT_DONE)
 						return element;
 					if (fastNextRecordsOnly) {

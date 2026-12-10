@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- A sink or sink writer whose `write()` returns before its input ends
+  fails the job. It used to succeed with the rest of the input silently
+  unwritten. Read `records` until they end.
 - A SQL query whose projection names the same output column twice, such
   as `SELECT a AS x, b AS x`, fails with a `TableQueryError` instead of
   keeping only the last column.
@@ -151,6 +154,8 @@
 
 ### Fixed
 
+- `FileSpillStateBackend` creates its execution owner file exclusively, so
+  a link at its path is not followed.
 - Keyed operators and windows in a worker group no longer hang when their
   subtasks do not cover every worker, for example parallelism 1 on two
   workers.

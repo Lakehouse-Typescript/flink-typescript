@@ -197,7 +197,9 @@ test("surfaces parallel sink close errors after execution", async () => {
 		.sinkTo({
 			createWriter() {
 				return {
-					async write() {},
+					async write(records) {
+						for await (const _ of records);
+					},
 					close() {
 						throw failure;
 					},

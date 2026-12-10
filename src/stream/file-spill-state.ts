@@ -179,7 +179,14 @@ function claimExecutionDirectory(executionDirectory: string): void {
 	const ownerPath = join(executionDirectory, executionOwnerFile);
 	if (existsSync(ownerPath)) return;
 	mkdirSync(executionDirectory, { recursive: true, mode: 0o700 });
-	writeFileSync(ownerPath, ownerFileContents(), { mode: 0o600 });
+	try {
+		// Create the file exclusively, so a link at its path fails the write
+		// instead of being followed.
+		writeFileSync(ownerPath, ownerFileContents(), { mode: 0o600, flag: "wx" });
+	} catch (error) {
+		// Another store of this process claimed the directory first.
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	}
 }
 
 function describeScope(scope: StateStorageScope): string {

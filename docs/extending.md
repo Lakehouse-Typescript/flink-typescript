@@ -250,6 +250,11 @@ restores, snapshots, and closes like any other.
 
 ## Write a two-phase commit sink
 
+A sink's `write()` reads its records until they end and then returns its
+result. Returning earlier, for example after a `break`, fails the job:
+the rest of the input would otherwise be dropped without an error, and a
+checkpointed job would never reach its final checkpoint.
+
 A sink gets exactly-once output from checkpoints in two phases:
 
 1. When a checkpoint barrier reaches the sink, the runtime calls

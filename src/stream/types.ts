@@ -700,7 +700,9 @@ export interface StreamSink<T, TResult = unknown> {
 	/**
 	 * Consumes the stream's records and resolves to the sink's result, which
 	 * the job result reports. Watermarks and other control elements are left
-	 * out. A rejection fails the attempt.
+	 * out. A rejection fails the attempt. Read `records` until they end:
+	 * returning earlier, for example after a `break`, fails the attempt,
+	 * because the records after that point would be lost.
 	 */
 	write(
 		records: AsyncIterable<StreamRecord<T>>,

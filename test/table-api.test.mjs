@@ -138,6 +138,26 @@ test("Table environments validate views, columns, and execution ownership", asyn
 	);
 });
 
+test("SQL projections parse in time linear in their column count", () => {
+	const environment = new StreamExecutionEnvironment();
+	const tableEnvironment = TableEnvironment.create(environment);
+	tableEnvironment.createTemporaryView(
+		"wide",
+		environment.fromElements({ c0: 1 }),
+	);
+	// 50,000 columns: checking each name against every earlier one took
+	// about a minute; a set of names keeps it well under a second.
+	const columns = Array.from({ length: 50_000 }, (_, index) => `c${index}`);
+	const started = performance.now();
+	assert.throws(
+		() =>
+			tableEnvironment.sqlQuery(`SELECT ${columns.join(", ")}, c7 FROM wide`),
+		/Duplicate output column c7/u,
+	);
+	const elapsedMs = performance.now() - started;
+	assert.ok(elapsedMs < 10_000, `parsed in ${elapsedMs} ms`);
+});
+
 test("SQL parser reports unsupported and malformed queries", () => {
 	const tableEnvironment = TableEnvironment.create(
 		new StreamExecutionEnvironment(),

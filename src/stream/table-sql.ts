@@ -23,6 +23,18 @@ export interface ParsedSelectQuery {
  * compares two values that are not both numbers, both strings, or both
  * booleans. That holds for `=` and `<>` as well as for ordering.
  */
+/** Records an output column name, failing when the query already has it. */
+function claimOutputColumn(
+	aliases: Set<string>,
+	alias: string,
+	position: number,
+): void {
+	if (aliases.has(alias)) {
+		throw new TableQueryError(`Duplicate output column ${alias}`, position);
+	}
+	aliases.add(alias);
+}
+
 export class TableQueryError extends Error {
 	/** Create the error; the message ends with ` at position <n>` when `position` is given. */
 	constructor(
@@ -124,14 +136,13 @@ export function parseSelectQuery(statement: string): ParsedSelectQuery {
 		projections = "*";
 	} else {
 		const columns: SqlColumnProjection[] = [];
+		const aliases = new Set<string>();
 		do {
 			const position = current()?.position ?? statement.length;
 			const column = parseIdentifier();
 			columnReferences.push({ column, position });
 			const alias = consumeKeyword("AS") ? parseIdentifier() : column;
-			if (columns.some((projection) => projection.alias === alias)) {
-				throw new TableQueryError(`Duplicate output column ${alias}`, position);
-			}
+			claimOutputColumn(aliases, alias, position);
 			columns.push({ column, alias });
 		} while (consumeSymbol(","));
 		projections = columns;

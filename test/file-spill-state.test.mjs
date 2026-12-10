@@ -184,6 +184,34 @@ test("process-window managed state uses the configured spill backend", async () 
 	});
 });
 
+test("file spill state creates its owner file without following a link", {
+	skip: process.platform === "win32",
+}, async () => {
+	await withTempDirectory(async (directory) => {
+		const spill = join(directory, "spill");
+		const backend = new FileSpillStateBackend({ directory: spill });
+		const scope = {
+			jobName: "owner-link",
+			executionId: "owner-link-1",
+			operatorId: 1,
+			storeName: "first",
+		};
+		backend.createStateStorage(scope);
+		const [executionDirectory] = readdirSync(spill).filter(
+			(entry) => !entry.startsWith("."),
+		);
+		const ownerPath = join(spill, executionDirectory, ".owner");
+		const outside = join(directory, "outside-owner");
+		await rm(ownerPath);
+		fs.symlinkSync(outside, ownerPath);
+
+		backend.createStateStorage({ ...scope, storeName: "second" });
+
+		assert.equal(fs.existsSync(outside), false, "the link target stays absent");
+		assert.equal(fs.lstatSync(ownerPath).isSymbolicLink(), true);
+	});
+});
+
 test("file spill value and map storage preserve entries and metadata", async () => {
 	await withTempDirectory(async (directory) => {
 		const backend = new FileSpillStateBackend({ directory });

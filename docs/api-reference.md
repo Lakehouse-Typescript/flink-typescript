@@ -19,7 +19,7 @@ types and calls.
 | `StreamExecutionEnvironment` | `fromElements()`, `fromCollection()`, `fromSequence()`, `fromAsyncIterable()`, `fromSource()`, `executionPlan()`, `execute()` |
 | `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
 | `KeyedStream<K, T>` | `reduce()`, `sum()`, `min()`, `max()`, `minBy()`, `maxBy()`, `countWindow()`, time-window methods, keyed `process()` |
-| `DataStreamSink<T, TValue>` | `setParallelism()` before execution and `valueFrom(result)` after it. Name a sink with `sinkTo(sink, name)` |
+| `DataStreamSink<T>` | `setParallelism()` before execution. Read its return value from `result.sinks` after execution. Name a sink with `sinkTo(sink, name)` |
 
 `mapSync()`, `keyBySync()`, and the window `reduceSync()` accept synchronous callbacks
 and let the runtime use its synchronous execution path. The regular variants

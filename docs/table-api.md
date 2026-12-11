@@ -35,7 +35,11 @@ const sink = purchases
   .sinkTo(collectSink());
 
 const result = await env.execute('table-projection');
-const projectedRecords = sink.valueFrom(result);
+const projectedRecords = result.sinks.find(
+  ({ id }) => id === sink.id,
+)!.value as Array<{
+  value: { customer: string; total: number };
+}>;
 console.log(projectedRecords.map((record) => record.value));
 ```
 
@@ -77,7 +81,11 @@ const sink = tables.sqlQuery(`
 `).toDataStream().sinkTo(collectSink());
 
 const result = await env.execute('sql-orders');
-const orderRecords = sink.valueFrom(result);
+const orderRecords = result.sinks.find(
+  ({ id }) => id === sink.id,
+)!.value as Array<{
+  value: { customer: string; amount: number };
+}>;
 console.log(orderRecords.map((record) => record.value));
 ```
 
@@ -137,7 +145,11 @@ const sink = tables.sqlQuery('SELECT id, note FROM Notes WHERE note IS NULL')
   .sinkTo(collectSink());
 
 const result = await env.execute('sql-missing-notes');
-const noteRecords = sink.valueFrom(result);
+const noteRecords = result.sinks.find(
+  ({ id }) => id === sink.id,
+)!.value as Array<{
+  value: { id: number; note: string | null };
+}>;
 console.log(noteRecords.map((record) => record.value));
 ```
 

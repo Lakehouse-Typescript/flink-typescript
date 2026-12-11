@@ -220,9 +220,13 @@ const readings = env
   .sinkTo(collectSink<Reading>());
 
 const result = await env.execute('ranges');
+const readingRecords = result.sinks.find(
+  ({ id }) => id === readings.id,
+)!.value as Array<{
+  value: Reading;
+}>;
 for (const reader of [0, 1]) {
-  const values = readings
-    .valueFrom(result)
+  const values = readingRecords
     .filter(({ value }) => value.reader === reader)
     .map(({ value }) => value.value)
     .sort((left, right) => left - right);

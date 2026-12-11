@@ -31,7 +31,10 @@ const doubled = env.fromElements(1, 2, 3)
   .sinkTo(collectSink(), 'Doubled values');
 
 const result = await env.execute('double-values');
-console.log(doubled.valueFrom(result).map((record) => record.value));
+const doubledRecords = /** @type {Array<{ value: number }>} */ (
+  result.sinks.find(({ id }) => id === doubled.id)?.value
+);
+console.log(doubledRecords.map((record) => record.value));
 ```
 
 ```text
@@ -110,7 +113,10 @@ async function totalsWith(toCents) {
     .sinkTo(collectSink());
   purchases.map(toCents).sinkTo(collectSink());
   const result = await env.execute('purchase-totals');
-  return totals.valueFrom(result).map(({ value }) => value.amount);
+  const totalRecords = /** @type {Array<{ value: { amount: number } }>} */ (
+    result.sinks.find(({ id }) => id === totals.id)?.value
+  );
+  return totalRecords.map(({ value }) => value.amount);
 }
 
 // Changes its input: the totals branch sees amounts in cents.
@@ -140,11 +146,10 @@ console.log(await totalsWith((purchase) => ({
 | An external destination | `sinkTo(sink)` with a `StreamSink` or an [Iceberg sink](iceberg.md#choose-a-sink) |
 
 Call `env.executionPlan()` to inspect the graph before running it.
-`sinkTo()` returns the sink, and `sink.valueFrom(result)` reads what it
-returned once the job finishes, typed by the sink. A sink created from a
-factory, such as one with several writers, returns one value per writer.
-`result.sinks` also lists every executed sink's id, name, and value. A
-`forEach()` sink reports how many records it handled.
+`sinkTo()` returns a sink with an `id`. After execution, find its entry in
+`result.sinks` by that id; each entry includes the sink's name and return
+value. In TypeScript, assert the expected shape of the value. A `forEach()`
+sink reports how many records it handled.
 
 ## Set parallelism
 

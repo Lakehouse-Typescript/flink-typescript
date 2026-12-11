@@ -158,7 +158,10 @@ const late = totals.getSideOutput(latePurchases)
   .sinkTo(collectSink(), 'Late purchases');
 
 const result = await env.execute('late-purchases');
-console.log('Too late:', late.valueFrom(result).map(({ value }) => value.amount));
+const lateRecords = /** @type {Array<{ value: { amount: number } }>} */ (
+  result.sinks.find(({ id }) => id === late.id)?.value
+);
+console.log('Too late:', lateRecords.map(({ value }) => value.amount));
 ```
 
 The first window emits at a total of 12. The purchase at `2_000` raises
@@ -247,8 +250,18 @@ const countsSink = summaries.getSideOutput(windowCounts)
   .sinkTo(collectSink(), 'Window counts');
 
 const result = await env.execute('purchase-window-details');
-console.log(totalsSink.valueFrom(result).map(({ value }) => value));
-console.log(countsSink.valueFrom(result).map(({ value }) => value));
+const totalRecords = /** @type {Array<{
+  value: { customerId: string; windowStart: number; total: number };
+}>} */ (
+  result.sinks.find(({ id }) => id === totalsSink.id)?.value
+);
+const countRecords = /** @type {Array<{
+  value: { customerId: string; count: number };
+}>} */ (
+  result.sinks.find(({ id }) => id === countsSink.id)?.value
+);
+console.log(totalRecords.map(({ value }) => value));
+console.log(countRecords.map(({ value }) => value));
 ```
 
 The first sink contains totals by window, and the second contains the count

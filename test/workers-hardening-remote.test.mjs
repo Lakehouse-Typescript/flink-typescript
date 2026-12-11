@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { connect, createServer } from "node:net";
 import test from "node:test";
 import { deserialize, serialize } from "node:v8";
 import {
+	RelayAdmission,
 	relayTlsServerOptions,
 	runRemoteWorkerModule,
 	startRemoteWorkerGroup,
@@ -101,6 +103,18 @@ async function closeGroup(group) {
 	const settled = group.completion.catch(() => {});
 	group.close(new Error("test finished"));
 	await settled;
+}
+
+function admissionSocket(remoteAddress) {
+	const socket = new EventEmitter();
+	socket.remoteAddress = remoteAddress;
+	socket.destroyed = false;
+	socket.destroy = () => {
+		if (socket.destroyed) return;
+		socket.destroyed = true;
+		socket.emit("close");
+	};
+	return socket;
 }
 
 test("a remote group fails when its workers do not register in time", async () => {
@@ -343,18 +357,56 @@ test("idle connections that never register cannot lock a worker out of the relay
 	}
 });
 
+test("relay admission keeps waiting capacity balanced across peer addresses", () => {
+	const admission = new RelayAdmission(4);
+	const early = admissionSocket("127.0.0.1");
+	const flooding = [];
+	admission.admit(early);
+
+	for (let index = 0; index < 12; index += 1) {
+		const address = index % 2 === 0 ? "127.0.0.2" : "127.0.0.3";
+		const socket = admissionSocket(address);
+		flooding.push(socket);
+		admission.admit(socket);
+
+		const waiting = [early, ...flooding].filter(({ destroyed }) => !destroyed);
+		assert.ok(waiting.length <= 4);
+		assert.equal(early.destroyed, false);
+		for (const floodingAddress of ["127.0.0.2", "127.0.0.3"]) {
+			assert.ok(
+				waiting.filter(({ remoteAddress }) => remoteAddress === floodingAddress)
+					.length <= 2,
+			);
+		}
+	}
+
+	assert.ok(admission.evictedConnections > 0);
+	for (const socket of [early, ...flooding]) socket.destroy();
+});
+
 test("connections from one address cannot crowd out connections from another", {
 	timeout: 20_000,
-}, async () => {
+}, async (t) => {
 	const group = await startRemoteWorkerGroup(workers, {
 		maxUnauthenticatedConnections: 4,
 	});
+	const flood = [];
+	let early;
 	try {
-		const early = await openSocket(group.endpoint, "127.0.0.1");
-		const flood = [];
+		early = await openSocket(group.endpoint, "127.0.0.1");
 		for (let index = 0; index < 12; index += 1) {
 			const localAddress = index % 2 === 0 ? "127.0.0.2" : "127.0.0.3";
-			flood.push(await openSocket(group.endpoint, localAddress));
+			try {
+				flood.push(await openSocket(group.endpoint, localAddress));
+			} catch (error) {
+				if (error.code === "EADDRNOTAVAIL") {
+					t.skip(
+						"this platform cannot bind alternate loopback source addresses",
+					);
+					return;
+				}
+				throw error;
+			}
 		}
 		// Each flooding address keeps at most its share of the waiting slots,
 		// and the busiest address loses its oldest connection first.
@@ -371,8 +423,9 @@ test("connections from one address cannot crowd out connections from another", {
 		);
 		assert.equal((await reply).type, "remote-assigned");
 		channel.close();
-		for (const socket of flood) socket.destroy();
 	} finally {
+		for (const socket of flood) socket.destroy();
+		early?.destroy();
 		await closeGroup(group);
 	}
 });

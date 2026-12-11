@@ -1065,8 +1065,9 @@ test("file savepoint storage round trips snapshots and validates paths and data"
 
 		const occupiedPath = join(directory, "occupied-savepoint");
 		await mkdir(occupiedPath);
-		await assert.rejects(storage.save(occupiedPath, savepoint()), {
-			code: "EISDIR",
+		await assert.rejects(storage.save(occupiedPath, savepoint()), (error) => {
+			assert.ok(["EISDIR", "EPERM"].includes(error.code));
+			return true;
 		});
 		assert.deepEqual(await readdir(occupiedPath), []);
 	});

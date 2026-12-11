@@ -405,12 +405,25 @@ test("remote group cancellation closes an unregistered group and accepts generat
 });
 
 test("remote group cancellation is relayed after a worker registers", async () => {
+	const startedKey = Symbol.for(
+		"flink-ts.remote-worker.cancellable-job.started",
+	);
+	delete globalThis[startedKey];
 	const group = await connectedGroup({ jobName: "cancel-connected" });
-	const workerRun = runRemoteWorkerModule(modulePath, {
+	const workerRun = runRemoteWorkerModule(cancellableModulePath, {
 		endpoint: group.endpoint,
 		workerId: "remote-0",
 	});
 	await waitForConnected(group);
+	const deadline = Date.now() + 5_000;
+	while (!globalThis[startedKey] && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+	assert.equal(
+		globalThis[startedKey],
+		true,
+		"the remote job should be running",
+	);
 	const completion = assert.rejects(
 		group.completion,
 		/connected worker cancelled/u,

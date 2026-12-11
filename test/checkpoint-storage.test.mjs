@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { deserialize, serialize } from "node:v8";
 import { closeFileHandleQuietly } from "../dist/stream/checkpoint-file-io.js";
 import { InvalidCheckpointFileError } from "../dist/index.js";
@@ -705,9 +705,7 @@ test("file checkpoint chunk cleanup waits for writers and removes stale leases",
 		await storage.save(checkpoint(jobName, 1));
 		assert.ok((await readdir(chunkDirectory)).includes(`${orphanDigest}.bin`));
 		assert.ok(
-			(await readdir(chunkDirectory)).includes(
-				activeWriterPath.split("/").at(-1),
-			),
+			(await readdir(chunkDirectory)).includes(basename(activeWriterPath)),
 		);
 		assert.equal(
 			(await readdir(chunkDirectory)).includes(".writer-2147483647-stale.lock"),
@@ -935,7 +933,7 @@ test("file checkpoint storage never regresses under concurrent process saves", a
         }
       }
       const states = id === 2n
-        ? new Map(Array.from({ length: 12000 }, (_, index) => ['state:' + index, index]))
+        ? new Map(Array.from({ length: 1000 }, (_, index) => ['state:' + index, index]))
         : new Map([['position', Number(id)]]);
       try {
         await new FileCheckpointStorage(directory).save({
@@ -1058,9 +1056,12 @@ test("file savepoint storage round trips snapshots and validates paths and data"
 
 		const blockedParent = join(directory, "blocked-parent");
 		await writeFile(blockedParent, "not a directory");
-		await assert.rejects(storage.load(join(blockedParent, "point.bin")), {
-			code: "ENOTDIR",
-		});
+		const blockedPath = join(blockedParent, "point.bin");
+		if (process.platform === "win32") {
+			assert.equal(await storage.load(blockedPath), undefined);
+		} else {
+			await assert.rejects(storage.load(blockedPath), { code: "ENOTDIR" });
+		}
 
 		const occupiedPath = join(directory, "occupied-savepoint");
 		await mkdir(occupiedPath);

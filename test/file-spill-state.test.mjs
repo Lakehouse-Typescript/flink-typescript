@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import fs, { readdirSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { deserialize, serialize } from "node:v8";
 import test from "node:test";
 import {
@@ -311,7 +311,7 @@ test("file spill map metadata is rebuilt and malformed entries are rejected", as
 			new Map([["wanted", { key: "wanted", value: 3 }]]),
 		);
 		const entryPath = (await filesUnder(directory)).find(
-			(path) => path.endsWith(".bin") && path.includes(".map/"),
+			(path) => path.endsWith(".bin") && path.includes(`.map${sep}`),
 		);
 		assert.ok(entryPath);
 		const saved = readFirstFrame(await readFile(entryPath));
@@ -415,7 +415,9 @@ test("file spill rejects truncated state files and colliding appends", async () 
 
 		map.append("user", "buffers", "window", "window", [1]);
 		const [entryPath] = await filesUnder(directory).then((files) =>
-			files.filter((path) => path.endsWith(".bin") && path.includes(".map/")),
+			files.filter(
+				(path) => path.endsWith(".bin") && path.includes(`.map${sep}`),
+			),
 		);
 		const entryBytes = await readFile(entryPath);
 		await writeFile(entryPath, entryBytes.subarray(0, 10));
@@ -454,7 +456,7 @@ test("file spill map metadata rebuild rejects duplicate entry ordering", async (
 		const files = await filesUnder(directory);
 		const countPath = files.find((path) => basename(path) === "_count");
 		const entries = files.filter(
-			(path) => path.includes(".map/") && path.endsWith(".bin"),
+			(path) => path.includes(`.map${sep}`) && path.endsWith(".bin"),
 		);
 		assert.ok(countPath);
 		assert.equal(entries.length, 2);

@@ -397,11 +397,11 @@ test("file checkpoint storage removes temporary files left by interrupted saves"
 });
 
 test("checkpoint directory syncs tolerate platforms without directory handles", async (t) => {
-	await syncDirectory(join(tmpdir(), "flink-ts-missing-directory"), "win32");
-	await assert.rejects(
-		syncDirectory(join(tmpdir(), "flink-ts-missing-directory")),
-		{ code: "ENOENT" },
-	);
+	const missingDirectory = join(tmpdir(), "flink-ts-missing-directory");
+	await syncDirectory(missingDirectory, "win32");
+	if (process.platform !== "win32") {
+		await assert.rejects(syncDirectory(missingDirectory), { code: "ENOENT" });
+	}
 	if (runningAsRoot) {
 		t.skip("root can open unreadable directories");
 		return;

@@ -378,6 +378,29 @@ test("worker entry keeps shutdown local when failure reporting cannot use IPC", 
 	});
 });
 
+test("worker entry handles synchronous IPC send failures", async () => {
+	const entryUrl = new URL("../dist/stream/worker-entry.js", import.meta.url)
+		.href;
+	for (const code of ["EPIPE", "OTHER"]) {
+		const bootstrap = `
+      const { parentPort } = require('node:worker_threads');
+      process.connected = true;
+      process.send = () => { throw Object.assign(new Error('IPC send failed'), { code: ${JSON.stringify(code)} }); };
+      process.disconnect = () => { process.connected = false; parentPort.close(); };
+      import(${JSON.stringify(entryUrl)});
+    `;
+		const worker = new Worker(bootstrap, { eval: true, argv: [] });
+		await new Promise((resolve, reject) => {
+			worker.once("error", reject);
+			worker.once("exit", (exitCode) =>
+				exitCode === 1
+					? resolve()
+					: reject(new Error(`worker exited ${exitCode}`)),
+			);
+		});
+	}
+});
+
 test("worker entry rejects invalid worker indexes", async () => {
 	const jobModule = fileURLToPath(
 		new URL("./worker-entry-job.mjs", import.meta.url),

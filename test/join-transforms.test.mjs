@@ -188,6 +188,55 @@ test("interval join applies exclusive bounds, timestamps pairs, and emits side o
 	);
 });
 
+test("interval join keeps duplicate timestamp pairs across key-index eviction", async () => {
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.keyBy((value) => value.key)
+			.intervalJoin(right.keyBy((value) => value.key))
+			.between(0, 0)
+			.process({
+				processElement(leftValue, rightValue, _context, output) {
+					output.collect({
+						key: leftValue.key,
+						left: leftValue.id,
+						right: rightValue.id,
+					});
+				},
+			}),
+	);
+	const left = Array.from({ length: 9 }, (_, key) =>
+		[0, 1].map((copy) => ({
+			value: { key, id: `left-${key}-${copy}` },
+			timestamp: 0,
+		})),
+	).flat();
+	const right = Array.from({ length: 9 }, (_, key) =>
+		[0, 1].map((copy) => ({
+			value: { key, id: `right-${key}-${copy}` },
+			timestamp: 0,
+		})),
+	).flat();
+	const output = await collect(
+		registration.transform([from(left), from(right)], context()),
+	);
+	const pairs = output
+		.filter((element) => !("kind" in element))
+		.map(({ value }) => `${value.key}:${value.left}:${value.right}`)
+		.sort();
+	const expected = Array.from({ length: 9 }, (_, key) =>
+		[0, 1].flatMap((leftCopy) =>
+			[0, 1].map(
+				(rightCopy) =>
+					`${key}:left-${key}-${leftCopy}:right-${key}-${rightCopy}`,
+			),
+		),
+	)
+		.flat()
+		.sort();
+
+	assert.deepEqual(pairs, expected);
+});
+
 test("interval join matches either arrival order, ignores late records, and validates timestamps", async () => {
 	const { registration } = twoInputHarness((left, right) =>
 		left

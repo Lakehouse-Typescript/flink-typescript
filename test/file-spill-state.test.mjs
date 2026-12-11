@@ -299,6 +299,11 @@ test("file spill map metadata is rebuilt and malformed entries are rejected", as
 			() => map.size("user", "recoverable"),
 			/File spill MapState metadata is invalid/u,
 		);
+		await writeFile(countPath, JSON.stringify({ size: -1, nextOrder: 0 }));
+		assert.throws(
+			() => map.size("user", "recoverable"),
+			/File spill MapState metadata is invalid/u,
+		);
 
 		map.write(
 			"user",
@@ -431,6 +436,126 @@ test("file spill rejects truncated state files and colliding appends", async () 
 			() => map.append("user", "buffers", "window", "window", [2]),
 			/MapState entry is invalid/u,
 		);
+	});
+});
+
+test("file spill map metadata rebuild rejects duplicate entry ordering", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-duplicate-order");
+		const map = storage.mapState;
+		map.write(
+			"user",
+			"ordered",
+			new Map([
+				["first", { key: "first", value: 1 }],
+				["second", { key: "second", value: 2 }],
+			]),
+		);
+		const files = await filesUnder(directory);
+		const countPath = files.find((path) => basename(path) === "_count");
+		const entries = files.filter(
+			(path) => path.includes(".map/") && path.endsWith(".bin"),
+		);
+		assert.ok(countPath);
+		assert.equal(entries.length, 2);
+		const first = readFirstFrame(await readFile(entries[0]));
+		const second = readFirstFrame(await readFile(entries[1]));
+		await writeFile(entries[1], encodeFrame({ ...second, order: first.order }));
+		await rm(countPath);
+
+		assert.throws(
+			() => map.read("user", "ordered"),
+			/entry order is duplicated/u,
+		);
+	});
+});
+
+test("file spill map updates roll back when metadata replacement fails", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-map-rollback");
+		const map = storage.mapState;
+		map.put("user", "rollback", "seed", { key: "seed", value: 0 });
+		assert.equal(map.delete("user", "rollback", "seed"), true);
+
+		const originalRename = fs.renameSync;
+		const failure = new Error("map metadata rename failed");
+		fs.renameSync = function renameWithMetadataFailure(from, to, ...options) {
+			if (basename(to) === "_count") throw failure;
+			return originalRename.call(this, from, to, ...options);
+		};
+		syncBuiltinESMExports();
+		try {
+			assert.throws(
+				() => map.put("user", "rollback", "new", { key: "new", value: 1 }),
+				(error) => error === failure,
+			);
+		} finally {
+			fs.renameSync = originalRename;
+			syncBuiltinESMExports();
+		}
+		assert.equal(map.size("user", "rollback"), 0);
+		assert.equal(map.get("user", "rollback", "new"), undefined);
+
+		map.put("user", "rollback", "kept", { key: "kept", value: 2 });
+		fs.renameSync = function renameWithMetadataFailure(from, to, ...options) {
+			if (basename(to) === "_count") throw failure;
+			return originalRename.call(this, from, to, ...options);
+		};
+		syncBuiltinESMExports();
+		try {
+			assert.throws(
+				() => map.delete("user", "rollback", "kept"),
+				(error) => error === failure,
+			);
+		} finally {
+			fs.renameSync = originalRename;
+			syncBuiltinESMExports();
+		}
+		assert.deepEqual(map.get("user", "rollback", "kept"), {
+			key: "kept",
+			value: 2,
+		});
+	});
+});
+
+test("file spill appends truncate a frame when writing it fails", async () => {
+	await withTempDirectory(async (directory) => {
+		const storage = openSpillStorage(directory, "spill-append-rollback");
+		storage.append("user", "list", [1]);
+		const originalWrite = fs.writeSync;
+		const failure = new Error("spill append write failed");
+		let writes = 0;
+		fs.writeSync = function writePartialFrame(
+			fileDescriptor,
+			buffer,
+			offset,
+			_length,
+			position,
+		) {
+			writes += 1;
+			if (writes === 1) {
+				return originalWrite.call(
+					this,
+					fileDescriptor,
+					buffer,
+					offset,
+					1,
+					position,
+				);
+			}
+			throw failure;
+		};
+		syncBuiltinESMExports();
+		try {
+			assert.throws(
+				() => storage.append("user", "list", [2]),
+				(error) => error === failure,
+			);
+		} finally {
+			fs.writeSync = originalWrite;
+			syncBuiltinESMExports();
+		}
+		assert.deepEqual(storage.read("user", "list"), [1]);
 	});
 });
 

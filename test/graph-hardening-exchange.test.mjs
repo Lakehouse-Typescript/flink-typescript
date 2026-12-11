@@ -162,6 +162,31 @@ test("keyed exchanges reject a direct reader that returns no record", async () =
 	await assert.rejects(collect(first), /returned no record/u);
 });
 
+test("keyed exchanges drain four direct readers after prefetched records", async () => {
+	const values = Array.from({ length: 8 }, (_, id) => ({
+		id,
+		key: `key-${id % 3}`,
+	}));
+	const outputs = partitionStream(
+		directReaderInput(
+			[[], [values[4], values[7]], [values[5]], [values[6]]],
+			values.slice(0, 4),
+		),
+		keyedPartitioner((value) => value.key),
+		4,
+		3,
+		new AbortController().signal,
+	);
+	const records = (await Promise.all(outputs.map(collect))).flat();
+
+	assert.deepEqual(
+		records
+			.map((record) => record.value.id)
+			.sort((left, right) => left - right),
+		values.map((value) => value.id),
+	);
+});
+
 test("keyed shuffles attach the routed key on every path", async () => {
 	const signal = new AbortController().signal;
 	const values = keyedValues.slice(0, 12);

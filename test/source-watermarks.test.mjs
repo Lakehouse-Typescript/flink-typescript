@@ -131,6 +131,101 @@ test("split-aware watermarks combine split progress and checkpoint split state",
 	);
 });
 
+test("a watermark received while a split is idle is applied when it resumes", async () => {
+	const split = { sourceSplitId: "parked" };
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			from([
+				{ kind: "watermark-status", status: "idle", ...split },
+				{ kind: "watermark", timestamp: 12, ...split },
+			]),
+			context(),
+			WatermarkStrategy.forBoundedOutOfOrderness(0),
+			14,
+		),
+	);
+	assert.ok(
+		output.some(
+			(element) =>
+				element.kind === "watermark-status" && element.status === "active",
+		),
+	);
+	assert.ok(
+		output.some(
+			(element) => element.kind === "watermark" && element.timestamp === 12,
+		),
+	);
+});
+
+test("split watermarks recompute after the slowest split becomes idle", async () => {
+	const watermark = (sourceSplitId, timestamp) => ({
+		kind: "watermark",
+		timestamp,
+		sourceSplitId,
+	});
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			from([
+				watermark("slow", 5),
+				watermark("first", 10),
+				watermark("second", 10),
+				{
+					kind: "watermark-status",
+					status: "idle",
+					sourceSplitId: "slow",
+				},
+			]),
+			context(),
+			WatermarkStrategy.forBoundedOutOfOrderness(0),
+			15,
+		),
+	);
+	assert.deepEqual(
+		output
+			.filter((element) => element.kind === "watermark")
+			.map((element) => element.timestamp),
+		[5, 10, Number.POSITIVE_INFINITY],
+	);
+});
+
+test("active splits at the same watermark keep their shared minimum count", async () => {
+	const splitStatus = (sourceSplitId) => ({
+		kind: "watermark-status",
+		status: "active",
+		sourceSplitId,
+	});
+	const splitWatermark = (sourceSplitId, timestamp) => ({
+		kind: "watermark",
+		timestamp,
+		sourceSplitId,
+	});
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			from([
+				splitStatus("first"),
+				splitStatus("second"),
+				splitWatermark("first", 5),
+				splitWatermark("second", 5),
+				{
+					kind: "watermark-status",
+					status: "idle",
+					sourceSplitId: "first",
+				},
+				splitWatermark("second", 8),
+			]),
+			context(),
+			WatermarkStrategy.forBoundedOutOfOrderness(0),
+			16,
+		),
+	);
+	assert.deepEqual(
+		output
+			.filter((element) => element.kind === "watermark")
+			.map((element) => element.timestamp),
+		[5, 8, Number.POSITIVE_INFINITY],
+	);
+});
+
 test("custom generators emit event and periodic progress and restore split generators", async () => {
 	let periodicCalls = 0;
 	const strategy = WatermarkStrategy.forGenerator(() => ({

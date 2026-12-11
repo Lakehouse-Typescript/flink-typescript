@@ -24,7 +24,7 @@ const assigners = {
 const later = (value) =>
 	new Promise((resolve) => setImmediate(() => resolve(value)));
 
-function operator(assigner, callbacks = {}) {
+function operator(assigner, callbacks = {}, restored) {
 	const metrics = {
 		dropped: 0,
 		recordInput() {},
@@ -59,7 +59,7 @@ function operator(assigner, callbacks = {}) {
 			mergeValues: (left, right) => left + right,
 			...callbacks,
 		},
-		restored: undefined,
+		restored,
 		stateKey: "operator",
 		metrics,
 		createRuntime: () => runtime,
@@ -152,4 +152,99 @@ test("window operators report late records once the watermark passed", async () 
 		);
 		assert.equal(windowOperator.state.size, 0, kind);
 	}
+});
+
+test("synchronous sliding windows reuse negative timestamp slots for numeric keys", async () => {
+	const restored = {
+		version: 2,
+		windows: new Map(),
+		currentWatermark: Number.NEGATIVE_INFINITY,
+	};
+	const windowOperator = operator(
+		assigners.sliding,
+		{ accumulatorFunctionsAreSync: true },
+		restored,
+	);
+	for (const input of [record(0, 1, -1), record(0, 2, 0), record(1024, 3, 7)]) {
+		assert.deepEqual(windowOperator.processRecord(input), []);
+	}
+
+	const output = await fireAll(windowOperator);
+	assert.deepEqual(output.filter((value) => value !== "watermark").sort(), [
+		"0@-10:1",
+		"0@-5:3",
+		"0@0:2",
+		"1024@0:3",
+		"1024@5:3",
+	]);
+});
+
+test("synchronous sliding windows keep all windows when their cache is disabled", async () => {
+	const wideSliding = {
+		kind: "sliding",
+		sizeMs: 17,
+		slideMs: 1,
+		offsetMs: 0,
+		descriptor: "sliding:17:1:0",
+	};
+	const windowOperator = operator(wideSliding, {
+		accumulatorFunctionsAreSync: true,
+	});
+	assert.deepEqual(windowOperator.processRecord(record("wide", 3, 16)), []);
+	const output = await windowOperator.processWatermark({
+		kind: "watermark",
+		timestamp: 33,
+	});
+	const values = output
+		.filter((element) => !("kind" in element))
+		.map(({ value }) => value);
+	assert.equal(values.length, 17);
+	assert.equal(values[0], "wide@0:3");
+	assert.equal(values.at(-1), "wide@16:3");
+});
+
+test("a sliding window at the safe integer boundary stops before an unsafe start", async () => {
+	const oneMillisecondSliding = {
+		kind: "sliding",
+		sizeMs: 1,
+		slideMs: 1,
+		offsetMs: 0,
+		descriptor: "sliding:1:1:0",
+	};
+	const windowOperator = operator(
+		oneMillisecondSliding,
+		{ accumulatorFunctionsAreSync: true },
+		{
+			version: 2,
+			windows: new Map(),
+			currentWatermark: Number.NEGATIVE_INFINITY,
+		},
+	);
+	assert.deepEqual(
+		windowOperator.processRecord(
+			record("boundary", 1, Number.MIN_SAFE_INTEGER),
+		),
+		[],
+	);
+	const output = await windowOperator.processWatermark({
+		kind: "watermark",
+		timestamp: Number.MIN_SAFE_INTEGER + 1,
+	});
+	assert.deepEqual(
+		output.filter((element) => !("kind" in element)).map(({ value }) => value),
+		[`boundary@${Number.MIN_SAFE_INTEGER}:1`],
+	);
+});
+
+test("window record keys can be selected asynchronously", async () => {
+	const windowOperator = operator(assigners.tumbling, {
+		selector: async (value) => value.key,
+	});
+	const pending = windowOperator.processRecord(record("async-key", 5, 1));
+	assert.equal(typeof pending.then, "function");
+	assert.deepEqual(await pending, []);
+	assert.deepEqual(await fireAll(windowOperator), [
+		"async-key@0:5",
+		"watermark",
+	]);
 });

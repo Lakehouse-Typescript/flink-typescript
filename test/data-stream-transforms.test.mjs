@@ -357,6 +357,44 @@ test("keyed reduce forwards controls, restores accumulators, and validates resca
 	);
 });
 
+test("sync keyed reduce forwards controls and checkpoints restored integer-key state", async () => {
+	const reduced = harness((stream) =>
+		stream
+			.keyBySync(({ key }) => key)
+			.reduceSync((left, right) => ({
+				key: left.key,
+				count: left.count + right.count,
+			})),
+	);
+	const token = keyedValueToken(0);
+	const controls = [
+		{ kind: "side-output", tagId: "late", value: 0, timestamp: 0 },
+		{ kind: "watermark", timestamp: 5 },
+		{ kind: "watermark-status", status: "idle" },
+		{ kind: "checkpoint", checkpointId: 3n, states: new Map() },
+	];
+	const restoredState = new Map([
+		[
+			token,
+			{
+				key: 0,
+				value: { key: 0, count: 2 },
+			},
+		],
+	]);
+	const output = await collect(
+		reduced.registration.transform(
+			[{ value: { key: 0, count: 3 }, timestamp: 4 }, ...controls],
+			context({ restoredState: new Map([["operator:2", restoredState]]) }),
+		),
+	);
+	assert.deepEqual(output.slice(0, 4), [
+		{ value: { key: 0, count: 5 }, timestamp: 4 },
+		...controls.slice(0, 3),
+	]);
+	assert.equal(output[4]?.states.get("operator:2").get(token)?.value.count, 5);
+});
+
 test("window checkpoints restore fired windows for late updates and rescale", async () => {
 	const windowed = harness((stream) =>
 		stream

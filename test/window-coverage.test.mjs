@@ -250,6 +250,80 @@ test("global windows keep aggregate state across checkpoints without firing", as
 	assert.equal(restoredAccumulator.value, 5);
 });
 
+test("global window sync reductions update and restore their accumulator", async () => {
+	const windowed = harness((stream) =>
+		stream.windowGlobal().reduceSync((left, right) => left + right),
+	);
+	const first = await collect(
+		windowed.registration.transform(
+			[
+				{ value: 2, timestamp: undefined },
+				{ value: 3, timestamp: undefined },
+				{ kind: "checkpoint", checkpointId: 1n, states: new Map() },
+			],
+			context(),
+		),
+	);
+	const saved = first
+		.find((element) => element.kind === "checkpoint")
+		.states.get("operator:2");
+	const firstAccumulator = [...saved.windows.values()][0].windows.get(
+		Number.MIN_SAFE_INTEGER,
+	);
+	assert.equal(firstAccumulator.value, 5);
+
+	const restored = await collect(
+		windowed.registration.transform(
+			[
+				{ value: 4, timestamp: undefined },
+				{ kind: "checkpoint", checkpointId: 2n, states: new Map() },
+			],
+			context({ restoredState: new Map([["operator:2", saved]]) }),
+		),
+	);
+	const restoredState = restored
+		.find((element) => element.kind === "checkpoint")
+		.states.get("operator:2");
+	const restoredAccumulator = [
+		...restoredState.windows.values(),
+	][0].windows.get(Number.MIN_SAFE_INTEGER);
+	assert.equal(restoredAccumulator.value, 9);
+});
+
+test("sync session reductions extend and merge sessions after a watermark", async () => {
+	const windowed = harness((stream) =>
+		stream
+			.keyBy(() => 0)
+			.windowSession(5)
+			.reduceSync((left, right) => left + right),
+	);
+	const output = await collect(
+		windowed.registration.transform(
+			[
+				{ value: 1, timestamp: 0 },
+				{ kind: "watermark", timestamp: 2 },
+				{ value: 2, timestamp: 4 },
+				{ value: 4, timestamp: 10 },
+				{ value: 8, timestamp: 9 },
+				{ kind: "checkpoint", checkpointId: 1n, states: new Map() },
+			],
+			context(),
+		),
+	);
+	const saved = output
+		.find((element) => element.kind === "checkpoint")
+		.states.get("operator:2");
+	const sessions = [...saved.windows.values()][0].windows;
+	assert.deepEqual(
+		[...sessions].map(([start, window]) => ({
+			start,
+			end: window.end,
+			value: window.value,
+		})),
+		[{ start: 0, end: 15, value: 15 }],
+	);
+});
+
 test("window processors use window and global state, emit side outputs, and clear state", async () => {
 	const windowCount = new ValueStateDescriptor("window-count", 0);
 	const globalCount = new ValueStateDescriptor("global-count", 0);

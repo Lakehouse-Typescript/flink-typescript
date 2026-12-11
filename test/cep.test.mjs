@@ -462,6 +462,63 @@ test("CEP pattern builders validate names, conditions, and intervals", () => {
 	);
 });
 
+test("CEP emits one-stage matches and validates bounded event timestamps", async () => {
+	const singleStage = patternHarness(
+		Pattern.begin("match").where(({ id }) => id === "match"),
+	);
+	await singleStage.processElement({ id: "match" }, 5);
+	assert.deepEqual(singleStage.matches, [[["match"]]]);
+
+	const bounded = patternHarness(Pattern.begin("start").within(10));
+	await assert.rejects(
+		bounded.processElement({ id: "missing-timestamp" }, undefined),
+		/require timestamped records/u,
+	);
+	await assert.rejects(
+		bounded.processElement(
+			{ id: "unsafe-timestamp" },
+			Number.MAX_SAFE_INTEGER + 1,
+		),
+		/require safe integer timestamps/u,
+	);
+
+	const overflowing = patternHarness(Pattern.begin("start").within(10));
+	const timestamp = Number.MAX_SAFE_INTEGER - 5;
+	await overflowing.processElement({ id: "overflow" }, timestamp);
+	await assert.rejects(
+		overflowing.onTimer(timestamp),
+		/exceeds the event-time range/u,
+	);
+});
+
+test("CEP preserves followedBy state across older timestamps and clears next state", async () => {
+	const partial = {
+		nextStage: 1,
+		events: { start: [{ id: "start" }] },
+		startedAt: 10,
+		expiresAt: undefined,
+	};
+	const relaxed = patternHarness(
+		Pattern.begin("start")
+			.where(({ id }) => id === "start")
+			.followedBy("end")
+			.where(() => true),
+	);
+	relaxed.saved.update([partial]);
+	await relaxed.processElement({ id: "older" }, 5);
+	assert.deepEqual(relaxed.saved.value().partialMatches, [partial]);
+
+	const strict = patternHarness(
+		Pattern.begin("start")
+			.where(({ id }) => id === "start")
+			.next("end")
+			.where(() => true),
+	);
+	strict.saved.update([partial]);
+	await strict.processElement({ id: "older" }, 5);
+	assert.equal(strict.saved.value(), undefined);
+});
+
 /** Runs `run` and returns the serialized bytes of every value it cloned. */
 async function clonedBytes(run) {
 	const clone = globalThis.structuredClone;

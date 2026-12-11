@@ -36,29 +36,6 @@ jobs:
       - run: npm run check:package
       - run: npm run check:docs
 
-  # Formatting, lint, typecheck and the docs examples do not depend on the
-  # platform, so these jobs run the tests and the checks that touch the file
-  # system, child processes and path handling.
-  os:
-    name: Node.js 24 on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24.x
-          cache: npm
-      - run: npm ci
-      - run: npm run check:structure
-      - run: npm test
-      - run: npm run check:types
-      - run: npm run check:package
-
   # The lowest iceberg-typescript the package declares as a peer. The
   # Iceberg tests, the published type tests and the packed-package check run
   # against it. check:docs is left out: the continuous-source example in

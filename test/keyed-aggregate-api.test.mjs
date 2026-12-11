@@ -132,6 +132,37 @@ test("keyed sum, minimum, and maximum update records from their selected fields"
 	);
 });
 
+test("keyed reduceSync keeps running values for cached and fallback keys", async () => {
+	const values = [
+		{ key: 0, amount: 1 },
+		{ key: 0, amount: 2 },
+		{ key: 1_023, amount: 3 },
+		{ key: 1_023, amount: 4 },
+		{ key: 1_024, amount: 5 },
+		{ key: 1_024, amount: 6 },
+		{ key: -1, amount: 7 },
+		{ key: -1, amount: 8 },
+		{ key: 1.5, amount: 9 },
+		{ key: 1.5, amount: 10 },
+		{ key: "other", amount: 11 },
+		{ key: "other", amount: 12 },
+	];
+	const output = await run(
+		(stream) =>
+			stream
+				.keyBySync((value) => value.key)
+				.reduceSync((previous, current) => ({
+					...current,
+					amount: previous.amount + current.amount,
+				})),
+		values,
+	);
+	assert.deepEqual(
+		output.map(({ value }) => value.amount),
+		[1, 3, 3, 7, 5, 11, 7, 15, 9, 19, 11, 23],
+	);
+});
+
 test("keyed minBy and maxBy honor first-or-last ties and validate selector values", async () => {
 	const values = [
 		{ key: "a", id: "first", score: 2 },

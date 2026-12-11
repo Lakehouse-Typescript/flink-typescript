@@ -236,8 +236,11 @@ test("worker socket channels surface decode, write, and listener failures", asyn
 
 test("worker socket channels reject socket write callback errors", async () => {
 	class CallbackErrorSocket extends EventEmitter {
+		cork() {}
+		uncork() {}
+
 		write(_frame, callback) {
-			callback(new Error("write callback failed"));
+			callback?.(new Error("write callback failed"));
 			return true;
 		}
 
@@ -253,9 +256,11 @@ test("worker socket channels reject writes that finish after close", async () =>
 	class DelayedWriteSocket extends EventEmitter {
 		callback;
 		destroyed = false;
+		cork() {}
+		uncork() {}
 
 		write(_frame, callback) {
-			this.callback = callback;
+			if (callback) this.callback = callback;
 			return true;
 		}
 

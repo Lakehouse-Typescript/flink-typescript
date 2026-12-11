@@ -30,6 +30,7 @@ export function parallelKeyedOperator<T, U, K>(
 	runSubtask: KeyedSubtaskRunner<T, U>,
 	trackLateRecordsDropped = false,
 	recordInputInline = false,
+	keySelectorIsSync = false,
 ): AsyncIterable<StreamElement<U>> {
 	const run = (
 		taskInput: AsyncIterable<StreamElement<T>>,
@@ -59,6 +60,8 @@ export function parallelKeyedOperator<T, U, K>(
 			context.signal,
 			context.maxParallelism ?? parallelism,
 			true,
+			keySelectorIsSync,
+			context.inputIsExclusive ?? false,
 		);
 		if (!subtaskInput) {
 			throw new Error("Keyed input is missing for subtask 0");
@@ -75,6 +78,8 @@ export function parallelKeyedOperator<T, U, K>(
 				`keyed-operator-${operatorId}`,
 				operatorId,
 				context.maxParallelism ?? parallelism,
+				keySelectorIsSync,
+				context.inputIsExclusive ?? false,
 			)
 		: keyedShuffle(
 				input,
@@ -82,6 +87,9 @@ export function parallelKeyedOperator<T, U, K>(
 				selector,
 				context.signal,
 				context.maxParallelism ?? parallelism,
+				true,
+				keySelectorIsSync,
+				context.inputIsExclusive ?? false,
 			);
 	return mergeStreamElements(
 		workerSubtaskIndices(

@@ -383,7 +383,7 @@ export interface WindowRuntime<K, ACC, OUT> {
 		window: TimeWindow,
 		currentWatermark: number,
 	): Promise<StreamElement<OUT>[]>;
-	merge(
+	merge?(
 		key: K | undefined,
 		target: TimeWindow,
 		sources: readonly TimeWindow[],
@@ -1104,7 +1104,6 @@ export function createWindowValueRuntime<K, T>(): WindowRuntime<K, T, T> {
 			}),
 		],
 		clear: async () => [],
-		merge: () => {},
 		snapshot: () => undefined,
 		close: () => {},
 	};
@@ -1125,7 +1124,6 @@ export function createAggregateResultRuntime<K, T, ACC, OUT>(
 			}),
 		],
 		clear: async () => [],
-		merge: () => {},
 		snapshot: () => undefined,
 		close: () => {},
 	};

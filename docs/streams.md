@@ -72,9 +72,11 @@ Use a source that saves its read position to [resume from a checkpoint](checkpoi
   a source read it once per execution attempt.
 - Use `keyBy()` to group records before a keyed reduction, window, or
   process function. Roll up values with [keyed aggregations](state.md#rolling-aggregations).
-- For synchronous callbacks, `mapSync()`, `assignTimestampsSync()`,
-  `keyBySync()`, and window `reduceSync()` give the runtime a synchronous
-  execution path. The regular variants accept promise-returning callbacks.
+- For callbacks that return values directly, `mapSync()`, `filterSync()`,
+  `assignTimestampsSync()`, `keyBySync()`, and `reduceSync()` give the
+  runtime a synchronous execution path. `reduceSync()` is available after
+  `keyBy()` and on time windows. The regular methods also accept
+  promise-returning callbacks.
 
 ## Don't change shared records
 

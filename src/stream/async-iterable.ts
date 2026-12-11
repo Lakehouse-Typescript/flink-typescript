@@ -353,6 +353,120 @@ export function transformAsyncIterable<T, U>(
 	});
 }
 
+/** Transforms each input synchronously, while allowing asynchronous reads. */
+export function transformSyncAsyncIterable<T, U>(
+	input: AsyncIterable<T>,
+	transform: (value: T) => U | undefined,
+): AsyncIterable<U> {
+	return asMaybeAsyncIterable({
+		[Symbol.asyncIterator]() {
+			const upstream = input[Symbol.asyncIterator]();
+			const upstreamFastNext = (upstream as StreamFastNextIterator<T>)[
+				STREAM_FAST_NEXT
+			];
+			let completed = false;
+			let next: () => IteratorResult<U> | Promise<IteratorResult<U>>;
+			const done = (value?: unknown): IteratorResult<U> => ({
+				value: value as U | undefined,
+				done: true,
+			});
+			const yielded = (value: U): IteratorResult<U> => ({
+				value,
+				done: false,
+			});
+			const fail = (error: unknown): Promise<IteratorResult<U>> => {
+				completed = true;
+				return closeIterator(upstream).then(() => {
+					throw error;
+				});
+			};
+			const transformValue = (
+				value: T,
+			): IteratorResult<U> | Promise<IteratorResult<U>> | undefined => {
+				try {
+					const transformed = transform(value);
+					return transformed === undefined ? undefined : yielded(transformed);
+				} catch (error) {
+					return fail(error);
+				}
+			};
+			const consume = (
+				result: IteratorResult<T>,
+			): IteratorResult<U> | Promise<IteratorResult<U>> => {
+				if (result.done) {
+					completed = true;
+					return done();
+				}
+				const resultAfterTransform = transformValue(result.value);
+				return resultAfterTransform === undefined
+					? next()
+					: resultAfterTransform;
+			};
+			next = (): IteratorResult<U> | Promise<IteratorResult<U>> => {
+				if (completed) return done();
+				try {
+					while (true) {
+						const result = readStreamIteratorNext(upstream);
+						if (isPromiseLike(result)) {
+							return Promise.resolve(result).then(consume, fail);
+						}
+						if (result.done) {
+							completed = true;
+							return done();
+						}
+						const resultAfterTransform = transformValue(result.value);
+						if (resultAfterTransform === undefined) continue;
+						return resultAfterTransform;
+					}
+				} catch (error) {
+					return fail(error);
+				}
+			};
+			const fastNext = (
+				signal?: AbortSignal,
+				abortChecked = false,
+			): U | typeof STREAM_FAST_NEXT_DONE | undefined => {
+				if (completed) return STREAM_FAST_NEXT_DONE;
+				if (!upstreamFastNext) return undefined;
+				try {
+					while (true) {
+						const value = upstreamFastNext(signal, abortChecked);
+						if (value === STREAM_FAST_NEXT_DONE) {
+							completed = true;
+							return STREAM_FAST_NEXT_DONE;
+						}
+						if (value === undefined) return undefined;
+						const transformed = transform(value);
+						if (transformed !== undefined) return transformed;
+					}
+				} catch (error) {
+					completed = true;
+					detachCleanup(closeIterator(upstream));
+					throw error;
+				}
+			};
+			return {
+				next,
+				[STREAM_FAST_NEXT]: fastNext,
+				async return(value?: unknown): Promise<IteratorResult<U>> {
+					if (!completed) {
+						completed = true;
+						await closeIterator(upstream);
+					}
+					return done(value);
+				},
+				async throw(error?: unknown): Promise<IteratorResult<U>> {
+					if (!completed) {
+						completed = true;
+						await closeIterator(upstream);
+					}
+					throw error;
+				},
+			};
+		},
+	});
+}
+
 export async function* recordsFromElements<T>(
 	elements: AsyncIterable<StreamElement<T>>,
 	onCheckpoint?: (barrier: StreamCheckpointBarrier) => Promise<void>,

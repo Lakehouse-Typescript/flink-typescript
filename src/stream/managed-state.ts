@@ -2,7 +2,7 @@ import {
 	cloneCheckpointState,
 	isImmutableCheckpointValue,
 } from "./checkpoint-values.js";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, types as utilTypes } from "node:util";
 import { MetricRegistry } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";
 export { FileSpillStateBackend } from "./file-spill-state.js";
@@ -12,6 +12,67 @@ const SMALL_INTEGER_KEY_TOKENS = Array.from(
 	{ length: 4_096 },
 	(_, value) => `number:${value}`,
 );
+
+/** Copies flat keys directly; nested keys keep structured-clone semantics. */
+function cloneStateKey<K>(key: K): K {
+	if (key === null) return key;
+	if (typeof key !== "object") {
+		return typeof key === "function" || typeof key === "symbol"
+			? cloneCheckpointState(key)
+			: key;
+	}
+	if (utilTypes.isProxy(key)) {
+		return cloneCheckpointState(key);
+	}
+	if (Array.isArray(key)) {
+		if (Object.getPrototypeOf(key) !== Array.prototype) {
+			return cloneCheckpointState(key);
+		}
+		const names = Object.keys(key);
+		if (names.length !== key.length) return cloneCheckpointState(key);
+		for (let index = 0; index < names.length; index += 1) {
+			if (names[index] !== String(index)) return cloneCheckpointState(key);
+		}
+		const copy = new Array<unknown>(key.length);
+		for (let index = 0; index < key.length; index += 1) {
+			const descriptor = Object.getOwnPropertyDescriptor(key, String(index));
+			if (!descriptor) continue;
+			if (
+				!("value" in descriptor) ||
+				!isImmutableCheckpointValue(descriptor.value)
+			) {
+				return cloneCheckpointState(key);
+			}
+			copy[index] = descriptor.value;
+		}
+		return copy as K;
+	}
+	if (Object.getPrototypeOf(key) !== Object.prototype) {
+		return cloneCheckpointState(key);
+	}
+	const copy: Record<string, unknown> = {};
+	for (const name of Object.keys(key)) {
+		const descriptor = Object.getOwnPropertyDescriptor(key, name);
+		if (
+			!descriptor ||
+			!("value" in descriptor) ||
+			!isImmutableCheckpointValue(descriptor.value)
+		) {
+			return cloneCheckpointState(key);
+		}
+		if (name === "__proto__") {
+			Object.defineProperty(copy, name, {
+				value: descriptor.value,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} else {
+			copy[name] = descriptor.value;
+		}
+	}
+	return copy as K;
+}
 
 /** The kind of a state descriptor: value, list, or map state. */
 export type KeyedStateKind = "value" | "list" | "map";
@@ -485,7 +546,9 @@ export class UnsupportedOperatorStateRedistributionError extends Error {
 export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	private readonly entries = new Map<string, KeyedStateEntry<K>>();
 	private readonly descriptorKinds = new Map<string, KeyedStateKind>();
-	private activeKey: { readonly token: string; readonly key: K } | undefined;
+	private activeKeyToken: string | undefined;
+	private activeKeyValue: K | undefined;
+	private hasActiveKey = false;
 	private readonly metricGroup: MetricGroup;
 
 	constructor(
@@ -518,11 +581,15 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	setCurrentKey(key: K): void {
-		this.activeKey = { token: keyedValueToken(key), key };
+		this.activeKeyToken = keyedValueToken(key);
+		this.activeKeyValue = key;
+		this.hasActiveKey = true;
 	}
 
 	clearCurrentKey(): void {
-		this.activeKey = undefined;
+		this.activeKeyToken = undefined;
+		this.activeKeyValue = undefined;
+		this.hasActiveKey = false;
 	}
 
 	clearKey(key: K): void {
@@ -549,7 +616,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				);
 				let target = this.entries.get(targetToken);
 				if (!target) {
-					target = { key: cloneCheckpointState(targetKey), values: new Map() };
+					target = { key: cloneStateKey(targetKey), values: new Map() };
 					this.entries.set(targetToken, target);
 				}
 				const targetHasValue = target.values.has(name);
@@ -616,7 +683,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
 		const keys = [...this.entries.values()]
 			.filter(({ values }) => values.has(descriptor.name))
-			.map(({ key }) => cloneCheckpointState(key));
+			.map(({ key }) => cloneStateKey(key));
 		for (const key of keys) {
 			const token = keyedValueToken(key);
 			if (!this.entries.has(token)) continue;
@@ -648,7 +715,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		return {
 			value: () => {
 				const active = this.requireActiveKey();
-				const values = this.entries.get(active.token)?.values;
+				const values = this.entries.get(active)?.values;
 				if (!values?.has(descriptor.name)) {
 					return descriptor.defaultValue === undefined
 						? undefined
@@ -656,7 +723,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				}
 				return cloneCheckpointState(
 					this.readStateValue(
-						active.token,
+						active,
 						descriptor.name,
 						values.get(descriptor.name),
 					) as T,
@@ -746,16 +813,11 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		const active = this.requireActiveKey();
 		const values = this.valuesForCurrentKey(create);
 		const stored = values?.has(stateName)
-			? this.readStateValue(active.token, stateName, values.get(stateName))
+			? this.readStateValue(active, stateName, values.get(stateName))
 			: undefined;
 		if (stored === undefined && create) {
 			const map = new Map<string, { key: UK; value: UV }>();
-			this.writeStateValue(
-				active.token,
-				this.entries.get(active.token)!,
-				stateName,
-				map,
-			);
+			this.writeStateValue(active, this.entries.get(active)!, stateName, map);
 			return map;
 		}
 		if (stored !== undefined && !(stored instanceof Map)) {
@@ -856,17 +918,17 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			get: (key) => {
 				const active = activeKey(false);
 				const stored = active
-					? store.get(active.token, name, keyedValueToken(key))
+					? store.get(active, name, keyedValueToken(key))
 					: undefined;
 				return stored === undefined
 					? undefined
 					: cloneCheckpointState(stored.value as UV);
 			},
-			put: (key, value) => putEntry(activeKey(true)!.token, key, value),
+			put: (key, value) => putEntry(activeKey(true)!, key, value),
 			putAll: (items) => {
 				const additions = [...items];
 				if (additions.length === 0) return;
-				const { token } = activeKey(true)!;
+				const token = activeKey(true)!;
 				for (const [key, value] of additions) putEntry(token, key, value);
 			},
 			appendToList: (key, value) => {
@@ -877,7 +939,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					// Writes only the new item, so appends cost the same however
 					// long the list is.
 					const appended = store.append(
-						active.token,
+						active,
 						name,
 						token,
 						cloneCheckpointState(key),
@@ -886,10 +948,10 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					if (!appended) throw listAppendError(name);
 					return;
 				}
-				const stored = store.get(active.token, name, token);
+				const stored = store.get(active, name, token);
 				const list = stored?.value ?? [];
 				if (!Array.isArray(list)) throw listAppendError(name);
-				store.put(active.token, name, token, {
+				store.put(active, name, token, {
 					key: stored?.key ?? cloneCheckpointState(key),
 					value: [...list, item],
 				});
@@ -898,21 +960,19 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				const active = activeKey(false);
 				if (
 					active &&
-					store.delete(active.token, name, keyedValueToken(key)) &&
-					store.size(active.token, name) === 0
+					store.delete(active, name, keyedValueToken(key)) &&
+					store.size(active, name) === 0
 				) {
 					this.clearValue(name);
 				}
 			},
 			contains: (key) => {
 				const active = activeKey(false);
-				return active
-					? store.has(active.token, name, keyedValueToken(key))
-					: false;
+				return active ? store.has(active, name, keyedValueToken(key)) : false;
 			},
 			isEmpty: () => {
 				const active = activeKey(false);
-				return !active || store.size(active.token, name) === 0;
+				return !active || store.size(active, name) === 0;
 			},
 		};
 	}
@@ -949,7 +1009,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				);
 			}
 			entries.set(token, {
-				key: cloneCheckpointState(entry.key),
+				key: cloneStateKey(entry.key),
 				values,
 			});
 		}
@@ -973,38 +1033,44 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	private valuesForCurrentKey(
 		create: boolean,
 	): Map<string, unknown> | undefined {
-		const active = this.activeKey;
-		if (!active) {
-			throw new Error("Keyed state can only be used during a keyed callback");
-		}
-		let entry = this.entries.get(active.token);
-		if (!entry && create) {
-			entry = { key: cloneCheckpointState(active.key), values: new Map() };
-			this.entries.set(active.token, entry);
-		}
-		return entry?.values;
+		return this.entryForCurrentKey(create)?.values;
 	}
 
-	private requireActiveKey(): { readonly token: string; readonly key: K } {
-		const active = this.activeKey;
-		if (!active) {
+	private entryForCurrentKey(create: boolean): KeyedStateEntry<K> | undefined {
+		if (!this.hasActiveKey) {
 			throw new Error("Keyed state can only be used during a keyed callback");
 		}
-		return active;
+		const token = this.activeKeyToken!;
+		let entry = this.entries.get(token);
+		if (!entry && create) {
+			entry = {
+				key: cloneStateKey(this.activeKeyValue as K),
+				values: new Map(),
+			};
+			this.entries.set(token, entry);
+		}
+		return entry;
+	}
+
+	private requireActiveKey(): string {
+		if (!this.hasActiveKey) {
+			throw new Error("Keyed state can only be used during a keyed callback");
+		}
+		return this.activeKeyToken!;
 	}
 
 	private currentStateValue(name: string): unknown | undefined {
 		const active = this.requireActiveKey();
-		const entry = this.entries.get(active.token);
+		const entry = this.entries.get(active);
 		if (!entry?.values.has(name)) return undefined;
-		return this.readStateValue(active.token, name, entry.values.get(name));
+		return this.readStateValue(active, name, entry.values.get(name));
 	}
 
 	private setCurrentStateValue(name: string, value: unknown): void {
 		const active = this.requireActiveKey();
-		const values = this.valuesForCurrentKey(true)!;
-		const entry = this.entries.get(active.token)!;
-		this.writeStateValue(active.token, entry, name, value);
+		const entry = this.entryForCurrentKey(true)!;
+		const values = entry.values;
+		this.writeStateValue(active, entry, name, value);
 		if (!values.has(name)) values.set(name, value);
 	}
 
@@ -1019,7 +1085,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		if (storage?.append) {
 			const active = this.requireActiveKey();
 			const values = this.valuesForCurrentKey(true)!;
-			storage.append(active.token, name, additions);
+			storage.append(active, name, additions);
 			values.set(name, SPILLED_STATE_VALUE);
 			return;
 		}
@@ -1084,20 +1150,20 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	private clearValue(name: string): void {
-		const active = this.activeKey;
-		if (!active) {
+		if (!this.hasActiveKey) {
 			throw new Error("Keyed state can only be used during a keyed callback");
 		}
-		const entry = this.entries.get(active.token);
+		const active = this.activeKeyToken!;
+		const entry = this.entries.get(active);
 		if (!entry) {
 			return;
 		}
 		if (entry.values.get(name) === SPILLED_STATE_VALUE) {
-			this.stateValueStorage!.delete(active.token, name);
+			this.stateValueStorage!.delete(active, name);
 		}
 		entry.values.delete(name);
 		if (entry.values.size === 0) {
-			this.entries.delete(active.token);
+			this.entries.delete(active);
 		}
 	}
 }
@@ -1557,6 +1623,12 @@ function distributeOperatorStateValues(
  * keep producing the same token as every earlier build.
  */
 export function keyedValueToken(value: unknown): string {
+	if (typeof value === "string") {
+		return jsonEscapedCharacter.test(value)
+			? `string:${JSON.stringify(value)}`
+			: `string:"${value}"`;
+	}
+	if (typeof value === "number") return numberKeyToken(value);
 	const token = primitiveKeyToken(value);
 	if (token !== undefined) return token;
 	if (Array.isArray(value)) {
@@ -1765,7 +1837,20 @@ function encodeObjectKey(
 				"Stream object keys must be plain objects or supported collections",
 			);
 		}
-		const names = Object.keys(value).sort();
+		const names = Object.keys(value);
+		if (names.length === 0) return "object:{}";
+		if (names.length === 1) {
+			const name = names[0]!;
+			return `object:{${quoteKeyString(name)}:${encodeItem((value as Record<string, unknown>)[name])}}`;
+		}
+		if (names.length === 2) {
+			let first = names[0]!;
+			let second = names[1]!;
+			if (first > second) [first, second] = [second, first];
+			const record = value as Record<string, unknown>;
+			return `object:{${quoteKeyString(first)}:${encodeItem(record[first])},${quoteKeyString(second)}:${encodeItem(record[second])}}`;
+		}
+		names.sort();
 		let token = "object:{";
 		for (let index = 0; index < names.length; index += 1) {
 			const name = names[index]!;

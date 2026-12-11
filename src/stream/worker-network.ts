@@ -211,22 +211,34 @@ export class WorkerSocketChannel<TMessage> {
 	}
 
 	private writeFrame(kind: number, payload: Buffer): Promise<void> {
-		const frame = Buffer.allocUnsafe(payload.byteLength + frameHeaderBytes);
-		frame.writeUInt32BE(payload.byteLength, 0);
-		frame.writeUInt8(kind, 4);
-		payload.copy(frame, frameHeaderBytes);
+		const header = Buffer.allocUnsafe(frameHeaderBytes);
+		header.writeUInt32BE(payload.byteLength, 0);
+		header.writeUInt8(kind, 4);
 		return new Promise<void>((resolve, reject) => {
 			const pending = { reject: (error: Error) => reject(error) };
 			this.pendingWrites.add(pending);
+			let corked = false;
 			try {
-				this.socket.write(frame, (error?: Error | null) => {
+				this.socket.cork();
+				corked = true;
+				this.socket.write(header);
+				this.socket.write(payload, (error?: Error | null) => {
 					this.pendingWrites.delete(pending);
 					if (error) reject(error);
 					else if (this.closed) {
 						reject(this.failure!);
 					} else resolve();
 				});
+				this.socket.uncork();
+				corked = false;
 			} catch (error) {
+				if (corked) {
+					try {
+						this.socket.uncork();
+					} catch {
+						// Preserve the write error after releasing the cork.
+					}
+				}
 				this.pendingWrites.delete(pending);
 				reject(asError(error));
 			}

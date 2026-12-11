@@ -45,6 +45,7 @@ interface FusedStage {
 	readonly processElement: NonNullable<StreamNode["processElement"]>;
 	readonly processElementInPlace?: StreamNode["processElementInPlace"];
 	readonly processElementInPlaceSync: boolean;
+	readonly processRecordSync?: StreamNode["processRecordSync"];
 	readonly context: SourceContext;
 	readonly metrics: ReturnType<typeof createOperatorIoMetrics>;
 	/** The latest asynchronous call into the operator. */
@@ -73,6 +74,9 @@ function fusedStage(node: StreamNode, context: SourceContext): FusedStage {
 			processElementInPlace: node.processElementInPlace,
 		}),
 		processElementInPlaceSync: node.processElementInPlaceSync === true,
+		...(node.processRecordSync && {
+			processRecordSync: node.processRecordSync,
+		}),
 		context: operatorContext,
 		metrics: createOperatorIoMetrics(
 			subtaskMetricGroup(operatorContext.metricGroup, 0),
@@ -187,27 +191,24 @@ function twoInPlaceStagesTransform(
 	};
 }
 
-/** Runs a record through stages that all update records synchronously. */
-function processRecordInPlaceSync(
+/** Runs a record through stages with synchronous record handlers. */
+function processSynchronousRecordStages(
 	stages: readonly FusedStage[],
-	record: StreamRecord<unknown>,
-): void {
-	if (stages.length === 2) {
-		const first = stages[0]!;
-		const second = stages[1]!;
-		first.metrics.recordRecordInput();
-		first.processElementInPlace!(record, first.context);
-		first.metrics.recordRecordOutput();
-		second.metrics.recordRecordInput();
-		second.processElementInPlace!(record, second.context);
-		second.metrics.recordRecordOutput();
-		return;
-	}
+	input: StreamRecord<unknown>,
+): StreamRecord<unknown> | undefined {
+	let record = input;
 	for (const stage of stages) {
 		stage.metrics.recordRecordInput();
-		stage.processElementInPlace!(record, stage.context);
+		if (stage.processElementInPlaceSync) {
+			stage.processElementInPlace!(record, stage.context);
+		} else {
+			const next = stage.processRecordSync!(record, stage.context);
+			if (next === undefined) return undefined;
+			record = next;
+		}
 		stage.metrics.recordRecordOutput();
 	}
+	return record;
 }
 
 function fusedDone(value?: unknown): IteratorResult<StreamElement<unknown>> {
@@ -257,9 +258,7 @@ function fusedRecordIterator(
 	upstream: AsyncIterator<StreamElement<unknown>>,
 	stages: readonly FusedStage[],
 ): FusedRecordIterator {
-	const synchronousRecordStages =
-		stages.length > 0 &&
-		stages.every((stage) => stage.processElementInPlaceSync);
+	const synchronousRecordStages = canProcessRecordSynchronously(stages);
 	const transform = fusedTransform(stages, synchronousRecordStages);
 	const upstreamFastNext = (upstream as FusedRecordIterator)[STREAM_FAST_NEXT];
 	const upstreamRecordsOnly = () =>
@@ -354,8 +353,9 @@ function fusedRecordIterator(
 				}
 				if (fastRecordsOnly && synchronousRecordStages) {
 					const record = element as StreamRecord<unknown>;
-					processRecordInPlaceSync(stages, record);
-					return record;
+					const processed = processSynchronousRecordStages(stages, record);
+					if (processed !== undefined) return processed;
+					continue;
 				}
 				const processed = transform(element);
 				if (isPromiseLike(processed)) {
@@ -381,8 +381,11 @@ function fusedRecordIterator(
 		next: next as AsyncIterator<StreamElement<unknown>>["next"],
 		get [STREAM_FAST_NEXT_RECORDS_ONLY]() {
 			return (
-				stages.every((stage) => stage.processElementInPlace !== undefined) &&
-				upstreamRecordsOnly()
+				stages.every(
+					(stage) =>
+						stage.processElementInPlace !== undefined ||
+						stage.processRecordSync !== undefined,
+				) && upstreamRecordsOnly()
 			);
 		},
 		[STREAM_FAST_NEXT]: fastNext,
@@ -395,4 +398,15 @@ function fusedRecordIterator(
 			throw error;
 		},
 	};
+}
+
+function canProcessRecordSynchronously(stages: readonly FusedStage[]): boolean {
+	return (
+		stages.length > 0 &&
+		stages.every(
+			(stage) =>
+				stage.processElementInPlaceSync ||
+				stage.processRecordSync !== undefined,
+		)
+	);
 }

@@ -31,7 +31,12 @@ export function createStreamExecutionEnvironment(runtime) {
 	env
 		.fromSequence(1n, BigInt(keyCount * recordsPerKey))
 		.setParallelism(2)
-		.map((sequence) => ({ key: Number(sequence % BigInt(keyCount)), count: 1 }))
+		.map(async (sequence) => {
+			if (sequence % 64n === 0n) {
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			return { key: Number(sequence % BigInt(keyCount)), count: 1 };
+		})
 		.setParallelism(2)
 		.keyBy((record) => record.key)
 		.setParallelism(2)

@@ -110,7 +110,7 @@ async function runOnce(name, recordCount, validate) {
 
 function buildWorkload(environment, name, recordCount) {
 	if (name === "mapFilterKeyByReduce") {
-		return environment
+		const mapped = environment
 			.fromSource(
 				generatedParallelSource(recordCount, (index) => ({
 					key: index % 1_000,
@@ -118,18 +118,20 @@ function buildWorkload(environment, name, recordCount) {
 				})),
 				"Map Filter KeyBy Reduce Source",
 			)
-			.mapSync((record) => ({ key: record.key, value: record.value + 1 }))
-			.filter((record) => record.value % 2 === 0)
-			.keyBySync((record) => record.key)
-			.reduce(sumRecords, "Keyed Reduce");
+			.mapSync((record) => ({ key: record.key, value: record.value + 1 }));
+		const keyed = filterSyncIfAvailable(
+			mapped,
+			(record) => record.value % 2 === 0,
+		).keyBySync((record) => record.key);
+		return reduceSyncIfAvailable(keyed, sumRecords, "Keyed Reduce");
 	}
 
 	if (name === "checkpointedSource") {
-		return environment
+		const mapped = environment
 			.enableCheckpointing(5)
 			.fromSource(checkpointedRangeSource(recordCount), "Checkpointed Source")
-			.mapSync((record) => ({ key: record.key, value: record.value + 1 }))
-			.filter((record) => record.value % 2 === 0);
+			.mapSync((record) => ({ key: record.key, value: record.value + 1 }));
+		return filterSyncIfAvailable(mapped, (record) => record.value % 2 === 0);
 	}
 
 	if (name === "tupleKeyBy") {
@@ -353,6 +355,18 @@ function createArrayKeyRangeSource(start, end, keyCount) {
 
 function sumRecords(previous, current) {
 	return { key: previous.key, value: previous.value + current.value };
+}
+
+function filterSyncIfAvailable(stream, predicate) {
+	return typeof stream.filterSync === "function"
+		? stream.filterSync(predicate)
+		: stream.filter(predicate);
+}
+
+function reduceSyncIfAvailable(stream, reducer, name) {
+	return typeof stream.reduceSync === "function"
+		? stream.reduceSync(reducer, name)
+		: stream.reduce(reducer, name);
 }
 
 function benchmarkParallelSink(collect) {

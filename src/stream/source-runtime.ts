@@ -867,82 +867,255 @@ function sourceEventElement<T>(
  * snapshots before each asynchronous read so that the barrier can be emitted
  * without waiting for that read.
  */
-async function* readCheckpointedRecords<T>(
+function readCheckpointedRecords<T>(
 	read: SourceRead<T>,
-): AsyncGenerator<StreamElement<T>, void, unknown> {
-	const { context } = read;
+): AsyncIterable<StreamElement<T>> {
+	return {
+		[Symbol.asyncIterator]: () =>
+			new CheckpointedSourceIterator(read) as AsyncIterator<StreamElement<T>>,
+	};
+}
+
+interface OpenedCheckpointedSource<T> {
+	readonly session: SourceCheckpointSession<T>;
+	readonly iterator: Iterator<T> | AsyncIterator<T>;
+	readonly synchronous: boolean;
+}
+
+async function openCheckpointedSource<T>(
+	read: SourceRead<T>,
+): Promise<OpenedCheckpointedSource<T>> {
 	const session = await SourceCheckpointSession.open(read);
-	const { iterator, synchronous } = await session.openInput(async () =>
+	const opened = await session.openInput(async () =>
 		sourceIterator(await openSourceInput(read)),
 	);
 	read.onReadMode?.(false);
 	try {
 		await session.snapshot();
 	} catch (error) {
-		await session.abort(error, iterator);
+		await session.abort(error, opened.iterator);
 		throw error;
 	}
+	return { session, ...opened };
+}
+
+/**
+ * Reads synchronous checkpointed inputs without making each record read
+ * asynchronous. Checkpoint and terminal barriers remain asynchronous steps.
+ */
+class CheckpointedSourceIterator<T> {
+	private initialization: Promise<void> | undefined;
+	private session: SourceCheckpointSession<T> | undefined;
+	private iterator: Iterator<T> | AsyncIterator<T> | undefined;
+	private asyncDelegate: AsyncIterator<StreamElement<T>> | undefined;
+	private asyncDelegateStarted = false;
+	private finishPromise: Promise<void> | undefined;
+	private closeRequested = false;
+	private barrierOnRequest = true;
+	private sourceFinished = false;
+	private terminalBarrierEmitted = false;
+	private finished = false;
+
+	constructor(private readonly read: SourceRead<T>) {}
+
+	next():
+		| IteratorResult<StreamElement<T>>
+		| Promise<IteratorResult<StreamElement<T>>> {
+		if (this.finished) return doneResult();
+		if (!this.session) return this.initialize().then(() => this.next());
+		if (this.closeRequested) return this.return();
+		const asyncDelegate = this.asyncDelegate;
+		if (asyncDelegate) {
+			this.asyncDelegateStarted = true;
+			return asyncDelegate.next();
+		}
+		return this.nextSynchronous();
+	}
+
+	return(value?: unknown): Promise<IteratorResult<StreamElement<T>>> {
+		if (this.finished) return Promise.resolve({ value, done: true });
+		this.closeRequested = true;
+		if (!this.session) {
+			if (!this.initialization) {
+				this.finished = true;
+				return Promise.resolve({ value, done: true });
+			}
+			return this.initialization.then(
+				() => this.return(value),
+				() => ({ value, done: true }),
+			);
+		}
+		const asyncDelegate = this.asyncDelegate;
+		if (asyncDelegate && this.asyncDelegateStarted) {
+			this.finished = true;
+			return Promise.resolve(
+				asyncDelegate.return?.(value) ?? { value, done: true },
+			);
+		}
+		this.finished = true;
+		return this.finishSession(this.sourceFinished).then(() => ({
+			value,
+			done: true,
+		}));
+	}
+
+	throw(error?: unknown): Promise<IteratorResult<StreamElement<T>>> {
+		if (this.finished) return Promise.reject(error);
+		this.closeRequested = true;
+		if (!this.session) {
+			if (!this.initialization) {
+				this.finished = true;
+				return Promise.reject(error);
+			}
+			return this.initialization.then(
+				() => this.throw(error),
+				() => Promise.reject(error),
+			);
+		}
+		const asyncDelegate = this.asyncDelegate;
+		if (asyncDelegate && this.asyncDelegateStarted) {
+			this.finished = true;
+			return asyncDelegate.throw?.(error) ?? Promise.reject(error);
+		}
+		this.finished = true;
+		return this.finishSession(this.sourceFinished).then(() =>
+			Promise.reject(error),
+		);
+	}
+
+	private initialize(): Promise<void> {
+		if (this.initialization) return this.initialization;
+		this.initialization = openCheckpointedSource(this.read).then(
+			({ session, iterator, synchronous }) => {
+				this.session = session;
+				this.iterator = iterator;
+				this.barrierOnRequest =
+					this.read.checkpointable!.checkpointMode !== "end";
+				if (!synchronous) {
+					this.asyncDelegate = readCheckpointedRecordsFromOpen(
+						this.read,
+						session,
+						iterator,
+					)[Symbol.asyncIterator]();
+				}
+			},
+			(error: unknown) => {
+				this.finished = true;
+				throw error;
+			},
+		);
+		return this.initialization;
+	}
+
+	private nextSynchronous():
+		| IteratorResult<StreamElement<T>>
+		| Promise<IteratorResult<StreamElement<T>>> {
+		if (this.closeRequested) return this.return();
+		const session = this.session!;
+		if (this.sourceFinished) {
+			if (!this.terminalBarrierEmitted) {
+				this.terminalBarrierEmitted = true;
+				return session.terminalBarrier().then(
+					(value) => ({ value, done: false }),
+					(error: unknown) => this.fail(error, true),
+				);
+			}
+			this.finished = true;
+			return this.finishSession(true).then(() => doneResult());
+		}
+		try {
+			this.read.context.signal.throwIfAborted();
+			const pending = session.capturePending();
+			if (pending !== undefined && this.barrierOnRequest) {
+				if (session.safeStateIsCurrent) {
+					return { value: session.barrier(pending), done: false };
+				}
+				return session.snapshot(pending).then(
+					() => {
+						try {
+							return { value: session.barrier(pending), done: false };
+						} catch (error) {
+							return this.fail(error, false);
+						}
+					},
+					(error: unknown) => this.fail(error, false),
+				);
+			}
+			const result = (this.iterator as Iterator<T>).next();
+			this.read.context.signal.throwIfAborted();
+			if (result.done) {
+				this.sourceFinished = true;
+				return this.nextSynchronous();
+			}
+			session.markRecordEmitted();
+			return {
+				value: session.output({ value: result.value, timestamp: undefined }),
+				done: false,
+			};
+		} catch (error) {
+			return this.fail(error, this.sourceFinished);
+		}
+	}
+
+	private fail(error: unknown, sourceFinished: boolean): Promise<never> {
+		this.finished = true;
+		return this.finishSession(sourceFinished).then(() => {
+			throw error;
+		});
+	}
+
+	private finishSession(sourceFinished: boolean): Promise<void> {
+		this.finishPromise ??= this.session!.finish(this.iterator!, sourceFinished);
+		return this.finishPromise;
+	}
+}
+
+async function* readCheckpointedRecordsFromOpen<T>(
+	read: SourceRead<T>,
+	session: SourceCheckpointSession<T>,
+	iterator: Iterator<T> | AsyncIterator<T>,
+): AsyncGenerator<StreamElement<T>, void, unknown> {
+	const context = read.context;
 	const checkpointMode = read.checkpointable!.checkpointMode;
 	const barrierOnRequest = checkpointMode !== "end";
 	let sourceFinished = false;
 	try {
-		if (synchronous) {
-			const syncIterator = iterator as Iterator<T>;
-			while (true) {
-				context.signal.throwIfAborted();
-				const pending = session.capturePending();
-				if (pending !== undefined && barrierOnRequest) {
-					if (!session.safeStateIsCurrent) await session.snapshot(pending);
-					yield session.barrier(pending);
-					continue;
-				}
-				const result = syncIterator.next();
-				context.signal.throwIfAborted();
-				if (result.done) {
-					sourceFinished = true;
-					break;
-				}
-				session.markRecordEmitted();
-				yield session.output({ value: result.value, timestamp: undefined });
-			}
-		} else {
-			const snapshotBeforeRead = checkpointMode === undefined;
-			let next = prefetchSourceValue(iterator, context.signal);
-			while (true) {
-				context.signal.throwIfAborted();
-				const event = await session.readEvent(next);
-				if (event.kind === "checkpoint-request") {
-					session.pendingCheckpointId = event.checkpointId;
-					if (barrierOnRequest) {
-						if (!session.safeStateIsCurrent) {
-							await session.snapshot(event.checkpointId);
-						}
-						yield session.barrier(event.checkpointId);
+		const snapshotBeforeRead = checkpointMode === undefined;
+		let next = prefetchSourceValue(iterator, context.signal);
+		while (true) {
+			context.signal.throwIfAborted();
+			const event = await session.readEvent(next);
+			if (event.kind === "checkpoint-request") {
+				session.pendingCheckpointId = event.checkpointId;
+				if (barrierOnRequest) {
+					if (!session.safeStateIsCurrent) {
+						await session.snapshot(event.checkpointId);
 					}
-					continue;
+					yield session.barrier(event.checkpointId);
 				}
-				session.capturePending();
-				if (event.result.done) {
-					sourceFinished = true;
-					break;
-				}
-				context.signal.throwIfAborted();
-				if (snapshotBeforeRead) {
-					await session.snapshot(session.pendingCheckpointId);
-				} else {
-					session.markRecordEmitted();
-				}
-				yield session.output({
-					value: event.result.value,
-					timestamp: undefined,
-				});
-				const pending = session.capturePending();
-				if (pending !== undefined && barrierOnRequest) {
-					if (!session.safeStateIsCurrent) await session.snapshot(pending);
-					yield session.barrier(pending);
-				}
-				next = prefetchSourceValue(iterator, context.signal);
+				continue;
 			}
+			session.capturePending();
+			if (event.result.done) {
+				sourceFinished = true;
+				break;
+			}
+			context.signal.throwIfAborted();
+			if (snapshotBeforeRead) {
+				await session.snapshot(session.pendingCheckpointId);
+			} else {
+				session.markRecordEmitted();
+			}
+			yield session.output({
+				value: event.result.value,
+				timestamp: undefined,
+			});
+			const pending = session.capturePending();
+			if (pending !== undefined && barrierOnRequest) {
+				if (!session.safeStateIsCurrent) await session.snapshot(pending);
+				yield session.barrier(pending);
+			}
+			next = prefetchSourceValue(iterator, context.signal);
 		}
 		yield await session.terminalBarrier();
 	} finally {

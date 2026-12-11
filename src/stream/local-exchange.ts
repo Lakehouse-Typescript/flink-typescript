@@ -28,7 +28,9 @@ import type { MaybePromise, StreamElement, StreamRecord } from "./types.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
 import { isStreamControlElement, isPromiseLike } from "./types.js";
 
-const exchangeQueueCapacity = 256;
+const maxExchangeQueueCapacity = 1_024;
+const minExchangeQueueCapacity = 256;
+const exchangeQueueSlotBudget = 8_192;
 const workerExchangeBatchFlushIntervalMs = 10;
 const missingRoutedKey = { found: false, key: undefined } as const;
 export const MAX_PARALLELISM = 32_768;
@@ -37,6 +39,17 @@ export const FLINK_KEY_GROUP_HASH_ALGORITHM = "flink-murmur-v1" as const;
 export type KeyGroupHashAlgorithm =
 	| typeof FLINK_KEY_GROUP_HASH_ALGORITHM
 	| "token-fnv-v1";
+
+function exchangeQueueCapacityForParallelism(parallelism: number): number {
+	let capacity = minExchangeQueueCapacity;
+	while (
+		capacity < maxExchangeQueueCapacity &&
+		capacity * 2 * parallelism <= exchangeQueueSlotBudget
+	) {
+		capacity *= 2;
+	}
+	return capacity;
+}
 
 type KeyPartitioner = ((key: unknown) => number) & {
 	readonly smallIntegerPartitions: Int32Array;
@@ -52,6 +65,8 @@ export type StreamEdgePartitioner =
 	| {
 			readonly kind: "keyed";
 			readonly selectKey: (value: unknown) => MaybePromise<unknown>;
+			readonly selectKeySync?: boolean;
+			readonly tagKeyInPlace?: boolean;
 			readonly maxParallelism: number;
 	  }
 	| {
@@ -115,6 +130,8 @@ export function partitionStream<T>(
 		return exchangeRecords(input, downstreamParallelism, signal, {
 			keyed: {
 				selectKey: partitioner.selectKey,
+				selectKeySync: partitioner.selectKeySync ?? false,
+				tagKeyInPlace: partitioner.tagKeyInPlace ?? false,
 				partitionKey: createKeyPartitioner(
 					downstreamParallelism,
 					partitioner.maxParallelism,
@@ -446,16 +463,28 @@ export function keyedShuffle<T, K>(
 	signal: AbortSignal,
 	maxParallelism = parallelism,
 	tagSingleSubtaskRecords = true,
+	keySelectorIsSync = false,
+	tagKeyInPlace = false,
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateKeyGroupParallelism(parallelism, maxParallelism);
 	if (parallelism === 1) {
 		return tagSingleSubtaskRecords
-			? [withRoutedKeys(input, keySelector, signal)]
+			? [
+					withRoutedKeys(
+						input,
+						keySelector,
+						signal,
+						keySelectorIsSync,
+						tagKeyInPlace,
+					),
+				]
 			: [input];
 	}
 	return exchangeRecords(input, parallelism, signal, {
 		keyed: {
 			selectKey: keySelector as (value: T) => MaybePromise<unknown>,
+			selectKeySync: keySelectorIsSync,
+			tagKeyInPlace,
 			partitionKey: createKeyPartitioner(parallelism, maxParallelism),
 			tagKey: true,
 		},
@@ -470,13 +499,20 @@ function withRoutedKeys<T, K>(
 	input: AsyncIterable<StreamElement<T>>,
 	keySelector: (value: T) => MaybePromise<K>,
 	signal: AbortSignal,
+	keySelectorIsSync = false,
+	tagKeyInPlace = false,
 ): AsyncIterable<StreamElement<T>> {
 	const tag = (element: StreamElement<T>): MaybePromise<StreamElement<T>> => {
 		if (isStreamControlElement(element)) return element;
 		const selected = keySelector(element.value);
+		if (keySelectorIsSync) {
+			return withRoutedKey(element, selected as K, !tagKeyInPlace);
+		}
 		return isPromiseLike(selected)
-			? Promise.resolve(selected).then((key) => withRoutedKey(element, key))
-			: withRoutedKey(element, selected);
+			? Promise.resolve(selected).then((key) =>
+					withRoutedKey(element, key, !tagKeyInPlace),
+				)
+			: withRoutedKey(element, selected, !tagKeyInPlace);
 	};
 	return transformAsyncIterable(readsWithAbort(input, signal), tag);
 }
@@ -521,6 +557,8 @@ export function workerKeyedShuffle<T, K>(
 	exchangeId: string,
 	targetOperatorId: number,
 	maxParallelism = parallelism,
+	keySelectorIsSync = false,
+	tagKeyInPlace = false,
 ): readonly AsyncIterable<StreamElement<T>>[] {
 	validateKeyGroupParallelism(parallelism, maxParallelism);
 	if (workerRuntime.workerCount === 1) {
@@ -530,10 +568,22 @@ export function workerKeyedShuffle<T, K>(
 			keySelector,
 			signal,
 			maxParallelism,
+			true,
+			keySelectorIsSync,
+			tagKeyInPlace,
 		);
 	}
 	return workerDistributeStreams(
-		keyedShuffle(input, parallelism, keySelector, signal, maxParallelism),
+		keyedShuffle(
+			input,
+			parallelism,
+			keySelector,
+			signal,
+			maxParallelism,
+			true,
+			keySelectorIsSync,
+			tagKeyInPlace,
+		),
 		signal,
 		workerRuntime,
 		exchangeId,
@@ -787,10 +837,20 @@ async function sendPartitionToWorker<T>(
 ): Promise<void> {
 	const exchange = workerRuntime.exchange;
 	let batch: StreamElement<T>[] = [];
+	let batchFlush: BatchFlush | undefined;
+	const clearBatchFlush = (): void => {
+		if (batchFlush === undefined) return;
+		clearTimeout(batchFlush.timer);
+		batchFlush = undefined;
+	};
 	const flushBatch = async (): Promise<void> => {
-		if (batch.length === 0) return;
+		if (batch.length === 0) {
+			clearBatchFlush();
+			return;
+		}
 		const elements = batch;
 		batch = [];
+		clearBatchFlush();
 		await exchange.sendBatch(
 			exchangeId,
 			0,
@@ -808,8 +868,17 @@ async function sendPartitionToWorker<T>(
 	try {
 		while (true) {
 			signal.throwIfAborted();
-			const event =
-				batch.length === 0 ? await nextInput : await raceBatchFlush(nextInput);
+			let event: WorkerExchangeInputEvent<T> | { readonly kind: "flush" };
+			if (batch.length === 0) {
+				event = await nextInput;
+			} else {
+				let flush = batchFlush;
+				if (flush === undefined) {
+					flush = createBatchFlush();
+					batchFlush = flush;
+				}
+				event = await raceBatchFlush(nextInput, flush);
+			}
 			if (event.kind === "flush") {
 				await flushBatch();
 				continue;
@@ -839,6 +908,7 @@ async function sendPartitionToWorker<T>(
 			}
 		}
 	} finally {
+		clearBatchFlush();
 		if (!inputCompleted) {
 			closeAsyncIteratorWithoutWaiting(inputIterator);
 		}
@@ -846,22 +916,31 @@ async function sendPartitionToWorker<T>(
 	await flushBatch();
 }
 
-/** Waits for the next input, or for the time to flush a partial batch. */
-async function raceBatchFlush<T>(
-	nextInput: Promise<WorkerExchangeInputEvent<T>>,
-): Promise<WorkerExchangeInputEvent<T> | { readonly kind: "flush" }> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const flushTimeout = new Promise<{ readonly kind: "flush" }>((resolve) => {
-		timer = setTimeout(
-			() => resolve({ kind: "flush" }),
-			workerExchangeBatchFlushIntervalMs,
-		);
+/** A partial batch's reusable idle flush timer. */
+interface BatchFlush {
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly promise: Promise<{ readonly kind: "flush" }>;
+}
+
+function createBatchFlush(): BatchFlush {
+	let resolveFlush!: (event: { readonly kind: "flush" }) => void;
+	const promise = new Promise<{ readonly kind: "flush" }>((resolve) => {
+		resolveFlush = resolve;
 	});
-	try {
-		return await Promise.race([nextInput, flushTimeout]);
-	} finally {
-		clearTimeout(timer);
-	}
+	const timer = setTimeout(
+		() => resolveFlush({ kind: "flush" }),
+		workerExchangeBatchFlushIntervalMs,
+	);
+	return { timer, promise };
+}
+
+/** Waits for the next input, or for the time to flush a partial batch. */
+function raceBatchFlush<T>(
+	nextInput: Promise<WorkerExchangeInputEvent<T>>,
+	batchFlush: BatchFlush,
+): Promise<WorkerExchangeInputEvent<T> | { readonly kind: "flush" }> {
+	batchFlush.timer.refresh();
+	return Promise.race([nextInput, batchFlush.promise]);
 }
 
 async function* emptyStream<T>(): AsyncGenerator<
@@ -915,6 +994,8 @@ type RecordRouter<T> = (record: StreamRecord<T>) => MaybePromise<number>;
 
 interface KeyedRecordRoute<T> {
 	readonly selectKey: (value: T) => MaybePromise<unknown>;
+	readonly selectKeySync: boolean;
+	readonly tagKeyInPlace: boolean;
 	readonly partitionKey: (key: unknown) => number;
 	/** Attach the key to each record so the keyed operator can reuse it. */
 	readonly tagKey: boolean;
@@ -961,9 +1042,10 @@ class RecordExchange<T> {
 		private readonly signal: AbortSignal,
 		route: ExchangeRoute<T>,
 	) {
+		const queueCapacity = exchangeQueueCapacityForParallelism(parallelism);
 		this.queues = Array.from(
 			{ length: parallelism },
-			() => new ExchangeQueue<StreamElement<T>>(exchangeQueueCapacity),
+			() => new ExchangeQueue<StreamElement<T>>(queueCapacity),
 		);
 		this.producerSignal = this.producerController.signal;
 		this.routeRecord = route.routeRecord;
@@ -1108,33 +1190,81 @@ class RecordExchange<T> {
 		let endedReaderCount = 0;
 		let nextReader = readerSet.nextIndex;
 		let prefetchedCount = readerSet.prefetchedCount;
-		while (endedReaderCount < readerCount) {
+		while (prefetchedCount > 0) {
 			if (signal.aborted) throw signal.reason;
 			let readerIndex = -1;
 			let element: StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined;
-			if (prefetchedCount > 0) {
-				// Records read ahead while the source opened come first.
-				for (let attempt = 0; attempt < readerCount; attempt += 1) {
-					const candidate = nextReader;
-					nextReader = (candidate + 1) % readerCount;
-					element = readerSet.takePrefetched(candidate);
-					if (element !== undefined) {
-						readerIndex = candidate;
-						break;
-					}
+			// Records read ahead while the source opened come first.
+			for (let attempt = 0; attempt < readerCount; attempt += 1) {
+				const candidate = nextReader;
+				nextReader = (candidate + 1) % readerCount;
+				element = readerSet.takePrefetched(candidate);
+				if (element !== undefined) {
+					readerIndex = candidate;
+					break;
 				}
-				if (readerIndex < 0) {
-					throw new Error("A direct source reader lost a prefetched record");
-				}
-				prefetchedCount -= 1;
-			} else {
-				while (endedReaders[nextReader]) {
-					nextReader = (nextReader + 1) % readerCount;
-				}
-				readerIndex = nextReader;
-				nextReader = (readerIndex + 1) % readerCount;
-				element = readers[readerIndex]!(signal, true);
 			}
+			if (readerIndex < 0) {
+				throw new Error("A direct source reader lost a prefetched record");
+			}
+			prefetchedCount -= 1;
+			if (element === STREAM_FAST_NEXT_DONE) {
+				endedReaders[readerIndex] = 1;
+				endedReaderCount += 1;
+				continue;
+			}
+			if (element === undefined) {
+				throw new Error("A no-fallback source reader returned no record");
+			}
+			const pushed = this.pushKeyedRecord(element as StreamRecord<T>);
+			if (pushed) await pushed;
+		}
+		if (readerCount === 4) {
+			while (endedReaderCount === 0) {
+				if (signal.aborted) throw signal.reason;
+				const readerIndex = nextReader;
+				nextReader = (readerIndex + 1) & 3;
+				const element = readers[readerIndex]!(signal, true);
+				if (element === STREAM_FAST_NEXT_DONE) {
+					endedReaders[readerIndex] = 1;
+					endedReaderCount += 1;
+					break;
+				}
+				if (element === undefined) {
+					throw new Error("A no-fallback source reader returned no record");
+				}
+				const pushed = this.pushKeyedRecord(element as StreamRecord<T>);
+				if (pushed) await pushed;
+			}
+		} else {
+			while (readerCount > 0 && endedReaderCount === 0) {
+				if (signal.aborted) throw signal.reason;
+				const readerIndex = nextReader;
+				nextReader = readerIndex + 1;
+				if (nextReader === readerCount) nextReader = 0;
+				const element = readers[readerIndex]!(signal, true);
+				if (element === STREAM_FAST_NEXT_DONE) {
+					endedReaders[readerIndex] = 1;
+					endedReaderCount += 1;
+					break;
+				}
+				if (element === undefined) {
+					throw new Error("A no-fallback source reader returned no record");
+				}
+				const pushed = this.pushKeyedRecord(element as StreamRecord<T>);
+				if (pushed) await pushed;
+			}
+		}
+		while (endedReaderCount < readerCount) {
+			if (signal.aborted) throw signal.reason;
+			while (endedReaders[nextReader]) {
+				nextReader += 1;
+				if (nextReader === readerCount) nextReader = 0;
+			}
+			const readerIndex = nextReader;
+			nextReader = readerIndex + 1;
+			if (nextReader === readerCount) nextReader = 0;
+			const element = readers[readerIndex]!(signal, true);
 			if (element === STREAM_FAST_NEXT_DONE) {
 				endedReaders[readerIndex] = 1;
 				endedReaderCount += 1;
@@ -1160,7 +1290,16 @@ class RecordExchange<T> {
 	}
 
 	private pushKeyedRecord(record: StreamRecord<T>): void | Promise<void> {
-		const key = this.keyed!.selectKey(record.value);
+		const keyed = this.keyed!;
+		const key = keyed.selectKey(record.value);
+		if (keyed.selectKeySync) {
+			const queue = this.queues[keyed.partitionKey(key)]!;
+			return queue.push(
+				keyed.tagKey
+					? withRoutedKey(record, key, !keyed.tagKeyInPlace)
+					: record,
+			);
+		}
 		return isPromiseLike(key)
 			? Promise.resolve(key).then((resolved) =>
 					this.pushWithKey(record, resolved),
@@ -1174,7 +1313,9 @@ class RecordExchange<T> {
 	): void | Promise<void> {
 		const keyed = this.keyed!;
 		const queue = this.queues[keyed.partitionKey(key)]!;
-		return queue.push(keyed.tagKey ? withRoutedKey(record, key) : record);
+		return queue.push(
+			keyed.tagKey ? withRoutedKey(record, key, !keyed.tagKeyInPlace) : record,
+		);
 	}
 
 	private consumer(
@@ -1312,10 +1453,16 @@ function keyPartitionForKey(
 	);
 }
 
+const smallIntegerPartitionCache = new Map<number, KeyPartitioner>();
+const smallIntegerPartitionCacheLimit = 64;
+
 function createKeyPartitioner(
 	parallelism: number,
 	maxParallelism: number,
 ): KeyPartitioner {
+	const cacheKey = parallelism * (MAX_PARALLELISM + 1) + maxParallelism;
+	const cachedPartitioner = smallIntegerPartitionCache.get(cacheKey);
+	if (cachedPartitioner !== undefined) return cachedPartitioner;
 	const smallIntegerPartitions = new Int32Array(4_096);
 	for (let integer = 0; integer < smallIntegerPartitions.length; integer += 1) {
 		smallIntegerPartitions[integer] = keyPartitionForKey(
@@ -1323,6 +1470,10 @@ function createKeyPartitioner(
 			parallelism,
 			maxParallelism,
 		);
+	}
+	if (smallIntegerPartitionCache.size >= smallIntegerPartitionCacheLimit) {
+		const oldestKey = smallIntegerPartitionCache.keys().next().value;
+		if (oldestKey !== undefined) smallIntegerPartitionCache.delete(oldestKey);
 	}
 	const partitionKey = ((key: unknown) => {
 		if (
@@ -1339,6 +1490,7 @@ function createKeyPartitioner(
 	Object.defineProperty(partitionKey, "smallIntegerPartitions", {
 		value: smallIntegerPartitions,
 	});
+	smallIntegerPartitionCache.set(cacheKey, partitionKey);
 	return partitionKey;
 }
 

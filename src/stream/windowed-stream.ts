@@ -29,6 +29,7 @@ import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { keyedValueToken } from "./managed-state.js";
 import type { StateValueStorage } from "./managed-state.js";
 import { readRoutedKeyOr, validateParallelism } from "./local-exchange.js";
+import { routedKeyRequired } from "./routed-key.js";
 import type { AggregateFunction } from "./aggregate-function.js";
 import type { ProcessWindowFunction } from "./window-function.js";
 import type { MetricGroup, OperatorIoMetrics } from "./metrics.js";
@@ -88,13 +89,16 @@ import type { CountWindowAccumulator } from "./state-rescaling.js";
 export type { CountWindowAccumulator } from "./state-rescaling.js";
 
 const SMALL_KEY_LIMIT = 4_096;
+const SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT = 1_024;
+const SLIDING_WINDOW_CACHE_KEY_LIMIT = 1_024;
+const SLIDING_WINDOW_CACHE_WINDOW_LIMIT = 16;
 
 function smallIntegerKey(key: unknown): number | undefined {
 	return typeof key === "number" &&
-		Number.isSafeInteger(key) &&
 		key >= 0 &&
 		key < SMALL_KEY_LIMIT &&
-		!Object.is(key, -0)
+		(key | 0) === key &&
+		(key !== 0 || !Object.is(key, -0))
 		? key
 		: undefined;
 }
@@ -170,7 +174,6 @@ async function* runCountWindowTask<K, T, OUT>(
 	input: AsyncIterable<StreamElement<T>>,
 	restored: unknown,
 	stateKey: string,
-	selector: (value: T) => MaybePromise<K>,
 	size: number,
 	slide: number,
 	evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
@@ -191,8 +194,7 @@ async function* runCountWindowTask<K, T, OUT>(
 			yield element;
 			continue;
 		}
-		const selected = readRoutedKeyOr(element, selector);
-		const key = (isPromiseLike(selected) ? await selected : selected) as K;
+		const key = routedKeyRequired(element) as K;
 		const token = keyedValueToken(key);
 		let window = state.get(token);
 		if (!window) {
@@ -231,6 +233,7 @@ export class CountWindowedStream<K, T> {
 		private readonly size: number,
 		private readonly slide: number,
 		private readonly parallelism = 1,
+		private readonly selectorIsSync = false,
 	) {
 		validateCountWindow(size, slide);
 		validateParallelism(parallelism);
@@ -250,6 +253,7 @@ export class CountWindowedStream<K, T> {
 			this.size,
 			this.slide,
 			parallelism,
+			this.selectorIsSync,
 		);
 	}
 
@@ -299,7 +303,7 @@ export class CountWindowedStream<K, T> {
 		name: string,
 		evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
 	): DataStream<OUT> {
-		const { selector, parallelism, size, slide } = this;
+		const { selector, parallelism, size, slide, selectorIsSync } = this;
 		let nodeId = 0;
 		nodeId = this.input.environment.addTransform<T, OUT>(
 			this.input.nodeId,
@@ -321,12 +325,14 @@ export class CountWindowedStream<K, T> {
 							taskInput,
 							context.restoredState.get(stateKey),
 							stateKey,
-							selector,
 							size,
 							slide,
 							evaluate,
 						);
 					},
+					false,
+					false,
+					selectorIsSync,
 				),
 			{
 				parallelism,
@@ -377,6 +383,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		},
 		private readonly parallelism = 1,
 		private readonly timeDomain: WindowTimeDomain = "event-time",
+		private readonly selectorIsSync = false,
 	) {}
 
 	/**
@@ -400,6 +407,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			this.assigner,
 			validated,
 			this.timeDomain,
+			this.selectorIsSync,
 		);
 		next.latenessMs = this.latenessMs;
 		next.lateOutputTag = this.lateOutputTag;
@@ -548,6 +556,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			reducer,
 			reducer,
 			() => createWindowValueRuntime<K, T>(),
+			true,
 		);
 	}
 
@@ -712,17 +721,20 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			metricGroup: MetricGroup,
 			createStateStorage: (storeName: string) => StateValueStorage | undefined,
 		) => WindowRuntime<K, ACC, OUT>,
+		accumulatorFunctionsAreSync = false,
 	): DataStream<OUT> {
-		const { selector, timeDomain, parallelism } = this;
+		const { selector, timeDomain, parallelism, selectorIsSync } = this;
 		const spec: WindowOperatorSpec<K, T, ACC> = {
 			assigner: this.assigner,
 			timeDomain,
 			latenessMs: this.latenessMs,
 			lateOutputTag: this.lateOutputTag,
 			selector,
+			routedKeysAlwaysPresent: true,
 			initialize,
 			addValue,
 			mergeValues,
+			accumulatorFunctionsAreSync,
 		};
 		let nodeId = 0;
 		nodeId = this.input.environment.addTransform<T, OUT>(
@@ -765,6 +777,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					},
 					true,
 					true,
+					selectorIsSync,
 				),
 			{
 				parallelism,
@@ -791,9 +804,11 @@ export interface WindowOperatorSpec<K, T, ACC> {
 	readonly latenessMs: number;
 	readonly lateOutputTag: OutputTag<T> | undefined;
 	readonly selector: ((value: T) => MaybePromise<K>) | undefined;
+	readonly routedKeysAlwaysPresent?: boolean;
 	readonly initialize: (value: T) => MaybePromise<ACC>;
 	readonly addValue: (previous: ACC, current: T) => MaybePromise<ACC>;
 	readonly mergeValues: (previous: ACC, current: ACC) => MaybePromise<ACC>;
+	readonly accumulatorFunctionsAreSync?: boolean;
 }
 
 export interface WindowOperatorSetup<K, T, ACC, OUT> {
@@ -909,10 +924,12 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 	protected readonly spec: WindowOperatorSpec<K, T, ACC>;
 	private readonly stateKey: string;
 	private readonly metrics: OperatorIoMetrics;
+	private readonly routedKeysAlwaysPresent: boolean;
 
 	constructor(setup: WindowOperatorSetup<K, T, ACC, OUT>) {
 		const spec = setup.spec;
 		this.spec = spec;
+		this.routedKeysAlwaysPresent = spec.routedKeysAlwaysPresent ?? false;
 		this.stateKey = setup.stateKey;
 		this.metrics = setup.metrics;
 		const restored =
@@ -995,6 +1012,13 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		record: StreamRecord<T>,
 	): MaybePromise<readonly StreamElement<OUT>[]> {
 		const timestamp = this.recordTimestamp(record);
+		if (this.routedKeysAlwaysPresent) {
+			return this.addRecord(
+				record,
+				timestamp,
+				routedKeyRequired(record) as K | undefined,
+			);
+		}
 		const key = readRoutedKeyOr(record, this.spec.selector);
 		if (isPromiseLike(key)) {
 			return Promise.resolve(key).then((ready) =>
@@ -1022,6 +1046,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		if (element.timestamp <= this.currentWatermark) return EMPTY;
 		this.currentWatermark = element.timestamp;
 		if (!isTick) this.eventTimeWatermark = element.timestamp;
+		const stateSize = this.state.size;
 		const outputs = advanceWindowWatermark(
 			this.state,
 			this.deadlines,
@@ -1031,6 +1056,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 			this.spec.latenessMs,
 			this.hasSeenWatermark,
 		);
+		if (this.state.size !== stateSize) this.onWatermarkAdvanced();
 		this.hasSeenWatermark = true;
 		if (isTick) return outputs;
 		if (isPromiseLike(outputs)) {
@@ -1077,6 +1103,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 	protected windowsFor(
 		token: string,
 		key: K | undefined,
+		_smallKey?: number,
 	): KeyedWindowState<K, ACC> {
 		let keyedWindows = this.state.get(token);
 		if (!keyedWindows) {
@@ -1089,9 +1116,36 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		return keyedWindows;
 	}
 
+	/** Drops subclass caches when watermark cleanup removes a key. */
+	protected onWatermarkAdvanced(): void {}
+
+	/** Drops subclass caches when a record removes its last active window. */
+	protected onWindowStateRemoved(_token: string): void {}
+
 	/** Whether a window ending at `end` still accepts records. */
 	protected isLive(end: number): boolean {
-		return windowCleanupTime(end, this.spec.latenessMs) > this.currentWatermark;
+		const currentWatermark = this.currentWatermark;
+		const latenessMs = this.spec.latenessMs;
+		if (
+			currentWatermark === Number.NEGATIVE_INFINITY &&
+			latenessMs === 0 &&
+			Number.isSafeInteger(end - 1)
+		) {
+			return true;
+		}
+		return windowCleanupTime(end, latenessMs) > currentWatermark;
+	}
+
+	/** Whether a window has fired, avoiding timestamp validation before time advances. */
+	protected hasWindowFired(end: number): boolean {
+		const currentWatermark = this.currentWatermark;
+		if (
+			currentWatermark === Number.NEGATIVE_INFINITY &&
+			Number.isSafeInteger(end - 1)
+		) {
+			return false;
+		}
+		return windowMaxTimestamp(end) <= currentWatermark;
 	}
 
 	/**
@@ -1108,10 +1162,17 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		cleared: readonly StreamElement<OUT>[],
 		firings: readonly WindowFiring<K, ACC>[],
 	): MaybePromise<readonly StreamElement<OUT>[]> {
-		if (keyedWindows.windows.size === 0) this.state.delete(token);
+		if (accepted && cleared === EMPTY && firings === EMPTY) {
+			return EMPTY;
+		}
+		if (keyedWindows.windows.size === 0) this.removeWindowState(token);
 		const late = accepted ? EMPTY : this.lateRecord(record, timestamp);
 		if (cleared.length === 0 && firings.length === 0) return late;
 		return this.fireLateWindows([...late, ...cleared], firings);
+	}
+
+	private removeWindowState(token: string): void {
+		if (this.state.delete(token)) this.onWindowStateRemoved(token);
 	}
 
 	private lateRecord(
@@ -1189,6 +1250,10 @@ class GlobalWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 				: this.accumulators.get(token);
 		if (accumulator) {
 			const updated = this.spec.addValue(accumulator.value, record.value);
+			if (this.spec.accumulatorFunctionsAreSync) {
+				accumulator.value = updated as ACC;
+				return EMPTY;
+			}
 			if (!isPromiseLike(updated)) {
 				accumulator.value = updated;
 				return EMPTY;
@@ -1201,6 +1266,10 @@ class GlobalWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		const fullToken = token ?? keyedValueToken(key);
 		const keyedWindows = this.windowsFor(fullToken, key);
 		const initial = this.spec.initialize(record.value);
+		if (this.spec.accumulatorFunctionsAreSync) {
+			this.start(keyedWindows, fullToken, smallKey, initial as ACC);
+			return EMPTY;
+		}
 		if (!isPromiseLike(initial)) {
 			this.start(keyedWindows, fullToken, smallKey, initial);
 			return EMPTY;
@@ -1239,11 +1308,98 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 	ACC,
 	OUT
 > {
+	private readonly maximumWindows: number;
+	private smallIntegerWindowStates:
+		| Array<KeyedWindowState<K, ACC> | undefined>
+		| undefined;
+	private smallIntegerSlidingWindowCaches:
+		| Array<Array<WindowAccumulator<ACC> | undefined> | undefined>
+		| undefined;
+	private readonly slidingWindowCaches = new Map<
+		string,
+		Array<WindowAccumulator<ACC> | undefined>
+	>();
+
 	constructor(
 		setup: WindowOperatorSetup<K, T, ACC, OUT>,
 		private readonly assigner: FixedWindowAssigner,
 	) {
 		super(setup);
+		this.maximumWindows =
+			assigner.kind === "sliding"
+				? Math.ceil(assigner.sizeMs / assigner.slideMs)
+				: 1;
+	}
+
+	protected override onWatermarkAdvanced(): void {
+		const smallIntegerWindowStates = this.smallIntegerWindowStates;
+		const smallIntegerSlidingWindowCaches =
+			this.smallIntegerSlidingWindowCaches;
+		if (smallIntegerWindowStates || smallIntegerSlidingWindowCaches) {
+			for (
+				let smallKey = 0;
+				smallKey < SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT;
+				smallKey += 1
+			) {
+				if (
+					(smallIntegerWindowStates?.[smallKey] ||
+						smallIntegerSlidingWindowCaches?.[smallKey]) &&
+					!this.state.has(keyedValueToken(smallKey))
+				) {
+					if (smallIntegerWindowStates) {
+						smallIntegerWindowStates[smallKey] = undefined;
+					}
+					if (smallIntegerSlidingWindowCaches) {
+						smallIntegerSlidingWindowCaches[smallKey] = undefined;
+					}
+				}
+			}
+		}
+		for (const token of this.slidingWindowCaches.keys()) {
+			if (!this.state.has(token)) this.slidingWindowCaches.delete(token);
+		}
+	}
+
+	protected override onWindowStateRemoved(token: string): void {
+		this.slidingWindowCaches.delete(token);
+		if (!token.startsWith("number:")) return;
+		const smallKey = smallIntegerKey(Number(token.slice("number:".length)));
+		if (
+			smallKey !== undefined &&
+			smallKey < SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT
+		) {
+			if (this.smallIntegerWindowStates) {
+				this.smallIntegerWindowStates[smallKey] = undefined;
+			}
+			if (this.smallIntegerSlidingWindowCaches) {
+				this.smallIntegerSlidingWindowCaches[smallKey] = undefined;
+			}
+		}
+	}
+
+	protected override windowsFor(
+		token: string,
+		key: K | undefined,
+		smallKey = smallIntegerKey(key),
+	): KeyedWindowState<K, ACC> {
+		if (
+			smallKey === undefined ||
+			smallKey >= SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT
+		) {
+			return super.windowsFor(token, key);
+		}
+		let smallIntegerWindowStates = this.smallIntegerWindowStates;
+		const cached = smallIntegerWindowStates?.[smallKey];
+		if (cached) return cached;
+		const keyedWindows = super.windowsFor(token, key);
+		if (!smallIntegerWindowStates) {
+			smallIntegerWindowStates = new Array<
+				KeyedWindowState<K, ACC> | undefined
+			>(SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT);
+			this.smallIntegerWindowStates = smallIntegerWindowStates;
+		}
+		smallIntegerWindowStates[smallKey] = keyedWindows;
+		return keyedWindows;
 	}
 
 	protected addRecord(
@@ -1251,18 +1407,17 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		timestamp: number,
 		key: K | undefined,
 	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const smallKey = smallIntegerKey(key);
 		const token = keyedValueToken(key);
-		const keyedWindows = this.windowsFor(token, key);
+		const keyedWindows = this.windowsFor(token, key, smallKey);
 		if (this.assigner.kind === "sliding") {
-			return this.addToWindows({
+			return this.addToSlidingWindows(
 				record,
 				timestamp,
 				token,
 				keyedWindows,
-				windows: fixedWindowsFor(timestamp, this.assigner),
-				accepted: false,
-				firings: [],
-			});
+				smallKey,
+			);
 		}
 		// Tumbling windows hold one window per record, so skip the list.
 		const { sizeMs, offsetMs } = this.assigner;
@@ -1277,6 +1432,24 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 				false,
 				EMPTY,
 				EMPTY,
+			);
+		}
+		if (this.spec.accumulatorFunctionsAreSync) {
+			const firing = this.addToWindowSync(
+				record.value,
+				token,
+				keyedWindows,
+				start,
+				end,
+			);
+			return this.finishRecord(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				true,
+				EMPTY,
+				firing ? [firing] : EMPTY,
 			);
 		}
 		const firing = this.addToWindow(
@@ -1308,6 +1481,195 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			EMPTY,
 			firing ? [firing] : EMPTY,
 		);
+	}
+
+	/** Adds a record to its sliding windows without allocating a window list. */
+	private addToSlidingWindows(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		smallKey: number | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		if (this.spec.accumulatorFunctionsAreSync) {
+			return this.addToSlidingWindowsSync(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				smallKey,
+			);
+		}
+		const { sizeMs, slideMs, offsetMs } = this.assigner as FixedWindowAssigner;
+		let start = tumblingWindowStart(timestamp, slideMs, offsetMs);
+		let accepted = false;
+		let firings: WindowFiring<K, ACC>[] | undefined;
+		for (let index = 0; index < this.maximumWindows; index += 1) {
+			const end = checkedWindowEnd(start, sizeMs);
+			if (end <= timestamp) break;
+			if (this.isLive(end)) {
+				accepted = true;
+				const firing = this.addToWindow(
+					record.value,
+					token,
+					keyedWindows,
+					start,
+					end,
+				);
+				if (isPromiseLike(firing)) {
+					if (firings === undefined) firings = [];
+					const update = {
+						record,
+						timestamp,
+						token,
+						keyedWindows,
+						windows: fixedWindowsFor(timestamp, this.assigner),
+						accepted,
+						firings,
+					};
+					const nextIndex = index + 1;
+					return Promise.resolve(firing).then((ready) => {
+						if (ready) update.firings.push(ready);
+						return this.addToWindows(update, nextIndex);
+					});
+				}
+				if (firing) {
+					if (firings === undefined) firings = [];
+					firings.push(firing);
+				}
+			}
+			const nextStart = start - slideMs;
+			if (!Number.isSafeInteger(nextStart)) break;
+			start = nextStart;
+		}
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			accepted,
+			EMPTY,
+			firings ?? EMPTY,
+		);
+	}
+
+	/** Folds a synchronous reducer into sliding windows without thenable checks. */
+	private addToSlidingWindowsSync(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		smallKey: number | undefined,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const { sizeMs, slideMs, offsetMs } = this.assigner;
+		let start = tumblingWindowStart(timestamp, slideMs, offsetMs);
+		if (
+			this.currentWatermark === Number.NEGATIVE_INFINITY &&
+			this.spec.latenessMs === 0 &&
+			!this.hasSeenWatermark
+		) {
+			const earliestStart = start - (this.maximumWindows - 1) * slideMs;
+			const earliestEnd = earliestStart + sizeMs;
+			if (Number.isSafeInteger(earliestEnd - 1)) {
+				return this.addToSlidingWindowsBeforeWatermarkSync(
+					record,
+					timestamp,
+					token,
+					keyedWindows,
+					smallKey,
+					start,
+				);
+			}
+		}
+		const cache = this.slidingWindowCacheFor(token, smallKey);
+		let cacheSlot = 0;
+		if (cache) {
+			cacheSlot = Math.floor(start / slideMs) % this.maximumWindows;
+			if (cacheSlot < 0) cacheSlot += this.maximumWindows;
+		}
+		let accepted = false;
+		let firings: WindowFiring<K, ACC>[] | undefined;
+		for (let index = 0; index < this.maximumWindows; index += 1) {
+			const end = checkedWindowEnd(start, sizeMs);
+			if (end <= timestamp) break;
+			if (this.isLive(end)) {
+				accepted = true;
+				const firing = this.addToWindowSync(
+					record.value,
+					token,
+					keyedWindows,
+					start,
+					end,
+					cache,
+					cacheSlot,
+				);
+				if (firing) {
+					if (firings === undefined) firings = [];
+					firings.push(firing);
+				}
+			}
+			const nextStart = start - slideMs;
+			if (!Number.isSafeInteger(nextStart)) break;
+			start = nextStart;
+			if (cache && --cacheSlot < 0) {
+				cacheSlot = this.maximumWindows - 1;
+			}
+		}
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			accepted,
+			EMPTY,
+			firings ?? EMPTY,
+		);
+	}
+
+	/** Folds windows before the first watermark without per-window time checks. */
+	private addToSlidingWindowsBeforeWatermarkSync(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		smallKey: number | undefined,
+		firstStart: number,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const { sizeMs, slideMs } = this.assigner;
+		const cache = this.slidingWindowCacheFor(token, smallKey);
+		let start = firstStart;
+		let cacheSlot = 0;
+		if (cache) {
+			cacheSlot = Math.floor(start / slideMs) % this.maximumWindows;
+			if (cacheSlot < 0) cacheSlot += this.maximumWindows;
+		}
+		for (let index = 0; index < this.maximumWindows; index += 1) {
+			const end = checkedWindowEnd(start, sizeMs);
+			if (end <= timestamp) break;
+			const cached = cache?.[cacheSlot];
+			const previous =
+				cached?.end === end ? cached : keyedWindows.windows.get(start);
+			const value = previous
+				? (this.spec.addValue(previous.value, record.value) as ACC)
+				: (this.spec.initialize(record.value) as ACC);
+			let accumulator: WindowAccumulator<ACC>;
+			if (previous && previous.end === end) {
+				previous.value = value;
+				previous.fired = false;
+				accumulator = previous;
+			} else {
+				accumulator = { end, value, fired: false };
+				keyedWindows.windows.set(start, accumulator);
+			}
+			if (cache && cached?.end !== end) cache[cacheSlot] = accumulator;
+			const nextStart = start - slideMs;
+			if (!Number.isSafeInteger(nextStart)) break;
+			start = nextStart;
+			if (cache && --cacheSlot < 0) {
+				cacheSlot = this.maximumWindows - 1;
+			}
+		}
+		return EMPTY;
 	}
 
 	/** Adds the record to `update.windows[index..]` in order. */
@@ -1367,6 +1729,77 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		return this.storeWindow(token, keyedWindows, start, end, previous, updated);
 	}
 
+	/** Adds one accumulator to a window when its reducer is declared synchronous. */
+	private addToWindowSync(
+		value: T,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		start: number,
+		end: number,
+		cache?: Array<WindowAccumulator<ACC> | undefined>,
+		cacheSlot = 0,
+	): WindowFiring<K, ACC> | undefined {
+		const cached = cache?.[cacheSlot];
+		const previous =
+			cached?.end === end ? cached : keyedWindows.windows.get(start);
+		const updated = previous
+			? this.spec.addValue(previous.value, value)
+			: this.spec.initialize(value);
+		const firing = this.storeWindow(
+			token,
+			keyedWindows,
+			start,
+			end,
+			previous,
+			updated as ACC,
+		);
+		if (cache && cached?.end !== end) {
+			cache[cacheSlot] =
+				previous?.end === end ? previous : keyedWindows.windows.get(start);
+		}
+		return firing;
+	}
+
+	private slidingWindowCacheFor(
+		token: string,
+		smallKey: number | undefined,
+	): Array<WindowAccumulator<ACC> | undefined> | undefined {
+		if (
+			this.maximumWindows < 2 ||
+			this.maximumWindows > SLIDING_WINDOW_CACHE_WINDOW_LIMIT
+		) {
+			return undefined;
+		}
+		if (
+			smallKey !== undefined &&
+			smallKey < SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT
+		) {
+			let smallIntegerSlidingWindowCaches =
+				this.smallIntegerSlidingWindowCaches;
+			const cached = smallIntegerSlidingWindowCaches?.[smallKey];
+			if (cached) return cached;
+			if (!smallIntegerSlidingWindowCaches) {
+				smallIntegerSlidingWindowCaches = new Array<
+					Array<WindowAccumulator<ACC> | undefined> | undefined
+				>(SMALL_INTEGER_WINDOW_STATE_CACHE_LIMIT);
+				this.smallIntegerSlidingWindowCaches = smallIntegerSlidingWindowCaches;
+			}
+			const cache = new Array<WindowAccumulator<ACC> | undefined>(
+				this.maximumWindows,
+			);
+			smallIntegerSlidingWindowCaches[smallKey] = cache;
+			return cache;
+		}
+		let cache = this.slidingWindowCaches.get(token);
+		if (cache) return cache;
+		if (this.slidingWindowCaches.size >= SLIDING_WINDOW_CACHE_KEY_LIMIT) {
+			return undefined;
+		}
+		cache = new Array<WindowAccumulator<ACC> | undefined>(this.maximumWindows);
+		this.slidingWindowCaches.set(token, cache);
+		return cache;
+	}
+
 	private storeWindow(
 		token: string,
 		keyedWindows: KeyedWindowState<K, ACC>,
@@ -1375,7 +1808,7 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		previous: WindowAccumulator<ACC> | undefined,
 		value: ACC,
 	): WindowFiring<K, ACC> | undefined {
-		const fired = windowMaxTimestamp(end) <= this.currentWatermark;
+		const fired = this.hasWindowFired(end);
 		if (previous && previous.end === end) {
 			previous.value = value;
 			previous.fired = fired;
@@ -1459,6 +1892,33 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			start: timestamp,
 			end: checkedWindowEnd(timestamp, gapMs),
 		};
+		if (
+			this.spec.accumulatorFunctionsAreSync &&
+			this.runtime.merge === undefined &&
+			keyedWindows.windows.size === 1
+		) {
+			const only = keyedWindows.windows.entries().next().value as
+				| [number, WindowAccumulator<ACC>]
+				| undefined;
+			if (only) {
+				const [start, window] = only;
+				if (
+					start <= incoming.start &&
+					this.isLive(window.end) &&
+					sessionsConnect(start, window.end, incoming.start, incoming.end)
+				) {
+					return this.extendSingleSessionSync(
+						record,
+						timestamp,
+						token,
+						keyedWindows,
+						incoming,
+						start,
+						window,
+					);
+				}
+			}
+		}
 		const expired: TimeWindow[] = [];
 		const merged: Array<[number, WindowAccumulator<ACC>]> = [];
 		for (const [start, window] of keyedWindows.windows) {
@@ -1481,6 +1941,46 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		);
 	}
 
+	private extendSingleSessionSync(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		incoming: TimeWindow,
+		start: number,
+		window: WindowAccumulator<ACC>,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const value = this.spec.addValue(window.value, record.value) as ACC;
+		const previousEnd = window.end;
+		const end = Math.max(previousEnd, incoming.end);
+		const fired = this.hasWindowFired(end);
+		window.end = end;
+		window.value = value;
+		window.fired = fired;
+		if (end !== previousEnd && this.hasSeenWatermark) {
+			this.deadlines.removeWindow(token, start, previousEnd);
+			scheduleWindowDeadlines(
+				this.deadlines,
+				token,
+				start,
+				window,
+				this.spec.latenessMs,
+			);
+		}
+		const firing = fired
+			? { key: keyedWindows.key, window: { start, end }, value }
+			: undefined;
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			true,
+			EMPTY,
+			firing ? [firing] : EMPTY,
+		);
+	}
+
 	private mergeSessions(
 		update: SessionUpdate<K, T, ACC>,
 		cleared: readonly StreamElement<OUT>[],
@@ -1495,6 +1995,23 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 				false,
 				cleared,
 				EMPTY,
+			);
+		}
+		if (
+			this.spec.accumulatorFunctionsAreSync &&
+			this.runtime.merge === undefined
+		) {
+			const initial = this.spec.initialize(record.value) as ACC;
+			const value = this.combineSessions(update, initial) as ACC;
+			const ready = this.storeSessionSync(update, value);
+			return this.finishRecord(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				true,
+				cleared,
+				ready ? [ready] : EMPTY,
 			);
 		}
 		const value = andThen(this.spec.initialize(record.value), (initial) =>
@@ -1519,6 +2036,13 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		update: SessionUpdate<K, T, ACC>,
 		initial: ACC,
 	): MaybePromise<ACC> {
+		if (update.merged.length === 0) return initial;
+		if (update.merged.length === 1) {
+			const [start, window] = update.merged[0]!;
+			return start <= update.incoming.start
+				? this.spec.addValue(window.value, update.record.value)
+				: this.spec.mergeValues(initial, window.value);
+		}
 		const pieces = update.merged.map(([start, window]) => ({
 			start,
 			value: window.value,
@@ -1530,6 +2054,16 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			incoming: true,
 		});
 		pieces.sort((left, right) => left.start - right.start);
+		if (this.spec.accumulatorFunctionsAreSync) {
+			let value = pieces[0]!.value;
+			for (let index = 1; index < pieces.length; index += 1) {
+				const piece = pieces[index]!;
+				value = piece.incoming
+					? (this.spec.addValue(value, update.record.value) as ACC)
+					: (this.spec.mergeValues(value, piece.value) as ACC);
+			}
+			return value;
+		}
 		return foldInOrder(
 			pieces,
 			pieces[0]!.value,
@@ -1554,15 +2088,35 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			keyedWindows.windows.delete(previousStart);
 		}
 		const window = { start, end };
+		const runtime = this.runtime;
+		if (runtime.merge === undefined) {
+			return this.commitSession(update, window, value);
+		}
 		const sources = merged
 			.map(([previousStart, previous]) => ({
 				start: previousStart,
 				end: previous.end,
 			}))
 			.sort((left, right) => left.start - right.start);
-		return andThen(this.runtime.merge(keyedWindows.key, window, sources), () =>
+		return andThen(runtime.merge(keyedWindows.key, window, sources), () =>
 			this.commitSession(update, window, value),
 		);
+	}
+
+	/** Commits a session when its synchronous value runtime has no merge hook. */
+	private storeSessionSync(
+		update: SessionUpdate<K, T, ACC>,
+		value: ACC,
+	): WindowFiring<K, ACC> | undefined {
+		const { keyedWindows, incoming, merged } = update;
+		let start = incoming.start;
+		let end = incoming.end;
+		for (const [previousStart, window] of merged) {
+			start = Math.min(start, previousStart);
+			end = Math.max(end, window.end);
+			keyedWindows.windows.delete(previousStart);
+		}
+		return this.commitSession(update, { start, end }, value);
 	}
 
 	private commitSession(
@@ -1574,7 +2128,7 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		const { start, end } = window;
 		const only = merged.length === 1 ? merged[0] : undefined;
 		const unchangedBounds = only?.[0] === start && only[1].end === end;
-		const fired = windowMaxTimestamp(end) <= this.currentWatermark;
+		const fired = this.hasWindowFired(end);
 		const accumulator =
 			unchangedBounds && only ? only[1] : { end, value, fired };
 		accumulator.end = end;

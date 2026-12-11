@@ -17,12 +17,13 @@ types and calls.
 | Type | Main calls |
 | --- | --- |
 | `StreamExecutionEnvironment` | `fromElements()`, `fromCollection()`, `fromSequence()`, `fromAsyncIterable()`, `fromSource()`, `executionPlan()`, `execute()` |
-| `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
-| `KeyedStream<K, T>` | `reduce()`, `sum()`, `min()`, `max()`, `minBy()`, `maxBy()`, `countWindow()`, time-window methods, keyed `process()` |
+| `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `filterSync()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
+| `KeyedStream<K, T>` | `filterSync()`, `reduce()`, `reduceSync()`, `sum()`, `min()`, `max()`, `minBy()`, `maxBy()`, `countWindow()`, time-window methods, keyed `process()` |
 | `DataStreamSink<T>` | `setParallelism()` before execution. Read its return value from `result.sinks` after execution. Name a sink with `sinkTo(sink, name)` |
 
-`mapSync()`, `keyBySync()`, and the window `reduceSync()` accept synchronous callbacks
-and let the runtime use its synchronous execution path. The regular variants
+`mapSync()`, `filterSync()`, `keyBySync()`, keyed `reduceSync()`, and
+time-window `reduceSync()` accept callbacks that return values directly and
+let the runtime use its synchronous execution path. The regular variants
 also accept promise-returning callbacks. See [Build a stream](streams.md).
 
 ## Table API and SQL

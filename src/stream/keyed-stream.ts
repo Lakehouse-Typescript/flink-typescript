@@ -51,6 +51,7 @@ import {
 } from "./state-rescaling.js";
 import {
 	filterElement,
+	filterSyncElement,
 	filterRichRecord,
 	flatMapTransform,
 	forwardElements,
@@ -100,6 +101,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		private readonly input: DataStream<T>,
 		private readonly selector: (value: T) => MaybePromise<K>,
 		private readonly parallelism = 1,
+		private readonly selectorIsSync = false,
 	) {}
 
 	/**
@@ -117,7 +119,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 * key itself rather than a promise.
 	 */
 	keyBySync<K2>(selector: (value: T) => K2): KeyedStream<K2, T, PARALLELISM> {
-		return new KeyedStream(this.input, selector, this.parallelism);
+		return new KeyedStream(this.input, selector, this.parallelism, true);
 	}
 
 	/**
@@ -159,6 +161,25 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 		// Records stay synchronous while the predicate is, as in DataStream.filter.
 		return this.transform(name, (input) =>
 			transformAsyncIterable(input, filterElement(predicate)),
+		);
+	}
+
+	/**
+	 * Like `DataStream.filterSync()`, running at this stream's parallelism
+	 * with the records partitioned by key. A type guard narrows the result's
+	 * type. The default operator name is `"Keyed Filter"`.
+	 */
+	filterSync<S extends T>(
+		predicate: (value: T) => value is S,
+		name?: string,
+	): DataStream<S>;
+	filterSync(predicate: (value: T) => boolean, name?: string): DataStream<T>;
+	filterSync(
+		predicate: (value: T) => boolean,
+		name = "Keyed Filter",
+	): DataStream<T> {
+		return this.transform(name, (input) =>
+			transformAsyncIterable(input, filterSyncElement(predicate)),
 		);
 	}
 
@@ -375,7 +396,14 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				name,
 				{
 					kind: "keyed",
-					selectKey: (value) => this.selector(value as T),
+					selectKey: this.selectorIsSync
+						? (this.selector as unknown as (
+								value: unknown,
+							) => MaybePromise<unknown>)
+						: (this.selector.bind(this) as (
+								value: unknown,
+							) => MaybePromise<unknown>),
+					selectKeySync: this.selectorIsSync,
 					maxParallelism: defaultMaxParallelism(this.parallelism),
 				},
 			)
@@ -452,6 +480,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			this.input,
 			this.selector,
 			validateParallelism(parallelism),
+			this.selectorIsSync,
 		);
 	}
 
@@ -507,6 +536,27 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			name,
 			(context, nodeId) =>
 				keyedReduceSubtask(context, nodeId, selector, reducer),
+			{ rescaleState: rescaleKeyedReduceState<K, T>, keyedStateful: true },
+		);
+	}
+
+	/** Like `reduce()`, with a reducer that returns its result synchronously. */
+	reduceSync(
+		reducer: (previous: T, current: T) => T,
+		name = "Keyed Reduce",
+	): DataStream<T> {
+		const selector = this.selector;
+		return this.addKeyedOperator<T>(
+			name,
+			(context, nodeId) =>
+				keyedReduceSubtask(
+					context,
+					nodeId,
+					selector,
+					reducer,
+					true,
+					this.selectorIsSync,
+				),
 			{ rescaleState: rescaleKeyedReduceState<K, T>, keyedStateful: true },
 		);
 	}
@@ -709,6 +759,9 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					parallelism,
 					selector,
 					createSubtask(context, nodeId),
+					false,
+					false,
+					this.selectorIsSync,
 				),
 			{
 				parallelism,
@@ -954,6 +1007,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			assigner,
 			this.parallelism,
 			timeDomain,
+			this.selectorIsSync,
 		);
 	}
 
@@ -972,6 +1026,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			size,
 			slide,
 			this.parallelism,
+			this.selectorIsSync,
 		);
 	}
 }

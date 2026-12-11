@@ -179,7 +179,8 @@ Too late: [ 3 ]
 
 | API | Use it when |
 | --- | --- |
-| `reduce(reducer)` | The running result has the same type as an input record. |
+| `reduce(reducer)` | The running result has the same type as an input record. The reducer may return a promise. |
+| `reduceSync(reducer)` | The reducer returns its result directly. |
 | `aggregate(aggregateFunction)` | You want a custom accumulator and a separate result type. Implement `createAccumulator`, `add`, `merge`, and `getResult`. |
 | `process(processWindowFunction)` | You need the full window contents, window bounds, state, or side outputs. |
 | `reduce(reducer, processWindowFunction)` or `aggregate(aggregateFunction, processWindowFunction)` | You want to combine values incrementally and use window metadata when emitting a result. |

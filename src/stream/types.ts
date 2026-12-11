@@ -194,6 +194,8 @@ export interface SourceContext {
 	readonly subtaskIndex?: number;
 	/** Parallelism of the operator that owns this context. */
 	readonly operatorParallelism?: number;
+	/** @internal The transform's input has exactly one graph consumer. */
+	readonly inputIsExclusive?: boolean;
 	/** Current operator ID when a parallel source creates its reader tasks. */
 	readonly operatorId?: number;
 	/** Key-group count used by the current operator for keyed routing. */

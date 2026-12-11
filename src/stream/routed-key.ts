@@ -12,7 +12,7 @@ class ExistingObject {
  * structured clones, and deep equality, but it is much cheaper to add.
  */
 class RoutedKeyField extends ExistingObject {
-	readonly #key: unknown;
+	#key: unknown;
 
 	private constructor(record: object, key: unknown) {
 		super(record);
@@ -20,6 +20,10 @@ class RoutedKeyField extends ExistingObject {
 	}
 
 	static add(record: object, key: unknown): void {
+		if (#key in record) {
+			(record as RoutedKeyField).#key = key;
+			return;
+		}
 		new RoutedKeyField(record, key);
 	}
 
@@ -32,9 +36,18 @@ class RoutedKeyField extends ExistingObject {
 	}
 }
 
+/** Reads the key of a record already tagged by its keyed exchange. */
+export function routedKeyRequired(record: object): unknown {
+	return RoutedKeyField.get(record);
+}
+
 /** Copies a record and attaches the key it was routed by to the copy. */
-export function withRoutedKey<R extends object>(record: R, key: unknown): R {
-	const routed = { ...record };
+export function withRoutedKey<R extends object>(
+	record: R,
+	key: unknown,
+	copyRecord = true,
+): R {
+	const routed = copyRecord ? { ...record } : record;
 	RoutedKeyField.add(routed, key);
 	return routed;
 }

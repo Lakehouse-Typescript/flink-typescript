@@ -39,9 +39,9 @@ const events = env.fromElements(
 );
 
 events
-  .filter((event) => event.kind === 'purchase')
-  .keyBy((event) => event.customerId)
-  .reduce((total, event) => ({
+  .filterSync((event) => event.kind === 'purchase')
+  .keyBySync((event) => event.customerId)
+  .reduceSync((total, event) => ({
     ...event,
     amount: total.amount + event.amount,
   }))
@@ -59,9 +59,10 @@ b 20
 a 46
 ```
 
-`keyBy()` groups purchases by customer, and `reduce()` updates each
-customer's total. `forEach()` registers the output and `env.execute()`
-starts the job.
+`filterSync()`, `keyBySync()`, and `reduceSync()` use callbacks that return
+values directly. Use the regular methods when a callback returns a promise;
+they also accept callbacks that return values. `forEach()` registers the
+output and `env.execute()` starts the job.
 
 Next, [total purchases in one-minute windows](docs/windows.md#total-purchases-by-event-time)
 or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table).

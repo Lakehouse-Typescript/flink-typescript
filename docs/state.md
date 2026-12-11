@@ -23,7 +23,10 @@ arrives as a plain object.
 | --- | --- |
 | A total or extreme value | `sum()`, `min()`, or `max()` |
 | The full record with the smallest or largest selected value | `minBy()` or `maxBy()` |
-| A custom running update | `reduce(reducer)` |
+| A custom running update | `reduce(reducer)` or `reduceSync(reducer)` |
+
+Use `reduceSync()` when the reducer returns its value directly. Use
+`reduce()` when it returns a promise or when one reducer needs to handle both.
 
 For example, given a `purchases` stream with `customerId` and
 `amount`, compute a running total and track the largest purchase.

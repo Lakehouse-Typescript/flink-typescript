@@ -366,6 +366,59 @@ test("tumbling, sliding, keyed, and session windows reduce on event-time boundar
 	);
 });
 
+test("synchronous reducers handle tumbling, sliding, and session windows", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const source = environment
+		.fromElements(
+			{ key: 0, time: 1, value: 1 },
+			{ key: 0, time: 2, value: 2 },
+			{ key: 0, time: 11, value: 3 },
+		)
+		.assignTimestampsSync(({ time }) => time)
+		.withWatermarks(WatermarkStrategy.forMonotonousTimestamps());
+	const add = (previous, current) => ({
+		...current,
+		value: previous.value + current.value,
+	});
+	const tumbling = source
+		.keyBySync(({ key }) => key)
+		.windowTumbling(10)
+		.reduceSync(add)
+		.sinkTo(collectSink(), "sync-tumbling");
+	const sliding = source
+		.keyBySync(({ key }) => key)
+		.windowSliding(10, 5)
+		.reduceSync(add)
+		.sinkTo(collectSink(), "sync-sliding");
+	const session = source
+		.keyBySync(({ key }) => key)
+		.windowSession(5)
+		.reduceSync(add)
+		.sinkTo(collectSink(), "sync-session");
+	assert.ok(tumbling.id > 0 && sliding.id > 0 && session.id > 0);
+
+	const result = await environment.execute("sync-windows");
+	const byName = new Map(result.sinks.map(({ name, value }) => [name, value]));
+	assert.deepEqual(
+		byName.get("sync-tumbling")?.map(({ value }) => value.value),
+		[3, 3],
+	);
+	assert.deepEqual(
+		byName
+			.get("sync-sliding")
+			?.map(({ value }) => value.value)
+			.sort((left, right) => left - right),
+		[3, 3, 3, 3],
+	);
+	assert.deepEqual(
+		byName
+			.get("sync-session")
+			?.map(({ value }) => value.value)
+			.sort((left, right) => left - right),
+		[3, 3],
+	);
+});
+
 test("sliding windows exclude windows that end before the record", async () => {
 	const environment = new StreamExecutionEnvironment();
 	environment

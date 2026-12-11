@@ -147,6 +147,13 @@ export interface TransformNodeOptions<T, U> {
 		| undefined;
 	/** Whether `processElementInPlace` never returns a promise. */
 	readonly processElementInPlaceSync?: boolean | undefined;
+	/** Marks a synchronous, record-only transform. */
+	readonly processRecordSync?:
+		| ((
+				record: StreamRecord<T>,
+				context: SourceContext,
+		  ) => StreamRecord<U> | undefined)
+		| undefined;
 	/** What the node does with side outputs. Defaults to "drop". */
 	readonly sideOutputMode?: StreamSideOutputMode | undefined;
 }
@@ -197,6 +204,10 @@ export interface StreamNode {
 		context: SourceContext,
 	) => MaybePromise<void>;
 	readonly processElementInPlaceSync?: boolean;
+	readonly processRecordSync?: (
+		record: StreamRecord<unknown>,
+		context: SourceContext,
+	) => StreamRecord<unknown> | undefined;
 	readonly sideOutputMode?: StreamSideOutputMode;
 	readonly create: StreamNodeFactory;
 }
@@ -449,6 +460,7 @@ export class StreamGraphBuilder {
 			processElement,
 			processElementInPlace,
 			processElementInPlaceSync = false,
+			processRecordSync,
 			sideOutputMode = "drop",
 		} = options;
 		validateParallelism(parallelism);
@@ -501,6 +513,15 @@ export class StreamGraphBuilder {
 				processElementInPlaceSync && {
 					processElementInPlaceSync: true,
 				}),
+			...(processRecordSync && {
+				processRecordSync: (
+					record: StreamRecord<unknown>,
+					context: SourceContext,
+				) =>
+					processRecordSync(record as StreamRecord<T>, context) as
+						| StreamRecord<unknown>
+						| undefined,
+			}),
 			sideOutputMode,
 			create: (inputs, context) =>
 				this.createTransformOutput(
@@ -929,11 +950,15 @@ export class StreamGraphBuilder {
 			(parentParallelism === parallelism
 				? ({ kind: "forward" } as const)
 				: ({ kind: "rebalance" } as const));
+		const inputPartitioner =
+			partitioner.kind === "keyed" && this.nodeHasSingleConsumer(spec.inputId)
+				? { ...partitioner, tagKeyInPlace: true }
+				: partitioner;
 		const partitionInput = () =>
 			distributed
 				? workerPartition(
 						input,
-						partitioner,
+						inputPartitioner,
 						parentParallelism,
 						parallelism,
 						operatorContext.signal,
@@ -944,7 +969,7 @@ export class StreamGraphBuilder {
 					)
 				: partitionStream(
 						input,
-						partitioner,
+						inputPartitioner,
 						parentParallelism,
 						parallelism,
 						operatorContext.signal,
@@ -962,7 +987,9 @@ export class StreamGraphBuilder {
 					);
 			const transformed = spec.transform(
 				metrics ? observeOperatorInput(subtaskInput, metrics) : subtaskInput,
-				subtaskContext,
+				spec.partitionsInputByKey && this.nodeHasSingleConsumer(spec.inputId)
+					? { ...subtaskContext, inputIsExclusive: true }
+					: subtaskContext,
 			) as AsyncIterable<StreamElement<unknown>>;
 			return metrics
 				? observeOperatorOutput(transformed, metrics)
@@ -1103,6 +1130,20 @@ export class StreamGraphBuilder {
 			if (routesByProducerSubtask(sink.inputPartitioner?.kind)) return true;
 		}
 		return false;
+	}
+
+	/** Whether exactly one transform or sink reads this node's output. */
+	private nodeHasSingleConsumer(nodeId: number): boolean {
+		let consumers = 0;
+		for (const node of this.nodes) {
+			for (const parent of node.parents) {
+				if (parent === nodeId && ++consumers > 1) return false;
+			}
+		}
+		for (const sink of this.sinks) {
+			if (sink.nodeId === nodeId && ++consumers > 1) return false;
+		}
+		return consumers === 1;
 	}
 }
 

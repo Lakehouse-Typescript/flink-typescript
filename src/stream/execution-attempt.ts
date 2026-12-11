@@ -1046,10 +1046,23 @@ export class ExecutionAttempt {
 					? ("forward" as const)
 					: ("rebalance" as const),
 		};
+		let inputConsumers = 0;
+		for (const node of this.settings.graph.nodes) {
+			for (const parent of node.parents) {
+				if (parent === sink.nodeId) inputConsumers += 1;
+			}
+		}
+		for (const candidate of this.settings.graph.sinks) {
+			if (candidate.nodeId === sink.nodeId) inputConsumers += 1;
+		}
+		const routedPartitioner =
+			partitioner.kind === "keyed" && inputConsumers === 1
+				? { ...partitioner, tagKeyInPlace: true }
+				: partitioner;
 		if (this.workerGroup) {
 			return workerPartition(
 				subscribed,
-				partitioner,
+				routedPartitioner,
 				upstreamParallelism,
 				sink.parallelism,
 				context.signal,
@@ -1062,7 +1075,7 @@ export class ExecutionAttempt {
 		if (!sink.writeParallel && !sink.inputPartitioner) return undefined;
 		return partitionStream(
 			subscribed,
-			partitioner,
+			routedPartitioner,
 			upstreamParallelism,
 			sink.parallelism,
 			context.signal,

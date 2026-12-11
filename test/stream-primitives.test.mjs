@@ -663,7 +663,7 @@ test("physical edge partitioners route records with Flink distribution", async (
 
 test("local exchange applies queue backpressure and closes early readers", async () => {
 	let produced = 0;
-	const recordCount = 1_000;
+	const recordCount = 10_000;
 	const input = (async function* () {
 		for (let index = 0; index < recordCount; index += 1) {
 			produced += 1;

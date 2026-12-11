@@ -41,6 +41,7 @@ import {
 	assignTimestampsSyncOperator,
 	type ElementOperator,
 	filterElement,
+	filterSyncElement,
 	filterRichRecord,
 	flatMapRichRecord,
 	flatMapTransform,
@@ -435,11 +436,42 @@ export class DataStream<T> {
 	): DataStream<S>;
 	filter(predicate: StreamPredicate<T>, name?: string): DataStream<T>;
 	filter(predicate: StreamPredicate<T>, name = "Filter"): DataStream<T> {
+		const processElement = filterElement(predicate);
 		const nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
 			name,
-			(input) => transformAsyncIterable(input, filterElement(predicate)),
-			{ parallelizable: true, inputPartitioner: this.inputPartitioner },
+			(input) => transformAsyncIterable(input, processElement),
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+			},
+		);
+		return this.environment.stream<T>(nodeId);
+	}
+
+	/**
+	 * Like `filter()`, for a predicate that returns a boolean synchronously.
+	 * The default operator name is `"Filter"`.
+	 */
+	filterSync<S extends T>(
+		predicate: (value: T) => value is S,
+		name?: string,
+	): DataStream<S>;
+	filterSync(predicate: (value: T) => boolean, name?: string): DataStream<T>;
+	filterSync(predicate: (value: T) => boolean, name = "Filter"): DataStream<T> {
+		const processElement = filterSyncElement(predicate);
+		const nodeId = this.environment.addTransform<T, T>(
+			this.nodeId,
+			name,
+			(input) => transformAsyncIterable(input, processElement),
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				processElement,
+				processRecordSync: (record) =>
+					predicate(record.value) ? record : undefined,
+			},
 		);
 		return this.environment.stream<T>(nodeId);
 	}
@@ -746,7 +778,7 @@ export class DataStream<T> {
 	 * key itself rather than a promise.
 	 */
 	keyBySync<K>(selector: (value: T) => K): KeyedStream<K, T> {
-		return new KeyedStream(this, selector);
+		return new KeyedStream(this, selector, 1, true);
 	}
 
 	/**

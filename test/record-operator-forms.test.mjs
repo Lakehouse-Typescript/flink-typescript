@@ -72,6 +72,7 @@ function formsOf(node) {
 	return [
 		"unfused",
 		...(node.processElement ? ["per-element", "fused"] : []),
+		...(node.processRecordSync ? ["record-sync"] : []),
 		...(node.processElementInPlace ? ["in-place"] : []),
 	];
 }
@@ -91,6 +92,18 @@ async function runForm(node, form) {
 			const output = [];
 			for (const element of input) {
 				const processed = await node.processElement(element, context);
+				if (processed !== undefined) output.push(processed);
+			}
+			return output;
+		}
+		case "record-sync": {
+			const output = [];
+			for (const element of input) {
+				if ("kind" in element) {
+					output.push(element);
+					continue;
+				}
+				const processed = node.processRecordSync(element, context);
 				if (processed !== undefined) output.push(processed);
 			}
 			return output;
@@ -172,14 +185,21 @@ const cases = [
 	{
 		name: "filter with a synchronous predicate",
 		build: (stream) => stream.filter((value) => value % 2 === 1, "Under Test"),
-		forms: ["unfused"],
+		forms: ["unfused", "per-element", "fused"],
 		apply: (record) => (record.value % 2 === 1 ? [record] : []),
 	},
 	{
 		name: "filter with an asynchronous predicate",
 		build: (stream) => stream.filter(async (value) => value > 2, "Under Test"),
-		forms: ["unfused"],
+		forms: ["unfused", "per-element", "fused"],
 		apply: (record) => (record.value > 2 ? [record] : []),
+	},
+	{
+		name: "filterSync",
+		build: (stream) =>
+			stream.filterSync((value) => value % 2 === 1, "Under Test"),
+		forms: ["unfused", "per-element", "fused", "record-sync"],
+		apply: (record) => (record.value % 2 === 1 ? [record] : []),
 	},
 	{
 		name: "flatMap to an array",

@@ -170,6 +170,16 @@ export function filterElement<T>(
 	};
 }
 
+/** The element form of `filterSync()`, which never checks for a promise. */
+export function filterSyncElement<T>(
+	predicate: (value: T) => boolean,
+): (element: StreamElement<T>) => StreamElement<T> | undefined {
+	return (element) => {
+		if (isStreamControlElement(element)) return element;
+		return predicate(element.value) ? element : undefined;
+	};
+}
+
 /** The transform of `flatMap()` on both streams. */
 export function flatMapTransform<T, U>(
 	mapper: StreamFlatMap<T, U>,

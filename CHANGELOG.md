@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 ### Breaking changes
 
 - A sink or sink writer whose `write()` returns before its input ends
@@ -132,6 +134,9 @@
 - Kafka sources fail when KafkaJS reports a consumer crash it will not
   restart from, and seek back to their read position after a restart.
   `KafkaConsumerClient` can report crashes with `on('consumer.crash')`.
+- `filterSync()` adds a synchronous predicate for `DataStream` and
+  `KeyedStream`. `reduceSync()` adds synchronous reducers for `KeyedStream`
+  and time windows.
 
 ### Documentation
 
@@ -154,6 +159,8 @@
 
 ### Fixed
 
+- Re-keying a record updates its existing hidden key instead of trying to
+  add the key twice.
 - Keyed and co-process `process()` operators, and processing-time
   windows, no longer keep memory for every record. Each record added a
   reaction to the pending processing-timer promise, so retained heap grew
@@ -308,6 +315,8 @@
 
 ### Improved
 
+- Synchronous source, filter, keyed reduction, and window paths avoid
+  promise handling for each record.
 - CEP patterns with `within()` buffer each record once instead of copying
   the whole buffer per record: 1,000 events took 13.6 s and now take
   0.7 s. Savepoints from earlier builds still restore.

@@ -135,6 +135,48 @@ test("Kafka source bounds buffering and commits the checkpointed next offsets", 
 	assert.equal(consumer.disconnected, 1);
 });
 
+test("Kafka source keeps a backpressured consumer alive through recoverable heartbeats", async () => {
+	const consumer = new FakeConsumer();
+	const context = sourceContext("kafka-source-backpressure-heartbeat");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		maxBufferedRecords: 1,
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	const rebalance = Object.assign(new Error("rebalance during heartbeat"), {
+		type: "REBALANCE_IN_PROGRESS",
+	});
+	let heartbeatStarted;
+	const heartbeat = new Promise((resolve) => {
+		heartbeatStarted = resolve;
+	});
+	let heartbeatCalls = 0;
+	const batch = consumer.emit(
+		[kafkaMessage(1, "first"), kafkaMessage(2, "retry")],
+		{
+			async heartbeat() {
+				heartbeatCalls += 1;
+				if (heartbeatCalls === 1) return;
+				heartbeatStarted();
+				throw rebalance;
+			},
+		},
+	);
+
+	await heartbeat;
+	assert.equal(heartbeatCalls, 2);
+	assert.deepEqual(await batch, ["1"]);
+	assert.equal((await iterator.next()).value?.value, "first");
+	assert.deepEqual(await consumer.emit([kafkaMessage(2, "retry")]), ["2"]);
+	assert.equal((await iterator.next()).value?.value, "retry");
+	await iterator.return();
+	await source.close(context);
+});
+
 test("Kafka source restores offsets and skips records already in a checkpoint", async () => {
 	const consumer = new FakeConsumer();
 	const context = sourceContext("kafka-source-restore", {
@@ -218,6 +260,70 @@ test("Kafka source forwards deserialization and consumer-run failures", async ()
 	failedConsumer.rejectRun(runFailure);
 	await assert.rejects(failedIterator.next(), (error) => error === runFailure);
 	await failedSource.close(failedContext);
+
+	const invalidOffsetMessage = "Kafka offsets must be integer strings";
+	const badOffsetConsumer = new FakeConsumer();
+	const badOffsetContext = sourceContext("kafka-source-invalid-offset");
+	const badOffsetSource = kafkaSource({
+		createConsumer: () => badOffsetConsumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await badOffsetSource.restoreState(undefined, badOffsetContext);
+	const badOffsetInput =
+		await badOffsetSource.openWithCheckpoints(badOffsetContext);
+	const badOffsetIterator = badOffsetInput[Symbol.asyncIterator]();
+	const badOffsetBatch = badOffsetConsumer.emit([kafkaMessage("bad", "bad")]);
+	await assert.rejects(badOffsetIterator.next(), (error) => {
+		assert.equal(error.message, invalidOffsetMessage);
+		return true;
+	});
+	await assert.rejects(
+		badOffsetBatch,
+		(error) => error.message === invalidOffsetMessage,
+	);
+	await badOffsetSource.close(badOffsetContext);
+});
+
+test("Kafka checkpoint callbacks require context only when several sources are open", async () => {
+	const consumers = [];
+	const source = kafkaSource({
+		createConsumer() {
+			const consumer = new FakeConsumer();
+			consumers.push(consumer);
+			return consumer;
+		},
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	const firstContext = sourceContext("kafka-source-context-one");
+	const secondContext = sourceContext("kafka-source-context-two");
+	await source.restoreState(undefined, firstContext);
+	await source.restoreState(undefined, secondContext);
+	await source.openWithCheckpoints(firstContext);
+	await assert.rejects(
+		source.openWithCheckpoints(firstContext),
+		/already open/u,
+	);
+	await source.openWithCheckpoints(secondContext);
+	assert.throws(
+		() => source.notifyCheckpointAborted(1n),
+		/requires its source context/u,
+	);
+	await source.close(firstContext);
+	await source.close(secondContext);
+	source.notifyCheckpointAborted(1n);
+
+	const loneSource = kafkaSource({
+		createConsumer: () => new FakeConsumer(),
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	const loneContext = sourceContext("kafka-source-context-lone");
+	await loneSource.restoreState(undefined, loneContext);
+	await loneSource.openWithCheckpoints(loneContext);
+	loneSource.notifyCheckpointAborted(1n);
+	await loneSource.close(loneContext);
 });
 
 /**
@@ -894,4 +1000,230 @@ test("Kafka connectors reject invalid configuration and restored state", async (
 		),
 		/integer strings/,
 	);
+});
+
+test("Kafka source rejects malformed checkpoint offsets and snapshots before open", async () => {
+	const source = kafkaSource({
+		createConsumer: () => new FakeConsumer(),
+		topics: ["events"],
+		deserialize: () => "row",
+	});
+	for (const offset of [
+		null,
+		{ topic: "events", partition: "2", offset: "1" },
+		{ topic: "events", partition: 2, offset: 1 },
+	]) {
+		await assert.rejects(
+			source.restoreState(
+				{ kind: "flink-typescript.kafka-source.v1", offsets: [offset] },
+				sourceContext(`bad-offset-shape-${String(offset)}`),
+			),
+			/invalid offset/,
+		);
+	}
+	assert.throws(
+		() => source.snapshotState(sourceContext("kafka-source-not-open"), 1n),
+		/not open for execution/,
+	);
+});
+
+test("Kafka source applies consumer settings, skips stale batches, and drops invalid timestamps", async () => {
+	const consumer = new FakeConsumer();
+	const context = sourceContext("kafka-source-batch-edges");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events", "archive"],
+		fromBeginning: false,
+		partitionsConsumedConcurrently: 3,
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+
+	assert.deepEqual(consumer.subscriptions, [
+		{ topic: "events", fromBeginning: false },
+		{ topic: "archive", fromBeginning: false },
+	]);
+	assert.equal(consumer.runOptions.partitionsConsumedConcurrently, 3);
+	assert.deepEqual(
+		await consumer.emit([kafkaMessage(1, "not-running")], {
+			isRunning: () => false,
+		}),
+		[],
+	);
+	assert.deepEqual(
+		await consumer.emit([kafkaMessage(2, "stale")], { isStale: () => true }),
+		[],
+	);
+	assert.deepEqual(
+		await consumer.emit([
+			{ offset: "3", value: Buffer.from("missing-timestamp") },
+			{
+				offset: "4",
+				value: Buffer.from("invalid-timestamp"),
+				timestamp: "not-a-timestamp",
+			},
+		]),
+		["3", "4"],
+	);
+
+	const iterator = input[Symbol.asyncIterator]();
+	assert.deepEqual(await iterator.next(), {
+		value: { kind: "record", value: "missing-timestamp" },
+		done: false,
+	});
+	assert.deepEqual(await iterator.next(), {
+		value: { kind: "record", value: "invalid-timestamp" },
+		done: false,
+	});
+	await iterator.return();
+	await source.close(context);
+});
+
+test("Kafka source ignores each rebalance error and continues consuming", async () => {
+	const consumer = new FakeConsumer();
+	const context = sourceContext("kafka-source-rebalance-errors");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize({ message }) {
+			const value = message.value.toString();
+			if (value !== "ready") {
+				throw Object.assign(new Error(value), { type: value });
+			}
+			return value;
+		},
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+
+	for (const [offset, type] of [
+		"REBALANCE_IN_PROGRESS",
+		"NOT_COORDINATOR_FOR_GROUP",
+		"ILLEGAL_GENERATION",
+	].entries()) {
+		assert.deepEqual(await consumer.emit([kafkaMessage(offset, type)]), []);
+	}
+	assert.deepEqual(await consumer.emit([kafkaMessage(4, "ready")]), ["4"]);
+	assert.deepEqual(await iterator.next(), {
+		value: { kind: "record", value: "ready", timestamp: 1_700_000_000_000 },
+		done: false,
+	});
+
+	await iterator.return();
+	await source.close(context);
+});
+
+test("Kafka source closes a consumer when startup fails", async () => {
+	for (const phase of ["connect", "subscribe"]) {
+		const failure = new Error(`Kafka ${phase} failed`);
+		const consumer = new FakeConsumer();
+		if (phase === "connect") {
+			consumer.connect = async () => {
+				throw failure;
+			};
+		} else {
+			consumer.subscribe = async () => {
+				throw failure;
+			};
+		}
+		const context = sourceContext(`kafka-source-${phase}-failure`);
+		const source = kafkaSource({
+			createConsumer: () => consumer,
+			topics: ["events"],
+			deserialize: () => "row",
+		});
+
+		await assert.rejects(source.openWithCheckpoints(context), (error) => {
+			assert.equal(error, failure);
+			return true;
+		});
+		assert.equal(consumer.stopped, 1);
+		assert.equal(consumer.disconnected, 1);
+		await source.close(context);
+	}
+});
+
+test("Kafka sink uses fixed topics and disconnects after send failures", async () => {
+	const failure = new Error("Kafka producer send failed");
+	let disconnected = 0;
+	const producer = {
+		connect() {},
+		async send() {
+			throw failure;
+		},
+		disconnect() {
+			disconnected += 1;
+		},
+	};
+	const context = {
+		executionId: "kafka-sink-send-failure",
+		jobName: "kafka-test",
+		sinkName: "Kafka Sink",
+		signal: new AbortController().signal,
+		restoredState: new Map(),
+		subtaskIndex: 0,
+		getMetricGroup: () => ({}),
+	};
+	const sink = kafkaSink({
+		createProducer: () => producer,
+		topic: "events",
+		batchSize: 1,
+		serialize: (value) => ({ value }),
+	});
+	const writer = sink.createWriter(context);
+	await writer.open(context);
+	await assert.rejects(
+		writer.write(
+			(async function* () {
+				yield { value: "row" };
+			})(),
+			context,
+		),
+		(error) => error === failure,
+	);
+	await writer.prepareCheckpoint(
+		{ checkpointId: 5n, states: new Map() },
+		context,
+	);
+	await writer.close(context);
+	assert.equal(disconnected, 1);
+});
+
+test("Kafka sink rejects a record with an empty dynamic topic", async () => {
+	let disconnected = 0;
+	const context = {
+		executionId: "kafka-sink-empty-topic",
+		jobName: "kafka-test",
+		sinkName: "Kafka Sink",
+		signal: new AbortController().signal,
+		restoredState: new Map(),
+		subtaskIndex: 0,
+		getMetricGroup: () => ({}),
+	};
+	const sink = kafkaSink({
+		createProducer: () => ({
+			connect() {},
+			send() {},
+			disconnect() {
+				disconnected += 1;
+			},
+		}),
+		topic: () => " ",
+		serialize: (value) => ({ value }),
+	});
+	const writer = sink.createWriter(context);
+	await writer.open(context);
+	await assert.rejects(
+		writer.write(
+			(async function* () {
+				yield { value: "row" };
+			})(),
+			context,
+		),
+		/Kafka sink topic must be non-empty/u,
+	);
+	await writer.close(context);
+	assert.equal(disconnected, 1);
 });

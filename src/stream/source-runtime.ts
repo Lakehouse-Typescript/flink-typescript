@@ -188,7 +188,7 @@ async function nextSourceValue<T>(
 	const next = readNext();
 	if (signal.aborted) {
 		// The read itself aborted the job, so no abort event will follow.
-		observeRejection(next);
+		void observeRejection(next);
 		throw signal.reason;
 	}
 	let onAbort!: () => void;
@@ -450,7 +450,7 @@ class UncheckpointedSourceIterator<T> {
 			this.opening = this.failOpen(error);
 		}
 		// A fast read can start the open and return before anyone awaits it.
-		if (this.opening) observeRejection(this.opening);
+		if (this.opening) void observeRejection(this.opening);
 		return this.opening;
 	}
 

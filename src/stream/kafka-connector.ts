@@ -1002,6 +1002,7 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 	}> = [];
 	private readonly producers: QueueProducer<T>[] = [];
 	private closed = false;
+	private failed = false;
 	private failure: unknown;
 
 	constructor(private readonly capacity: number) {}
@@ -1011,8 +1012,10 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 		heartbeat?: () => Promise<void>,
 		isRecoverableHeartbeatError?: (error: unknown) => boolean,
 	): Promise<void> {
-		if (this.closed)
-			throw this.failure ?? new Error("Kafka source queue is closed");
+		if (this.closed) {
+			if (this.failed) throw this.failure;
+			throw new Error("Kafka source queue is closed");
+		}
 		const reader = this.readers.shift();
 		if (reader) {
 			reader.resolve({ value, done: false });
@@ -1060,6 +1063,7 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 	fail(error: unknown): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.failed = true;
 		this.failure = error;
 		this.rejectProducers(error);
 		this.finishReaders();
@@ -1090,7 +1094,7 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 			return Promise.resolve({ value: producer.value, done: false });
 		}
 		if (this.closed) {
-			if (this.failure !== undefined) return Promise.reject(this.failure);
+			if (this.failed) return Promise.reject(this.failure);
 			return Promise.resolve({ value: undefined, done: true });
 		}
 		return new Promise((resolve, reject) => {
@@ -1116,7 +1120,7 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 	private finishReaders(): void {
 		if (this.values.length > 0) return;
 		for (const reader of this.readers.splice(0)) {
-			if (this.failure !== undefined) reader.reject(this.failure);
+			if (this.failed) reader.reject(this.failure);
 			else reader.resolve({ value: undefined, done: true });
 		}
 	}

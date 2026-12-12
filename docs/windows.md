@@ -19,8 +19,9 @@ This example totals purchases in one-minute intervals for each customer.
 A watermark marks how far the job believes event time has advanced.
 `forBoundedOutOfOrderness(2_000)` keeps it about two seconds behind
 the latest timestamp observed, giving out-of-order records time to arrive.
-Save the example as `purchase-windows.mjs` in the built checkout and
-run `node purchase-windows.mjs`.
+Install `flink-typescript` in an application directory as shown in the
+[quickstart](../README.md#quickstart), save this as `purchase-windows.mjs`
+there, and run `node purchase-windows.mjs`.
 
 ```js
 import { StreamExecutionEnvironment, WatermarkStrategy } from 'flink-typescript';
@@ -151,9 +152,22 @@ const totals = env.fromElements(
   .reduce((total, purchase) => ({
     ...purchase,
     amount: total.amount + purchase.amount,
-  }));
+  }), {
+    process(customerId, context, [total], output) {
+      output.collect({
+        customerId,
+        windowStart: context.window().start,
+        amount: total.amount,
+      });
+    },
+  });
 
-totals.forEach(({ amount }) => console.log(amount));
+const latestTotals = new Map();
+totals.forEach(({ customerId, windowStart, amount }) => {
+  const key = `${customerId}/${windowStart}`;
+  latestTotals.set(key, amount);
+  console.log('Window update:', key, amount);
+});
 const late = totals.getSideOutput(latePurchases)
   .sinkTo(collectSink(), 'Late purchases');
 
@@ -165,14 +179,27 @@ console.log('Too late:', lateRecords.map(({ value }) => value.amount));
 ```
 
 The first window emits at a total of 12. The purchase at `2_000` raises
-it to 46 within the five seconds of allowed lateness. By the time
-the purchase at `3_000` arrives, the watermark has passed cleanup.
+that window's total to 46 within the five seconds of allowed lateness. Treat
+each output as the latest value for its `(customerId, windowStart)` key; the
+second update replaces 12 with 46. By the time the purchase at `3_000`
+arrives, the watermark has passed cleanup and that record goes to the side
+output.
 
 ```text
-12
-46
-18
+Window update: a/0 12
+Window update: a/0 46
+Window update: a/60000 18
 Too late: [ 3 ]
+```
+
+After the job completes, `latestTotals` contains one value per window:
+
+```js
+console.log([...latestTotals]);
+```
+
+```text
+[ [ 'a/0', 46 ], [ 'a/60000', 18 ] ]
 ```
 
 ## Choose how windows emit results

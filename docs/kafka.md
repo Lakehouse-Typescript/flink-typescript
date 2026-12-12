@@ -1,13 +1,11 @@
 # Kafka connector
 
 Read Kafka topics with checkpointed offsets or write stream records with
-KafkaJS. The KafkaJS dependency stays optional; install it in the application
-that runs the job. As in the [quickstart](../README.md#quickstart), build the
-checkout first, then from your application's directory install the checkout
-and KafkaJS 2:
+KafkaJS. Install the published package and KafkaJS 2 in your application
+directory:
 
 ```sh
-npm install /path/to/flink-typescript kafkajs@2
+npm install flink-typescript kafkajs@2
 ```
 
 ## Read a topic

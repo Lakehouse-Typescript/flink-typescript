@@ -17,9 +17,10 @@ On this page
 
 ## Read, transform, and collect records
 
-After building the package as shown in the [quickstart](../README.md#quickstart),
-save this as `collect.mjs` in the checkout and run `node collect.mjs`.
-It reads three values, doubles each one, and collects the results.
+Install `flink-typescript` in an application directory as shown in the
+[quickstart](../README.md#quickstart), save this as `collect.mjs` there, and
+run `node collect.mjs`. It reads three values, doubles each one, and collects
+the results.
 
 ```js
 import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';

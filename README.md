@@ -15,16 +15,18 @@ projections or `SELECT` and `WHERE` queries over registered streams.
 
 ## Quickstart
 
-Use Node.js 22.15 or later. From the root of your checkout, install the
-dependencies and build the package.
+Use Node.js 22.15 or later. Create an application directory and install the
+published package:
 
 ```sh
-npm ci
-npm run build
+mkdir flink-purchases
+cd flink-purchases
+npm init -y
+npm install flink-typescript
 ```
 
-Save this as `purchases.mjs` in the checkout. The job reads four events and
-prints a new total for the customer each time a purchase arrives.
+Save this as `purchases.mjs` in the application directory. The job reads four
+events and prints a new total for the customer each time a purchase arrives.
 
 ```js
 import { StreamExecutionEnvironment } from 'flink-typescript';
@@ -58,6 +60,10 @@ a 12
 b 20
 a 46
 ```
+
+To resume a job after a process restart, enable checkpointing with
+`FileCheckpointStorage`. The [checkpoint guide](docs/checkpoints.md#keep-checkpoints-in-files)
+shows the setup and restore flow.
 
 `filterSync()`, `keyBySync()`, and `reduceSync()` use callbacks that return
 values directly. Use the regular methods when a callback returns a promise;
@@ -106,6 +112,14 @@ later, which strips types. On 22.15 to 22.17, run them with
 `node --experimental-strip-types`.
 
 ## Development
+
+To run the package source, clone this repository, then install and build it
+from the checkout:
+
+```sh
+npm ci
+npm run build
+```
 
 - `npm test` builds the package and runs the Node.js test suite.
 - `npm run typecheck` checks the TypeScript source and public API contracts.

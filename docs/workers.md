@@ -99,8 +99,8 @@ on the factory when its saved writer state must move to new subtasks.
 
 ## Run a local worker group
 
-Use Node.js and the built checkout from the [quickstart](../README.md#quickstart).
-Save this as `orders-job.mjs`. Each worker calls the exported
+Install `flink-typescript` in an application directory as shown in the
+[quickstart](../README.md#quickstart). Save this as `orders-job.mjs`. Each worker calls the exported
 factory to build the same graph. The scheduler places the subtasks
 across the two workers.
 

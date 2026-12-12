@@ -229,8 +229,9 @@ none, so renaming a sink without a `stateKey` loses its saved state.
 
 This example runs a bounded job that totals purchases by customer and
 saves it. It then restores the job with two reduce subtasks and one new
-purchase. Save it as `savepoint.mjs` in the built checkout and run
-`node savepoint.mjs`.
+purchase. Install `flink-typescript` in an application directory as shown in
+the [quickstart](../README.md#quickstart), save this as `savepoint.mjs` there,
+and run `node savepoint.mjs`.
 
 ```js
 import { StreamExecutionEnvironment } from 'flink-typescript';

@@ -15,16 +15,14 @@ On this page
 
 ## Write and read a local table
 
-Start in the checkout after building the package in the
-[quickstart](../README.md#quickstart). Create an example project next
-to the checkout and install both packages there.
+Install both packages in an application directory as shown in the
+[quickstart](../README.md#quickstart):
 
 ```sh
-flink_checkout="$PWD"
-mkdir -p ../flink-iceberg-example
-cd ../flink-iceberg-example
+mkdir flink-iceberg-example
+cd flink-iceberg-example
 npm init -y
-npm install "$flink_checkout" iceberg-typescript
+npm install flink-typescript iceberg-typescript
 ```
 
 Save this as `iceberg-purchases.mjs` in the example project. One job

@@ -99,6 +99,7 @@
 
 ### Added
 
+- The Iceberg connector supports `iceberg-typescript` 0.7.x as an optional peer.
 - Optional `append()` on `StateValueStorage` and its `mapState`, so a
   custom state backend can add to a list without reading it whole.
 - `minPauseBetweenCheckpointsMs` checkpoint option: the least time from

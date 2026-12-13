@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-13
+
+- Accept `iceberg-typescript` 0.1.2 and newer as an optional peer dependency.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -1,9 +1,10 @@
 // Packs the package as `npm publish` would, installs the tarball into an
 // empty project outside this repository, and checks the result the way a
 // user would meet it: every "exports" target is in the tarball, nothing
-// but build output and docs is, every built file has a source file, each
-// entry point imports, a job runs, and typed code compiles against the
-// installed declarations with library checking on.
+// but build output and docs is, the packed README matches its source, every
+// built file has a source file, each entry point imports, a job runs, and
+// typed code compiles against the installed declarations with library
+// checking on.
 import { execFileSync } from "node:child_process";
 import {
 	existsSync,
@@ -37,6 +38,9 @@ try {
 	);
 	const [packed] = JSON.parse(output.slice(output.indexOf("[")));
 	const files = new Set(packed.files.map(({ path }) => path));
+	if (!files.has("README.md")) {
+		failures.push("README.md is not included in the packed package");
+	}
 
 	for (const [entry, conditions] of Object.entries(manifest.exports)) {
 		for (const target of Object.values(conditions)) {
@@ -66,6 +70,15 @@ try {
 		installed,
 		"--strip-components=1",
 	]);
+	const sourceReadme = readFileSync(join(root, "README.md"));
+	const installedReadmePath = join(installed, "README.md");
+	if (!existsSync(installedReadmePath)) {
+		failures.push("installed package is missing README.md");
+	} else if (sourceReadme.length === 0) {
+		failures.push("source README.md is empty");
+	} else if (!readFileSync(installedReadmePath).equals(sourceReadme)) {
+		failures.push("packed README.md does not match the source README.md");
+	}
 	// The optional peer dependencies and Node's types, as a user installs them.
 	for (const name of ["kafkajs", "iceberg-typescript", "@types/node"]) {
 		const target = join(consumer, "node_modules", name);

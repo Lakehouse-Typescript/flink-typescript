@@ -1,5 +1,6 @@
 import { checkpointStateKey } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { assertCurrentKeyTokens } from "./key-token-compatibility.js";
 import type {
 	StreamCheckpointSnapshot,
 	StreamSavepointOperatorState,
@@ -432,6 +433,9 @@ async function restoreOperatorState(
 			);
 		}
 		return;
+	}
+	if (node.keyedStateful) {
+		for (const state of saved.states.values()) assertCurrentKeyTokens(state);
 	}
 	if (node.stateKind !== saved.kind) {
 		if (hasState) {

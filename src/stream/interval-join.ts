@@ -263,10 +263,11 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 			if (!leftBuffer || !rightBuffer) {
 				throw new Error("Interval join state is not open");
 			}
+			const deadline = addTimestamp(timestamp, -1);
 			const leftTimestamp =
-				upperBound > 0 ? addTimestamp(timestamp, -upperBound) : timestamp;
+				upperBound > 0 ? addTimestamp(deadline, -upperBound) : deadline;
 			const rightTimestamp =
-				lowerBound < 0 ? addTimestamp(timestamp, lowerBound) : timestamp;
+				lowerBound < 0 ? addTimestamp(deadline, lowerBound) : deadline;
 			leftBuffer.remove(leftTimestamp);
 			rightBuffer.remove(rightTimestamp);
 			const indexes = timestampIndexes.get(
@@ -417,9 +418,11 @@ function cleanupDeadline(
 	timestamp: number,
 	relativeUpperBound: number,
 ): number {
-	return relativeUpperBound > 0
-		? addTimestamp(timestamp, relativeUpperBound)
-		: timestamp;
+	const deadline =
+		relativeUpperBound > 0
+			? addTimestamp(timestamp, relativeUpperBound)
+			: timestamp;
+	return addTimestamp(deadline, 1);
 }
 
 function effectiveBound(bound: number, adjustment: -1 | 0 | 1): number {

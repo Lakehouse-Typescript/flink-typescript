@@ -69,12 +69,14 @@ export async function acquireCheckpointChunkWriter(
 		const contents = await createOwnerFileIfMissing(markerPath);
 		if (contents === undefined) continue;
 		const lease = { path: markerPath, contents };
-		await removeStaleOwnerFile(gcLockPath);
-		if (await ownerFileExists(gcLockPath)) {
+		try {
+			await removeStaleOwnerFile(gcLockPath);
+			if (!(await ownerFileExists(gcLockPath))) return lease;
+		} catch (error) {
 			await releaseCheckpointLease(lease);
-			continue;
+			throw error;
 		}
-		return lease;
+		await releaseCheckpointLease(lease);
 	}
 }
 
@@ -90,16 +92,23 @@ export async function tryAcquireChunkCleanupLock(
 	const contents = await createOwnerFileIfMissing(gcLockPath);
 	if (contents === undefined) return undefined;
 	const lease = { path: gcLockPath, contents };
-	let hasActiveWriter = false;
-	for (const filename of await readdir(chunkDirectory)) {
-		if (!/^\.writer-.*\.lock$/u.test(filename)) continue;
-		if (!(await removeStaleOwnerFile(join(chunkDirectory, filename)))) {
-			hasActiveWriter = true;
+	try {
+		let hasActiveWriter = false;
+		for (const filename of await readdir(chunkDirectory)) {
+			if (!/^\.writer-.*\.lock$/u.test(filename)) continue;
+			if (!(await removeStaleOwnerFile(join(chunkDirectory, filename)))) {
+				hasActiveWriter = true;
+			}
 		}
+		if (hasActiveWriter) {
+			await releaseCheckpointLease(lease);
+			return undefined;
+		}
+		return lease;
+	} catch (error) {
+		await releaseCheckpointLease(lease);
+		throw error;
 	}
-	if (!hasActiveWriter) return lease;
-	await releaseCheckpointLease(lease);
-	return undefined;
 }
 
 /**

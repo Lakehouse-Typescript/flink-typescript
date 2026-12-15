@@ -63,6 +63,7 @@ export class CheckpointCoordinator {
 	 * started, so the next attempt waits for these before it loads storage.
 	 */
 	private readonly saves = new Set<Promise<void>>();
+	private readonly completions = new Set<Promise<void>>();
 	private failed = false;
 	private failure: unknown;
 	private failureNotifications: Promise<void> | undefined;
@@ -221,6 +222,13 @@ export class CheckpointCoordinator {
 		}
 	}
 
+	/** Wait for checkpoint completion, including any sink commit already started. */
+	async completionsSettled(): Promise<void> {
+		while (this.completions.size > 0) {
+			await Promise.allSettled(this.completions);
+		}
+	}
+
 	async recover(
 		snapshot: StreamCheckpointSnapshot | undefined,
 		sinks: readonly CheckpointSink[],
@@ -332,7 +340,10 @@ export class CheckpointCoordinator {
 			}
 		}
 		pending.processing = true;
-		void this.complete(pending);
+		const completion = this.complete(pending);
+		this.completions.add(completion);
+		const settled = () => this.completions.delete(completion);
+		void completion.then(settled, settled);
 	}
 
 	private async complete(pending: PendingCheckpoint): Promise<void> {

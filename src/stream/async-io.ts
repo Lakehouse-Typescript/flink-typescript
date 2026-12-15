@@ -150,6 +150,7 @@ interface AsyncRequestHandle<T> {
 
 interface AsyncRequestSlot<IN, OUT> {
 	readonly sequence: number;
+	readonly segment: number;
 	readonly record: StreamRecord<IN>;
 	outcome: AsyncRequestOutcome<OUT> | undefined;
 }
@@ -571,12 +572,14 @@ export function asyncWaitTransform<IN, OUT>(
 
 			while (true) {
 				context.signal.throwIfAborted();
+				yield* drainAsyncWait(run, outputMode);
 				if (run.fence !== undefined && run.slots.size === 0) {
 					yield releaseAsyncWaitFence(run);
 					continue;
 				}
 				if (
 					run.fence === undefined &&
+					run.controls.length < options.capacity &&
 					!run.inputEnded &&
 					run.nextInput === undefined &&
 					run.slots.size < options.capacity
@@ -598,7 +601,7 @@ export function asyncWaitTransform<IN, OUT>(
 					if (output) yield output;
 					continue;
 				}
-				yield* completeAsyncRequest(run, event, outputMode);
+				completeAsyncRequest(run, event);
 			}
 		} catch (error) {
 			failing = true;
@@ -630,6 +633,12 @@ interface AsyncWaitRun<IN, OUT> {
 	iteratorEnded: boolean;
 	/** A control element waiting for every earlier request to finish. */
 	fence: StreamElement<IN> | undefined;
+	/** Controls waiting for the requests that preceded them. */
+	readonly controls: { element: StreamElement<IN>; before: number }[];
+	/** Completed unordered requests, grouped by the controls that precede them. */
+	readonly ready: Map<number, AsyncRequestSlot<IN, OUT>[]>;
+	inputSegment: number;
+	outputSegment: number;
 	nextSequence: number;
 }
 
@@ -687,6 +696,10 @@ function createAsyncWaitRun<IN, OUT>(
 		inputEnded: false,
 		iteratorEnded: false,
 		fence: undefined,
+		controls: [],
+		ready: new Map(),
+		inputSegment: 0,
+		outputSegment: 0,
 		nextSequence: 0,
 	};
 }
@@ -696,7 +709,12 @@ function enqueueAsyncRequest<IN, OUT>(
 	record: StreamRecord<IN>,
 ): void {
 	const sequence = run.nextSequence++;
-	run.slots.set(sequence, { sequence, record, outcome: undefined });
+	run.slots.set(sequence, {
+		sequence,
+		segment: run.inputSegment,
+		record,
+		outcome: undefined,
+	});
 	const request = startRequest(
 		run.asyncFunction,
 		record.value,
@@ -751,7 +769,7 @@ function acceptAsyncWaitInput<IN, OUT>(
 	}
 	const element = result.value;
 	if (isStreamCheckpointBarrier(element)) {
-		if (element.isTerminal) {
+		if (element.isTerminal || run.controls.length > 0) {
 			run.fence = element;
 			return undefined;
 		}
@@ -765,7 +783,8 @@ function acceptAsyncWaitInput<IN, OUT>(
 		);
 	}
 	if (isStreamControlElement(element)) {
-		run.fence = element;
+		run.controls.push({ element, before: run.nextSequence });
+		run.inputSegment += 1;
 		return undefined;
 	}
 	enqueueAsyncRequest(run, element as StreamRecord<IN>);
@@ -773,28 +792,55 @@ function acceptAsyncWaitInput<IN, OUT>(
 }
 
 /** Record a finished request and emit every result that may now be output. */
-function* completeAsyncRequest<IN, OUT>(
+function completeAsyncRequest<IN, OUT>(
 	run: AsyncWaitRun<IN, OUT>,
 	event: AsyncRequestEvent<OUT>,
-	outputMode: "ordered" | "unordered",
-): Generator<StreamElement<OUT>, void, unknown> {
+): void {
 	run.requests.delete(event.sequence);
 	const slot = run.slots.get(event.sequence);
 	if (!slot) throw new Error("Async wait completed an unknown request");
 	slot.outcome = event.outcome;
-
-	if (outputMode !== "ordered") {
-		run.slots.delete(event.sequence);
-		yield* emitOutcome(slot);
-		return;
+	if (run.options.outputMode === "unordered") {
+		let ready = run.ready.get(slot.segment);
+		if (!ready) {
+			ready = [];
+			run.ready.set(slot.segment, ready);
+		}
+		ready.push(slot);
 	}
+}
+
+/** Emit results up to each control boundary while later requests may run. */
+function* drainAsyncWait<IN, OUT>(
+	run: AsyncWaitRun<IN, OUT>,
+	outputMode: "ordered" | "unordered",
+): Generator<StreamElement<OUT>, void, unknown> {
 	while (true) {
-		const ready = run.slots.values().next().value as
+		const control = run.controls[0];
+		if (outputMode === "unordered") {
+			const ready = run.ready.get(run.outputSegment);
+			if (ready) {
+				run.ready.delete(run.outputSegment);
+				for (const slot of ready) {
+					run.slots.delete(slot.sequence);
+					yield* emitOutcome(slot);
+				}
+			}
+		} else {
+			for (const slot of run.slots.values()) {
+				if (control && slot.sequence >= control.before) break;
+				if (slot.outcome === undefined) break;
+				run.slots.delete(slot.sequence);
+				yield* emitOutcome(slot);
+			}
+		}
+		const first = run.slots.values().next().value as
 			| AsyncRequestSlot<IN, OUT>
 			| undefined;
-		if (ready?.outcome === undefined) break;
-		run.slots.delete(ready.sequence);
-		yield* emitOutcome(ready);
+		if (!control || (first && first.sequence < control.before)) return;
+		run.controls.shift();
+		run.outputSegment += 1;
+		yield control.element as StreamElement<OUT>;
 	}
 }
 

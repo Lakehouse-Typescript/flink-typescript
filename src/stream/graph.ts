@@ -316,6 +316,7 @@ export class StreamGraphBuilder {
 	private nextNodeId = 1;
 	private nextSinkId = 1;
 	private readonly nodes: StreamNode[] = [];
+	private readonly operatorUids = new Set<string>();
 	private readonly sinks: StreamSinkRegistration[] = [];
 	private readonly parallelismByNode = new Map<
 		number,
@@ -348,7 +349,7 @@ export class StreamGraphBuilder {
 		const node: StreamNode = {
 			id,
 			name,
-			uid: defaultOperatorUid(id),
+			uid: this.defaultOperatorUid(id),
 			uidIsExplicit: false,
 			stateKind: "source",
 			get parallelism() {
@@ -474,7 +475,7 @@ export class StreamGraphBuilder {
 		const node: StreamNode = {
 			id,
 			name,
-			uid: defaultOperatorUid(id),
+			uid: this.defaultOperatorUid(id),
 			uidIsExplicit: false,
 			stateKind: "operator",
 			get parallelism() {
@@ -581,7 +582,7 @@ export class StreamGraphBuilder {
 		const node: StreamNode = {
 			id,
 			name,
-			uid: defaultOperatorUid(id),
+			uid: this.defaultOperatorUid(id),
 			uidIsExplicit: false,
 			stateKind: "operator",
 			get parallelism() {
@@ -710,15 +711,24 @@ export class StreamGraphBuilder {
 		if (!node) {
 			throw new Error(`Stream graph references unknown node ${nodeId}`);
 		}
-		if (
-			this.nodes.some(
-				(candidate) => candidate.id !== nodeId && candidate.uid === uid,
-			)
-		) {
+		if (node.uid !== uid && this.operatorUids.has(uid)) {
 			throw new Error(`Duplicate operator UID ${uid}`);
 		}
+		this.operatorUids.delete(node.uid);
+		this.operatorUids.add(uid);
 		node.uid = uid;
 		node.uidIsExplicit = true;
+	}
+
+	private defaultOperatorUid(nodeId: number): string {
+		const base = `auto-${nodeId}`;
+		let uid = base;
+		let suffix = 0;
+		while (this.operatorUids.has(uid)) {
+			uid = `${base}-${++suffix}`;
+		}
+		this.operatorUids.add(uid);
+		return uid;
 	}
 
 	addUnion(inputIds: readonly number[], name: string): number {
@@ -734,7 +744,7 @@ export class StreamGraphBuilder {
 		this.nodes.push({
 			id,
 			name,
-			uid: defaultOperatorUid(id),
+			uid: this.defaultOperatorUid(id),
 			uidIsExplicit: false,
 			stateKind: "operator",
 			get parallelism() {
@@ -1289,8 +1299,4 @@ function withOperatorMetricGroup(
 			operatorName,
 		),
 	};
-}
-
-function defaultOperatorUid(nodeId: number): string {
-	return `auto-${nodeId}`;
 }

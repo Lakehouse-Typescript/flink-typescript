@@ -7,6 +7,7 @@ import {
 	STREAM_FAST_NEXT_RECORDS_ONLY,
 	readStreamIteratorNext,
 } from "./async-iterable.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import type { StreamFastNextIterator } from "./async-iterable.js";
 import type { StreamNode } from "./graph.js";
 import {
@@ -263,6 +264,8 @@ function fusedRecordIterator(
 	const upstreamFastNext = (upstream as FusedRecordIterator)[STREAM_FAST_NEXT];
 	const upstreamRecordsOnly = () =>
 		(upstream as FusedRecordIterator)[STREAM_FAST_NEXT_RECORDS_ONLY] === true;
+	const slicer = new EventLoopSlicer();
+	let yieldDue = false;
 	let completed = false;
 	let fastRecordsOnly = false;
 	let pendingFastResult:
@@ -301,6 +304,11 @@ function fusedRecordIterator(
 	};
 	const next = (): FusedNextResult => {
 		if (completed) return fusedDone();
+		if (yieldDue) {
+			yieldDue = false;
+			return slicer.yield().then(next);
+		}
+		if (slicer.due()) return slicer.yield().then(next);
 		if (pendingFastResult) {
 			const pending = pendingFastResult;
 			const input = pendingFastInput;
@@ -323,6 +331,9 @@ function fusedRecordIterator(
 				if (result.done) {
 					completed = true;
 					return fusedDone();
+				}
+				if (slicer.due()) {
+					return slicer.yield().then(() => consumeAsync(result));
 				}
 				let processed: FusedResult;
 				try {
@@ -351,13 +362,13 @@ function fusedRecordIterator(
 				if (!fastRecordsOnly && upstreamRecordsOnly()) {
 					fastRecordsOnly = true;
 				}
-				if (fastRecordsOnly && synchronousRecordStages) {
-					const record = element as StreamRecord<unknown>;
-					const processed = processSynchronousRecordStages(stages, record);
-					if (processed !== undefined) return processed;
-					continue;
-				}
-				const processed = transform(element);
+				const processed =
+					fastRecordsOnly && synchronousRecordStages
+						? processSynchronousRecordStages(
+								stages,
+								element as StreamRecord<unknown>,
+							)
+						: transform(element);
 				if (isPromiseLike(processed)) {
 					pendingFastInput = element;
 					pendingFastResult = Promise.resolve(processed);
@@ -365,6 +376,10 @@ function fusedRecordIterator(
 					return undefined;
 				}
 				if (processed !== undefined) return processed;
+				if (slicer.due()) {
+					yieldDue = true;
+					return undefined;
+				}
 			}
 		} catch (error) {
 			void fail(error).catch(() => {});
@@ -377,6 +392,22 @@ function fusedRecordIterator(
 			await close();
 		}
 	};
+	return createFusedIterator(
+		stages,
+		upstreamRecordsOnly,
+		next,
+		fastNext,
+		finish,
+	);
+}
+
+function createFusedIterator(
+	stages: readonly FusedStage[],
+	upstreamRecordsOnly: () => boolean,
+	next: () => FusedNextResult,
+	fastNext: NonNullable<FusedRecordIterator[typeof STREAM_FAST_NEXT]>,
+	finish: () => Promise<void>,
+): FusedRecordIterator {
 	return {
 		next: next as AsyncIterator<StreamElement<unknown>>["next"],
 		get [STREAM_FAST_NEXT_RECORDS_ONLY]() {

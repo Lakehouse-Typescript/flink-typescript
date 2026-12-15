@@ -667,6 +667,25 @@ class SourceCheckpointSession<T> {
 		this.recordsSinceSafeState = false;
 	}
 
+	/** Prepare the saved position without inspecting an in-flight read. */
+	async prepareSnapshot(checkpointId: bigint): Promise<boolean> {
+		const prepare = this.read.checkpointable!.prepareCheckpoint;
+		if (prepare) {
+			const prepared = await prepare.call(
+				this.read.checkpointable,
+				cloneSourceState(this.safeState),
+				checkpointId,
+				this.read.context,
+			);
+			if (prepared === undefined) {
+				this.hasSafeState = false;
+				return false;
+			}
+			this.safeState = cloneSourceState(prepared);
+		}
+		return true;
+	}
+
 	/** Emits a barrier that carries the saved state. */
 	barrier(checkpointId: bigint): StreamElement<T> {
 		return this.emitBarrier(checkpointId, this.safeState, false);
@@ -767,10 +786,14 @@ async function* readSourceEvents<T>(
 				.iterator,
 	);
 	const checkpointing = Boolean(context.checkpointingEnabled);
-	const snapshotOnRequest = checkpointable.checkpointMode === "request";
+	const snapshotOnRequest =
+		checkpointing && checkpointable.checkpointMode === "request";
+	const snapshotAtBoundary =
+		checkpointing && checkpointable.checkpointMode === "read-boundary";
 	const subtaskIndex = context.subtaskIndex ?? 0;
 	let sourceFinished = false;
 	try {
+		if (snapshotAtBoundary) await session.snapshot();
 		let next = prefetchSourceValue(iterator, context.signal);
 		while (true) {
 			context.signal.throwIfAborted();
@@ -786,6 +809,11 @@ async function* readSourceEvents<T>(
 			if (event.kind === "checkpoint-request") {
 				session.pendingCheckpointId = event.checkpointId;
 				if (snapshotOnRequest) await session.snapshot(event.checkpointId);
+				else if (
+					snapshotAtBoundary &&
+					!(await session.prepareSnapshot(event.checkpointId))
+				)
+					continue;
 				if (snapshotOnRequest || session.safeStateIsCurrent) {
 					yield session.barrier(event.checkpointId);
 				}
@@ -801,24 +829,35 @@ async function* readSourceEvents<T>(
 				if (checkpointing) {
 					await session.snapshot(session.pendingCheckpointId);
 					const pending = session.capturePending();
-					if (pending !== undefined) yield session.barrier(pending);
+					if (pending !== undefined) {
+						yield session.barrier(pending);
+					}
 				}
 			} else {
 				const isRecord = sourceEvent.kind === "record";
 				if (isRecord && checkpointing && session.safeStateIsCurrent) {
 					const pending = session.capturePending();
-					if (pending !== undefined) yield session.barrier(pending);
+					if (
+						pending !== undefined &&
+						(!snapshotAtBoundary || (await session.prepareSnapshot(pending)))
+					) {
+						yield session.barrier(pending);
+					}
 				}
 				const element = sourceEventElement(sourceEvent, id, subtaskIndex);
 				if (isRecord) session.markRecordEmitted();
 				yield session.output(element);
 				const pending = session.capturePending();
-				if (snapshotOnRequest && pending !== undefined) {
+				if (
+					(snapshotOnRequest || snapshotAtBoundary) &&
+					pending !== undefined
+				) {
 					await session.snapshot(pending);
 					yield session.barrier(pending);
 				}
 			}
 			session.capturePending();
+			if (snapshotAtBoundary) await session.snapshot();
 			next = prefetchSourceValue(iterator, context.signal);
 		}
 		if (checkpointing) yield await session.terminalBarrier();
@@ -912,6 +951,7 @@ class CheckpointedSourceIterator<T> {
 	private finishPromise: Promise<void> | undefined;
 	private closeRequested = false;
 	private barrierOnRequest = true;
+	private deferCheckpointRead = false;
 	private sourceFinished = false;
 	private terminalBarrierEmitted = false;
 	private finished = false;
@@ -1026,8 +1066,24 @@ class CheckpointedSourceIterator<T> {
 		try {
 			this.read.context.signal.throwIfAborted();
 			const pending = session.capturePending();
-			if (pending !== undefined && this.barrierOnRequest) {
+			if (
+				pending !== undefined &&
+				this.barrierOnRequest &&
+				!this.deferCheckpointRead
+			) {
 				if (session.safeStateIsCurrent) {
+					if (this.read.checkpointable!.prepareCheckpoint) {
+						return session.prepareSnapshot(pending).then(
+							(prepared) => {
+								if (prepared) {
+									return { value: session.barrier(pending), done: false };
+								}
+								this.deferCheckpointRead = true;
+								return this.nextSynchronous();
+							},
+							(error: unknown) => this.fail(error, false),
+						);
+					}
 					return { value: session.barrier(pending), done: false };
 				}
 				return session.snapshot(pending).then(
@@ -1041,6 +1097,7 @@ class CheckpointedSourceIterator<T> {
 					(error: unknown) => this.fail(error, false),
 				);
 			}
+			this.deferCheckpointRead = false;
 			const result = (this.iterator as Iterator<T>).next();
 			this.read.context.signal.throwIfAborted();
 			if (result.done) {
@@ -1081,16 +1138,24 @@ async function* readCheckpointedRecordsFromOpen<T>(
 	let sourceFinished = false;
 	try {
 		const snapshotBeforeRead = checkpointMode === undefined;
+		const snapshotAtBoundary = checkpointMode === "read-boundary";
 		let next = prefetchSourceValue(iterator, context.signal);
 		while (true) {
 			context.signal.throwIfAborted();
-			const event = await session.readEvent(next);
+			const event = await session.readEvent(
+				next,
+				snapshotAtBoundary && session.safeStateIsCurrent,
+			);
 			if (event.kind === "checkpoint-request") {
 				session.pendingCheckpointId = event.checkpointId;
 				if (barrierOnRequest) {
-					if (!session.safeStateIsCurrent) {
+					if (
+						snapshotAtBoundary &&
+						!(await session.prepareSnapshot(event.checkpointId))
+					)
+						continue;
+					if (!session.safeStateIsCurrent)
 						await session.snapshot(event.checkpointId);
-					}
 					yield session.barrier(event.checkpointId);
 				}
 				continue;
@@ -1101,11 +1166,9 @@ async function* readCheckpointedRecordsFromOpen<T>(
 				break;
 			}
 			context.signal.throwIfAborted();
-			if (snapshotBeforeRead) {
+			if (snapshotBeforeRead)
 				await session.snapshot(session.pendingCheckpointId);
-			} else {
-				session.markRecordEmitted();
-			}
+			else session.markRecordEmitted();
 			yield session.output({
 				value: event.result.value,
 				timestamp: undefined,
@@ -1115,6 +1178,8 @@ async function* readCheckpointedRecordsFromOpen<T>(
 				if (!session.safeStateIsCurrent) await session.snapshot(pending);
 				yield session.barrier(pending);
 			}
+			if (snapshotAtBoundary && !session.safeStateIsCurrent)
+				await session.snapshot();
 			next = prefetchSourceValue(iterator, context.signal);
 		}
 		yield await session.terminalBarrier();

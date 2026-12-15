@@ -1420,10 +1420,7 @@ function keyPartitionForKey(
 			);
 		}
 		const keyHash =
-			!Object.is(key, -0) &&
-			Number.isInteger(key) &&
-			key >= -0x8000_0000 &&
-			key <= 0x7fff_ffff
+			Number.isInteger(key) && key >= -0x8000_0000 && key <= 0x7fff_ffff
 				? key | 0
 				: javaDoubleHash(key);
 		return partitionKeyHash(

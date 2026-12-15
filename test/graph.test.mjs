@@ -468,6 +468,22 @@ test("rejects unknown nodes and nodes that are not topologically ordered", () =>
 	);
 });
 
+test("generated operator UIDs avoid explicit UIDs and release renamed ones", () => {
+	const builder = new StreamGraphBuilder();
+	const source = builder.addSource("source", () => []);
+	builder.setUid(source, "auto-2");
+	const transform = builder.addTransform(source, "transform", (input) => input);
+	assert.throws(() => builder.setUid(source, "auto-2-1"), /Duplicate/u);
+	builder.setUid(source, "source");
+	builder.setUid(transform, "auto-2");
+	const next = builder.addTransform(transform, "next", (input) => input);
+	builder.addSink(next, { async write() {} }, "sink");
+	assert.deepEqual(
+		builder.executionPlan().nodes.map(({ uid }) => uid),
+		["source", "auto-2", "auto-3"],
+	);
+});
+
 test("validates node settings and checkpointable source contracts", async () => {
 	const builder = new StreamGraphBuilder();
 	const source = builder.addSource("source", () => []);

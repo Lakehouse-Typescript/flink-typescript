@@ -1619,8 +1619,8 @@ function distributeOperatorStateValues(
 /**
  * Returns the string that identifies a key in keyed state, key-group
  * routing, checkpoints, and savepoints. Tokens are persisted and compared
- * across processes, so their format must never change: equal keys must
- * keep producing the same token as every earlier build.
+ * across processes. Changes to key equality or token encoding must account
+ * for previously saved state.
  */
 export function keyedValueToken(value: unknown): string {
 	if (typeof value === "string") {
@@ -1681,7 +1681,7 @@ function numberKeyToken(value: number): string {
 	) {
 		return SMALL_INTEGER_KEY_TOKENS[value]!;
 	}
-	if (value === 0) return Object.is(value, -0) ? "number:-0" : "number:0";
+	if (value === 0) return "number:0";
 	if (Number.isNaN(value)) return "number:NaN";
 	if (value === Number.POSITIVE_INFINITY) return "number:+Infinity";
 	return `number:${value}`;

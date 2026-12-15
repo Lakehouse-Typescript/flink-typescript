@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	link,
 	mkdir,
@@ -599,7 +599,12 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	}
 
 	private pathFor(jobName: string): string {
-		return resolve(this.directory, `${encodeURIComponent(jobName)}.checkpoint`);
+		const encoded = encodeURIComponent(jobName);
+		const name =
+			encoded.length <= 128
+				? encoded
+				: `${encoded.slice(0, 64)}~${createHash("sha256").update(jobName).digest("hex")}`;
+		return resolve(this.directory, `${name}.checkpoint`);
 	}
 }
 

@@ -293,7 +293,7 @@ export function kafkaSource<T>(
 	const runtimes = new Map<string, KafkaSourceRuntime<T>>();
 
 	const source: CheckpointableStreamSource<T> = {
-		checkpointMode: "request",
+		checkpointMode: "read-boundary",
 		supportsRestore: true,
 		async restoreState(state, context) {
 			const restored = readKafkaSourceState(state);
@@ -340,6 +340,13 @@ export function kafkaSource<T>(
 			if (checkpointId !== undefined) {
 				runtime.checkpointStates.set(checkpointId, state);
 			}
+			return state;
+		},
+		prepareCheckpoint(state, checkpointId, context) {
+			runtimeFor(runtimes, context).checkpointStates.set(
+				checkpointId,
+				state as KafkaSourceState,
+			);
 			return state;
 		},
 		notifyCheckpointComplete(checkpointId, context) {

@@ -478,7 +478,7 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			this.subtaskIndex === 0 ? this.host.enumerator : undefined;
 		return {
 			supportsRestore: true,
-			checkpointMode: "request",
+			checkpointMode: "read-boundary",
 			openWithCheckpoints: async () => {
 				let input: StreamInput<SplitSourceReaderEvent<T>>;
 				try {
@@ -491,6 +491,8 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			},
 			snapshotState: (_sourceContext, checkpointId) =>
 				this.snapshot(checkpointId),
+			prepareCheckpoint: (state, checkpointId) =>
+				this.prepareCheckpoint(state, checkpointId),
 			...(reader.notifyCheckpointComplete !== undefined ||
 			enumerator?.notifyCheckpointComplete !== undefined
 				? {
@@ -512,6 +514,35 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			close: () => this.close(),
 			restoreState: () => {},
 		};
+	}
+
+	private async prepareCheckpoint(
+		state: unknown,
+		checkpointId: bigint,
+	): Promise<unknown> {
+		const saved = state as SplitSourceCheckpoint;
+		await this.inbox.pause();
+		try {
+			if (this.inbox.applied !== (saved.appliedAction ?? 0)) return undefined;
+			const checkpoint = await this.host.readerBarrier(
+				this.subtaskIndex,
+				checkpointId,
+			);
+			const fields =
+				this.subtaskIndex === 0
+					? await this.host.enumeratorSnapshot(checkpoint, checkpointId)
+					: undefined;
+			return {
+				version: 1,
+				readerState: saved.readerState,
+				...(saved.appliedAction !== undefined && {
+					appliedAction: saved.appliedAction,
+				}),
+				...fields,
+			} satisfies SplitSourceCheckpoint;
+		} finally {
+			this.inbox.resume();
+		}
 	}
 }
 

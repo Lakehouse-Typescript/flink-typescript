@@ -506,6 +506,53 @@ test("checkpointed source iterators can return or throw before opening", async (
 	assert.equal(opens, 0);
 });
 
+test("synchronous readers prepare or defer a pending checkpoint", async () => {
+	for (const defer of [false, true]) {
+		const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
+		const context = attachCheckpointTriggers(
+			sourceContext("sync-prepare", { checkpointingEnabled: true }),
+			triggers,
+		);
+		let position = 0;
+		const prepared = [];
+		const iterator = readSourceInput(
+			1,
+			{
+				checkpointMode: "read-boundary",
+				restoreState() {},
+				snapshotState: () => position,
+				prepareCheckpoint(state, id) {
+					prepared.push([state, id]);
+					return defer ? undefined : state;
+				},
+				open() {
+					triggers.requestCheckpoint();
+					return {
+						*[Symbol.iterator]() {
+							position = 1;
+							yield 42;
+						},
+					};
+				},
+			},
+			context,
+		)[Symbol.asyncIterator]();
+		try {
+			const first = (await iterator.next()).value;
+			assert.deepEqual(prepared, [[0, 1n]]);
+			if (defer) {
+				assert.equal(first.value, 42);
+				assert.equal((await iterator.next()).value.states.get("source:1"), 1);
+			} else {
+				assert.equal(first.states.get("source:1"), 0);
+			}
+		} finally {
+			await iterator.return();
+			triggers.fail(new Error("test finished"));
+		}
+	}
+});
+
 test("synchronous checkpointed readers close after return and throw", async () => {
 	const triggers = new CheckpointTriggerCoordinator(0n, 60_000);
 	const returned = [];

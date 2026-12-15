@@ -4,6 +4,7 @@
 // nodes; this module only processes records.
 
 import type { TimestampAssigner } from "./data-stream.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import { keyPartitionForToken } from "./local-exchange.js";
 import { keyedValueToken } from "./managed-state.js";
@@ -56,7 +57,7 @@ export function mapOperator<T, U>(
 		const mapped = mapper(element.value);
 		const createRecord = (value: U) => recordElement({ ...element, value });
 		return isPromiseLike(mapped)
-			? mapped.then(createRecord)
+			? Promise.resolve(mapped).then(createRecord)
 			: createRecord(mapped);
 	};
 	const processElementInPlace = (
@@ -66,7 +67,9 @@ export function mapOperator<T, U>(
 		const assign = (value: U): void => {
 			(element as { value: unknown }).value = value;
 		};
-		return isPromiseLike(mapped) ? mapped.then(assign) : assign(mapped);
+		return isPromiseLike(mapped)
+			? Promise.resolve(mapped).then(assign)
+			: assign(mapped);
 	};
 	return { processElement, processElementInPlace };
 }
@@ -185,7 +188,9 @@ export function flatMapTransform<T, U>(
 	mapper: StreamFlatMap<T, U>,
 ): (input: AsyncIterable<StreamElement<T>>) => AsyncIterable<StreamElement<U>> {
 	return async function* (input) {
+		const slicer = new EventLoopSlicer();
 		for await (const element of input) {
+			if (slicer.due()) await slicer.yield();
 			if (isStreamControlElement(element)) {
 				yield element;
 				continue;
@@ -241,7 +246,9 @@ export function sideOutputTransform<T, U>(
 	tag: OutputTag<U>,
 ): (input: AsyncIterable<StreamElement<T>>) => AsyncIterable<StreamElement<U>> {
 	return async function* (input) {
+		const slicer = new EventLoopSlicer();
 		for await (const element of input) {
+			if (slicer.due()) await slicer.yield();
 			if (
 				isStreamCheckpointBarrier(element) ||
 				isStreamWatermark(element) ||

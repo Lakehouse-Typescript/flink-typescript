@@ -78,6 +78,7 @@ import type {
 import type { WatermarkStrategy } from "./watermarks.js";
 import { CoGroupedStreams, JoinedStreams } from "./window-join.js";
 import {
+	cumulatingWindowAssigner,
 	globalWindowAssigner,
 	sessionWindowAssigner,
 	slidingWindowAssigner,
@@ -767,7 +768,6 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 				parallelism,
 				partitionsInputByKey: true,
 				rescaleState,
-				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 				...(sideOutputMode && { sideOutputMode }),
 			},
@@ -940,6 +940,36 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			slidingWindowAssigner(sizeMs, slideMs, offsetMs),
 			sizeMs,
 			offsetMs,
+		);
+	}
+
+	/**
+	 * Groups records into expanding event-time windows within aligned cycles.
+	 * Each cycle has size `sizeMs` and grows by `stepMs` at each boundary.
+	 * The size must be a positive multiple of the step.
+	 */
+	windowCumulating(
+		sizeMs: number,
+		stepMs: number,
+		offsetMs = 0,
+	): TimeWindowedStream<K, T, PARALLELISM> {
+		return this.windows(
+			"event-time",
+			cumulatingWindowAssigner(sizeMs, stepMs, offsetMs),
+		);
+	}
+
+	/**
+	 * Like `windowCumulating()`, using arrival time on the runtime clock.
+	 */
+	windowCumulatingProcessingTime(
+		sizeMs: number,
+		stepMs: number,
+		offsetMs = 0,
+	): TimeWindowedStream<K, T, PARALLELISM> {
+		return this.windows(
+			"processing-time",
+			cumulatingWindowAssigner(sizeMs, stepMs, offsetMs),
 		);
 	}
 

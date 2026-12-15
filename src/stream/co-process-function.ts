@@ -8,6 +8,7 @@ import {
 	withCheckpointState,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
 	isOperatorStateSnapshot,
 	OperatorStateBackend,
@@ -431,7 +432,7 @@ class CoProcessTimers {
 	private readonly eventQueue = coProcessTimerHeap();
 	private readonly processingQueue = coProcessTimerHeap();
 	private readonly scheduler = new ProcessingTimeTimerScheduler(
-		() => this.processingQueue.peek() ?? Number.POSITIVE_INFINITY,
+		() => (this.processingQueue.peek() ?? Number.POSITIVE_INFINITY) + 1,
 	);
 
 	constructor(snapshot: CoProcessSnapshot | undefined) {
@@ -626,11 +627,13 @@ export function coProcessTransform<IN1, IN2, OUT>(
 			);
 			nextInput = readInputEvent(inputIterator);
 
+			const slicer = new EventLoopSlicer();
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
+				if (slicer.due()) await slicer.yield();
 				const next = await processingTimer.next(nextInput);
 				if (next.kind === "timer") {
-					yield* fireDue(Date.now(), "processing-time");
+					yield* fireDue(Date.now() - 1, "processing-time");
 					continue;
 				}
 				if (next.kind === "error") throw next.error;

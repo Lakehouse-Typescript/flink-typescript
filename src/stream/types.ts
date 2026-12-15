@@ -367,6 +367,16 @@ export interface CheckpointableStreamSource<T> {
 		context: SourceContext,
 		checkpointId?: bigint,
 	) => MaybePromise<unknown>;
+	/**
+	 * Associate a previously captured, safe position with a checkpoint.
+	 * Sources can use this to prepare external acknowledgements or split barriers.
+	 * Return undefined to defer the barrier until the pending read finishes.
+	 */
+	prepareCheckpoint?(
+		state: unknown,
+		checkpointId: bigint,
+		context: SourceContext,
+	): MaybePromise<unknown>;
 	/** Restore `open()` so it resumes from the saved source position. */
 	readonly restoreState: (
 		state: unknown,
@@ -396,9 +406,10 @@ export interface CheckpointableStreamSource<T> {
 	 * declares that `snapshotState()` can run at any time, including while a
 	 * read is pending, and covers exactly the records the source has emitted.
 	 * The runtime then snapshots only when it emits a barrier. `"end"` emits a
-	 * single barrier after the input ends.
+	 * single barrier after the input ends. `"read-boundary"` captures a safe
+	 * position before each read and uses it for requests during that read.
 	 */
-	readonly checkpointMode?: "end" | "request";
+	readonly checkpointMode?: "end" | "request" | "read-boundary";
 	/**
 	 * Set to `false` when the source cannot restore its position. With
 	 * checkpointing enabled, such a source fails the job when it starts.

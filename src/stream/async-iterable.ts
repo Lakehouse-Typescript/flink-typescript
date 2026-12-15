@@ -9,6 +9,7 @@ import type {
 	StreamWatermarkStatus,
 } from "./types.js";
 import { isPromiseLike } from "./types.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
 
@@ -228,6 +229,8 @@ export function transformAsyncIterable<T, U>(
 				STREAM_FAST_NEXT
 			];
 			let completed = false;
+			const slicer = new EventLoopSlicer();
+			let yieldDue = false;
 			let pendingFastResult: Promise<IteratorResult<U>> | undefined;
 			let next: () => IteratorResult<U> | Promise<IteratorResult<U>>;
 			const done = (value?: unknown): IteratorResult<U> => ({
@@ -275,6 +278,11 @@ export function transformAsyncIterable<T, U>(
 			};
 			next = (): IteratorResult<U> | Promise<IteratorResult<U>> => {
 				if (completed) return done();
+				if (yieldDue) {
+					yieldDue = false;
+					return slicer.yield().then(next);
+				}
+				if (slicer.due()) return slicer.yield().then(next);
 				const pending = pendingFastResult;
 				if (pending) {
 					pendingFastResult = undefined;
@@ -293,7 +301,10 @@ export function transformAsyncIterable<T, U>(
 							return done();
 						}
 						const resultAfterTransform = mapped(result.value);
-						if (resultAfterTransform === undefined) continue;
+						if (resultAfterTransform === undefined) {
+							if (slicer.due()) return slicer.yield().then(next);
+							continue;
+						}
 						return resultAfterTransform;
 					}
 				} catch (error) {
@@ -324,6 +335,10 @@ export function transformAsyncIterable<T, U>(
 							return undefined;
 						}
 						if (transformed !== undefined) return transformed;
+						if (slicer.due()) {
+							yieldDue = true;
+							return undefined;
+						}
 					}
 				} catch (error) {
 					completed = true;
@@ -707,6 +722,7 @@ class StreamElementMerge<T> {
 	private nextSynchronousInput = 0;
 	private resolveReady: (() => void) | undefined = undefined;
 	private emittedWatermark = Number.NEGATIVE_INFINITY;
+	private readonly unalignedInputs = new Set<number>();
 	private emittedStatus: "active" | "idle" = "active";
 	private hasWatermarks = false;
 	private initialized = false;
@@ -1143,7 +1159,12 @@ class StreamElementMerge<T> {
 			const watermark =
 				ended.size === this.inputCount
 					? Number.POSITIVE_INFINITY
-					: minimumActiveWatermark(this.watermarks, this.statuses, ended);
+					: minimumActiveWatermark(
+							this.watermarks,
+							this.statuses,
+							ended,
+							this.unalignedInputs,
+						);
 			if (watermark !== undefined && watermark > this.emittedWatermark) {
 				this.emittedWatermark = watermark;
 				this.pendingOutputs.push(watermarkElement(watermark));
@@ -1199,10 +1220,13 @@ class StreamElementMerge<T> {
 			const previous = this.watermarks[index] ?? Number.NEGATIVE_INFINITY;
 			if (element.timestamp > previous) {
 				this.watermarks[index] = element.timestamp;
+				if (element.timestamp >= this.emittedWatermark)
+					this.unalignedInputs.delete(index);
 				const watermark = minimumActiveWatermark(
 					this.watermarks,
 					this.statuses,
 					this.ended,
+					this.unalignedInputs,
 				);
 				if (watermark !== undefined && watermark > this.emittedWatermark) {
 					this.emittedWatermark = watermark;
@@ -1233,7 +1257,26 @@ class StreamElementMerge<T> {
 		inputStatus: "active" | "idle",
 	): MergeResult<T> | undefined {
 		this.statuses[index] = inputStatus;
+		if (
+			inputStatus === "idle" ||
+			(this.watermarks[index] ?? Number.NEGATIVE_INFINITY) <
+				this.emittedWatermark
+		) {
+			this.unalignedInputs.add(index);
+		} else {
+			this.unalignedInputs.delete(index);
+		}
 		const status = mergedWatermarkStatus(this.statuses, this.ended);
+		if (status === "idle" && this.hasWatermarks) {
+			let maximum = Number.NEGATIVE_INFINITY;
+			for (const [input, watermark] of this.watermarks.entries()) {
+				if (!this.ended.has(input)) maximum = Math.max(maximum, watermark);
+			}
+			if (maximum > this.emittedWatermark) {
+				this.emittedWatermark = maximum;
+				this.pendingOutputs.push(watermarkElement(maximum));
+			}
+		}
 		if (status !== this.emittedStatus) {
 			this.emittedStatus = status;
 			this.pendingOutputs.push(watermarkStatusElement(status));
@@ -1243,6 +1286,7 @@ class StreamElementMerge<T> {
 				this.watermarks,
 				this.statuses,
 				this.ended,
+				this.unalignedInputs,
 			);
 			if (watermark !== undefined && watermark > this.emittedWatermark) {
 				this.emittedWatermark = watermark;
@@ -1328,11 +1372,17 @@ function minimumActiveWatermark(
 	watermarks: readonly number[],
 	statuses: readonly ("active" | "idle")[],
 	ended: ReadonlySet<number>,
+	unaligned: ReadonlySet<number>,
 ): number | undefined {
 	let minimum = Number.POSITIVE_INFINITY;
 	let hasActiveInput = false;
 	for (const [index, watermark] of watermarks.entries()) {
-		if (ended.has(index) || statuses[index] !== "active") continue;
+		if (
+			ended.has(index) ||
+			statuses[index] !== "active" ||
+			unaligned.has(index)
+		)
+			continue;
 		minimum = Math.min(minimum, watermark);
 		hasActiveInput = true;
 	}

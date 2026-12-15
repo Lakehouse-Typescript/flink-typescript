@@ -33,7 +33,7 @@ function referenceEncode(key, ancestors) {
 			if (Number.isNaN(key)) return "number:NaN";
 			if (key === Number.POSITIVE_INFINITY) return "number:+Infinity";
 			if (key === Number.NEGATIVE_INFINITY) return "number:-Infinity";
-			if (Object.is(key, -0)) return "number:-0";
+			if (Object.is(key, -0)) return "number:0";
 			return `number:${key}`;
 		case "symbol":
 		case "function":

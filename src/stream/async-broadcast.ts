@@ -2,6 +2,7 @@ import {
 	awaitWithAbort,
 	closeAsyncIteratorWithoutWaiting,
 	isAbortSafeForRead,
+	trackDetachedCleanup,
 } from "./async-iterable.js";
 import { copyProducerSubtask } from "./producer-subtask.js";
 import { copyRoutedKey } from "./routed-key.js";
@@ -156,6 +157,7 @@ export class AsyncBroadcast<T> {
 			this.resolveReady();
 			this.producer = this.produce();
 			this.producer.catch(() => {});
+			trackDetachedCleanup(this.producer);
 		}
 
 		return {

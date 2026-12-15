@@ -46,8 +46,8 @@ const assignments = [
 	["float", 1.5, 65, 833, 1, 1, 1, 1],
 	["neg-float", -0.25, 74, 1354, 1, 1, 1, 4],
 	["tenth", 0.1, 97, 25953, 1, 2, 1, 3],
-	// -0 hashes as a double, like Java's Double.hashCode(-0.0), not as 0.
-	["neg-zero", -0, 108, 10348, 1, 2, 2, 5],
+	// JavaScript key equality treats both zero values alike.
+	["neg-zero", -0, 94, 31198, 1, 2, 4, 0],
 	["nan", Number.NaN, 41, 12713, 0, 0, 3, 0],
 	["inf", Number.POSITIVE_INFINITY, 122, 8442, 1, 2, 4, 2],
 	["neg-inf", Number.NEGATIVE_INFINITY, 78, 1614, 1, 1, 1, 5],

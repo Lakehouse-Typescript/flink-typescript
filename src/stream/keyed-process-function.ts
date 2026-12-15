@@ -7,6 +7,7 @@ import {
 	withCheckpointState,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
 	closeUserFunction,
 	createKeyedRuntimeContext,
@@ -280,7 +281,8 @@ class KeyedTimers<K> {
 	private readonly eventQueue = keyedTimerHeap();
 	private readonly processingQueue = keyedTimerHeap();
 	private readonly scheduler = new ProcessingTimeTimerScheduler(
-		() => this.processingQueue.peek()?.timestamp ?? Number.POSITIVE_INFINITY,
+		() =>
+			(this.processingQueue.peek()?.timestamp ?? Number.POSITIVE_INFINITY) + 1,
 	);
 
 	constructor(snapshot: KeyedProcessSnapshot<K> | undefined) {
@@ -488,6 +490,7 @@ export function keyedProcessTransform<K, I, O>(
 		let inputCompleted = false;
 		let opened = false;
 		let failing = false;
+		const slicer = new EventLoopSlicer();
 
 		try {
 			opened = true;
@@ -495,9 +498,10 @@ export function keyedProcessTransform<K, I, O>(
 
 			while (!inputCompleted) {
 				context.signal.throwIfAborted();
+				if (slicer.due()) await slicer.yield();
 				const next = await processingTimer.next(nextInput);
 				if (next.kind === "timer") {
-					yield* fireDue(Date.now(), "processing-time");
+					yield* fireDue(Date.now() - 1, "processing-time");
 					continue;
 				}
 				if (next.kind === "error") throw next.error;
@@ -946,6 +950,8 @@ export function collector<T>(
 ): StreamCollector<T> {
 	return {
 		collect(value, outputTimestamp = timestamp) {
+			if (outputTimestamp !== undefined)
+				validateTimerTimestamp(outputTimestamp);
 			emitted.push({ value, timestamp: outputTimestamp });
 		},
 	};
@@ -960,6 +966,7 @@ export function sideOutputCollector(
 	timestamp: number | undefined,
 ): <T>(tag: OutputTag<T>, value: T, outputTimestamp?: number) => void {
 	return (tag, value, outputTimestamp = timestamp) => {
+		if (outputTimestamp !== undefined) validateTimerTimestamp(outputTimestamp);
 		emitted.push({
 			kind: "side-output",
 			tagId: tag.id,

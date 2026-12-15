@@ -1008,8 +1008,8 @@ test("key tokens are stable for supported values and reject unsafe keys", () => 
 	assert.equal(keyedValueToken(Number.NaN), "number:NaN");
 	assert.equal(keyedValueToken(Number.POSITIVE_INFINITY), "number:+Infinity");
 	assert.equal(keyedValueToken(Number.NEGATIVE_INFINITY), "number:-Infinity");
-	assert.equal(keyedValueToken(-0), "number:-0");
-	assert.notEqual(keyedValueToken(-0), keyedValueToken(0));
+	assert.equal(keyedValueToken(-0), "number:0");
+	assert.equal(keyedValueToken(-0), keyedValueToken(0));
 	assert.equal(keyedValueToken(new Date(0)), "date:1970-01-01T00:00:00.000Z");
 	assert.equal(keyedValueToken(new Date(Number.NaN)), "date:invalid");
 	assert.equal(

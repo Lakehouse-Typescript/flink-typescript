@@ -7,6 +7,7 @@
 // checking on.
 import { execFileSync } from "node:child_process";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -25,12 +26,35 @@ const failures = [];
 const directory = mkdtempSync(join(tmpdir(), "flink-typescript-package-"));
 
 try {
-	// Runs prepack, which builds from a clean dist/, as publishing does.
+	// Publishing runs prepack from a clean build. Keep that build separate from
+	// the workspace so other checks can use its dist/ while this one runs.
+	const staging = join(directory, "package-source");
+	mkdirSync(staging);
+	const inputs = new Set([
+		"package.json",
+		"package-lock.json",
+		"tsconfig.json",
+		".gitignore",
+		".npmignore",
+		"src",
+		"scripts",
+		...manifest.files.filter((path) => path !== "dist"),
+	]);
+	for (const path of inputs) {
+		const source = join(root, path);
+		if (existsSync(source))
+			cpSync(source, join(staging, path), { recursive: true });
+	}
+	symlinkSync(
+		join(root, "node_modules"),
+		join(staging, "node_modules"),
+		"junction",
+	);
 	const output = execFileSync(
 		"npm",
 		["pack", "--json", "--pack-destination", directory],
 		{
-			cwd: root,
+			cwd: staging,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			shell: process.platform === "win32",

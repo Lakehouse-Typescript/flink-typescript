@@ -11,7 +11,7 @@ Use the [Kafka connector](docs/kafka.md) to read topics with checkpointed
 offsets or write records through KafkaJS.
 Use [complex event processing](docs/cep.md) to detect keyed event sequences.
 Use the [Table API and SQL bridge](docs/table-api.md) for typed row
-projections or `SELECT` and `WHERE` queries over registered streams.
+projections, filters, and streaming aggregations over registered streams.
 
 ## Quickstart
 
@@ -86,7 +86,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Read or write an Iceberg table | [Iceberg connector](docs/iceberg.md) |
 | Read or write Kafka records | [Kafka connector](docs/kafka.md) |
 | Detect a sequence of events | [Complex event processing](docs/cep.md) |
-| Project and filter rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
+| Project, filter, and aggregate rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
 | Set parallelism and run worker processes | [Parallelism and workers](docs/workers.md) |
 | See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
 | Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |

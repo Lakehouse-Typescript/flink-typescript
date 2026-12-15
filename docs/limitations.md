@@ -51,9 +51,9 @@ On this page
 
 ## Worker groups
 
-- **No restart inside a group.** When any worker fails, the whole group
-  fails and the other workers are cancelled. Resubmit the group from a
-  checkpoint or savepoint. See
+- **Remote process relaunches.** A process supervisor launches a remote
+  worker again if it exits or loses its connection. The relay waits for
+  the worker to register with the same ID. See
   [Parallelism and workers](workers.md).
 - **Sources that cannot split run on one worker.** Function sources,
   `fromAsyncIterable()`, and `kafkaSource()` read on the worker that runs
@@ -76,6 +76,7 @@ On this page
   option objects.
 - **Keyed windows have their own methods.** A keyed stream declares
   windows with `windowTumbling(ms)`, `windowSliding(size, slide)`,
+  `windowCumulating(size, step)`,
   `windowSession(gap)`, their processing-time variants, and
   `countWindow(size)`.
   Window joins and co-groups take an assigner, as in Flink:
@@ -93,10 +94,15 @@ On this page
 - **Shared functions need factories above parallelism 1.** Pass a factory
   that creates a function per subtask for `process()`, rich functions, and
   `asyncWait()`; a single instance works only at parallelism 1.
-- **SQL is a small subset.** `sqlQuery()` accepts one `SELECT` over a
-  registered view, with column aliases and a `WHERE` clause. There are no
-  joins, aggregates, `GROUP BY`, or windows in SQL. See
+- **SQL covers streaming projections and aggregation.** `sqlQuery()` accepts
+  one `SELECT` over a registered view, with aliases, `WHERE`, `GROUP BY`, `HAVING`, and
+  `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX`. SQL joins support chained inner, left,
+  right, and full equi-joins. Event-time and processing-time SQL windows support
+  `TUMBLE`, `HOP`, `CUMULATE`, and `SESSION` projections and aggregation. See
   [Table API and SQL](table-api.md).
+- **SQL Top-N uses `ROW_NUMBER` and `QUALIFY`.** Ranked results use
+  changelog output and checkpointed state. Register a grouped result as a
+  temporary view to rank its rows. See [Streaming Top-N](table-api.md#streaming-top-n).
 - **Errors are the ones your code throws.** A failure in a user function
   reaches `execute()` or `completion` as that function's error, with no
   wrapper that names the job or operator.

@@ -43,16 +43,17 @@ env.fromElements(12, 34).forEach((value) => console.log(value));
 await env.execute('purchases');
 ```
 
-To resume in a new process, use the same graph, checkpoint directory,
-and job name. The file store restores the newest checkpoint and never
-an older one ([why](#keep-checkpoints-in-files)). `maxAttempts` counts
+To resume in a new environment or process, use the same graph, checkpoint
+directory, and job name. Repeating a completed job in the same environment
+starts a fresh execution. The file store restores the newest checkpoint
+([details](#keep-checkpoints-in-files)). `maxAttempts` counts
 restarts after the first execution. Before reading resumes, the runtime
 restores source and operator state and recovers pending sink commits.
 
-Restart strategies apply to jobs that run in one process. A
-[worker group](workers.md) doesn't restart yet: when it fails, it reports
-the original error. If you set a restart strategy, the error says that
-restart strategies are not supported in worker groups yet.
+A [worker group](workers.md) restarts together when a restart strategy is
+configured. The group resumes from its latest saved checkpoint, including
+any pending sink commits. Before the first checkpoint, it starts from the
+beginning. The group supervisor retains a recovery copy while it is running.
 
 A restart reads its sources again. Pass a factory to `fromAsyncIterable()`,
 or an array or another repeatable iterable to `fromCollection()`. A
@@ -295,12 +296,20 @@ redistributing unread records. Split sources, parallel Iceberg scans,
 and supported operator and sink state can also redistribute work.
 [Parallelism and state](workers.md#set-operator-parallelism)
 
+### Upgrade jobs that used negative zero as a key
+
+Keyed operations treat `-0` and `0` as the same key. If an older checkpoint
+contains separate negative-zero keys, restore reports them before opening
+the job. To rebuild that state, replay the source into a job using a fresh
+checkpoint directory. Coordinate the replay with downstream sinks so earlier
+output is accounted for.
+
 ## Checkpoint a worker group
 
 Set the same checkpoint interval in every worker environment. Worker 0
 stores the merged checkpoint and shares restored state across the group
 before execution resumes. Configure `FileCheckpointStorage` on worker 0
-to keep that checkpoint across process restarts. The group aligns
+to keep that checkpoint across supervisor restarts. The group aligns
 barriers across source readers and lets sink owners commit after storage
 succeeds. Worker 0 also completes the final checkpoint for sinks on
 every worker, so each worker waits for the whole group to finish before

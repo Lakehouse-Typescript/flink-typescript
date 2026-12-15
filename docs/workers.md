@@ -238,11 +238,27 @@ Operator Map has parallelism 4, but the worker topology has 3 slots
 
 ## Handle worker failures
 
-A worker group runs as one job. When any worker fails, loses its
-connection, or exits early, the whole group fails with that worker's
-error and the other workers are cancelled. Restart strategies are not
-supported inside worker groups yet; resubmit the group, from a
-savepoint or checkpoint if you keep one.
+A worker group runs as one job. Configure the same
+`setRestartStrategy({ maxAttempts: 3, delayMs: 1000 })` on every worker.
+When a worker fails, the group stops its other workers and restarts from
+the latest checkpoint. Before the first checkpoint, sources start again from
+the beginning. Cancelling a group ends its execution.
+
+Local groups relaunch their worker processes. Remote workers reconnect to
+the relay after stopping their jobs. If a remote process has exited or
+lost its connection, its process supervisor must launch it again with the
+same worker ID and endpoint. The relay waits for every worker to register
+within `registrationTimeoutMs`.
+
+Use replayable sources and idempotent sink commits. A disconnected remote
+process can outlive its connection, so external systems should fence
+writes from an older attempt. Configure persistent checkpoint storage on
+worker 0 to recover after the supervisor itself stops.
+For remote groups, size `maxFrameBytes` to hold a complete checkpoint
+snapshot when restarts are enabled.
+
+The default strategy reports failures through `completion`. A configured
+strategy reports the failure after its final attempt.
 
 A worker's error reaches `completion` with what can cross between
 processes: its `name`, `message`, and `stack`, its `cause` chain, and

@@ -42,6 +42,13 @@ attempt and saves its position in checkpoints:
 Optional `notifyCheckpointComplete()`, `notifyCheckpointAborted()`, and
 `close()` hooks follow the checkpoints and the end of reading.
 
+For sources that advance their position during a pending read, set
+`checkpointMode: "read-boundary"`. The runtime saves the position before
+starting each read. An optional `prepareCheckpoint()` hook can associate that
+position with a checkpoint ID. Return `undefined` to defer the barrier until
+the read finishes. Sources using `"request"` provide a position that is safe
+to snapshot at any time, including during a pending read.
+
 This source reads an append-only log from a saved offset. The first run
 reads three entries and saves a savepoint. After two more entries
 arrive, the restored job reads only those.

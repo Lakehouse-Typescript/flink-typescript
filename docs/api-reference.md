@@ -30,16 +30,17 @@ also accept promise-returning callbacks. See [Build a stream](streams.md).
 
 | Type | Main calls |
 | --- | --- |
-| `TableEnvironment` | `create()`, `fromDataStream()`, `createTemporaryView()`, `from()`, `sqlQuery()`, `dropTemporaryView()` |
-| `Table<T>` | `where()`, `filter()`, `select()`, `selectColumns()`, `toDataStream()` |
+| `TableEnvironment` | `create()`, `fromDataStream()`, `fromChangelogStream()`, `createTemporaryView()`, `from()`, `sqlQuery()`, `dropTemporaryView()` |
+| `Table<T>` | `where()`, `filter()`, `select()`, `selectColumns()`, `aggregate()`, `join()`, `leftJoin()`, `rightJoin()`, `fullJoin()`, `toDataStream()`, `toChangelogStream()` |
 
-Tables bridge append-only DataStreams to typed row projections and SQL
-`SELECT`/`WHERE` queries. See [Table API and SQL](table-api.md).
+Tables bridge DataStreams to typed projections, filters, and aggregations.
+SQL supports `SELECT`, `WHERE`, equi-joins, `GROUP BY`, and `HAVING`. See
+[Table API and SQL](table-api.md).
 
 ## Windows and event time
 
 `TimeWindowedStream<K, T>` provides event-time and processing-time tumbling,
-sliding, session, and global windows. Use `reduce()`, `aggregate()`, or
+sliding, cumulative, and session windows, plus global windows. Use `reduce()`, `aggregate()`, or
 `process()` to choose how a window produces output. `allowedLateness()` keeps
 event-time windows open for late updates, and `sideOutputLateData()` selects a
 tag for records that reach a cleaned-up window.

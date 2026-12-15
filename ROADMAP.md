@@ -46,6 +46,14 @@ find a task in the [guides](README.md#guides).
 - [x] Convert append-only DataStreams to typed Tables and back
 - [x] Apply typed row filters, field projections, and computed projections
 - [x] Query registered streams with a SQL `SELECT`/`WHERE` subset
+- [x] Group and aggregate updating tables with checkpointed keyed state and SQL changelogs
+- [x] Filter streaming SQL groups with `HAVING` expressions
+- [x] Aggregate event-time SQL windows with checkpointed session assignments and changelog inputs
+- [x] Project and aggregate SQL window relations on event time and processing time
+- [x] Group window relations with ordinary streaming aggregates and changelog output
+- [x] Join updating tables with checkpointed inner and outer equi-joins
+- [x] Rank streaming tables with checkpointed SQL `ROW_NUMBER` Top-N queries
+- [x] Emit final, state-clearing SQL Top-N results for window relations
 
 ## State storage
 

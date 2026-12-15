@@ -77,7 +77,14 @@ Durations are in milliseconds.
 | --- | --- | --- |
 | Tumbling, for separate intervals of equal length | `windowTumbling(size)` | `windowTumblingProcessingTime(size)` |
 | Sliding, for intervals that start every `slide` | `windowSliding(size, slide)` | `windowSlidingProcessingTime(size, slide)` |
+| Cumulative, for expanding intervals within each cycle | `windowCumulating(size, step)` | `windowCumulatingProcessingTime(size, step)` |
 | Session, for bursts of activity separated by a gap | `windowSession(gap)` | `windowSessionProcessingTime(gap)` |
+
+For example, `windowCumulating(12_000, 4_000)` creates windows
+`[0, 4_000)`, `[0, 8_000)`, and `[0, 12_000)` in each aligned
+12-second cycle. A record contributes to each remaining step in its cycle.
+Both cumulative methods accept an optional alignment offset in milliseconds.
+The cycle size is a positive multiple of the step.
 
 Time windows work on keyed streams, and session gaps can be fixed or
 selected per event. A record's session covers `[timestamp, timestamp + gap)`,

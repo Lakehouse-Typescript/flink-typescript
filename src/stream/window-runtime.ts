@@ -1,5 +1,6 @@
 import {
 	asMaybeAsyncIterable,
+	awaitWithAbort,
 	STREAM_FAST_NEXT,
 	STREAM_FAST_NEXT_DONE,
 	STREAM_FAST_NEXT_RECORDS_ONLY,
@@ -315,7 +316,7 @@ export function assertEventTimestamp(timestamp: number): void {
 }
 
 export interface FixedWindowAssigner {
-	readonly kind: "tumbling" | "sliding";
+	readonly kind: "tumbling" | "sliding" | "cumulating";
 	readonly sizeMs: number;
 	readonly slideMs: number;
 	readonly offsetMs: number;
@@ -790,7 +791,10 @@ export async function* processingTimeWindowInput<T>(
 				}
 				break;
 			}
-			const next = await timer.next(inputCompleted ? undefined : nextInput);
+			const next = await awaitWithAbort(
+				timer.next(inputCompleted ? undefined : nextInput),
+				signal,
+			);
 			if (next.kind === "timer") {
 				const tick = watermarkElement(Date.now() - 1);
 				processingTimeTicks.add(tick);
@@ -901,6 +905,48 @@ export function slidingWindowAssigner(
 		offsetMs,
 		descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
 	};
+}
+
+/** Assigns each timestamp to the remaining steps of its aligned cycle. */
+export function cumulatingWindowAssigner(
+	sizeMs: number,
+	stepMs: number,
+	offsetMs: number,
+): FixedWindowAssigner {
+	validateSlidingWindow(sizeMs, stepMs, offsetMs);
+	if (sizeMs % stepMs !== 0) {
+		throw new RangeError(
+			"Cumulating window size must be divisible by its step",
+		);
+	}
+	return {
+		kind: "cumulating",
+		sizeMs,
+		slideMs: stepMs,
+		offsetMs,
+		descriptor: `cumulating:${sizeMs}:${stepMs}:${offsetMs}`,
+	};
+}
+
+/**
+ * Returns the storage bounds for each cumulative step. Each step has a unique
+ * start so the window state can use the same index as fixed windows.
+ */
+export function cumulatingWindowsFor(
+	timestamp: number,
+	assigner: FixedWindowAssigner,
+): { start: number; end: number }[] {
+	const { sizeMs, slideMs, offsetMs } = assigner;
+	const cycleStart = tumblingWindowStart(timestamp, sizeMs, offsetMs);
+	const cycleEnd = checkedWindowEnd(cycleStart, sizeMs);
+	let start = tumblingWindowStart(timestamp, slideMs, offsetMs);
+	const windows: { start: number; end: number }[] = [];
+	while (start < cycleEnd) {
+		const end = checkedWindowEnd(start, slideMs);
+		windows.push({ start, end });
+		start = end;
+	}
+	return windows;
 }
 
 /** The assigner of one window for all records, which never fires. */
@@ -1070,7 +1116,9 @@ export function windowReduceName<T>(
 				? `Tumbling ${timeName} Window Reduce`
 				: assigner.kind === "sliding"
 					? `Sliding ${timeName} Window Reduce`
-					: `Session ${timeName} Window Reduce`;
+					: assigner.kind === "cumulating"
+						? `Cumulating ${timeName} Window Reduce`
+						: `Session ${timeName} Window Reduce`;
 	const timeDomainDescription =
 		timeDomain === "processing-time" ? "; time-domain=processing-time" : "";
 	return `${name ?? defaultName} [${assigner.descriptor}${timeDomainDescription}; lateness=${latenessMs}; late-tag=${lateOutputTag ?? "none"}]`;

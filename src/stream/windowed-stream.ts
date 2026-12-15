@@ -26,6 +26,7 @@ import {
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import { keyedValueToken } from "./managed-state.js";
 import type { StateValueStorage } from "./managed-state.js";
 import { readRoutedKeyOr, validateParallelism } from "./local-exchange.js";
@@ -42,6 +43,7 @@ import {
 	checkedWindowEnd,
 	cloneWindows,
 	copyAggregateResult,
+	cumulatingWindowsFor,
 	createAggregateResultRuntime,
 	createProcessWindowRuntime,
 	createWindowValueRuntime,
@@ -180,7 +182,9 @@ async function* runCountWindowTask<K, T, OUT>(
 ): AsyncGenerator<StreamElement<OUT>> {
 	const state = restoreCountWindows<K, T>(restored);
 	const slideCount = BigInt(slide);
+	const slicer = new EventLoopSlicer();
 	for await (const element of input) {
+		if (slicer.due()) await slicer.yield();
 		if (isStreamCheckpointBarrier(element)) {
 			const checkpoint = new Map<string, CountWindowAccumulator<K, T>>();
 			for (const [token, window] of state) {
@@ -338,7 +342,6 @@ export class CountWindowedStream<K, T> {
 				parallelism,
 				partitionsInputByKey: true,
 				rescaleState: rescaleKeyedCountWindowState<K, T>,
-				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 			},
 		);
@@ -784,7 +787,6 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 				partitionsInputByKey: true,
 				rescaleState: (request) =>
 					rescaleWindowState<K, ACC>(request, timeDomain === "processing-time"),
-				inputPartitioner: this.input.inputPartitioner,
 				manualIoMetrics: true,
 				sideOutputMode: "emit",
 			},
@@ -859,7 +861,9 @@ export async function* runWindowTask<K, T, ACC, OUT>(
 		const fastIterator = iterator as StreamFastNextIterator<StreamElement<T>>;
 		const fastNext = fastIterator[STREAM_FAST_NEXT];
 		let recordsOnly = false;
+		const slicer = new EventLoopSlicer();
 		while (true) {
+			if (slicer.due()) await slicer.yield();
 			const fastElement = fastNext?.(signal);
 			// A records-only upstream never returns control elements from fast-next.
 			if (
@@ -937,7 +941,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 				? undefined
 				: windowCheckpoint<K, ACC>(setup.restored);
 		this.state = cloneWindows<K, ACC>(restored?.windows);
-		this.runtime = setup.createRuntime(
+		const runtime = setup.createRuntime(
 			restored?.globalState !== undefined && restored.windowState !== undefined
 				? {
 						globalState: restored.globalState,
@@ -945,6 +949,28 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 					}
 				: undefined,
 		);
+		const assigner = spec.assigner;
+		if (assigner.kind === "cumulating") {
+			// Storage uses the start of each step as its key. Window functions
+			// receive the start of the aligned cycle and the step's end.
+			const logicalWindow = (window: TimeWindow): TimeWindow => ({
+				start: tumblingWindowStart(
+					window.end - 1,
+					assigner.sizeMs,
+					assigner.offsetMs,
+				),
+				end: window.end,
+			});
+			this.runtime = {
+				...runtime,
+				fire: (key, window, value, watermark) =>
+					runtime.fire(key, logicalWindow(window), value, watermark),
+				clear: (key, window, watermark) =>
+					runtime.clear(key, logicalWindow(window), watermark),
+			};
+		} else {
+			this.runtime = runtime;
+		}
 		// Global windows never fire, so they never queue deadlines.
 		if (spec.assigner.kind !== "global") {
 			for (const [token, keyedWindows] of this.state) {
@@ -1179,7 +1205,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		record: StreamRecord<T>,
 		timestamp: number,
 	): readonly StreamElement<OUT>[] {
-		if (timestamp > this.currentWatermark) return EMPTY;
+		if (timestamp > this.currentWatermark - this.spec.latenessMs) return EMPTY;
 		const tag = this.spec.lateOutputTag;
 		if (!tag) {
 			this.metrics.recordLateRecordDropped();
@@ -1410,6 +1436,14 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		const smallKey = smallIntegerKey(key);
 		const token = keyedValueToken(key);
 		const keyedWindows = this.windowsFor(token, key, smallKey);
+		if (this.assigner.kind === "cumulating") {
+			return this.addToCumulatingWindows(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+			);
+		}
 		if (this.assigner.kind === "sliding") {
 			return this.addToSlidingWindows(
 				record,
@@ -1480,6 +1514,79 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			true,
 			EMPTY,
 			firing ? [firing] : EMPTY,
+		);
+	}
+
+	private addToCumulatingWindows(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+	): MaybePromise<readonly StreamElement<OUT>[]> {
+		const windows = cumulatingWindowsFor(timestamp, this.assigner);
+		if (!this.spec.accumulatorFunctionsAreSync) {
+			return this.addToCumulatingWindowsAsync(
+				record,
+				timestamp,
+				token,
+				keyedWindows,
+				windows,
+			);
+		}
+		let accepted = false;
+		const firings: WindowFiring<K, ACC>[] = [];
+		for (const { start, end } of windows) {
+			if (!this.isLive(end)) continue;
+			accepted = true;
+			const firing = this.addToWindowSync(
+				record.value,
+				token,
+				keyedWindows,
+				start,
+				end,
+			);
+			if (firing) firings.push(firing);
+		}
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			accepted,
+			EMPTY,
+			firings,
+		);
+	}
+
+	private async addToCumulatingWindowsAsync(
+		record: StreamRecord<T>,
+		timestamp: number,
+		token: string,
+		keyedWindows: KeyedWindowState<K, ACC>,
+		windows: readonly TimeWindow[],
+	): Promise<readonly StreamElement<OUT>[]> {
+		let accepted = false;
+		const firings: WindowFiring<K, ACC>[] = [];
+		for (const { start, end } of windows) {
+			if (!this.isLive(end)) continue;
+			accepted = true;
+			const firing = await this.addToWindow(
+				record.value,
+				token,
+				keyedWindows,
+				start,
+				end,
+			);
+			if (firing) firings.push(firing);
+		}
+		return this.finishRecord(
+			record,
+			timestamp,
+			token,
+			keyedWindows,
+			accepted,
+			EMPTY,
+			firings,
 		);
 	}
 

@@ -18,7 +18,26 @@ export type {
 } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
-export type { TemporaryViewOptions } from "./stream/table-api.js";
+export type {
+	SqlQueryOptions,
+	TemporaryViewOptions,
+} from "./stream/table-api.js";
+export type {
+	TableAggregate,
+	TableAggregation,
+	TableAggregationResult,
+	TableChange,
+	TableChangeKind,
+} from "./stream/table-aggregation.js";
+export type { SqlAggregateFunction } from "./stream/table-sql.js";
+export type { TableDistinctOptions } from "./stream/table-distinct.js";
+export type {
+	TableFullJoinOptions,
+	TableJoinKey,
+	TableJoinOptions,
+	TableLeftJoinOptions,
+	TableRightJoinOptions,
+} from "./stream/table-join.js";
 export { TableQueryError } from "./stream/table-sql.js";
 export { CheckpointExpiredError } from "./stream/checkpoint-triggers.js";
 export { InvalidCheckpointFileError } from "./stream/checkpoint-file-format.js";

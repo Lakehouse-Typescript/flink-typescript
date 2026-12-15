@@ -74,6 +74,10 @@ const events = environment.fromElements<Event>({ key: 1, value: 2 });
 const parallelKeyed = events.keyBy((event) => event.key).setParallelism(3);
 parallelKeyed.windowTumbling(1_000).process(() => processor);
 parallelKeyed.windowSliding(1_000, 500).process(() => processor);
+parallelKeyed.windowCumulating(1_000, 250).process(() => processor);
+parallelKeyed
+	.windowCumulatingProcessingTime(1_000, 250, 10)
+	.process(() => processor);
 parallelKeyed.windowSession(1_000).process(() => processor);
 // @ts-expect-error Parallel window processors are created per subtask.
 parallelKeyed.windowTumbling(1_000).process(processor);

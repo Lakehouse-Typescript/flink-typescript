@@ -37,6 +37,7 @@ import type {
 } from "./table-aggregation.js";
 import {
 	joinTables,
+	windowJoinTables,
 	type TableFullJoinOptions,
 	type TableJoinKind,
 	type TableJoinKey,
@@ -482,15 +483,67 @@ function planSqlJoin(
 	};
 	const l = left.table as Table<Record<string, unknown>>;
 	const r = right.table as Table<Record<string, unknown>>;
+	return applySqlJoin(l, r, join, joinOptions);
+}
+
+function applySqlJoin(
+	left: Table<Record<string, unknown>>,
+	right: Table<Record<string, unknown>>,
+	join: ParsedSqlJoin,
+	options: TableFullJoinOptions<
+		Record<string, unknown>,
+		Record<string, unknown>,
+		Record<string, unknown>
+	>,
+	leftQualified = false,
+	leftBounds?: WindowBounds,
+): Table<Record<string, unknown>> {
+	const l = leftBounds ?? windowBounds.get(left);
+	const r = windowBounds.get(right);
+	const equal = (a: string, b: string) =>
+		join.leftKeys.some(
+			(key, index) => key === a && join.rightKeys[index] === b,
+		);
+	if (l && r && equal(l.start, r.start) && equal(l.end, r.end)) {
+		if (l.drain) l.drain.required = true;
+		if (r.drain) r.drain.required = true;
+		const rows = windowJoinTables(
+			left.toChangelogStream(),
+			right.toChangelogStream(),
+			options,
+			join.kind,
+			{
+				leftStart: l.start,
+				leftEnd: l.end,
+				rightStart: r.start,
+				rightEnd: r.end,
+				leftKeys: join.leftKeys,
+				rightKeys: join.rightKeys,
+			},
+		);
+		const result = new Table(left.environment, rows);
+		if (join.kind === "full") return result;
+		const bounds = join.kind === "right" ? r : l;
+		const prefix =
+			join.kind === "right"
+				? join.rightAlias
+				: leftQualified
+					? undefined
+					: join.leftAlias;
+		return withWindowBounds(result, {
+			start: prefix === undefined ? bounds.start : `${prefix}.${bounds.start}`,
+			end: prefix === undefined ? bounds.end : `${prefix}.${bounds.end}`,
+		});
+	}
 	switch (join.kind) {
 		case "inner":
-			return l.join(r, joinOptions);
+			return left.join(right, options);
 		case "left":
-			return l.leftJoin(r, joinOptions);
+			return left.leftJoin(right, options);
 		case "right":
-			return l.rightJoin(r, joinOptions);
+			return left.rightJoin(right, options);
 		case "full":
-			return l.fullJoin(r, joinOptions);
+			return left.fullJoin(right, options);
 	}
 }
 
@@ -514,16 +567,49 @@ function planSqlJoins(
 		[first.leftAlias, left],
 		[first.rightAlias, right],
 	]);
+	let bounds = joinedAliasBounds(
+		new Map(),
+		first.leftAlias,
+		windowBounds.get(left.table as object),
+		"inner",
+	);
+	bounds = joinedAliasBounds(
+		bounds,
+		first.rightAlias,
+		windowBounds.get(right.table as object),
+		first.kind,
+	);
+	if (!windowBounds.has(table)) bounds.clear();
 	for (let index = 1; index < joins.length; index += 1) {
 		const join = joins[index]!;
 		const next = views.get(join.rightAlias)!;
+		const leftBounds = [...bounds.values()].find(
+			(candidate) =>
+				join.leftKeys.includes(candidate.start) &&
+				join.leftKeys.includes(candidate.end),
+		);
 		const stepOptions = {
 			...(options?.parallelism !== undefined && {
 				parallelism: options.parallelism,
 			}),
 			...(options?.uid !== undefined && { uid: `${options.uid}/${index + 1}` }),
 		};
-		table = planChainedJoin(table, previous, next, join, stepOptions);
+		table = planChainedJoin(
+			table,
+			previous,
+			next,
+			join,
+			stepOptions,
+			leftBounds,
+		);
+		bounds = windowBounds.has(table)
+			? joinedAliasBounds(
+					bounds,
+					join.rightAlias,
+					windowBounds.get(next.table as object),
+					join.kind,
+				)
+			: new Map();
 		previous.set(join.rightAlias, next);
 	}
 	const aliases = new Map<string, string>();
@@ -531,13 +617,50 @@ function planSqlJoins(
 		const qualified = resolveChainedColumn(column, position, views);
 		if (column !== qualified) aliases.set(column, qualified);
 	}
+	const exposedNames = (column: string) => [
+		column,
+		...[...aliases].filter(([, qualified]) => qualified === column).map(([name]) => name),
+	];
+	const selectedBounds = [...bounds.values()].flatMap((candidate) =>
+		exposedNames(candidate.start).flatMap((start) =>
+			exposedNames(candidate.end).map((end) => ({ ...candidate, start, end })),
+		),
+	).find(
+		(candidate) =>
+			(!query.groupBy ||
+				(query.groupBy.includes(candidate.start) &&
+					query.groupBy.includes(candidate.end))) &&
+			projectedWindowBounds(candidate, query.projections) !== undefined,
+	);
+	if (selectedBounds) withWindowBounds(table, selectedBounds);
 	if (!aliases.size) return table;
-	return table.select((row) => {
-		const result = { ...row };
-		for (const [name, qualified] of aliases)
-			putColumn(result, name, readSqlColumn(row, qualified));
-		return result;
-	});
+	return withWindowBounds(
+		table.select((row) => {
+			const result = { ...row };
+			for (const [name, qualified] of aliases)
+				putColumn(result, name, readSqlColumn(row, qualified));
+			return result;
+		}),
+		windowBounds.get(table),
+	);
+}
+
+function joinedAliasBounds(
+	previous: Map<string, WindowBounds>,
+	alias: string,
+	bounds: WindowBounds | undefined,
+	kind: TableJoinKind,
+): Map<string, WindowBounds> {
+	const result =
+		kind === "right" || kind === "full"
+			? new Map<string, WindowBounds>()
+			: new Map(previous);
+	if (bounds && (kind === "inner" || kind === "right"))
+		result.set(alias, {
+			start: `${alias}.${bounds.start}`,
+			end: `${alias}.${bounds.end}`,
+		});
+	return result;
 }
 
 function validateChainedViews(
@@ -597,6 +720,7 @@ function planChainedJoin(
 	right: TemporaryView,
 	join: ParsedSqlJoin,
 	options: NonNullable<SqlQueryOptions["join"]>,
+	leftBounds?: WindowBounds,
 ): Table<Record<string, unknown>> {
 	const select = (
 		l: Record<string, unknown> | null,
@@ -625,16 +749,7 @@ function planChainedJoin(
 		...options,
 	};
 	const r = right.table as Table<Record<string, unknown>>;
-	switch (join.kind) {
-		case "inner":
-			return left.join(r, joinOptions);
-		case "left":
-			return left.leftJoin(r, joinOptions);
-		case "right":
-			return left.rightJoin(r, joinOptions);
-		case "full":
-			return left.fullJoin(r, joinOptions);
-	}
+	return applySqlJoin(left, r, join, joinOptions, true, leftBounds);
 }
 
 function resolveJoinColumn(
@@ -1156,7 +1271,7 @@ export class TableEnvironment {
 		}
 		if (star && query.join)
 			throw new TableQueryError("Ranked joins require named projections");
-		const bounds = query.join
+		let bounds = query.join
 			? undefined
 			: query.window
 				? { start: "window_start", end: "window_end" }
@@ -1165,13 +1280,13 @@ export class TableEnvironment {
 			view.columns?.has(column)
 				? column
 				: singleTableColumn(column, query.viewAlias);
-		const start =
+		let start =
 			bounds &&
-			rank.partitionBy.find((column) => sourceColumn(column) === bounds.start);
-		const end =
+			rank.partitionBy.find((column) => sourceColumn(column) === bounds?.start);
+		let end =
 			bounds &&
-			rank.partitionBy.find((column) => sourceColumn(column) === bounds.end);
-		const windowed = start !== undefined && end !== undefined;
+			rank.partitionBy.find((column) => sourceColumn(column) === bounds?.end);
+		let windowed = start !== undefined && end !== undefined;
 		if (windowed && bounds?.drain) bounds.drain.required = true;
 		const base = {
 			...query,
@@ -1192,6 +1307,17 @@ export class TableEnvironment {
 		)
 			baseOptions.window = { uid: `${options.rank.uid}/window` };
 		const table = this.planSqlQuery(base, baseOptions, view, windowed);
+		if (query.join) {
+			bounds = windowBounds.get(table);
+			const joinedBounds = bounds;
+			start =
+				joinedBounds &&
+				rank.partitionBy.find((column) => column === joinedBounds.start);
+			end =
+				joinedBounds &&
+				rank.partitionBy.find((column) => column === joinedBounds.end);
+			windowed = start !== undefined && end !== undefined;
+		}
 		const rankColumn = (column: string) =>
 			star && !view.columns?.has(column)
 				? singleTableColumn(column, query.viewAlias)
@@ -1215,7 +1341,7 @@ export class TableEnvironment {
 		}) =>
 			projectRankedColumns(row, position, projections, rank.projectionIndex);
 		const inputColumns = star ? undefined : [...columns].sort();
-		if (windowed) {
+		if (bounds && start !== undefined && end !== undefined) {
 			const ranked = windowRankTable(
 				table.toChangelogStream(),
 				rankSpec,

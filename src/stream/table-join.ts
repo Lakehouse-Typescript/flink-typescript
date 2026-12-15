@@ -11,7 +11,7 @@ import {
 	normalizeNumeric,
 	type TableChange,
 } from "./table-aggregation.js";
-import { TableQueryError } from "./table-sql.js";
+import { readSqlColumn, TableQueryError } from "./table-sql.js";
 
 /** A scalar or tuple of scalars used for an equi-join. Null keys never match. */
 export type TableJoinKey =
@@ -66,6 +66,154 @@ export interface TableFullJoinOptions<
 }
 
 export type TableJoinKind = "inner" | "left" | "right" | "full";
+
+interface WindowJoinBounds {
+	readonly leftStart: string;
+	readonly leftEnd: string;
+	readonly rightStart: string;
+	readonly rightEnd: string;
+	readonly leftKeys: readonly string[];
+	readonly rightKeys: readonly string[];
+}
+
+type SqlRow = Record<string, unknown>;
+
+/** Materializes a SQL window join when both input watermarks close the window. */
+export function windowJoinTables(
+	left: DataStream<TableChange<SqlRow>>,
+	right: DataStream<TableChange<SqlRow>>,
+	options: TableFullJoinOptions<SqlRow, SqlRow, SqlRow>,
+	kind: TableJoinKind,
+	bounds: WindowJoinBounds,
+): DataStream<SqlRow> {
+	const definition = JSON.stringify([kind, bounds, Boolean(options.matches)]);
+	const tagged = left
+		.mapSync<JoinInput<SqlRow, SqlRow>>(
+			(change) => ({ side: "left", change }),
+			"Window Join Left",
+		)
+		.union(
+			right.mapSync<JoinInput<SqlRow, SqlRow>>(
+				(change) => ({ side: "right", change }),
+				"Window Join Right",
+			),
+		);
+	const keyed = tagged.keyBySync((input) => {
+		assertTableChange(input.change);
+		const [start, end] = windowJoinBounds(input.change.row, input.side, bounds);
+		const key =
+			input.side === "left"
+				? options.leftKey(input.change.row)
+				: options.rightKey(input.change.row);
+		return [start, end, ...joinKey(key, input.side)];
+	});
+	const partitioned =
+		options.parallelism === undefined
+			? keyed
+			: keyed.setParallelism(options.parallelism);
+	const leftDescriptor = new MapStateDescriptor<string, JoinRow<SqlRow>>(
+		"window-join-left",
+	);
+	const rightDescriptor = new MapStateDescriptor<string, JoinRow<SqlRow>>(
+		"window-join-right",
+	);
+	const definitionDescriptor = new ValueStateDescriptor<string>(
+		"window-join-definition",
+	);
+	const result = partitioned.process<SqlRow>(() => {
+		let leftRows: MapState<string, JoinRow<SqlRow>>;
+		let rightRows: MapState<string, JoinRow<SqlRow>>;
+		let savedDefinition: ValueState<string>;
+		return {
+			open(context) {
+				leftRows = context.getMapState(leftDescriptor);
+				rightRows = context.getMapState(rightDescriptor);
+				savedDefinition = context.getState(definitionDescriptor);
+			},
+			processElement(input, context) {
+				const current = savedDefinition.value();
+				if (current !== undefined && current !== definition)
+					throw new TableQueryError(
+						"Restored window join has a different definition",
+					);
+				const [, end] = windowJoinBounds(input.change.row, input.side, bounds);
+				const deadline = end - 1;
+				if (deadline <= context.currentWatermark) return;
+				const positive =
+					input.change.kind === "insert" ||
+					input.change.kind === "update-after";
+				const rows = input.side === "left" ? leftRows : rightRows;
+				const change = checkBagChange(rows, input.change.row, positive);
+				applyBagChange(rows, change, input.change.row, positive);
+				savedDefinition.update(definition);
+				context.timerService().registerEventTimeTimer(deadline);
+			},
+			onTimer(timestamp, _context, output) {
+				if (savedDefinition.value() !== definition)
+					throw new TableQueryError(
+						"Restored window join has a different definition",
+					);
+				emitWindowJoin(leftRows, rightRows, options, kind, (row) =>
+					output.collect(row, timestamp),
+				);
+				leftRows.clear();
+				rightRows.clear();
+				savedDefinition.clear();
+			},
+		};
+	}, "SQL Window Join");
+	return options.uid === undefined ? result : result.uid(options.uid);
+}
+
+function windowJoinBounds(
+	row: SqlRow,
+	side: "left" | "right",
+	bounds: WindowJoinBounds,
+): readonly [number, number] {
+	const start = readSqlColumn(
+		row,
+		side === "left" ? bounds.leftStart : bounds.rightStart,
+	);
+	const end = readSqlColumn(
+		row,
+		side === "left" ? bounds.leftEnd : bounds.rightEnd,
+	);
+	if (
+		typeof start !== "number" ||
+		typeof end !== "number" ||
+		!Number.isSafeInteger(start) ||
+		!Number.isSafeInteger(end) ||
+		end <= start
+	)
+		throw new TableQueryError("Window join requires valid window bounds");
+	return [start, end];
+}
+
+function emitWindowJoin(
+	left: MapState<string, JoinRow<SqlRow>>,
+	right: MapState<string, JoinRow<SqlRow>>,
+	options: TableFullJoinOptions<SqlRow, SqlRow, SqlRow>,
+	kind: TableJoinKind,
+	emit: (row: SqlRow) => void,
+): void {
+	const matchedRight = new Set<string>();
+	for (const [, l] of left.entries()) {
+		let matched = false;
+		for (const [token, r] of right.entries()) {
+			if (options.matches && !options.matches(l.row, r.row)) continue;
+			matched = true;
+			matchedRight.add(token);
+			for (let i = 0; i < l.count; i++)
+				for (let j = 0; j < r.count; j++) emit(options.select(l.row, r.row));
+		}
+		if (!matched && (kind === "left" || kind === "full"))
+			for (let i = 0; i < l.count; i++) emit(options.select(l.row, null));
+	}
+	if (kind === "right" || kind === "full")
+		for (const [token, r] of right.entries())
+			if (!matchedRight.has(token))
+				for (let i = 0; i < r.count; i++) emit(options.select(null, r.row));
+}
 
 type JoinInput<Left extends object, Right extends object> =
 	| { readonly side: "left"; readonly change: TableChange<Left> }

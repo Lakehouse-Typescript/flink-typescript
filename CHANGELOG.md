@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-15
+
+- Add typed streaming tables with changelog-aware filters and projections,
+  aggregations, distinct rows, and inner and outer joins.
+- Extend SQL with joins, retractable aggregates, distinct aggregates,
+  event-time and processing-time windows, and `ROW_NUMBER()` ranking.
+- Add cumulative windows to the DataStream API.
+- Allow worker groups to retry failures and restore from their latest
+  checkpoint. Local workers restart as processes, and remote workers can
+  reconnect through the relay.
+- Improve checkpoint, async operator, source, sink, and worker behavior under
+  cancellation, failures, and recovery.
+
 ## 0.2.1 — 2026-12-13
 
 - Accept `iceberg-typescript` 0.1.2 and newer as an optional peer dependency.

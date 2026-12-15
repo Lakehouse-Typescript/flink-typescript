@@ -143,6 +143,25 @@ returns an updating table. Select grouped columns alongside aggregates and use
 `toChangelogStream()` to consume the result. Without `GROUP BY`, aggregates
 operate on the global group.
 
+## Window joins
+
+Register window relations as temporary views and join on both window bounds.
+The join emits final rows when both inputs close the window and clears the
+corresponding state. Inner, left, right, and full joins support additional
+equality keys and conditions. Updating inputs can retract rows before close.
+
+```sql
+SELECT l.orderId, r.shipmentId
+FROM WindowedOrders l LEFT JOIN WindowedShipments r
+ON l.window_start = r.window_start
+AND l.window_end = r.window_end
+AND l.orderId = r.orderId
+```
+
+Window bounds can be renamed in a projection. Joining ordinary tables with
+similarly named columns uses the regular updating join. Configure state and
+parallelism with `sqlQuery(query, { join: { uid: 'order-join', parallelism: 2 } })`.
+
 ## Streaming Top-N
 
 Use `ROW_NUMBER()` with `QUALIFY` to keep the first N rows in each

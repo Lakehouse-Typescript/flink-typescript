@@ -52,6 +52,7 @@ find a task in the [guides](README.md#guides).
 - [x] Project and aggregate SQL window relations on event time and processing time
 - [x] Group window relations with ordinary streaming aggregates and changelog output
 - [x] Join updating tables with checkpointed inner and outer equi-joins
+- [x] Emit final SQL window joins and release their keyed state at window close
 - [x] Rank streaming tables with checkpointed SQL `ROW_NUMBER` Top-N queries
 - [x] Emit final, state-clearing SQL Top-N results for window relations
 

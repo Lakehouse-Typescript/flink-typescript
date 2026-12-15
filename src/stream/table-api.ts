@@ -619,19 +619,27 @@ function planSqlJoins(
 	}
 	const exposedNames = (column: string) => [
 		column,
-		...[...aliases].filter(([, qualified]) => qualified === column).map(([name]) => name),
+		...[...aliases]
+			.filter(([, qualified]) => qualified === column)
+			.map(([name]) => name),
 	];
-	const selectedBounds = [...bounds.values()].flatMap((candidate) =>
-		exposedNames(candidate.start).flatMap((start) =>
-			exposedNames(candidate.end).map((end) => ({ ...candidate, start, end })),
-		),
-	).find(
-		(candidate) =>
-			(!query.groupBy ||
-				(query.groupBy.includes(candidate.start) &&
-					query.groupBy.includes(candidate.end))) &&
-			projectedWindowBounds(candidate, query.projections) !== undefined,
-	);
+	const selectedBounds = [...bounds.values()]
+		.flatMap((candidate) =>
+			exposedNames(candidate.start).flatMap((start) =>
+				exposedNames(candidate.end).map((end) => ({
+					...candidate,
+					start,
+					end,
+				})),
+			),
+		)
+		.find(
+			(candidate) =>
+				(!query.groupBy ||
+					(query.groupBy.includes(candidate.start) &&
+						query.groupBy.includes(candidate.end))) &&
+				projectedWindowBounds(candidate, query.projections) !== undefined,
+		);
 	if (selectedBounds) withWindowBounds(table, selectedBounds);
 	if (!aliases.size) return table;
 	return withWindowBounds(

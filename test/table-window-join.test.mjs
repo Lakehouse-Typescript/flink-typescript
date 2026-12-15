@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
+import {
+	setImmediate as nextTurn,
+	setTimeout as sleep,
+} from "node:timers/promises";
 import {
 	collectSink,
 	StreamExecutionEnvironment,
@@ -93,13 +96,23 @@ test("window joins wait for both watermarks and ignore late rows", async () => {
 	const observed = new Promise((resolve) => {
 		release = resolve;
 	});
+	let advanceLeft;
+	const leftAdvanced = new Promise((resolve) => {
+		advanceLeft = resolve;
+	});
+	let advanceRight;
+	const rightAllowed = new Promise((resolve) => {
+		advanceRight = resolve;
+	});
 	let ended = false;
 	const source = (id) =>
 		env
 			.fromAsyncIterable(
 				(async function* () {
 					yield { t: 1, id, k: 1, v: 1, wm: 0 };
+					if (id === "b") await rightAllowed;
 					yield { t: 2, id: `${id}2`, k: 1, v: 1, wm: 9 };
+					if (id === "a") advanceLeft();
 					await Promise.race([
 						observed,
 						sleep(5000, undefined, { ref: false }).then(() => {
@@ -137,9 +150,28 @@ test("window joins wait for both watermarks and ignore late rows", async () => {
 			seen.push([row, ended]);
 			release();
 		});
-	await env.execute("window join watermarks");
+	const execution = env.execute("window join watermarks");
+	await Promise.race([
+		leftAdvanced,
+		sleep(5000, undefined, { ref: false }).then(() => {
+			throw new Error("Left watermark did not advance");
+		}),
+	]);
+	await nextTurn();
+	assert.deepEqual(seen, []);
+	advanceRight();
+	await execution;
 	assert.equal(seen.length, 4);
-	assert.ok(seen.every(([, finished]) => !finished));
+	assert.ok(seen.some(([, finished]) => !finished));
+	assert.deepEqual(
+		sorted(seen.map(([row]) => row)),
+		sorted([
+			{ l: "a", r: "b" },
+			{ l: "a", r: "b2" },
+			{ l: "a2", r: "b" },
+			{ l: "a2", r: "b2" },
+		]),
+	);
 });
 
 test("window join lineage supports chained joins and downstream ranking", async () => {
@@ -267,18 +299,25 @@ test("unqualified window columns retain lineage through chained joins", async ()
 	const env = new StreamExecutionEnvironment();
 	const tables = TableEnvironment.create(env);
 	for (const [name, start, end] of [
-		["A", "astart", "aend"], ["B", "bstart", "bend"], ["C", "cstart", "cend"],
+		["A", "astart", "aend"],
+		["B", "bstart", "bend"],
+		["C", "cstart", "cend"],
 	]) {
-		tables.createTemporaryView(name, env.fromElements({ t: 1, id: 1 }),
-			{ columns: ["t", "id"] });
+		tables.createTemporaryView(name, env.fromElements({ t: 1, id: 1 }), {
+			columns: ["t", "id"],
+		});
 		const window = tables.sqlQuery(`SELECT id, window_start AS ${start},
 			window_end AS ${end} FROM TUMBLE(TABLE ${name}, DESCRIPTOR(t), INTERVAL '10' MILLISECONDS)`);
-		tables.createTemporaryView(`${name}W`, window, { columns: ["id", start, end] });
+		tables.createTemporaryView(`${name}W`, window, {
+			columns: ["id", start, end],
+		});
 	}
 	const joined = tables.sqlQuery(`SELECT astart, aend, b.id AS bid FROM AW a
 		JOIN BW b ON a.astart = b.bstart AND a.aend = b.bend
 		JOIN CW c ON b.bstart = c.cstart AND b.bend = c.cend`);
-	tables.createTemporaryView("J", joined, { columns: ["astart", "aend", "bid"] });
+	tables.createTemporaryView("J", joined, {
+		columns: ["astart", "aend", "bid"],
+	});
 	const ranked = tables.sqlQuery(`SELECT bid FROM J QUALIFY ROW_NUMBER() OVER (
 		PARTITION BY astart, aend ORDER BY bid) <= 1`);
 	assert.deepEqual(await collect(env, ranked), [{ bid: 1 }]);

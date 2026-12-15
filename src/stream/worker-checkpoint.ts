@@ -38,6 +38,16 @@ const progressDependentRequests = new Set<WorkerCheckpointRequest["type"]>([
  */
 export type WorkerCheckpointMessage =
 	| {
+			readonly type: "checkpoint-store-request";
+			readonly requestId: string;
+			readonly snapshot: StreamCheckpointSnapshot;
+	  }
+	| {
+			readonly type: "checkpoint-store-result";
+			readonly requestId: string;
+			readonly error?: WorkerCheckpointError;
+	  }
+	| {
 			readonly type: "checkpoint-snapshot";
 			readonly snapshot: StreamCheckpointSnapshot | undefined;
 	  }
@@ -170,6 +180,8 @@ export interface WorkerCheckpointClientOptions {
  * Methods marked "Worker 0" fail with an `Error` on any other worker.
  */
 export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
+	/** Save a recovery copy with the group supervisor before committing sinks. */
+	storeRecoverySnapshot?(snapshot: StreamCheckpointSnapshot): Promise<void>;
 	/** Zero-based position of this worker in the group. */
 	readonly workerIndex: number;
 	/** Number of workers in the group. */
@@ -280,6 +292,10 @@ interface PendingCall {
 
 type WorkerCheckpointRequest =
 	| Omit<
+			Extract<WorkerCheckpointMessage, { type: "checkpoint-store-request" }>,
+			"requestId"
+	  >
+	| Omit<
 			Extract<WorkerCheckpointMessage, { type: "checkpoint-ack-request" }>,
 			"requestId"
 	  >
@@ -326,8 +342,9 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		readonly abort?: () => void;
 	}[] = [];
 	private readonly pendingTriggers: bigint[] = [];
-	private readonly pendingCompletions: bigint[] = [];
-	private readonly pendingAborts: bigint[] = [];
+	private readonly notifications: { kind: "complete" | "abort"; id: bigint }[] =
+		[];
+	private notificationWork: Promise<void> = Promise.resolve();
 	private pendingRecoveryWaiters: {
 		readonly resolve: () => void;
 		readonly reject: (error: Error) => void;
@@ -405,6 +422,20 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		) {
 			throw new RangeError("Worker index must identify a worker in the group");
 		}
+	}
+
+	async storeRecoverySnapshot(
+		snapshot: StreamCheckpointSnapshot,
+	): Promise<void> {
+		this.requireLeader("store a recovery snapshot");
+		const response = await this.request({
+			type: "checkpoint-store-request",
+			snapshot,
+		});
+		if (response.type !== "checkpoint-store-result") {
+			throw new Error("Worker received an invalid checkpoint storage response");
+		}
+		if (response.error) throw restoreWorkerError(response.error);
 	}
 
 	async publishSnapshot(
@@ -499,18 +530,28 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		handler: (checkpointId: bigint) => void | Promise<void>,
 	): Promise<void> {
 		this.completeHandler = handler;
-		for (const checkpointId of this.pendingCompletions.splice(0)) {
-			await handler(checkpointId);
-		}
+		await this.drainNotifications();
 	}
 
 	async registerAbortHandler(
 		handler: (checkpointId: bigint) => void | Promise<void>,
 	): Promise<void> {
 		this.abortHandler = handler;
-		for (const checkpointId of this.pendingAborts.splice(0)) {
-			await handler(checkpointId);
+		await this.drainNotifications();
+	}
+
+	private drainNotifications(): Promise<void> {
+		while (this.notifications.length > 0) {
+			const next = this.notifications[0]!;
+			const handler =
+				next.kind === "complete" ? this.completeHandler : this.abortHandler;
+			if (!handler) break;
+			this.notifications.shift();
+			this.notificationWork = this.notificationWork.then(() =>
+				handler(next.id),
+			);
 		}
+		return this.notificationWork;
 	}
 
 	async acknowledge(
@@ -784,13 +825,12 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				else this.pendingTriggers.push(message.checkpointId);
 				return;
 			case "checkpoint-complete":
-				if (this.completeHandler)
-					await this.completeHandler(message.checkpointId);
-				else this.pendingCompletions.push(message.checkpointId);
+				this.notifications.push({ kind: "complete", id: message.checkpointId });
+				await this.drainNotifications();
 				return;
 			case "checkpoint-aborted":
-				if (this.abortHandler) await this.abortHandler(message.checkpointId);
-				else this.pendingAborts.push(message.checkpointId);
+				this.notifications.push({ kind: "abort", id: message.checkpointId });
+				await this.drainNotifications();
 				return;
 			case "checkpoint-recovered": {
 				const waiter = this.pendingRecoveryWaiters.shift();
@@ -808,6 +848,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				await this.handleAcknowledgement(message);
 				return;
 			case "checkpoint-ack-result":
+			case "checkpoint-store-result":
 			case "checkpoint-commit-result":
 			case "worker-group-finish-result":
 				this.resolveCall(message);
@@ -861,8 +902,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		}
 		this.pendingRecoveries = 0;
 		this.availableSnapshots.length = 0;
-		this.pendingAborts.length = 0;
-		this.pendingCompletions.length = 0;
+		this.notifications.length = 0;
 		this.pendingTriggers.length = 0;
 		for (const waiter of this.commitHandlerWaiters.splice(0)) {
 			waiter.reject(this.failure);
@@ -1136,6 +1176,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			{
 				type:
 					| "checkpoint-ack-result"
+					| "checkpoint-store-result"
 					| "checkpoint-commit-result"
 					| "watermark-alignment-wait-result"
 					| "watermark-alignment-state-result"
@@ -1203,6 +1244,8 @@ export function isWorkerCheckpointMessage(
 ): value is WorkerCheckpointMessage {
 	if (!value || typeof value !== "object" || !("type" in value)) return false;
 	switch (value.type) {
+		case "checkpoint-store-request":
+		case "checkpoint-store-result":
 		case "checkpoint-snapshot":
 		case "checkpoint-trigger":
 		case "checkpoint-complete":

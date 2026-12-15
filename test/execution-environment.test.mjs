@@ -607,8 +607,19 @@ test("checkpointable bounded sources round trip their source position", async ()
 	assert.equal(saved?.states.get("source:1"), 3);
 
 	const second = await environment.execute("round-trip");
-	assert.deepEqual(second.sinks[0]?.value, []);
+	assert.deepEqual(
+		second.sinks[0]?.value.map(({ value }) => value),
+		[10, 20, 30],
+	);
 	assert.equal((await storage.load("round-trip"))?.checkpointId, 2n);
+	const restored = new StreamExecutionEnvironment()
+		.setCheckpointStorage(storage)
+		.enableCheckpointing(10);
+	restored
+		.fromCheckpointableSource(checkpointableValues([1, 2, 3]))
+		.map((value) => value * 10)
+		.sinkTo(collectSink());
+	assert.deepEqual((await restored.execute("round-trip")).sinks[0]?.value, []);
 });
 
 test("collection sources reject invalid restored positions before reading", async () => {
@@ -624,8 +635,12 @@ test("collection sources reject invalid restored positions before reading", asyn
 	states.set("source:1", -1);
 	await storage.save({ ...saved, states });
 
+	const restored = new StreamExecutionEnvironment().enableCheckpointing(10, {
+		storage,
+	});
+	restored.fromElements(1).sinkTo(collectSink());
 	await assert.rejects(
-		environment.execute("invalid-collection-position"),
+		restored.execute("invalid-collection-position"),
 		/Invalid restored collection source position/u,
 	);
 });
@@ -688,7 +703,7 @@ test("file checkpoint storage completes graph checkpoints with sink state update
 		const second = await storage.load("file-checkpoint-transition");
 		assert.equal(second?.checkpointId, 2n);
 		assert.equal(second?.states.get("source:1"), 1);
-		assert.deepEqual(second?.states.get("sink:progress"), { committed: 2 });
+		assert.deepEqual(second?.states.get("sink:progress"), { committed: 1 });
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

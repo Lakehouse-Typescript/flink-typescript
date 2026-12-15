@@ -7,6 +7,7 @@ import type {
 	StreamExecutionOptions,
 	StreamExecutionResult,
 } from "./execution-environment.js";
+import type { WorkerGroupCoordinatorOptions } from "./worker-group-coordinator.js";
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
 import type {
 	WorkerControlMessage,
@@ -249,8 +250,8 @@ export class RunningWorkerJob {
 	}
 }
 
-/** A local group of worker processes running one job module. */
-export class RunningWorkerGroup {
+/** One attempt of a local worker group. */
+class WorkerGroupAttempt {
 	/**
 	 * Resolves with every worker's result once all workers complete. Rejects
 	 * with the first worker failure, early exit, or lost connection, and
@@ -270,6 +271,10 @@ export class RunningWorkerGroup {
 		workers: readonly WorkerSlotPoolEntry[],
 		signal?: AbortSignal,
 		options: Omit<WorkerProcessOptions, "signal"> = {},
+		recovery: Pick<
+			WorkerGroupCoordinatorOptions,
+			"recoverySnapshot" | "lastCheckpointId" | "previousRestartStrategy"
+		> = {},
 	) {
 		if (children.length === 0) {
 			throw new RangeError("A worker group must contain at least one process");
@@ -277,6 +282,7 @@ export class RunningWorkerGroup {
 		const settings = resolveWorkerProcessOptions(options);
 		this.coordinator = new WorkerGroupCoordinator(workers, undefined, {
 			cancelTimeoutMs: settings.cancelTimeoutMs,
+			...recovery,
 		});
 		this.completion = this.coordinator.completion;
 		this.terminations = children.map(
@@ -294,6 +300,19 @@ export class RunningWorkerGroup {
 				void this.completion.then(removeAbort, removeAbort);
 			}
 		}
+	}
+
+	get restartStrategy() {
+		return this.coordinator.configuredRestartStrategy;
+	}
+	get cancellationTimedOut() {
+		return this.coordinator.cancellationTimedOut;
+	}
+	get recoverySnapshot() {
+		return this.coordinator.latestRecoverySnapshot;
+	}
+	get lastCheckpointId() {
+		return this.coordinator.lastCheckpointId;
 	}
 
 	/**
@@ -349,6 +368,123 @@ export class RunningWorkerGroup {
 			);
 		});
 	}
+}
+
+/** A local group of worker processes running one job module. */
+export class RunningWorkerGroup {
+	readonly completion: Promise<GroupExecutionResult>;
+	private attempt: WorkerGroupAttempt;
+	private stopped = false;
+	private readonly stopping = new AbortController();
+
+	/** @internal Use submitWorkerGroup to enable process relaunches. */
+	constructor(
+		children: readonly ChildProcess[],
+		private readonly workers: readonly WorkerSlotPoolEntry[],
+		private readonly signal?: AbortSignal,
+		private readonly options: Omit<WorkerProcessOptions, "signal"> = {},
+		private readonly spawn?: () => readonly ChildProcess[],
+	) {
+		this.attempt = new WorkerGroupAttempt(children, workers, signal, options);
+		this.completion = this.run(children);
+	}
+
+	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
+		this.stopped = true;
+		this.stopping.abort(reason);
+		this.attempt.cancel(reason);
+	}
+
+	close(reason: unknown = new Error("Worker group closed")): void {
+		this.stopped = true;
+		this.stopping.abort(reason);
+		this.attempt.close(reason);
+	}
+
+	triggerSavepoint(path: string): Promise<string> {
+		return this.attempt.triggerSavepoint(path);
+	}
+
+	private async run(
+		children: readonly ChildProcess[],
+	): Promise<GroupExecutionResult> {
+		let restarts = 0;
+		while (true) {
+			try {
+				return await this.attempt.completion;
+			} catch (error) {
+				if (this.stopped && !this.attempt.cancellationTimedOut) {
+					throw asError(this.stopping.signal.reason);
+				}
+				const strategy = this.attempt.restartStrategy;
+				if (
+					this.stopped ||
+					this.signal?.aborted ||
+					!this.spawn ||
+					!strategy ||
+					restarts >= strategy.maxAttempts
+				)
+					throw error;
+				restarts += 1;
+				const recovery = this.attempt.recoverySnapshot;
+				const lastCheckpointId = this.attempt.lastCheckpointId;
+				// No old worker may commit or publish after the next attempt starts.
+				this.attempt.close(error);
+				await Promise.all(children.map(waitForChildExit));
+				await waitForGroupRetry(
+					strategy.delayMs,
+					this.signal
+						? AbortSignal.any([this.signal, this.stopping.signal])
+						: this.stopping.signal,
+				);
+				if (this.stopped) throw error;
+				children = this.spawn();
+				this.attempt = new WorkerGroupAttempt(
+					children,
+					this.workers,
+					this.signal,
+					this.options,
+					{
+						...(recovery && { recoverySnapshot: recovery }),
+						lastCheckpointId,
+						previousRestartStrategy: strategy,
+					},
+				);
+			}
+		}
+	}
+}
+
+function waitForChildExit(child: ChildProcess): Promise<void> {
+	if (
+		child.exitCode != null ||
+		child.signalCode != null ||
+		child.pid === undefined
+	)
+		return Promise.resolve();
+	// The process has stopped at "exit". IPC may already have been closed by
+	// the coordinator, so waiting for "close" can miss the final event.
+	return new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+function waitForGroupRetry(
+	delayMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", abort);
+			resolve();
+		}, delayMs);
+		const abort = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			reject(signal?.reason);
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+		if (signal?.aborted) abort();
+	});
 }
 
 /**
@@ -420,6 +556,23 @@ export function submitWorkerGroup(
 		throw new TypeError("Job name must not be empty");
 	}
 	const moduleFile = resolveModuleFile(modulePath);
+	const spawn = () =>
+		forkWorkerGroup(moduleFile, jobName, workerTopology, settings);
+	return new RunningWorkerGroup(
+		spawn(),
+		workerTopology,
+		options.signal,
+		settings,
+		spawn,
+	);
+}
+
+function forkWorkerGroup(
+	moduleFile: string,
+	jobName: string,
+	workerTopology: readonly WorkerSlotPoolEntry[],
+	settings: ResolvedWorkerProcessOptions,
+): ChildProcess[] {
 	const children: ChildProcess[] = [];
 	try {
 		for (const [workerIndex, worker] of workerTopology.entries()) {
@@ -443,12 +596,7 @@ export function submitWorkerGroup(
 		}
 		throw error;
 	}
-	return new RunningWorkerGroup(
-		children,
-		workerTopology,
-		options.signal,
-		settings,
-	);
+	return children;
 }
 
 /**
@@ -556,18 +704,47 @@ function forkWorker(
 		requestTimeoutMs: settings.requestTimeoutMs,
 		orphanTimeoutMs: settings.cancelTimeoutMs + settings.killTimeoutMs,
 	};
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		[WORKER_SETTINGS_ENV]: JSON.stringify(childSettings),
+	};
+	delete env.WATCH_REPORT_DEPENDENCIES;
 	return fork(entryFile, [...args], {
-		execArgv: process.execArgv.filter(
-			(argument) =>
-				!argument.startsWith("--input-type") && !argument.startsWith("--test"),
-		),
-		env: {
-			...process.env,
-			[WORKER_SETTINGS_ENV]: JSON.stringify(childSettings),
-		},
+		execArgv: workerExecArguments(process.execArgv),
+		env,
 		serialization: "advanced",
 		stdio: ["inherit", "inherit", "inherit", "ipc"],
 	});
+}
+
+/** Remove entry-point and watch flags that would change the worker process. */
+function workerExecArguments(args: readonly string[]): string[] {
+	const result: string[] = [];
+	for (let index = 0; index < args.length; index += 1) {
+		const argument = args[index]!;
+		if (
+			[
+				"-e",
+				"--eval",
+				"-p",
+				"--print",
+				"--input-type",
+				"--watch-path",
+			].includes(argument)
+		) {
+			index += 1;
+			continue;
+		}
+		if (
+			/^(?:--(?:eval|print|input-type|test|watch)(?:[=-]|$)|-e.+|-p.+)/u.test(
+				argument,
+			)
+		) {
+			continue;
+		}
+		result.push(argument);
+	}
+	return result;
 }
 
 function resolveWorkerProcessOptions(

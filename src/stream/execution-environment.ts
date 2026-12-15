@@ -54,6 +54,7 @@ import type {
 	StreamSavepointStorage,
 } from "./checkpoint-storage.js";
 import { ExecutionAttempt } from "./execution-attempt.js";
+import { WorkerRecoveryStorage } from "./worker-recovery-storage.js";
 import type { ExecutionGraph } from "./execution-attempt.js";
 
 /** The value one sink produced in a finished job. */
@@ -179,10 +180,18 @@ export class StreamExecutionEnvironment {
 	private restartStrategy: FixedDelayRestartStrategyOptions | undefined;
 	private executionNumber = 0;
 	private executing = false;
+	private readonly completedJobs = new Set<string>();
 
 	/** The checkpoint interval in milliseconds, or `undefined` while checkpointing is off. */
 	get checkpointIntervalMs(): number | undefined {
 		return this.checkpointOptions?.intervalMs;
+	}
+
+	/** @internal The group supervisor uses the same restart policy as the job. */
+	get configuredRestartStrategy():
+		| FixedDelayRestartStrategyOptions
+		| undefined {
+		return this.restartStrategy && { ...this.restartStrategy };
 	}
 
 	/** Returns a new environment, the same as `new StreamExecutionEnvironment()`. */
@@ -399,9 +408,9 @@ export class StreamExecutionEnvironment {
 	 * Enables checkpointing: sources start a checkpoint every `intervalMs`
 	 * milliseconds, and a restarted attempt resumes from the latest completed
 	 * checkpoint. Options merge with those set earlier. Without a storage,
-	 * checkpoints stay in this environment's memory. A later run of a job
-	 * with the same name also resumes from its latest checkpoint in the
-	 * storage.
+	 * checkpoints stay in this environment's memory. A new environment can
+	 * resume a job from its stored checkpoint. Repeating a completed job in
+	 * this environment starts it again.
 	 *
 	 * @throws RangeError when `intervalMs` or `checkpointTimeoutMs` is not an
 	 * integer from 1 to 2147483647, `minPauseBetweenCheckpointsMs` is not an
@@ -570,8 +579,8 @@ export class StreamExecutionEnvironment {
 
 	/**
 	 * Restarts a failed job up to `maxAttempts` times, `delayMs` after each
-	 * failure. A cancelled job does not restart, and jobs in worker groups do
-	 * not support restarts yet. By default a failed job does not restart.
+	 * failure. A cancelled job does not restart. Worker groups restart together.
+	 * By default a failed job does not restart.
 	 *
 	 * @throws RangeError when `maxAttempts` is not a non-negative safe integer,
 	 * or `delayMs` is not an integer from 0 to 2147483647.
@@ -670,6 +679,8 @@ export class StreamExecutionEnvironment {
 		const storageExecutionId = `${executionId}-${randomUUID()}`;
 		const checkpointOptions = this.checkpointOptions;
 		const restartStrategy = this.restartStrategy;
+		const freshRun =
+			this.completedJobs.has(jobName) && !this.savepointToRestore;
 		try {
 			const distributedWorkers =
 				options.workerRuntime && options.workerRuntime.workerCount > 1;
@@ -688,7 +699,8 @@ export class StreamExecutionEnvironment {
 			}
 			let restartAttempts = 0;
 			// Checkpoint IDs keep increasing across restarts.
-			let lastUsedCheckpointId = 0n;
+			let lastUsedCheckpointId = options.workerRuntime?.lastCheckpointId ?? 0n;
+			let freshCheckpointFloor: bigint | undefined;
 			while (true) {
 				const attempt = this.createAttempt(
 					graph,
@@ -703,6 +715,8 @@ export class StreamExecutionEnvironment {
 					metricReporterRegistrations,
 					options.workerRuntime,
 					lastUsedCheckpointId,
+					freshRun,
+					freshCheckpointFloor,
 				);
 				try {
 					// Waiting for upstream cleanup also keeps a restart from
@@ -710,16 +724,17 @@ export class StreamExecutionEnvironment {
 					// itself waits for its checkpoint saves, so the next one
 					// loads storage only once they settled.
 					const result = await runWithDetachedCleanups(() => attempt.run());
+					this.completedJobs.add(jobName);
 					return recordResultEnvironment(result, this);
 				} catch (error) {
 					lastUsedCheckpointId = attempt.lastUsedCheckpointId;
+					freshCheckpointFloor = attempt.freshStartCheckpointId;
 					if (options.signal?.aborted) {
 						throw error;
 					}
 					if (distributedWorkers) {
-						// A worker cannot rerun its share of the graph alone: its
-						// exchanges with the other workers are already consumed.
-						throw workerGroupExecutionFailure(error, restartStrategy);
+						// The group supervisor restarts all workers together.
+						throw error;
 					}
 					if (
 						!restartStrategy ||
@@ -816,7 +831,21 @@ export class StreamExecutionEnvironment {
 		metricReporterRegistrations: readonly MetricReporterRegistration[],
 		workerRuntime: WorkerRuntimeContext | undefined,
 		lastUsedCheckpointId: bigint,
+		freshRun: boolean,
+		freshCheckpointFloor: bigint | undefined,
 	): ExecutionAttempt {
+		const storage = checkpointOptions?.storage ?? this.defaultCheckpointStorage;
+		const checkpointStorage =
+			workerRuntime &&
+			workerRuntime.workerCount > 1 &&
+			workerRuntime.workerIndex === 0 &&
+			(this.restartStrategy?.maxAttempts ?? 0) > 0
+				? new WorkerRecoveryStorage(
+						storage,
+						workerRuntime.checkpoints,
+						workerRuntime.recoverySnapshot,
+					)
+				: storage;
 		return new ExecutionAttempt({
 			graph,
 			graphSignature,
@@ -825,8 +854,7 @@ export class StreamExecutionEnvironment {
 			storageExecutionId,
 			started,
 			checkpointOptions,
-			checkpointStorage:
-				checkpointOptions?.storage ?? this.defaultCheckpointStorage,
+			checkpointStorage,
 			stateBackend: this.stateBackend,
 			autoWatermarkIntervalMs: () => this.autoWatermarkIntervalMs,
 			executionSignal,
@@ -834,25 +862,10 @@ export class StreamExecutionEnvironment {
 			metricReporterRegistrations,
 			workerRuntime,
 			lastUsedCheckpointId,
+			freshRun,
+			...(freshCheckpointFloor !== undefined && { freshCheckpointFloor }),
 		});
 	}
-}
-
-/**
- * Worker groups do not restart yet. Keep the original failure, and when a
- * restart strategy was configured, say why it was not applied.
- */
-function workerGroupExecutionFailure(
-	error: unknown,
-	restartStrategy: FixedDelayRestartStrategyOptions | undefined,
-): unknown {
-	if (!restartStrategy || restartStrategy.maxAttempts === 0) return error;
-	const reason = error instanceof Error ? error.message : String(error);
-	return new Error(
-		"Restart strategies are not supported in worker groups yet, so the " +
-			`configured restart strategy was not applied: ${reason}`,
-		{ cause: error },
-	);
 }
 
 /** Checks that a worker runtime matches its exchange and checkpoint clients. */

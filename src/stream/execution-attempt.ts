@@ -23,6 +23,7 @@ import {
 	CheckpointTriggerCoordinator,
 } from "./checkpoint-triggers.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { assertCurrentKeyTokens } from "./key-token-compatibility.js";
 import type { StreamGraphBuilder } from "./graph.js";
 import type { StreamSinkRegistration } from "./graph.js";
 import {
@@ -148,6 +149,8 @@ interface ExecutionAttemptSettings {
 	 * This attempt's checkpoints follow it.
 	 */
 	readonly lastUsedCheckpointId: bigint;
+	readonly freshRun?: boolean;
+	readonly freshCheckpointFloor?: bigint;
 }
 
 /** The checkpoint, metric, and sink runtime an attempt sets up before it runs. */
@@ -195,9 +198,11 @@ export class ExecutionAttempt {
 	/** The sink whose setup the attempt awaits before the sinks run. */
 	private openingSink: StreamSinkRegistration | undefined;
 	private usedCheckpointId: bigint;
+	private freshCheckpointFloor: bigint | undefined;
 
 	constructor(private readonly settings: ExecutionAttemptSettings) {
 		this.usedCheckpointId = settings.lastUsedCheckpointId;
+		this.freshCheckpointFloor = settings.freshCheckpointFloor;
 		const { workerRuntime } = settings;
 		this.workerGroup =
 			workerRuntime !== undefined && workerRuntime.workerCount > 1
@@ -213,6 +218,10 @@ export class ExecutionAttempt {
 	 */
 	get lastUsedCheckpointId(): bigint {
 		return this.usedCheckpointId;
+	}
+
+	get freshStartCheckpointId(): bigint | undefined {
+		return this.freshCheckpointFloor;
 	}
 
 	private readonly abortExecution = () => {
@@ -460,7 +469,28 @@ export class ExecutionAttempt {
 				);
 			}
 		}
+		if (this.settings.freshRun) {
+			this.freshCheckpointFloor ??= checkpointSnapshot?.checkpointId ?? 0n;
+			if (
+				checkpointSnapshot &&
+				checkpointSnapshot.checkpointId <= this.freshCheckpointFloor
+			) {
+				if (this.usedCheckpointId < checkpointSnapshot.checkpointId) {
+					this.usedCheckpointId = checkpointSnapshot.checkpointId;
+				}
+				checkpointSnapshot = undefined;
+			}
+		}
 		if (checkpointSnapshot) {
+			const keyedIds = new Set(
+				graph.nodes.filter((node) => node.keyedStateful).map((node) => node.id),
+			);
+			for (const [key, state] of checkpointSnapshot.states) {
+				const operator = /^operator:(\d+)(?::\d+)?$/.exec(key);
+				if (operator && keyedIds.has(Number(operator[1]))) {
+					assertCurrentKeyTokens(state);
+				}
+			}
 			const hasLegacyModuloHash =
 				checkpointSnapshot.graphSignature ===
 				legacyExecutionGraphSignature(graph);
@@ -1127,10 +1157,8 @@ export class ExecutionAttempt {
 	}
 
 	/**
-	 * Waits for the checkpoint saves this attempt started. Storage cannot
-	 * take a save back, so a save that finished after the next attempt loaded
-	 * storage could replace a newer checkpoint with an older one. Cancelling
-	 * the job stops the wait.
+	 * Waits for checkpoint writes and commits before another attempt can start.
+	 * Cancelling the job stops the wait.
 	 */
 	private async untilCheckpointSavesSettle(
 		coordinator: CheckpointCoordinator | undefined,
@@ -1138,6 +1166,7 @@ export class ExecutionAttempt {
 		if (!coordinator) return;
 		const signal = this.settings.executionSignal;
 		if (!signal) {
+			await coordinator.completionsSettled();
 			await coordinator.savesSettled();
 			return;
 		}
@@ -1148,7 +1177,13 @@ export class ExecutionAttempt {
 			signal.addEventListener("abort", onAbort, { once: true });
 		});
 		try {
-			await Promise.race([coordinator.savesSettled(), aborted]);
+			await Promise.race([
+				(async () => {
+					await coordinator.completionsSettled();
+					await coordinator.savesSettled();
+				})(),
+				aborted,
+			]);
 		} finally {
 			signal.removeEventListener("abort", onAbort);
 		}

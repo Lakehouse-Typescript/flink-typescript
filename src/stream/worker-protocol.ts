@@ -6,6 +6,8 @@ import type {
 } from "./worker-checkpoint.js";
 import type { WorkerExchangeMessage } from "./worker-exchange.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
+import type { FixedDelayRestartStrategyOptions } from "./execution-environment.js";
+import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
 
 /** An error sent between processes; see {@link describeWorkerError}. */
 export type WorkerError = WorkerCheckpointError;
@@ -176,6 +178,7 @@ export type WorkerMessage =
 			readonly type: "plan";
 			readonly plan: StreamExecutionPlan;
 			readonly checkpointIntervalMs?: number;
+			readonly restartStrategy?: FixedDelayRestartStrategyOptions;
 	  }
 	| { readonly type: "completed"; readonly payload: Uint8Array }
 	| { readonly type: "failed"; readonly error: WorkerError }
@@ -193,6 +196,12 @@ export type WorkerMessage =
 export type WorkerControlMessage =
 	| { readonly type: "cancel"; readonly reason: string }
 	| {
+			readonly type: "restart";
+			readonly reason: string;
+			readonly delayMs: number;
+	  }
+	| { readonly type: "group-completed" }
+	| {
 			readonly type: "savepoint";
 			readonly requestId: string;
 			readonly path: string;
@@ -204,6 +213,9 @@ export type WorkerGroupControlMessage =
 	| {
 			readonly type: "schedule";
 			readonly schedule: StreamTaskSchedule;
+			readonly recoverySnapshot?: StreamCheckpointSnapshot;
+			readonly lastCheckpointId?: bigint;
+			readonly confirmCompletion?: boolean;
 	  };
 
 export type WorkerGroupOutboundMessage =
@@ -223,6 +235,7 @@ export type WorkerRegistrationEnvelope =
 			readonly workerIndex: number;
 			readonly workerCount: number;
 			readonly jobName: string;
+			readonly restartStrategy?: FixedDelayRestartStrategyOptions;
 	  }
 	| { readonly type: "remote-rejected"; readonly reason: string };
 

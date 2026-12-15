@@ -26,6 +26,7 @@ import type {
 	StreamExecutionEnvironment,
 	StreamExecutionResult,
 } from "./execution-environment.js";
+import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
 import {
 	DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
 	WorkerGroupCoordinator,
@@ -325,21 +326,26 @@ export class RunningRemoteWorkerGroup {
 	private readonly unauthenticatedChannels = new Set<RemoteChannel>();
 	private readonly workerChannels = new Map<number, RemoteChannel>();
 	private readonly registeredWorkers = new Set<number>();
-	private readonly registrationTimer: NodeJS.Timeout | undefined;
+	private registrationTimer: NodeJS.Timeout | undefined;
 	private closed = false;
+	private restarting = false;
+	private stopped = false;
+	private restartCount = 0;
+	private readonly stopping = new AbortController();
 	private abortListener: (() => void) | undefined;
 
 	/** @internal Use {@link startRemoteWorkerGroup}. */
 	constructor(
 		private readonly server: Server,
-		private readonly coordinator: WorkerGroupCoordinator,
+		private coordinator: WorkerGroupCoordinator,
 		private readonly workers: readonly WorkerSlotPoolEntry[],
 		endpoint: RemoteWorkerEndpoint,
 		private readonly settings: RemoteRelaySettings,
 		private readonly signal?: AbortSignal,
+		private readonly cancelTimeoutMs = DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
 	) {
 		this.endpoint = endpoint;
-		this.completion = coordinator.completion;
+		this.installRestartHandler();
 		this.registrationTimer = startTimeout(settings.registrationTimeoutMs, () =>
 			this.failUnregisteredWorkers(),
 		);
@@ -348,10 +354,58 @@ export class RunningRemoteWorkerGroup {
 			if (signal.aborted) this.abortListener();
 			else signal.addEventListener("abort", this.abortListener, { once: true });
 		}
+		this.completion = this.runAttempts();
 		void this.completion.then(
 			() => this.shutdown(),
 			() => this.shutdown(),
 		);
+	}
+
+	private installRestartHandler(): void {
+		this.coordinator.setRestartOnFailure(() => {
+			const strategy = this.coordinator.configuredRestartStrategy;
+			if (
+				this.stopped ||
+				this.closed ||
+				!strategy ||
+				this.restartCount >= strategy.maxAttempts
+			)
+				return false;
+			this.restartCount += 1;
+			this.restarting = true;
+			return true;
+		});
+	}
+
+	private async runAttempts(): Promise<WorkerGroupExecutionResult> {
+		while (true) {
+			try {
+				return await this.coordinator.completion;
+			} catch (error) {
+				if (!this.restarting || this.stopped) throw error;
+				const strategy = this.coordinator.configuredRestartStrategy!;
+				const recovery = this.coordinator.latestRecoverySnapshot;
+				const lastCheckpointId = this.coordinator.lastCheckpointId;
+				for (const channel of this.unauthenticatedChannels) channel.close();
+				await waitBeforeRetry(strategy.delayMs, this.stopping.signal);
+				this.stopping.signal.throwIfAborted();
+				this.workerChannels.clear();
+				this.registeredWorkers.clear();
+				this.coordinator = new WorkerGroupCoordinator(this.workers, undefined, {
+					cancelTimeoutMs: this.cancelTimeoutMs,
+					confirmCompletion: true,
+					...(recovery && { recoverySnapshot: recovery }),
+					lastCheckpointId,
+					previousRestartStrategy: strategy,
+				});
+				this.installRestartHandler();
+				this.registrationTimer = startTimeout(
+					this.settings.registrationTimeoutMs,
+					() => this.failUnregisteredWorkers(),
+				);
+				this.restarting = false;
+			}
+		}
 	}
 
 	/**
@@ -360,6 +414,12 @@ export class RunningRemoteWorkerGroup {
 	 * worker is not connected, it closes the group at once instead.
 	 */
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
+		this.stopped = true;
+		this.stopping.abort(reason);
+		if (this.restarting) {
+			this.close(reason);
+			return;
+		}
 		if (this.workerChannels.size < this.workers.length) this.close(reason);
 		else this.coordinator.cancel(reason);
 	}
@@ -379,6 +439,8 @@ export class RunningRemoteWorkerGroup {
 	 */
 	close(reason: unknown = new Error("Remote worker group closed")): void {
 		if (this.closed) return;
+		this.stopped = true;
+		this.stopping.abort(reason);
 		this.coordinator.close(reason);
 		this.shutdown();
 	}
@@ -388,7 +450,7 @@ export class RunningRemoteWorkerGroup {
 	 * raw connection the relay admitted, which a TLS socket wraps.
 	 */
 	acceptSocket(socket: Duplex, admitted: Duplex = socket): void {
-		if (this.closed) {
+		if (this.closed || this.restarting) {
 			socket.destroy();
 			return;
 		}
@@ -408,6 +470,7 @@ export class RunningRemoteWorkerGroup {
 					`requires version ${WORKER_NETWORK_PROTOCOL_VERSION}`,
 			},
 		});
+		const coordinator = this.coordinator;
 		const registrationTimer = setTimeout(() => {
 			if (workerIndex === undefined) {
 				rejectRemoteWorker(
@@ -422,13 +485,14 @@ export class RunningRemoteWorkerGroup {
 		this.unauthenticatedChannels.add(channel);
 		let workerIndex: number | undefined;
 		const stopMessages = channel.onMessage((envelope) => {
+			if (this.restarting || coordinator !== this.coordinator) return;
 			if (workerIndex === undefined) {
 				workerIndex = this.register(channel, admitted, envelope);
 				if (workerIndex !== undefined) clearTimeout(registrationTimer);
 				return;
 			}
 			if (!isWorkerClientMessage(envelope)) {
-				this.coordinator.failWorker(
+				coordinator.failWorker(
 					workerIndex,
 					new Error(
 						`Worker ${this.workers[workerIndex]!.id} sent an invalid protocol message`,
@@ -436,7 +500,7 @@ export class RunningRemoteWorkerGroup {
 				);
 				return;
 			}
-			this.coordinator.receive(workerIndex, envelope);
+			coordinator.receive(workerIndex, envelope);
 		});
 		channel.onClose((error) => {
 			clearTimeout(registrationTimer);
@@ -444,9 +508,16 @@ export class RunningRemoteWorkerGroup {
 			this.channels.delete(channel);
 			this.unauthenticatedChannels.delete(channel);
 			if (workerIndex === undefined) return;
-			if (this.coordinator.hasCompleted(workerIndex)) return;
-			this.workerChannels.delete(workerIndex);
-			this.coordinator.failWorker(
+			if (this.workerChannels.get(workerIndex) === channel)
+				this.workerChannels.delete(workerIndex);
+			if (
+				this.restarting ||
+				coordinator !== this.coordinator ||
+				(coordinator.hasCompleted(workerIndex) &&
+					!(coordinator.configuredRestartStrategy?.maxAttempts ?? 0))
+			)
+				return;
+			coordinator.failWorker(
 				workerIndex,
 				new Error(
 					`Remote worker ${this.workers[workerIndex]!.id} disconnected: ${error.message}`,
@@ -475,6 +546,9 @@ export class RunningRemoteWorkerGroup {
 				workerIndex,
 				workerCount: this.workers.length,
 				jobName: this.settings.jobName,
+				...(this.coordinator.configuredRestartStrategy && {
+					restartStrategy: this.coordinator.configuredRestartStrategy,
+				}),
 			})
 			.catch((error) => channel.close(error));
 		channel.markAuthenticated();
@@ -597,12 +671,14 @@ export async function startRemoteWorkerGroup(
 	options.signal?.throwIfAborted();
 	const settings = resolveRelaySettings(workers, options);
 	const admission = new RelayAdmission(settings.maxUnauthenticatedConnections);
-	const coordinator = new WorkerGroupCoordinator(workers, options.signal, {
-		cancelTimeoutMs: resolveTimeoutMs(
-			options.cancelTimeoutMs,
-			DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
-			"Remote worker cancel timeout",
-		),
+	const cancelTimeoutMs = resolveTimeoutMs(
+		options.cancelTimeoutMs,
+		DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
+		"Remote worker cancel timeout",
+	);
+	const coordinator = new WorkerGroupCoordinator(workers, undefined, {
+		cancelTimeoutMs,
+		confirmCompletion: true,
 	});
 	void coordinator.completion.catch(() => {});
 	const pendingSockets: [socket: Duplex, admitted: Duplex][] = [];
@@ -619,7 +695,9 @@ export async function startRemoteWorkerGroup(
 	// connections only once every worker has registered.
 	server.maxConnections =
 		workers.length + settings.maxUnauthenticatedConnections;
-	server.on("error", (error) => coordinator.close(error));
+	server.on("error", (error) =>
+		runningGroup ? runningGroup.close(error) : coordinator.close(error),
+	);
 	try {
 		await listen(server, settings.port, settings.host, options.signal);
 	} catch (error) {
@@ -649,6 +727,7 @@ export async function startRemoteWorkerGroup(
 		},
 		{ ...settings, admission },
 		options.signal,
+		cancelTimeoutMs,
 	);
 	for (const [socket, admitted] of pendingSockets.splice(0))
 		runningGroup.acceptSocket(socket, admitted);
@@ -765,8 +844,23 @@ export async function runRemoteWorkerModule(
 	options.signal?.throwIfAborted();
 	const settings = resolveRemoteWorkerSettings(options);
 	const moduleFile = resolveModuleFile(modulePath);
-	const { session, assignment } = await registerWithRelay(options, settings);
-	return session.run(moduleFile, assignment);
+	while (true) {
+		const { session, assignment } = await registerWithRelay(options, settings);
+		try {
+			return await session.run(moduleFile, assignment);
+		} catch (error) {
+			if (!(error instanceof RemoteGroupRestart)) throw error;
+			options.signal?.throwIfAborted();
+			await waitBeforeRetry(error.delayMs, options.signal);
+		}
+	}
+}
+
+/** A stopped worker can join the relay's next attempt. */
+class RemoteGroupRestart extends Error {
+	constructor(readonly delayMs: number) {
+		super("Remote worker group restarting");
+	}
 }
 
 interface RegisteredSession {
@@ -930,6 +1024,12 @@ class RemoteWorkerSession {
 	private connectionClosed = false;
 	private scheduleSettled = false;
 	private taskSchedule: StreamTaskSchedule | undefined;
+	private recoverySnapshot: StreamCheckpointSnapshot | undefined;
+	private lastCheckpointId: bigint | undefined;
+	private confirmCompletion = false;
+	private restartEnabled = false;
+	private restartRequested = false;
+	private restartDelayMs = 0;
 	private runningJob: RunningStreamJob | undefined;
 	private pendingCancellation: Error | undefined;
 	private workerFailure: Error | undefined;
@@ -938,6 +1038,8 @@ class RemoteWorkerSession {
 	private readonly queuedSavepoints: SavepointControl[] = [];
 	private readonly assignment = deferred<RemoteAssignment>();
 	private readonly schedule = deferred<StreamTaskSchedule>();
+	private readonly disconnected = deferred<Error>();
+	private readonly decision = deferred<"completed" | "cancelled" | "restart">();
 	private readonly stopMessages: () => void;
 	private readonly abort: () => void;
 
@@ -961,6 +1063,9 @@ class RemoteWorkerSession {
 		moduleFile: string,
 		assigned: RemoteAssignment,
 	): Promise<StreamExecutionResult> {
+		this.restartEnabled =
+			assigned.workerCount > 1 &&
+			(assigned.restartStrategy?.maxAttempts ?? 0) > 0;
 		let result: StreamExecutionResult | undefined;
 		let failure: unknown;
 		let hasFailure = false;
@@ -970,6 +1075,13 @@ class RemoteWorkerSession {
 				type: "completed",
 				payload: serialize(result),
 			});
+			if (this.confirmCompletion) {
+				const decision = await this.decision.promise;
+				if (decision !== "completed")
+					throw (
+						this.pendingCancellation ?? new Error("Remote worker group stopped")
+					);
+			}
 		} catch (error) {
 			failure = error;
 			hasFailure = true;
@@ -980,6 +1092,29 @@ class RemoteWorkerSession {
 				}));
 			} catch {
 				// The coordinator may have closed the connection after cancellation.
+			}
+			if (
+				this.restartEnabled &&
+				!this.pendingCancellation &&
+				!this.connectionClosed
+			) {
+				let timer: NodeJS.Timeout | undefined;
+				try {
+					await Promise.race([
+						this.decision.promise,
+						this.disconnected.promise,
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, 2_000);
+						}),
+					]);
+				} finally {
+					clearTimeout(timer);
+				}
+			}
+			if (this.restartRequested) {
+				// A new attempt starts only after this worker has stopped its job.
+				if (this.runningJob) await this.runningJob.completion.catch(() => {});
+				failure = new RemoteGroupRestart(this.restartDelayMs);
 			}
 		} finally {
 			this.dispose();
@@ -995,11 +1130,17 @@ class RemoteWorkerSession {
 		const runtime = this.createRuntime(assigned);
 		await this.channel.send({ type: "ready" });
 		const environment = await loadJobEnvironment(moduleFile, runtime);
+		this.restartEnabled ||=
+			assigned.workerCount > 1 &&
+			(environment.configuredRestartStrategy?.maxAttempts ?? 0) > 0;
 		await this.channel.send({
 			type: "plan",
 			plan: environment.executionPlan(),
 			...(environment.checkpointIntervalMs !== undefined && {
 				checkpointIntervalMs: environment.checkpointIntervalMs,
+			}),
+			...(environment.configuredRestartStrategy && {
+				restartStrategy: environment.configuredRestartStrategy,
 			}),
 		});
 		await this.schedule.promise;
@@ -1011,9 +1152,30 @@ class RemoteWorkerSession {
 		for (const control of this.queuedSavepoints.splice(0)) {
 			this.runSavepoint(control);
 		}
-		const result = await this.runningJob.completion;
+		const result = await this.waitForJob(this.runningJob);
 		if (this.workerFailure) throw this.workerFailure;
 		return result;
+	}
+
+	/** Bound the wait if the relay disappears while a job is stopping. */
+	private async waitForJob(
+		job: RunningStreamJob,
+	): Promise<StreamExecutionResult> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let finished = false;
+		const disconnected = this.disconnected.promise.then(
+			(error) =>
+				new Promise<never>((_resolve, reject) => {
+					if (finished) return;
+					timer = setTimeout(() => reject(error), 10_000);
+				}),
+		);
+		try {
+			return await Promise.race([job.completion, disconnected]);
+		} finally {
+			finished = true;
+			clearTimeout(timer);
+		}
 	}
 
 	/** Send the registration and wait for the relay's assignment. */
@@ -1062,6 +1224,12 @@ class RemoteWorkerSession {
 			workerId: this.options.workerId,
 			get schedule() {
 				return session.taskSchedule;
+			},
+			get recoverySnapshot() {
+				return session.recoverySnapshot;
+			},
+			get lastCheckpointId() {
+				return session.lastCheckpointId;
 			},
 			exchange,
 			checkpoints,
@@ -1126,16 +1294,41 @@ class RemoteWorkerSession {
 					return;
 				}
 				this.taskSchedule = envelope.schedule;
+				this.recoverySnapshot = envelope.recoverySnapshot;
+				this.lastCheckpointId = envelope.lastCheckpointId;
+				this.confirmCompletion = envelope.confirmCompletion ?? false;
 				this.scheduleSettled = true;
 				this.schedule.resolve(envelope.schedule);
 				return;
 			case "cancel": {
 				const error = new Error(envelope.reason);
 				this.pendingCancellation = error;
+				this.decision.resolve("cancelled");
 				this.runningJob?.cancel(error);
 				if (!this.runningJob) this.schedule.reject(error);
 				return;
 			}
+			case "restart": {
+				if (
+					!Number.isSafeInteger(envelope.delayMs) ||
+					envelope.delayMs < 0 ||
+					envelope.delayMs > 2_147_483_647
+				) {
+					this.failProtocol("Coordinator sent an invalid restart delay");
+					return;
+				}
+				const error = new Error(envelope.reason);
+				this.restartRequested = true;
+				this.restartDelayMs = envelope.delayMs;
+				this.pendingCancellation = error;
+				this.decision.resolve("restart");
+				this.runningJob?.cancel(error);
+				if (!this.runningJob) this.schedule.reject(error);
+				return;
+			}
+			case "group-completed":
+				this.decision.resolve("completed");
+				return;
 			case "savepoint":
 				if (this.runningJob) this.runSavepoint(envelope);
 				else this.queuedSavepoints.push(envelope);
@@ -1206,6 +1399,8 @@ class RemoteWorkerSession {
 
 	private handleClose(error: Error): void {
 		this.connectionClosed = true;
+		this.disconnected.resolve(error);
+		this.decision.resolve("cancelled");
 		this.stopMessages();
 		const reason =
 			(!this.assignmentReceived && closedBeforeAssignment(error)) || error;
@@ -1645,6 +1840,8 @@ function isWorkerCoordinatorMessage(value: WorkerNetworkEnvelope): boolean {
 	if (!value || typeof value !== "object" || !("type" in value)) return false;
 	return (
 		value.type === "cancel" ||
+		value.type === "restart" ||
+		value.type === "group-completed" ||
 		value.type === "schedule" ||
 		value.type === "savepoint"
 	);

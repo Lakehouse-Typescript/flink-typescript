@@ -10,6 +10,7 @@ import type {
 	WorkerRuntimeContext,
 } from "./worker-exchange.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
+import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
 import {
 	WorkerCheckpointClient,
 	isWorkerCheckpointMessage,
@@ -38,6 +39,8 @@ type WorkerControlMessage =
 type WorkerScheduleMessage = {
 	readonly type: "schedule";
 	readonly schedule: StreamTaskSchedule;
+	readonly recoverySnapshot?: StreamCheckpointSnapshot;
+	readonly lastCheckpointId?: bigint;
 };
 
 let runningJob: RunningStreamJob | undefined;
@@ -63,6 +66,8 @@ const checkpoints = new WorkerCheckpointClient(
 	{ requestTimeoutMs: settings.requestTimeoutMs },
 );
 let taskSchedule: StreamTaskSchedule | undefined;
+let recoverySnapshot: StreamCheckpointSnapshot | undefined;
+let lastCheckpointId: bigint | undefined;
 let resolveSchedule!: (schedule: StreamTaskSchedule) => void;
 let rejectSchedule!: (error: Error) => void;
 let scheduleSettled = false;
@@ -77,6 +82,12 @@ const workerRuntime: WorkerRuntimeContext = {
 	workerId,
 	get schedule() {
 		return taskSchedule;
+	},
+	get recoverySnapshot() {
+		return recoverySnapshot;
+	},
+	get lastCheckpointId() {
+		return lastCheckpointId;
 	},
 	exchange,
 	checkpoints,
@@ -106,6 +117,8 @@ process.on("message", (message: unknown) => {
 			return;
 		}
 		taskSchedule = message.schedule;
+		recoverySnapshot = message.recoverySnapshot;
+		lastCheckpointId = message.lastCheckpointId;
 		scheduleSettled = true;
 		resolveSchedule(message.schedule);
 		return;
@@ -174,6 +187,11 @@ async function runWorkerJob(): Promise<void> {
 				plan: (environment as StreamExecutionEnvironment).executionPlan(),
 				checkpointIntervalMs: (environment as StreamExecutionEnvironment)
 					.checkpointIntervalMs,
+				...((environment as StreamExecutionEnvironment)
+					.configuredRestartStrategy && {
+					restartStrategy: (environment as StreamExecutionEnvironment)
+						.configuredRestartStrategy,
+				}),
 			});
 			await scheduleReceived;
 		}

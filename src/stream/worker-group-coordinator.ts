@@ -1,6 +1,8 @@
 import { deserialize } from "node:v8";
 import type { StreamExecutionPlan } from "./graph.js";
 import type { StreamExecutionResult } from "./execution-environment.js";
+import type { FixedDelayRestartStrategyOptions } from "./execution-environment.js";
+import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
 import { scheduleExecutionPlan } from "./worker-scheduler.js";
 import {
@@ -37,6 +39,7 @@ interface WorkerGroupState {
 	ready: boolean;
 	plan: StreamExecutionPlan | undefined;
 	checkpointIntervalMs: number | undefined;
+	restartStrategy: FixedDelayRestartStrategyOptions | undefined;
 	result: StreamExecutionResult | undefined;
 }
 
@@ -68,6 +71,14 @@ export interface WorkerGroupExecutionResult {
 }
 
 export interface WorkerGroupCoordinatorOptions {
+	/** @internal The strategy established by an earlier attempt. */
+	readonly previousRestartStrategy?: FixedDelayRestartStrategyOptions;
+	/** @internal Keep remote workers connected until the group finishes. */
+	readonly confirmCompletion?: boolean;
+	/** @internal State retained by the supervisor between group attempts. */
+	readonly recoverySnapshot?: StreamCheckpointSnapshot;
+	/** @internal Highest checkpoint ID used by an earlier attempt. */
+	readonly lastCheckpointId?: bigint;
 	/**
 	 * After `cancel()`, fail the group if its workers have not stopped within
 	 * this many milliseconds. Defaults to 10 seconds.
@@ -98,6 +109,44 @@ export class WorkerGroupCoordinator {
 	private readonly cancelTimeoutMs: number;
 	private cancelTimer: NodeJS.Timeout | undefined;
 	private settled = false;
+	private plansAccepted = false;
+	private recoverySnapshot: StreamCheckpointSnapshot | undefined;
+	private checkpointId: bigint;
+	private cancelled = false;
+	private cancellationTimeout = false;
+	private restartOnFailure: (() => boolean) | undefined;
+	private readonly confirmCompletion: boolean;
+	private readonly previousRestartStrategy:
+		| FixedDelayRestartStrategyOptions
+		| undefined;
+
+	/** @internal Let a relay arrange another attempt before workers are stopped. */
+	setRestartOnFailure(handler: () => boolean): void {
+		this.restartOnFailure = handler;
+	}
+
+	/** @internal Whether cancellation exceeded its grace period. */
+	get cancellationTimedOut(): boolean {
+		return this.cancellationTimeout;
+	}
+
+	get configuredRestartStrategy():
+		| FixedDelayRestartStrategyOptions
+		| undefined {
+		if (this.states.length < 2) return undefined;
+		return (
+			this.previousRestartStrategy ??
+			(this.plansAccepted ? this.states[0]?.restartStrategy : undefined)
+		);
+	}
+
+	get latestRecoverySnapshot(): StreamCheckpointSnapshot | undefined {
+		return this.recoverySnapshot;
+	}
+
+	get lastCheckpointId(): bigint {
+		return this.checkpointId;
+	}
 
 	constructor(
 		private readonly workers: readonly WorkerSlotPoolEntry[],
@@ -112,12 +161,18 @@ export class WorkerGroupCoordinator {
 			DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
 			"Worker group cancel timeout",
 		);
+		this.recoverySnapshot = options.recoverySnapshot;
+		this.confirmCompletion = options.confirmCompletion ?? false;
+		this.previousRestartStrategy = options.previousRestartStrategy;
+		this.checkpointId =
+			options.lastCheckpointId ?? options.recoverySnapshot?.checkpointId ?? 0n;
 		this.states = workers.map(() => ({
 			endpoint: undefined,
 			queuedControls: [],
 			ready: false,
 			plan: undefined,
 			checkpointIntervalMs: undefined,
+			restartStrategy: undefined,
 			result: undefined,
 		}));
 		this.exchangeCoordinator = new WorkerExchangeCoordinator(
@@ -162,6 +217,7 @@ export class WorkerGroupCoordinator {
 	}
 
 	receive(workerIndex: number, message: WorkerMessage): void {
+		if (this.settled) return;
 		const state = this.states[workerIndex];
 		if (!state || !isWorkerMessage(message)) {
 			this.finish(new Error("Worker sent an invalid message"));
@@ -244,6 +300,7 @@ export class WorkerGroupCoordinator {
 	 */
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
 		if (this.settled) return;
+		this.cancelled = true;
 		this.exchangeCoordinator.close(asError(reason));
 		for (const workerIndex of this.states.keys()) {
 			this.sendControl(workerIndex, {
@@ -251,14 +308,15 @@ export class WorkerGroupCoordinator {
 				reason: describeReason(reason),
 			});
 		}
-		this.cancelTimer ??= startTimeout(this.cancelTimeoutMs, () =>
+		this.cancelTimer ??= startTimeout(this.cancelTimeoutMs, () => {
+			this.cancellationTimeout = true;
 			this.finish(
 				new Error(
 					`${describeReason(reason)} (worker group did not stop within ` +
 						`${this.cancelTimeoutMs} ms of cancellation)`,
 				),
-			),
-		);
+			);
+		});
 	}
 
 	triggerSavepoint(path: string): Promise<string> {
@@ -294,6 +352,18 @@ export class WorkerGroupCoordinator {
 		}
 		state.plan = message.plan;
 		state.checkpointIntervalMs = message.checkpointIntervalMs;
+		state.restartStrategy = message.restartStrategy;
+		if (
+			message.restartStrategy &&
+			(!Number.isSafeInteger(message.restartStrategy.maxAttempts) ||
+				message.restartStrategy.maxAttempts < 0 ||
+				!Number.isSafeInteger(message.restartStrategy.delayMs) ||
+				message.restartStrategy.delayMs < 0 ||
+				message.restartStrategy.delayMs > 2_147_483_647)
+		) {
+			this.finish(new Error("Worker sent an invalid restart strategy"));
+			return;
+		}
 		if (!this.states.every((worker) => worker.plan !== undefined)) return;
 		try {
 			const firstPlan = this.states[0]!.plan!;
@@ -306,6 +376,27 @@ export class WorkerGroupCoordinator {
 				throw new Error("Worker processes built different execution plans");
 			}
 			const checkpointIntervalMs = this.states[0]!.checkpointIntervalMs;
+			const restartStrategy = this.states[0]!.restartStrategy;
+			if (
+				this.previousRestartStrategy &&
+				JSON.stringify(restartStrategy) !==
+					JSON.stringify(this.previousRestartStrategy)
+			) {
+				throw new Error(
+					"Worker processes changed the restart strategy during recovery",
+				);
+			}
+			if (
+				this.states.some(
+					(worker) =>
+						JSON.stringify(worker.restartStrategy) !==
+						JSON.stringify(restartStrategy),
+				)
+			) {
+				throw new Error(
+					"Worker processes configured different restart strategies",
+				);
+			}
 			if (
 				this.states.some(
 					(worker) => worker.checkpointIntervalMs !== checkpointIntervalMs,
@@ -316,8 +407,23 @@ export class WorkerGroupCoordinator {
 				);
 			}
 			const schedule = scheduleExecutionPlan(firstPlan, this.workers);
+			this.plansAccepted = true;
 			for (const [targetWorker] of this.states.entries()) {
-				this.sendControl(targetWorker, { type: "schedule", schedule });
+				this.sendControl(targetWorker, {
+					type: "schedule",
+					schedule,
+					...(targetWorker === 0 &&
+						this.recoverySnapshot && {
+							recoverySnapshot: this.recoverySnapshot,
+						}),
+					...(this.checkpointId > 0n && {
+						lastCheckpointId: this.checkpointId,
+					}),
+					...(this.confirmCompletion &&
+						(restartStrategy?.maxAttempts ?? 0) > 0 && {
+							confirmCompletion: true,
+						}),
+				});
 			}
 		} catch (error) {
 			this.finish(asError(error));
@@ -433,12 +539,37 @@ export class WorkerGroupCoordinator {
 		message: WorkerCheckpointMessage,
 	): Promise<void> {
 		switch (message.type) {
+			case "checkpoint-store-request": {
+				this.requireCheckpointLeader(workerIndex, message.type);
+				const snapshot = message.snapshot;
+				if (
+					!snapshot ||
+					typeof snapshot.checkpointId !== "bigint" ||
+					(this.recoverySnapshot &&
+						snapshot.checkpointId < this.recoverySnapshot.checkpointId)
+				) {
+					throw new Error("Worker sent an invalid recovery snapshot");
+				}
+				this.recoverySnapshot = snapshot;
+				if (snapshot.checkpointId > this.checkpointId)
+					this.checkpointId = snapshot.checkpointId;
+				this.sendControl(0, {
+					type: "checkpoint-store-result",
+					requestId: message.requestId,
+				});
+				return;
+			}
 			case "checkpoint-snapshot":
 			case "checkpoint-trigger":
 			case "checkpoint-complete":
 			case "checkpoint-aborted":
 			case "checkpoint-recovered":
 				this.requireCheckpointLeader(workerIndex, message.type);
+				if (
+					message.type === "checkpoint-trigger" &&
+					message.checkpointId > this.checkpointId
+				)
+					this.checkpointId = message.checkpointId;
 				for (const peerIndex of this.states.keys()) {
 					if (peerIndex !== workerIndex) this.sendControl(peerIndex, message);
 				}
@@ -457,6 +588,8 @@ export class WorkerGroupCoordinator {
 			case "checkpoint-commit-result":
 				this.routeCommit(workerIndex, message);
 				return;
+			case "checkpoint-store-result":
+				throw new Error("Worker sent a checkpoint store result");
 			default:
 				this.routeWatermarkAlignment(workerIndex, message);
 		}
@@ -733,13 +866,30 @@ export class WorkerGroupCoordinator {
 		this.pendingWatermarkAlignmentStates.clear();
 		this.pendingWorkerGroupFinishes.clear();
 		if (error) {
+			const strategy = this.configuredRestartStrategy;
+			const restart =
+				!this.cancelled && strategy && (this.restartOnFailure?.() ?? false)
+					? strategy.delayMs
+					: undefined;
 			for (const state of this.states) {
-				if (state.endpoint) cancelThenClose(state.endpoint, error);
+				if (state.endpoint) cancelThenClose(state.endpoint, error, restart);
 			}
 			this.rejectCompletion(error);
 			return;
 		}
-		for (const state of this.states) state.endpoint?.close();
+		for (const state of this.states) {
+			const endpoint = state.endpoint;
+			if (!endpoint) continue;
+			if (
+				this.confirmCompletion &&
+				(this.configuredRestartStrategy?.maxAttempts ?? 0) > 0
+			) {
+				void endpoint.send({ type: "group-completed" }).then(
+					() => endpoint.close(),
+					(error) => endpoint.close(error),
+				);
+			} else endpoint.close();
+		}
 		this.resolveCompletion(result!);
 	}
 }
@@ -748,12 +898,26 @@ export class WorkerGroupCoordinator {
  * Deliver the failure reason before closing, so the worker reports why it
  * stopped instead of a closed connection. A stalled send is bounded.
  */
-function cancelThenClose(endpoint: WorkerGroupEndpoint, error: Error): void {
+function cancelThenClose(
+	endpoint: WorkerGroupEndpoint,
+	error: Error,
+	restartDelayMs: number | undefined,
+): void {
 	let timer: NodeJS.Timeout | undefined;
 	const flushed = new Promise<void>((resolve) => {
 		timer = startTimeout(cancelFlushTimeoutMs, resolve);
 		void Promise.resolve()
-			.then(() => endpoint.send({ type: "cancel", reason: error.message }))
+			.then(() =>
+				endpoint.send(
+					restartDelayMs === undefined
+						? { type: "cancel", reason: error.message }
+						: {
+								type: "restart",
+								reason: error.message,
+								delayMs: restartDelayMs,
+							},
+				),
+			)
 			.then(resolve, resolve);
 	});
 	void flushed.then(() => {

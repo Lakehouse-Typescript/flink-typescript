@@ -1452,7 +1452,7 @@ test("distributed checkpoint handlers reject unknown acknowledgements and commit
 	await commitCompletion;
 });
 
-test("worker groups fail without per-worker restarts and explain an ignored restart strategy", async () => {
+test("worker group attempts report the original failure for the supervisor to handle", async () => {
 	const taskSchedule = {
 		workerLoads: [{ workerId: "worker-0" }, { workerId: "worker-1" }],
 		tasks: [
@@ -1488,14 +1488,9 @@ test("worker groups fail without per-worker restarts and explain an ignored rest
 	};
 
 	const configured = await run({ maxAttempts: 2, delayMs: 0 });
-	assert.match(
-		configured.error.message,
-		/^Restart strategies are not supported in worker groups yet, so the configured restart strategy was not applied: transient worker failure$/u,
-	);
-	assert.equal(configured.error.cause, configured.failure);
+	assert.equal(configured.error, configured.failure);
 	const nonError = await run({ maxAttempts: 1, delayMs: 0 }, "plain failure");
-	assert.match(nonError.error.message, /was not applied: plain failure$/u);
-	assert.equal(nonError.error.cause, "plain failure");
+	assert.equal(nonError.error, "plain failure");
 
 	const unconfigured = await run(undefined);
 	assert.equal(unconfigured.error, unconfigured.failure);

@@ -220,6 +220,12 @@ export function isWorkerExchangeMessage(
  * contexts expose it as `workerRuntime`.
  */
 export interface WorkerRuntimeContext {
+	/** @internal Checkpoint retained by the supervisor across group attempts. */
+	readonly recoverySnapshot?:
+		| import("./checkpoint-storage.js").StreamCheckpointSnapshot
+		| undefined;
+	/** @internal Highest checkpoint ID used by an earlier group attempt. */
+	readonly lastCheckpointId?: bigint | undefined;
 	/** Zero-based position of this worker in the group. Worker 0 leads it. */
 	readonly workerIndex: number;
 	/** Number of workers in the group. */
@@ -1640,7 +1646,7 @@ export class WorkerExchangeClient {
 		queue: DeliveryQueue,
 		sourceWorker: number,
 	): AsyncGenerator<StreamElement<T>, void, unknown> {
-		while (!this.closed) {
+		while (true) {
 			const delivery = await queue.next();
 			if (!delivery) return;
 			if (delivery.payload.kind === "failure") {
@@ -1844,8 +1850,9 @@ class DeliveryQueue {
 		if (this.closed) return discarded;
 		this.closed = true;
 		this.failure = error;
-		if (error) {
-			for (const reader of this.readers.splice(0)) reader.reject(error);
+		for (const reader of this.readers.splice(0)) {
+			if (error) reader.reject(error);
+			else reader.resolve(undefined);
 		}
 		return discarded;
 	}

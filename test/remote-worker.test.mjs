@@ -681,8 +681,7 @@ test("remote group cleans up after listen throws synchronously", async () => {
 });
 
 test("remote group stops if cancellation arrives just after bind", async () => {
-	let aborted = false;
-	let reads = 0;
+	const controller = new AbortController();
 	const reason = new Error("post-bind abort");
 	let destroyed = false;
 	const originalListen = Server.prototype.listen;
@@ -692,24 +691,12 @@ test("remote group stops if cancellation arrives just after bind", async () => {
 			destroyed = true;
 		};
 		this.emit("connection", socket);
+		this.once("listening", () => controller.abort(reason));
 		return originalListen.apply(this, args);
-	};
-	const signal = {
-		get aborted() {
-			reads += 1;
-			if (reads >= 3) aborted = true;
-			return aborted;
-		},
-		reason,
-		addEventListener() {},
-		removeEventListener() {},
-		throwIfAborted() {
-			if (aborted) throw reason;
-		},
 	};
 	try {
 		await assert.rejects(
-			startRemoteWorkerGroup(workers, { signal }),
+			startRemoteWorkerGroup(workers, { signal: controller.signal }),
 			/post-bind abort/u,
 		);
 	} finally {

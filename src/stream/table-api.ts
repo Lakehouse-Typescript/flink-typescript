@@ -1061,6 +1061,18 @@ function applySqlJoin(
 	}
 }
 
+function chainedJoinOptions(
+	options: SqlQueryOptions["join"],
+	index: number,
+): NonNullable<SqlQueryOptions["join"]> {
+	return {
+		...(options?.parallelism !== undefined && {
+			parallelism: options.parallelism,
+		}),
+		...(options?.uid !== undefined && { uid: `${options.uid}/${index + 1}` }),
+	};
+}
+
 function planSqlJoins(
 	query: ParsedSelectQuery,
 	views: ReadonlyMap<string, TemporaryView>,
@@ -1129,18 +1141,12 @@ function planSqlJoins(
 				join.leftKeys.includes(candidate.start) &&
 				join.leftKeys.includes(candidate.end),
 		);
-		const stepOptions = {
-			...(options?.parallelism !== undefined && {
-				parallelism: options.parallelism,
-			}),
-			...(options?.uid !== undefined && { uid: `${options.uid}/${index + 1}` }),
-		};
 		table = planChainedJoin(
 			table,
 			previous,
 			next,
 			join,
-			stepOptions,
+			chainedJoinOptions(options, index),
 			probeTime,
 			leftBounds,
 		);

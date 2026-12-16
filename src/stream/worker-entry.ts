@@ -11,6 +11,7 @@ import type {
 } from "./worker-exchange.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import type { TransferredCheckpointState } from "./checkpoint-stream-spool.js";
 import {
 	WorkerCheckpointClient,
 	isWorkerCheckpointMessage,
@@ -40,6 +41,11 @@ type WorkerScheduleMessage = {
 	readonly type: "schedule";
 	readonly schedule: StreamTaskSchedule;
 	readonly recoverySnapshot?: StreamCheckpointSnapshot;
+	readonly recoveryFileDigest?: string;
+	readonly recoveryStreamedStates?: ReadonlyMap<
+		string,
+		TransferredCheckpointState
+	>;
 	readonly lastCheckpointId?: bigint;
 };
 
@@ -67,6 +73,7 @@ const checkpoints = new WorkerCheckpointClient(
 );
 let taskSchedule: StreamTaskSchedule | undefined;
 let recoverySnapshot: StreamCheckpointSnapshot | undefined;
+let recoveryFileDigest: string | undefined;
 let lastCheckpointId: bigint | undefined;
 let resolveSchedule!: (schedule: StreamTaskSchedule) => void;
 let rejectSchedule!: (error: Error) => void;
@@ -85,6 +92,9 @@ const workerRuntime: WorkerRuntimeContext = {
 	},
 	get recoverySnapshot() {
 		return recoverySnapshot;
+	},
+	get recoveryFileDigest() {
+		return recoveryFileDigest;
 	},
 	get lastCheckpointId() {
 		return lastCheckpointId;
@@ -117,10 +127,24 @@ process.on("message", (message: unknown) => {
 			return;
 		}
 		taskSchedule = message.schedule;
-		recoverySnapshot = message.recoverySnapshot;
+		recoveryFileDigest = message.recoveryFileDigest;
 		lastCheckpointId = message.lastCheckpointId;
 		scheduleSettled = true;
-		resolveSchedule(message.schedule);
+		void checkpoints
+			.restoreRecoverySnapshot(
+				message.recoverySnapshot,
+				message.recoveryStreamedStates,
+			)
+			.then(
+				(snapshot) => {
+					recoverySnapshot = snapshot;
+					resolveSchedule(message.schedule);
+				},
+				(error) => {
+					rejectSchedule(error);
+					failWorker(error);
+				},
+			);
 		return;
 	}
 	if (!isWorkerControlMessage(message)) return;
@@ -131,7 +155,8 @@ process.on("message", (message: unknown) => {
 	handleControl(message);
 });
 
-process.on("disconnect", () => {
+function handleParentDisconnect(): void {
+	if (parentDisconnected) return;
 	parentDisconnected = true;
 	// A job that ignores cancellation must not outlive its parent forever.
 	setTimeout(
@@ -146,14 +171,23 @@ process.on("disconnect", () => {
 	exchange.close(error);
 	checkpoints.close(error);
 	runningJob?.cancel(error);
-});
+}
+
+process.on("disconnect", handleParentDisconnect);
+// IPC can close while the worker's modules are still loading.
+if (process.connected === false) {
+	handleParentDisconnect();
+	process.exitCode = 1;
+}
 
 // Through sendMessage, so a parent that already closed the channel ends
 // this worker through the disconnect handler instead of an unhandled IPC
 // error. Any other send failure also fails the job's own reports, which
 // end the worker, and the parent's registration timeout covers the rest.
-void sendMessage({ type: "ready" }).catch(() => {});
-void runWorkerJob();
+if (!parentDisconnected) {
+	void sendMessage({ type: "ready" }).catch(() => {});
+	void runWorkerJob();
+}
 
 async function runWorkerJob(): Promise<void> {
 	const [moduleFile, jobName] = process.argv.slice(2);

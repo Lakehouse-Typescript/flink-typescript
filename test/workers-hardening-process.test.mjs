@@ -97,15 +97,25 @@ async function startHung(start, workerCount) {
 	} finally {
 		delete process.env.FLINK_TYPESCRIPT_HUNG_MARKER;
 	}
-	const deadline = Date.now() + 4_000;
-	while (hungWorkers(marker) < workerCount) {
-		if (Date.now() > deadline) {
-			for (const child of started.children) child.kill("SIGKILL");
-			throw new Error("hung workers did not start");
+	// Worker startup can take longer when the machine is running other suites.
+	const deadline = Date.now() + 30_000;
+	void started.handle.completion.catch(() => {});
+	try {
+		while (hungWorkers(marker) < workerCount) {
+			if (started.children.some(hasExited)) {
+				throw new Error("a worker exited before its sink started");
+			}
+			if (Date.now() > deadline) {
+				throw new Error("hung workers did not start");
+			}
+			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
-		await new Promise((resolve) => setTimeout(resolve, 10));
+	} catch (error) {
+		for (const child of started.children) child.kill("SIGKILL");
+		throw error;
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
 	}
-	rmSync(directory, { recursive: true, force: true });
 	return started;
 }
 

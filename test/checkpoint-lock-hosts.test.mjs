@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -142,5 +144,75 @@ test("chunk writers wait for a cleanup lock held on another host", async () => {
 			JSON.stringify({ pid: 7, host: otherHost }),
 		);
 		assert.equal(await tryAcquireChunkCleanupLock(directory), undefined);
+	});
+});
+
+test("cleanup releases its lock when listing the directory fails", async () => {
+	await withTempDirectory(async (directory) => {
+		const original = fs.readdir;
+		fs.readdir = async () => {
+			throw new Error("directory unavailable");
+		};
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(
+				tryAcquireChunkCleanupLock(directory),
+				/directory unavailable/u,
+			);
+			await assert.rejects(readFile(join(directory, ".gc-lock")), {
+				code: "ENOENT",
+			});
+		} finally {
+			fs.readdir = original;
+			syncBuiltinESMExports();
+		}
+	});
+});
+
+test("a writer releases its marker if the cleanup lock check fails", async () => {
+	await withTempDirectory(async (directory) => {
+		const original = fs.readFile;
+		let checks = 0;
+		fs.readFile = async (path, ...args) => {
+			if (path === join(directory, ".gc-lock") && ++checks === 3)
+				throw new Error("cleanup lock unavailable");
+			return original(path, ...args);
+		};
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(
+				acquireCheckpointChunkWriter(directory),
+				/cleanup lock unavailable/u,
+			);
+		} finally {
+			fs.readFile = original;
+			syncBuiltinESMExports();
+		}
+		assert.deepEqual(await fs.readdir(directory), []);
+	});
+});
+
+test("a save reports a timeout when the holder releases its lock during inspection", async () => {
+	await withTempDirectory(async (directory) => {
+		const path = join(directory, "save-lock");
+		await writeFile(path, ownerFileContents());
+		const original = fs.readFile;
+		let checks = 0;
+		fs.readFile = async (file, ...args) => {
+			if (file === path && ++checks === 2) await rm(path);
+			return original(file, ...args);
+		};
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(
+				afterLockWaitExpires(() => acquireCheckpointSaveLock(path)),
+				(error) =>
+					error.message ===
+					`Timed out waiting for checkpoint save lock ${path}`,
+			);
+		} finally {
+			fs.readFile = original;
+			syncBuiltinESMExports();
+		}
 	});
 });

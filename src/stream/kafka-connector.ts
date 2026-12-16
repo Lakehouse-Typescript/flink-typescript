@@ -1,7 +1,19 @@
 import type { Counter } from "./metrics.js";
+import {
+	KAFKA_PARTITION_PROTOCOL,
+	kafkaPartitionOwner,
+	loadKafkaPartitionAssigner,
+	type KafkaPartitionAssigner,
+} from "./kafka-partition-assigner.js";
+import { validateParallelism } from "./local-exchange.js";
+import {
+	initializeKafkaOffsets,
+	type KafkaOffsetAdmin,
+} from "./kafka-offset-initializer.js";
 import type {
 	CheckpointableStreamSource,
 	MaybePromise,
+	ParallelCheckpointableStreamSource,
 	SinkWriterContext,
 	SourceContext,
 	StreamCheckpointBarrier,
@@ -110,11 +122,17 @@ export interface KafkaConsumerClient {
 	 */
 	commitOffsets(offsets: readonly KafkaOffset[]): MaybePromise<void>;
 	/**
-	 * Move a partition to an offset. The source calls it on the first batch
-	 * of a partition restored from a checkpoint, and again after the consumer
-	 * rejoins its group or KafkaJS restarts a crashed consumer.
+	 * Move an assigned partition to an offset. The source seeks on group join
+	 * and after a consumer restart, before fetching from the saved position.
 	 */
 	seek(offset: KafkaOffset): MaybePromise<void>;
+	/** Pause or resume partitions when watermark alignment requests it. */
+	pause?(
+		topics: Array<{ topic: string; partitions: number[] }>,
+	): MaybePromise<void>;
+	resume?(
+		topics: Array<{ topic: string; partitions: number[] }>,
+	): MaybePromise<void>;
 	/** Stop consuming. The source calls it when it closes or a batch fails. */
 	stop(): MaybePromise<void>;
 	/** Disconnect from the brokers. The source calls it after `stop()` on close. */
@@ -127,8 +145,7 @@ export interface KafkaConsumerClient {
 	 *   group, so a later crash reaches the source only through this event.
 	 * - `consumer.group_join`: after each rebalance, KafkaJS reads from the
 	 *   group's committed offsets, or from `fromBeginning` where there are
-	 *   none, which can skip records the source has not read yet. The source
-	 *   seeks each partition back to its next unread record.
+	 *   none. The source seeks each assigned partition to its next unread record.
 	 *
 	 * Without `on`, the source cannot see crashes or rebalances.
 	 */
@@ -143,6 +160,12 @@ export interface KafkaConsumerClient {
 				 * the crash.
 				 */
 				readonly restart?: boolean;
+				/** Partitions assigned by KafkaJS after a group join. */
+				readonly memberAssignment?: Readonly<Record<string, readonly number[]>>;
+				/** The partition assignment protocol selected by the group. */
+				readonly groupProtocol?: string;
+				/** The consumer group selected for this join. */
+				readonly groupId?: string;
 			};
 		}) => void,
 	): () => void;
@@ -213,21 +236,52 @@ export interface KafkaSourceOptions<T> {
 	) => void;
 }
 
+/** Options for a Kafka source with one consumer per source subtask. */
+export interface KafkaParallelSourceOptions<T>
+	extends Omit<KafkaSourceOptions<T>, "createConsumer"> {
+	/** Exclusive consumer group used by all source subtasks. */
+	readonly groupId: string;
+	/** Create an admin client to resolve starting offsets, including idle partitions. */
+	readonly createAdmin: (
+		context: SourceContext,
+	) => MaybePromise<KafkaOffsetAdmin>;
+	/** Configure the consumer with the supplied KafkaJS partition assigner. */
+	readonly createConsumer: (
+		context: SourceContext,
+		partitionAssigner: KafkaPartitionAssigner,
+	) => MaybePromise<KafkaConsumerClient>;
+}
+
+interface KafkaSourceOwner {
+	readonly index: number;
+	readonly parallelism: number;
+	readonly groupId: string;
+	readonly createAdmin: KafkaParallelSourceOptions<unknown>["createAdmin"];
+}
+
 interface KafkaSourceState {
 	readonly kind: "flink-typescript.kafka-source.v1";
 	readonly offsets: readonly KafkaOffset[];
 }
 
 interface QueuedKafkaRecord<T> {
+	readonly kind: "record";
 	readonly value: T;
 	readonly timestamp?: number;
 	readonly offset: KafkaOffset;
 }
 
+interface QueuedKafkaStatus {
+	readonly kind: "watermark-status";
+	readonly status: "active" | "idle";
+	readonly splitId: string;
+}
+
 interface KafkaSourceRuntime<T> {
 	readonly context: SourceContext;
 	readonly consumer: KafkaConsumerClient;
-	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T>>;
+	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T> | QueuedKafkaStatus>;
+	readonly assignedPartitions: Set<string>;
 	/**
 	 * Positions to seek to on the first batch of each partition: restored
 	 * checkpoint offsets, or the queued offsets after the consumer rejoined
@@ -235,6 +289,8 @@ interface KafkaSourceRuntime<T> {
 	 */
 	readonly seekOffsets: Map<string, KafkaOffset>;
 	readonly seekedPartitions: Set<string>;
+	/** Seeks requested at group join, before Kafka fetches the first batch. */
+	readonly pendingSeeks: Map<string, Promise<void>>;
 	readonly emittedOffsets: Map<string, KafkaOffset>;
 	readonly queuedOffsets: Map<string, KafkaOffset>;
 	readonly checkpointStates: Map<bigint, KafkaSourceState>;
@@ -288,6 +344,13 @@ interface KafkaSourceRuntime<T> {
 export function kafkaSource<T>(
 	options: KafkaSourceOptions<T>,
 ): CheckpointableStreamSource<T> {
+	return createKafkaSource(options);
+}
+
+function createKafkaSource<T>(
+	options: KafkaSourceOptions<T>,
+	owner?: KafkaSourceOwner,
+): CheckpointableStreamSource<T> {
 	const bufferCapacity = validateKafkaSourceOptions(options);
 	const restoredStates = new Map<string, KafkaSourceState>();
 	const runtimes = new Map<string, KafkaSourceRuntime<T>>();
@@ -306,15 +369,25 @@ export function kafkaSource<T>(
 					`Kafka source is already open for execution ${context.executionId}`,
 				);
 			}
-			const consumer = await options.createConsumer(context);
 			const restored = restoredStates.get(context.executionId);
 			const isRestoring =
 				restored !== undefined || context.restoredCheckpointId !== undefined;
+			const offsets = owner
+				? await initializeKafkaReader(
+						owner,
+						options,
+						context,
+						restored?.offsets ?? [],
+						isRestoring,
+					)
+				: (restored?.offsets ?? []);
+			context.signal.throwIfAborted();
+			const consumer = await options.createConsumer(context);
 			const runtime = createKafkaSourceRuntime<T>(
 				context,
 				consumer,
 				bufferCapacity,
-				restored?.offsets ?? [],
+				offsets,
 			);
 			runtimes.set(context.executionId, runtime);
 			restoredStates.delete(context.executionId);
@@ -324,6 +397,7 @@ export function kafkaSource<T>(
 					runtime,
 					options,
 					isRestoring ? true : options.fromBeginning,
+					owner,
 				);
 			} catch (error) {
 				runtime.queue.fail(error);
@@ -348,6 +422,19 @@ export function kafkaSource<T>(
 				state as KafkaSourceState,
 			);
 			return state;
+		},
+		async pauseOrResumeSplits(splitsToPause, splitsToResume, context) {
+			const { consumer } = runtimeFor(runtimes, context);
+			if (splitsToPause.length) {
+				if (!consumer.pause)
+					throw new Error("Kafka consumer does not support partition pausing");
+				await consumer.pause(kafkaSplitControls(splitsToPause));
+			}
+			if (splitsToResume.length) {
+				if (!consumer.resume)
+					throw new Error("Kafka consumer does not support partition resuming");
+				await consumer.resume(kafkaSplitControls(splitsToResume));
+			}
 		},
 		notifyCheckpointComplete(checkpointId, context) {
 			const runtime = findRuntime(runtimes, context);
@@ -385,6 +472,123 @@ export function kafkaSource<T>(
 	return source;
 }
 
+/**
+ * Read Kafka partitions with one consumer per source subtask. Configure each
+ * consumer with the supplied partition assigner and the same exclusive group ID.
+ */
+export function kafkaParallelSource<T>(
+	options: KafkaParallelSourceOptions<T>,
+): ParallelCheckpointableStreamSource<T> {
+	if (!options.groupId.trim())
+		throw new Error("Kafka source requires a non-empty group ID");
+	const reader = (index: number, parallelism: number) =>
+		createKafkaSource(
+			{
+				...options,
+				createConsumer: async (context) =>
+					options.createConsumer(
+						context,
+						await loadKafkaPartitionAssigner(index, parallelism),
+					),
+			},
+			{
+				index,
+				parallelism,
+				groupId: options.groupId,
+				createAdmin: options.createAdmin,
+			},
+		);
+	const single = reader(0, 1);
+	return {
+		...single,
+		createSubtaskSources(parallelism) {
+			validateParallelism(parallelism);
+			return Array.from({ length: parallelism }, (_, index) =>
+				reader(index, parallelism),
+			);
+		},
+		rescaleSubtaskStates: rescaleKafkaSourceStates,
+	};
+}
+
+async function initializeKafkaReader<T>(
+	owner: KafkaSourceOwner,
+	options: KafkaSourceOptions<T>,
+	context: SourceContext,
+	restored: readonly KafkaOffset[],
+	restoring: boolean,
+): Promise<KafkaOffset[]> {
+	const owns = (topic: string, partition: number) =>
+		options.topics.includes(topic) &&
+		kafkaPartitionOwner(topic, partition, owner.parallelism) === owner.index;
+	const initial = await initializeKafkaOffsets(
+		await owner.createAdmin(context),
+		owner.groupId,
+		options.topics,
+		options.fromBeginning,
+		restoring,
+		owns,
+	);
+	const offsets = new Map(initial.map((offset) => [offsetKey(offset), offset]));
+	for (const offset of restored) {
+		if (
+			offset.partition < 0 ||
+			!owns(offset.topic, offset.partition) ||
+			BigInt(offset.offset) < 0n
+		)
+			throw new Error(
+				"Kafka source checkpoint has conflicting partition ownership",
+			);
+		offsets.set(offsetKey(offset), offset);
+	}
+	return [...offsets.values()];
+}
+
+function rescaleKafkaSourceStates(
+	oldParallelism: number,
+	newParallelism: number,
+	states: ReadonlyMap<number | undefined, unknown>,
+): ReadonlyMap<number | undefined, KafkaSourceState> {
+	validateParallelism(oldParallelism);
+	validateParallelism(newParallelism);
+	if (states.size !== oldParallelism)
+		throw new Error("Kafka source rescaling requires every reader state");
+	const offsets = Array.from(
+		{ length: newParallelism },
+		() => [] as KafkaOffset[],
+	);
+	const seen = new Set<string>();
+	for (let index = 0; index < oldParallelism; index++) {
+		const key =
+			oldParallelism === 1 && states.has(undefined) ? undefined : index;
+		if (!states.has(key))
+			throw new Error("Kafka source reader state is missing");
+		const state = readKafkaSourceState(states.get(key));
+		for (const offset of state?.offsets ?? []) {
+			const id = offsetKey(offset);
+			if (
+				offset.partition < 0 ||
+				kafkaPartitionOwner(offset.topic, offset.partition, oldParallelism) !==
+					index ||
+				seen.has(id)
+			)
+				throw new Error(
+					"Kafka source checkpoint has conflicting partition ownership",
+				);
+			seen.add(id);
+			offsets[
+				kafkaPartitionOwner(offset.topic, offset.partition, newParallelism)
+			]!.push(offset);
+		}
+	}
+	return new Map(
+		offsets.map((partitions, index) => [
+			newParallelism === 1 ? undefined : index,
+			makeKafkaSourceState(partitions),
+		]),
+	);
+}
+
 /** Validate source options and return the record buffer capacity. */
 function validateKafkaSourceOptions<T>(options: KafkaSourceOptions<T>): number {
 	validateTopics(options.topics);
@@ -417,8 +621,10 @@ function createKafkaSourceRuntime<T>(
 		context,
 		consumer,
 		queue: new AsyncBoundedQueue(bufferCapacity),
+		assignedPartitions: new Set(),
 		seekOffsets: new Map(initialOffsets),
 		seekedPartitions: new Set(),
+		pendingSeeks: new Map(),
 		emittedOffsets: new Map(initialOffsets),
 		queuedOffsets: new Map(initialOffsets),
 		checkpointStates: new Map(),
@@ -475,8 +681,12 @@ async function startKafkaConsumer<T>(
 	runtime: KafkaSourceRuntime<T>,
 	options: KafkaSourceOptions<T>,
 	fromBeginning: boolean | undefined,
+	owner?: KafkaSourceOwner,
 ): Promise<void> {
 	const { consumer } = runtime;
+	if (owner && !consumer.on)
+		throw new Error("Parallel Kafka sources require consumer group events");
+	let assigned: Set<string> | undefined;
 	await consumer.connect();
 	for (const topic of options.topics) {
 		await consumer.subscribe({
@@ -488,14 +698,30 @@ async function startKafkaConsumer<T>(
 	}
 	if (consumer.on) {
 		runtime.removeListeners.push(
-			consumer.on("consumer.crash", ({ payload }) =>
+			consumer.on("consumer.crash", ({ payload }) => {
+				assigned = undefined;
 				handleKafkaConsumerCrash(
 					runtime,
 					payload.error,
 					payload.restart === true,
-				),
-			),
-			consumer.on("consumer.group_join", () => seekQueuedPartitions(runtime)),
+				);
+			}),
+			consumer.on("consumer.group_join", ({ payload }) => {
+				try {
+					if (owner)
+						assigned = validateKafkaAssignment(owner, payload, options.topics);
+					seekQueuedPartitions(runtime);
+					if (payload.memberAssignment) {
+						if (owner)
+							seekNewKafkaPartitions(runtime, payload.memberAssignment);
+						seekAssignedPartitions(runtime, payload.memberAssignment);
+						updateKafkaAssignments(runtime, payload.memberAssignment);
+					}
+				} catch (error) {
+					runtime.stopped = true;
+					runtime.queue.fail(error);
+				}
+			}),
 		);
 	}
 	const running = consumer.run({
@@ -506,6 +732,8 @@ async function startKafkaConsumer<T>(
 		}),
 		eachBatch: async (payload) => {
 			try {
+				if (owner && !assigned?.has(offsetKey(payload.batch)))
+					throw new Error("Kafka source received an unassigned partition");
 				await queueKafkaBatch(runtime, options, payload);
 			} catch (error) {
 				if (isKafkaRebalanceError(error)) return;
@@ -525,10 +753,89 @@ async function startKafkaConsumer<T>(
 	});
 }
 
+/** Newly discovered partitions start at their earliest retained offset. */
+function seekNewKafkaPartitions<T>(
+	runtime: KafkaSourceRuntime<T>,
+	assignment: Readonly<Record<string, readonly number[]>>,
+): void {
+	for (const [topic, partitions] of Object.entries(assignment)) {
+		for (const partition of partitions) {
+			const key = offsetKey({ topic, partition });
+			if (!runtime.seekOffsets.has(key) && !runtime.queuedOffsets.has(key))
+				runtime.seekOffsets.set(key, { topic, partition, offset: "-2" });
+		}
+	}
+}
+
+/** Seek on assignment even when Kafka has no new records to deliver. */
+function seekAssignedPartitions<T>(
+	runtime: KafkaSourceRuntime<T>,
+	assignment: Readonly<Record<string, readonly number[]>>,
+): void {
+	for (const [topic, partitions] of Object.entries(assignment)) {
+		for (const partition of partitions) {
+			const key = offsetKey({ topic, partition });
+			const offset = runtime.seekOffsets.get(key);
+			if (!offset) continue;
+			const previous = runtime.pendingSeeks.get(key);
+			const seeking = previous
+				? previous.then(() => runtime.consumer.seek(offset))
+				: Promise.resolve(runtime.consumer.seek(offset));
+			const pending = Promise.resolve(seeking);
+			runtime.pendingSeeks.set(key, pending);
+			runtime.seekedPartitions.add(key);
+			void pending.then(
+				() => {
+					if (runtime.pendingSeeks.get(key) === pending)
+						runtime.pendingSeeks.delete(key);
+				},
+				(error: unknown) => {
+					runtime.stopped = true;
+					runtime.queue.fail(error);
+				},
+			);
+		}
+	}
+}
+
+function validateKafkaAssignment(
+	owner: KafkaSourceOwner,
+	payload: {
+		readonly groupProtocol?: string;
+		readonly groupId?: string;
+		readonly memberAssignment?: Readonly<Record<string, readonly number[]>>;
+	},
+	topics: readonly string[],
+): Set<string> {
+	if (payload.groupId !== owner.groupId)
+		throw new Error("Kafka consumer joined the wrong source group");
+	if (
+		payload.groupProtocol !== KAFKA_PARTITION_PROTOCOL ||
+		!payload.memberAssignment
+	)
+		throw new Error(
+			"Parallel Kafka consumer must use the supplied partition assigner",
+		);
+	const assigned = new Set<string>();
+	for (const [topic, partitions] of Object.entries(payload.memberAssignment)) {
+		if (!topics.includes(topic))
+			throw new Error("Kafka assigned an unexpected topic");
+		for (const partition of partitions) {
+			if (
+				!Number.isSafeInteger(partition) ||
+				partition < 0 ||
+				kafkaPartitionOwner(topic, partition, owner.parallelism) !== owner.index
+			)
+				throw new Error("Kafka assigned a partition to the wrong subtask");
+			assigned.add(offsetKey({ topic, partition }));
+		}
+	}
+	return assigned;
+}
+
 /**
- * Deserialize a fetched batch into the record queue. The first batch of a
- * partition with a seek position (a restored checkpoint offset, or the next
- * unqueued offset after a consumer restart) seeks there instead.
+ * Deserialize a fetched batch into the record queue. Consumers without group
+ * events seek on the first batch when a saved position exists.
  */
 async function queueKafkaBatch<T>(
 	runtime: KafkaSourceRuntime<T>,
@@ -540,6 +847,7 @@ async function queueKafkaBatch<T>(
 		topic: batch.topic,
 		partition: batch.partition,
 	});
+	await runtime.pendingSeeks.get(batchKey);
 	const seekOffset = runtime.seekOffsets.get(batchKey);
 	if (seekOffset && !runtime.seekedPartitions.has(batchKey)) {
 		await runtime.consumer.seek(seekOffset);
@@ -547,7 +855,11 @@ async function queueKafkaBatch<T>(
 		return;
 	}
 	const first = batch.messages[0];
-	if (first && !runtime.queuedOffsets.has(batchKey)) {
+	if (
+		first &&
+		!runtime.queuedOffsets.has(batchKey) &&
+		!runtime.seekOffsets.has(batchKey)
+	) {
 		// Where the partition started, so a rejoin before its first queued
 		// record can seek back here.
 		runtime.queuedOffsets.set(batchKey, {
@@ -583,6 +895,7 @@ async function queueKafkaBatch<T>(
 		const timestamp = parseKafkaTimestamp(message.timestamp);
 		await runtime.queue.push(
 			{
+				kind: "record",
 				value,
 				offset: nextOffset,
 				...(timestamp !== undefined && { timestamp }),
@@ -759,6 +1072,61 @@ function offsetKey(offset: Pick<KafkaOffset, "topic" | "partition">): string {
 	return `${offset.topic}\u0000${offset.partition}`;
 }
 
+function kafkaSplitId(
+	offset: Pick<KafkaOffset, "topic" | "partition">,
+): string {
+	return JSON.stringify([offset.topic, offset.partition]);
+}
+
+function kafkaSplitControls(
+	splitIds: readonly string[],
+): Array<{ topic: string; partitions: number[] }> {
+	const topics = new Map<string, number[]>();
+	for (const id of splitIds) {
+		const value: unknown = JSON.parse(id);
+		if (
+			!Array.isArray(value) ||
+			typeof value[0] !== "string" ||
+			!value[0] ||
+			!Number.isSafeInteger(value[1]) ||
+			value[1] < 0
+		)
+			throw new TypeError("Invalid Kafka split ID");
+		const partitions = topics.get(value[0]) ?? [];
+		partitions.push(value[1] as number);
+		topics.set(value[0], partitions);
+	}
+	return [...topics].map(([topic, partitions]) => ({ topic, partitions }));
+}
+
+/** Register every assigned partition before its first record arrives. */
+function updateKafkaAssignments<T>(
+	runtime: KafkaSourceRuntime<T>,
+	assignment: Readonly<Record<string, readonly number[]>>,
+): void {
+	if (runtime.stopped) return;
+	const next = new Set<string>();
+	for (const [topic, partitions] of Object.entries(assignment)) {
+		for (const partition of partitions) {
+			const split = { topic, partition };
+			next.add(kafkaSplitId(split));
+		}
+	}
+	const status = (splitId: string, value: "active" | "idle") => {
+		void runtime.queue
+			.push({ kind: "watermark-status", status: value, splitId })
+			.catch((error: unknown) => {
+				if (!runtime.stopped) runtime.queue.fail(error);
+			});
+	};
+	for (const id of runtime.assignedPartitions.keys())
+		if (!next.has(id)) status(id, "idle");
+	for (const id of next)
+		if (!runtime.assignedPartitions.has(id)) status(id, "active");
+	runtime.assignedPartitions.clear();
+	for (const id of next) runtime.assignedPartitions.add(id);
+}
+
 function incrementOffset(offset: string): string {
 	try {
 		return (BigInt(offset) + 1n).toString();
@@ -874,11 +1242,13 @@ function kafkaSourceEvents<T>(
 			const result = await records.next();
 			if (result.done) return done();
 			const item = result.value;
+			if (item.kind === "watermark-status") return { value: item, done: false };
 			runtime.emittedOffsets.set(offsetKey(item.offset), item.offset);
 			return {
 				value: {
 					kind: "record",
 					value: item.value,
+					splitId: kafkaSplitId(item.offset),
 					...(item.timestamp !== undefined && { timestamp: item.timestamp }),
 				},
 				done: false,

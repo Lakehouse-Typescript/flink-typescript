@@ -633,6 +633,42 @@ test("checkpoint coordinator carries restored state and reports missing stored s
 	);
 });
 
+test("released restored state is carried from the durable checkpoint", async () => {
+	const storage = recordingStorage();
+	const restored = {
+		jobName: "released-restore",
+		graphSignature: "graph-v1",
+		checkpointId: 4n,
+		states: new Map([
+			["operator:1", { values: [1] }],
+			["operator:2", { values: [2] }],
+		]),
+		pendingSinkCommits: new Map(),
+	};
+	await storage.save(restored);
+	const only = sink(1, "sink:only");
+	const coordinator = new CheckpointCoordinator(
+		"released-restore",
+		"graph-v1",
+		storage,
+		[only],
+		restored,
+	);
+	coordinator.releaseRestoredStates();
+	restored.states.get("operator:2").values.push("runtime mutation");
+	await coordinator.acknowledge(
+		only,
+		barrier(5, new Map([["operator:1", { values: [1, 5] }]])),
+		undefined,
+		context(),
+	);
+	assert.equal(storage.loads, 1);
+	assert.deepEqual(
+		(await storage.load("released-restore")).states.get("operator:2"),
+		{ values: [2] },
+	);
+});
+
 test("checkpoint coordinator discards an aborted checkpoint so the next one completes", async () => {
 	const storage = recordingStorage();
 	const aborted = [];
@@ -693,6 +729,34 @@ test("checkpoint coordinator discards an aborted checkpoint so the next one comp
 	assert.deepEqual(storage.saves, ["2/0", "4/0", "6/0"]);
 	await coordinator.fail(new Error("stopped"));
 	assert.equal(await coordinator.abortCheckpoint(7n), false);
+});
+
+test("completed checkpoints release old abort notifications without repeating them", async () => {
+	const active = sink(1, "sink:one");
+	const aborted = [];
+	const coordinator = new CheckpointCoordinator(
+		"bounded-abort-history",
+		"graph-v1",
+		new MemoryCheckpointStorage(),
+		[active],
+		undefined,
+		undefined,
+		undefined,
+		(id) => aborted.push(id),
+	);
+	for (let id = 1n; id < 200n; id += 2n) {
+		assert.equal(await coordinator.abortCheckpoint(id), true);
+		await coordinator.acknowledge(
+			active,
+			barrier(id + 1n),
+			undefined,
+			context(),
+		);
+		assert.equal(coordinator.abortedCheckpointIds.size, 0);
+	}
+	await coordinator.fail(new Error("late failure"), 1n);
+	assert.equal(aborted.length, 100);
+	assert.equal(new Set(aborted).size, 100);
 });
 
 test("checkpoint coordinator keeps an expired checkpoint that may hold staged output", async () => {

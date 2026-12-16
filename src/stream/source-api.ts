@@ -497,8 +497,10 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			enumerator?.notifyCheckpointComplete !== undefined
 				? {
 						notifyCheckpointComplete: async (checkpointId: bigint) => {
-							await reader.notifyCheckpointComplete?.(checkpointId);
-							await enumerator?.notifyCheckpointComplete?.(checkpointId);
+							await notifySourceCheckpoint(checkpointId, [
+								() => reader.notifyCheckpointComplete?.(checkpointId),
+								() => enumerator?.notifyCheckpointComplete?.(checkpointId),
+							]);
 						},
 					}
 				: {}),
@@ -506,8 +508,10 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			enumerator?.notifyCheckpointAborted !== undefined
 				? {
 						notifyCheckpointAborted: async (checkpointId: bigint) => {
-							await reader.notifyCheckpointAborted?.(checkpointId);
-							await enumerator?.notifyCheckpointAborted?.(checkpointId);
+							await notifySourceCheckpoint(checkpointId, [
+								() => reader.notifyCheckpointAborted?.(checkpointId),
+								() => enumerator?.notifyCheckpointAborted?.(checkpointId),
+							]);
 						},
 					}
 				: {}),
@@ -543,6 +547,28 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 		} finally {
 			this.inbox.resume();
 		}
+	}
+}
+
+/** Notify the reader and enumerator in order, even when either one fails. */
+async function notifySourceCheckpoint(
+	checkpointId: bigint,
+	callbacks: readonly (() => unknown)[],
+): Promise<void> {
+	const errors: unknown[] = [];
+	for (const callback of callbacks) {
+		try {
+			await callback();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) {
+		throw new AggregateError(
+			errors,
+			`Source checkpoint ${checkpointId} notifications failed`,
+		);
 	}
 }
 

@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
+	constants,
+	copyFileSync,
 	existsSync,
 	fstatSync,
 	ftruncateSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -17,9 +20,11 @@ import {
 import { join, resolve, sep } from "node:path";
 import { deserialize, serialize } from "node:v8";
 import type {
+	KeyedStateKind,
 	StateBackend,
 	StateStorageScope,
 	StateValueStorage,
+	StateValueStorageSnapshot,
 } from "./managed-state.js";
 import {
 	isOwnerProcessAlive,
@@ -167,7 +172,11 @@ export class FileSpillStateBackend implements StateBackend {
 				// A directory without an owner file may still be starting up.
 				continue;
 			}
-			if (!isOwnerProcessAlive(parseProcessOwner(owner))) {
+			const parsed = parseProcessOwner(owner);
+			// The owner file can be visible before its contents are written.
+			// Leave incomplete files alone while another process starts up.
+			if (!Number.isSafeInteger(parsed.pid) || parsed.pid < 1) continue;
+			if (!isOwnerProcessAlive(parsed)) {
 				rmSync(executionDirectory, { force: true, recursive: true });
 			}
 		}
@@ -198,30 +207,81 @@ function describeScope(scope: StateStorageScope): string {
 	);
 }
 
+/** The built-in store serializes writes before returning. */
+export function isFileStateValueStorage(
+	storage: StateValueStorage | undefined,
+): boolean {
+	return storage instanceof FileStateValueStorage;
+}
+
 class FileStateValueStorage implements StateValueStorage {
 	readonly mapState: NonNullable<StateValueStorage["mapState"]> = {
 		read: (keyToken, stateName) => this.readMapState(keyToken, stateName),
 		write: (keyToken, stateName, entries) =>
-			this.writeMapState(keyToken, stateName, entries),
+			this.change(keyToken, stateName, () =>
+				this.writeMapState(keyToken, stateName, entries),
+			),
 		get: (keyToken, stateName, mapKeyToken) =>
 			this.readMapEntry(keyToken, stateName, mapKeyToken),
 		put: (keyToken, stateName, mapKeyToken, entry) =>
-			this.writeMapEntry(keyToken, stateName, mapKeyToken, entry),
+			this.change(keyToken, stateName, () =>
+				this.writeMapEntry(keyToken, stateName, mapKeyToken, entry),
+			),
 		has: (keyToken, stateName, mapKeyToken) =>
 			this.hasMapEntry(keyToken, stateName, mapKeyToken),
 		delete: (keyToken, stateName, mapKeyToken) =>
-			this.deleteMapEntry(keyToken, stateName, mapKeyToken),
+			this.change(keyToken, stateName, () =>
+				this.deleteMapEntry(keyToken, stateName, mapKeyToken),
+			),
 		size: (keyToken, stateName) => this.mapStateSize(keyToken, stateName),
 		append: (keyToken, stateName, mapKeyToken, key, values) =>
-			this.appendMapEntry(keyToken, stateName, mapKeyToken, key, values),
+			this.change(keyToken, stateName, () =>
+				this.appendMapEntry(keyToken, stateName, mapKeyToken, key, values),
+			),
 	};
 
 	private invalidation: string | undefined;
+	private readonly snapshots = new Set<SpillSnapshot>();
 
 	constructor(private readonly directory: string) {}
 
 	invalidate(reason: string): void {
 		this.invalidation ??= reason;
+		for (const snapshot of this.snapshots) snapshot.close();
+	}
+
+	beginSnapshot(
+		values: ReadonlyMap<string, ReadonlyMap<string, KeyedStateKind>>,
+	): StateValueStorageSnapshot {
+		if (this.invalidation !== undefined) throw new Error(this.invalidation);
+		const snapshot = new SpillSnapshot(
+			values,
+			join(this.directory, `.snapshot-${randomUUID()}`),
+			(key, name, kind, directory) =>
+				this.freezeValue(key, name, kind, directory),
+			(path, kind) => this.readFrozenValue(path, kind),
+			(key, name, kind) => this.readSnapshot(key, name, kind),
+			(key, name, frozen, kind, assertOpen, signal) =>
+				this.readCooperatively(
+					() =>
+						frozen() ??
+						(kind === "map"
+							? this.mapDirectoryFor(key, name)
+							: this.pathFor(key, name)),
+					kind,
+					assertOpen,
+					signal,
+				),
+			(view) => this.snapshots.delete(view),
+		);
+		this.snapshots.add(snapshot);
+		return snapshot;
+	}
+
+	/** Preserves old files for views that have yet to read them. */
+	private change<T>(key: string, name: string, operation: () => T): T {
+		for (const snapshot of this.snapshots) snapshot.preserve(key, name);
+		return operation();
 	}
 
 	read(keyToken: string, stateName: string): unknown {
@@ -229,9 +289,126 @@ class FileStateValueStorage implements StateValueStorage {
 		return withAppendedItems(value, appended, "File spill list state");
 	}
 
+	readSnapshot(
+		keyToken: string,
+		stateName: string,
+		kind: KeyedStateKind,
+	): unknown {
+		if (kind === "map") return this.readMapState(keyToken, stateName, true);
+		const [value, ...appended] = readFrames(
+			this.pathFor(keyToken, stateName),
+			true,
+		);
+		return withAppendedItems(value, appended, "File spill list state");
+	}
+
+	/** Reads collections in batches, following the frozen path after a live write. */
+	private async readCooperatively(
+		path: () => string,
+		kind: KeyedStateKind,
+		assertOpen: () => void,
+		signal?: AbortSignal,
+	): Promise<unknown> {
+		let count = 0;
+		let started = performance.now();
+		const pause = () => {
+			count++;
+			if (
+				count % 64 !== 0 &&
+				(count % 16 !== 0 || performance.now() - started < 4)
+			)
+				return;
+			return new Promise<void>((resolve) => setImmediate(resolve)).then(() => {
+				assertOpen();
+				signal?.throwIfAborted();
+				started = performance.now();
+			});
+		};
+		assertOpen();
+		signal?.throwIfAborted();
+		if (kind !== "map")
+			return readStateFramesCooperatively(path(), false, pause);
+		const directory = path();
+		const entries = new Map<
+			string,
+			{ readonly key: unknown; readonly value: unknown }
+		>();
+		if (!existsSync(directory)) return entries;
+		const files = readdirSync(directory).filter((file) =>
+			file.endsWith(".bin"),
+		);
+		const stored: StoredMapStateEntry[] = [];
+		for (const file of files) {
+			assertOpen();
+			signal?.throwIfAborted();
+			const entry = await readStateFramesCooperatively(
+				join(path(), file),
+				true,
+				pause,
+			);
+			if (
+				!isStoredMapStateEntry(entry) ||
+				file !== this.mapEntryFilename(entry.mapKeyToken)
+			)
+				throw new Error("File spill MapState entry has an invalid key token");
+			stored.push(entry);
+			const wait = pause();
+			if (wait) await wait;
+		}
+		stored.sort((left, right) => left.order - right.order);
+		for (const [index, entry] of stored.entries()) {
+			if (index > 0 && stored[index - 1]!.order === entry.order)
+				throw new Error("File spill MapState entry order is duplicated");
+			entries.set(entry.mapKeyToken, entry.entry);
+		}
+		return entries;
+	}
+
+	/** Links the current files into a snapshot directory before a write. */
+	private freezeValue(
+		key: string,
+		name: string,
+		kind: KeyedStateKind,
+		directory: string,
+	): string {
+		const source = this.pathFor(key, name);
+		const destination = join(
+			directory,
+			stateScopeDigest(`${key}\u0000${name}`),
+		);
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		try {
+			if (kind === "map") {
+				mkdirSync(destination, { mode: 0o700 });
+				const mapDirectory = this.mapDirectoryFor(key, name);
+				if (existsSync(mapDirectory)) {
+					for (const file of readdirSync(mapDirectory)) {
+						if (file.endsWith(".bin"))
+							linkOrCopyStateFile(
+								join(mapDirectory, file),
+								join(destination, file),
+							);
+					}
+				}
+			} else linkOrCopyStateFile(source, destination);
+			return destination;
+		} catch (error) {
+			rmSync(destination, { force: true, recursive: true });
+			throw error;
+		}
+	}
+
+	private readFrozenValue(path: string, kind: KeyedStateKind): unknown {
+		if (kind === "map") return this.readMapDirectory(path, true);
+		const [value, ...appended] = readFrames(path, true);
+		return withAppendedItems(value, appended, "File spill list state");
+	}
+
 	write(keyToken: string, stateName: string, value: unknown): void {
-		const destination = this.pathFor(keyToken, stateName);
-		this.writeAtomic(destination, encodeFrame(value));
+		this.change(keyToken, stateName, () => {
+			const destination = this.pathFor(keyToken, stateName);
+			this.writeAtomic(destination, encodeFrame(value));
+		});
 	}
 
 	append(
@@ -239,28 +416,42 @@ class FileStateValueStorage implements StateValueStorage {
 		stateName: string,
 		values: readonly unknown[],
 	): void {
-		const path = this.pathFor(keyToken, stateName);
-		if (existsSync(path)) appendFrame(path, encodeFrame(values));
-		else this.writeAtomic(path, encodeFrame(values));
+		this.change(keyToken, stateName, () => {
+			const path = this.pathFor(keyToken, stateName);
+			if (existsSync(path)) appendFrame(path, encodeFrame(values));
+			else this.writeAtomic(path, encodeFrame(values));
+		});
 	}
 
 	delete(keyToken: string, stateName: string): void {
-		rmSync(this.pathFor(keyToken, stateName), { force: true });
-		rmSync(this.mapDirectoryFor(keyToken, stateName), {
-			force: true,
-			recursive: true,
+		this.change(keyToken, stateName, () => {
+			rmSync(this.pathFor(keyToken, stateName), { force: true });
+			rmSync(this.mapDirectoryFor(keyToken, stateName), {
+				force: true,
+				recursive: true,
+			});
 		});
 	}
 
 	private readMapState(
 		keyToken: string,
 		stateName: string,
+		detached = false,
+	): Map<string, { readonly key: unknown; readonly value: unknown }> {
+		return this.readMapDirectory(
+			this.mapDirectoryFor(keyToken, stateName),
+			detached,
+		);
+	}
+
+	private readMapDirectory(
+		directory: string,
+		detached: boolean,
 	): Map<string, { readonly key: unknown; readonly value: unknown }> {
 		const entries = new Map<
 			string,
 			{ readonly key: unknown; readonly value: unknown }
 		>();
-		const directory = this.mapDirectoryFor(keyToken, stateName);
 		if (!existsSync(directory)) return entries;
 		const storedEntries: Array<{
 			readonly mapKeyToken: string;
@@ -270,7 +461,7 @@ class FileStateValueStorage implements StateValueStorage {
 		for (const filename of readdirSync(directory)) {
 			if (!filename.endsWith(".bin")) continue;
 			const path = join(directory, filename);
-			const stored = this.readStoredMapStateEntry(path);
+			const stored = this.readStoredMapStateEntry(path, detached);
 			if (filename !== this.mapEntryFilename(stored.mapKeyToken)) {
 				throw new Error("File spill MapState entry has an invalid key token");
 			}
@@ -512,8 +703,11 @@ class FileStateValueStorage implements StateValueStorage {
 	}
 
 	/** Reads an entry with the items appended to its value. */
-	private readStoredMapStateEntry(path: string): StoredMapStateEntry {
-		const [stored, ...appended] = readFrames(path);
+	private readStoredMapStateEntry(
+		path: string,
+		detached = false,
+	): StoredMapStateEntry {
+		const [stored, ...appended] = readFrames(path, detached);
 		if (!isStoredMapStateEntry(stored)) {
 			throw new Error("File spill MapState entry is invalid");
 		}
@@ -581,12 +775,203 @@ class FileStateValueStorage implements StateValueStorage {
 	}
 }
 
+/** Retains files changed before a checkpoint has read them. */
+class SpillSnapshot implements StateValueStorageSnapshot {
+	private readonly remaining: Map<string, Map<string, KeyedStateKind>>;
+	private readonly saved = new Map<string, Map<string, string>>();
+	private readonly reading = new Set<string>();
+	private readonly observed = new Map<string, Set<string>>();
+	private closed = false;
+
+	constructor(
+		values: ReadonlyMap<string, ReadonlyMap<string, KeyedStateKind>>,
+		private readonly directory: string,
+		private readonly freeze: (
+			key: string,
+			name: string,
+			kind: KeyedStateKind,
+			directory: string,
+		) => string,
+		private readonly readFrozen: (
+			path: string,
+			kind: KeyedStateKind,
+		) => unknown,
+		private readonly readCurrent: (
+			key: string,
+			name: string,
+			kind: KeyedStateKind,
+		) => unknown,
+		private readonly readCooperatively: (
+			key: string,
+			name: string,
+			frozen: () => string | undefined,
+			kind: KeyedStateKind,
+			assertOpen: () => void,
+			signal?: AbortSignal,
+		) => Promise<unknown>,
+		private readonly release: (snapshot: SpillSnapshot) => void,
+	) {
+		this.remaining = new Map(
+			[...values].map(([key, names]) => [key, new Map(names)]),
+		);
+	}
+
+	preserve(key: string, name: string): void {
+		const observed = this.observed.get(key);
+		observed?.delete(name);
+		if (observed && !observed.size) this.observed.delete(key);
+		const kind = this.remaining.get(key)?.get(name);
+		if (kind === undefined) return;
+		let values = this.saved.get(key);
+		if (values?.has(name)) return;
+		if (!values) {
+			values = new Map();
+			this.saved.set(key, values);
+		}
+		values.set(name, this.freeze(key, name, kind, this.directory));
+	}
+
+	isCurrent(key: string, name: string): boolean {
+		if (this.closed) throw new Error("File spill snapshot was closed");
+		if (!this.remaining.get(key)?.has(name))
+			throw new Error("File spill snapshot value was not requested");
+		return !this.saved.get(key)?.has(name);
+	}
+
+	read(key: string, name: string, kind: KeyedStateKind): unknown {
+		this.assertReadable(key, name, kind);
+		const values = this.saved.get(key);
+		const frozen = values?.get(name);
+		const value =
+			frozen === undefined
+				? this.readCurrent(key, name, kind)
+				: this.readFrozen(frozen, kind);
+		this.finishRead(key, name);
+		return value;
+	}
+
+	async readAsync(
+		key: string,
+		name: string,
+		kind: KeyedStateKind,
+		signal?: AbortSignal,
+	): Promise<{ readonly value: unknown; readonly isCurrent: () => boolean }> {
+		this.assertReadable(key, name, kind);
+		const token = JSON.stringify([key, name]);
+		this.reading.add(token);
+		try {
+			const value = await this.readCooperatively(
+				key,
+				name,
+				() => this.saved.get(key)?.get(name),
+				kind,
+				() => this.assertOpen(),
+				signal,
+			);
+			this.assertOpen();
+			signal?.throwIfAborted();
+			const current = !this.saved.get(key)?.has(name);
+			this.finishRead(key, name);
+			// The caller resumes in a later microtask. Track intervening writes too.
+			if (current) {
+				let names = this.observed.get(key);
+				if (!names) {
+					names = new Set();
+					this.observed.set(key, names);
+				}
+				names.add(name);
+			}
+			return {
+				value,
+				isCurrent: () => this.observed.get(key)?.has(name) ?? false,
+			};
+		} finally {
+			this.reading.delete(token);
+		}
+	}
+
+	private assertOpen(): void {
+		if (this.closed) throw new Error("File spill snapshot was closed");
+	}
+
+	private assertReadable(
+		key: string,
+		name: string,
+		kind: KeyedStateKind,
+	): void {
+		this.assertOpen();
+		if (this.remaining.get(key)?.get(name) !== kind)
+			throw new Error("File spill snapshot value was not requested");
+		if (this.reading.has(JSON.stringify([key, name])))
+			throw new Error("File spill snapshot value is being read");
+	}
+
+	private finishRead(key: string, name: string): void {
+		const names = this.remaining.get(key)!;
+		const values = this.saved.get(key);
+		const frozen = values?.get(name);
+		if (frozen !== undefined) rmSync(frozen, { force: true, recursive: true });
+		names.delete(name);
+		values?.delete(name);
+		if (!names.size) this.remaining.delete(key);
+		if (values && !values.size) this.saved.delete(key);
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.remaining.clear();
+		this.saved.clear();
+		this.reading.clear();
+		this.observed.clear();
+		try {
+			rmSync(this.directory, { force: true, recursive: true });
+		} finally {
+			this.release(this);
+		}
+	}
+}
+
 /**
  * Bytes of the length that precedes each frame of a state file. A file holds
  * its value in the first frame, and a frame for each batch of items appended
  * to that value since, so an append writes only the new items.
  */
 const frameLengthBytes = 6;
+
+/** Links a state file when possible, otherwise copies it without loading it into the heap. */
+function linkOrCopyStateFile(source: string, destination: string): void {
+	try {
+		linkSync(source, destination);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (
+			!code ||
+			!["EPERM", "EXDEV", "ENOTSUP", "EOPNOTSUPP", "EMLINK"].includes(code)
+		)
+			throw error;
+		copyFileSync(
+			source,
+			destination,
+			constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+		);
+	}
+}
+
+/** Appends must detach a linked file before changing its contents. */
+function detachLinkedStateFile(path: string): void {
+	const temporary = `${path}.${randomUUID()}.tmp`;
+	try {
+		copyFileSync(
+			path,
+			temporary,
+			constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+		);
+		renameSync(temporary, path);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
+}
 
 function encodeFrame(value: unknown): Buffer {
 	const payload = serialize(value);
@@ -608,7 +993,8 @@ function mapEntryFrames(
 }
 
 /** Reads the value of every frame of a state file. */
-function readFrames(path: string): unknown[] {
+function readFrames(path: string, detached = false): unknown[] {
+	if (detached) return [...detachedFrames(path)];
 	const bytes = readFileSync(path);
 	const values: unknown[] = [];
 	let offset = 0;
@@ -621,6 +1007,82 @@ function readFrames(path: string): unknown[] {
 		offset = end;
 	} while (offset < bytes.length);
 	return values;
+}
+
+/** Decodes one frame at a time so a snapshot need not buffer the whole file. */
+function* detachedFrames(path: string): Iterable<unknown> {
+	const descriptor = openSync(path, "r");
+	try {
+		const size = fstatSync(descriptor).size;
+		const header = Buffer.allocUnsafe(frameLengthBytes);
+		const window = Buffer.allocUnsafe(Math.min(size, 256 * 1024));
+		let offset = 0;
+		let windowStart = 0;
+		let windowLength = 0;
+		const read = (target: Buffer) => {
+			let copied = 0;
+			while (copied < target.length) {
+				if (offset >= windowStart + windowLength) {
+					windowStart = offset;
+					windowLength = readSync(
+						descriptor,
+						window,
+						0,
+						Math.min(window.length, size - offset),
+						offset,
+					);
+					if (!windowLength) throw truncatedStateFile();
+				}
+				const start = offset - windowStart;
+				const length = Math.min(target.length - copied, windowLength - start);
+				window.copy(target, copied, start, start + length);
+				copied += length;
+				offset += length;
+			}
+		};
+		do {
+			if (size - offset < frameLengthBytes) throw truncatedStateFile();
+			read(header);
+			const length = header.readUIntLE(0, frameLengthBytes);
+			if (length > size - offset) throw truncatedStateFile();
+			// V8 can return views of its input. Each frame gets an unpooled buffer.
+			const payload = Buffer.allocUnsafeSlow(length);
+			read(payload);
+			yield deserialize(payload);
+		} while (offset < size);
+	} finally {
+		closeSync(descriptor);
+	}
+}
+
+/** Keeps the file open across yields, so replacements cannot change the read. */
+async function readStateFramesCooperatively(
+	path: string,
+	mapEntry: boolean,
+	pause: () => Promise<void> | undefined,
+): Promise<unknown> {
+	let first = true;
+	let value: unknown;
+	for (const frame of detachedFrames(path)) {
+		if (first) {
+			if (mapEntry && !isStoredMapStateEntry(frame))
+				throw new Error("File spill MapState entry is invalid");
+			value = frame;
+			first = false;
+		} else {
+			const target = mapEntry
+				? (value as StoredMapStateEntry).entry.value
+				: value;
+			withAppendedItems(
+				target,
+				[frame],
+				mapEntry ? "File spill MapState entry" : "File spill list state",
+			);
+		}
+		const wait = pause();
+		if (wait) await wait;
+	}
+	return value;
 }
 
 /** Reads the value of the first frame of a state file, and nothing after it. */
@@ -662,8 +1124,17 @@ function readExactly(
  */
 function appendFrame(path: string, frame: Buffer): void {
 	const descriptor = openSync(path, "r+");
+	let closed = false;
 	try {
-		const size = fstatSync(descriptor).size;
+		const stats = fstatSync(descriptor);
+		if (stats.nlink > 1) {
+			closeSync(descriptor);
+			closed = true;
+			detachLinkedStateFile(path);
+			appendFrame(path, frame);
+			return;
+		}
+		const size = stats.size;
 		try {
 			let written = 0;
 			while (written < frame.length) {
@@ -680,7 +1151,7 @@ function appendFrame(path: string, frame: Buffer): void {
 			throw error;
 		}
 	} finally {
-		closeSync(descriptor);
+		if (!closed) closeSync(descriptor);
 	}
 }
 

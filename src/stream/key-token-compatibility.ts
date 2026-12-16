@@ -1,38 +1,71 @@
+import { EventLoopSlicer } from "./event-loop-slicer.js";
+import {
+	checkpointStateHeader,
+	deferredCheckpointEntries,
+} from "./checkpoint-deferred.js";
+
 /**
  * Reject old negative-zero key tokens before restoring state. Their owners
  * may differ from the owners of the canonical zero tokens.
  */
 export function assertCurrentKeyTokens(state: unknown): void {
-	if (state instanceof Map) {
-		checkKeyMap(state);
-		return;
-	}
-	if (!state || typeof state !== "object") return;
-	const snapshot = state as Record<string, unknown>;
-	if (snapshot.entries instanceof Map) {
-		const kinds = snapshot.descriptorKinds;
-		checkKeyMap(snapshot.entries, (entry) => {
-			if (!(kinds instanceof Map) || !(entry.values instanceof Map)) return;
-			for (const [name, value] of entry.values) {
-				if (kinds.get(name) === "map" && value instanceof Map)
-					checkKeyMap(value);
-			}
-		});
-	}
-	for (const field of ["timers", "processingTimers", "windows"]) {
-		const entries = snapshot[field];
-		if (entries instanceof Map) checkKeyMap(entries);
-	}
-	for (const field of ["state", "globalState", "windowState"]) {
-		assertCurrentKeyTokens(snapshot[field]);
+	for (const _ of currentKeyTokens(state)) {
+		// Validation runs while iterating.
 	}
 }
 
-function checkKeyMap(
-	entries: Map<unknown, unknown>,
-	visitEntry?: (entry: Record<string, unknown>) => void,
-): void {
+/** Checks large restored states without blocking cancellation or timers. */
+export async function assertCurrentKeyTokensAsync(
+	state: unknown,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
+	const slice = new EventLoopSlicer();
+	for (const _ of currentKeyTokens(state)) {
+		if (slice.due()) {
+			await slice.yield();
+			signal?.throwIfAborted();
+		}
+	}
+	signal?.throwIfAborted();
+}
+
+function* currentKeyTokens(state: unknown): Iterable<void> {
+	if (state instanceof Map) {
+		yield* checkKeyMap(state);
+		return;
+	}
+	if (!state || typeof state !== "object") return;
+	const snapshot = checkpointStateHeader(state) as Record<string, unknown>;
+	if (snapshot.entries instanceof Map) {
+		const kinds = snapshot.descriptorKinds;
+		yield* checkKeyMap(
+			deferredCheckpointEntries(state) ?? snapshot.entries,
+			function* (entry) {
+				if (!(kinds instanceof Map) || !(entry.values instanceof Map)) return;
+				for (const [name, value] of entry.values) {
+					if (kinds.get(name) === "map" && value instanceof Map)
+						yield* checkKeyMap(value);
+					yield;
+				}
+			},
+		);
+	}
+	for (const field of ["timers", "processingTimers", "windows"]) {
+		const entries = snapshot[field];
+		if (entries instanceof Map) yield* checkKeyMap(entries);
+	}
+	for (const field of ["state", "globalState", "windowState"]) {
+		yield* currentKeyTokens(snapshot[field]);
+	}
+}
+
+function* checkKeyMap(
+	entries: Iterable<readonly [unknown, unknown]>,
+	visitEntry?: (entry: Record<string, unknown>) => Iterable<void>,
+): Iterable<void> {
 	for (const [token, entry] of entries) {
+		yield;
 		if (!entry || typeof entry !== "object") continue;
 		const keyed = entry as Record<string, unknown>;
 		if (
@@ -51,6 +84,6 @@ function checkKeyMap(
 				);
 			}
 		}
-		visitEntry?.(keyed);
+		if (visitEntry) yield* visitEntry(keyed);
 	}
 }

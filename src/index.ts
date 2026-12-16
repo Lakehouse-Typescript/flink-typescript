@@ -64,6 +64,7 @@ export type {
 	CheckpointStorageErrorOptions,
 	CheckpointStorageOperation,
 	CheckpointStoragePhase,
+	FileCheckpointStorageOptions,
 	StreamCheckpointSnapshot,
 	StreamCheckpointStorage,
 	StreamSavepointOperatorState,
@@ -169,6 +170,7 @@ export {
 	UnsupportedOperatorStateRedistributionError,
 	ValueStateDescriptor,
 } from "./stream/managed-state.js";
+export type { StateTtlConfig } from "./stream/state-ttl.js";
 export {
 	IntervalJoinWindow,
 	IntervalJoinedStreams,
@@ -222,6 +224,7 @@ export type {
 	StateBackend,
 	StateStorageScope,
 	StateValueStorage,
+	StateValueStorageSnapshot,
 	ValueState,
 } from "./stream/managed-state.js";
 export type {
@@ -236,7 +239,13 @@ export {
 	forEachSink,
 } from "./stream/sinks.js";
 export { WatermarkStrategy } from "./stream/watermarks.js";
-export { kafkaSink, kafkaSource } from "./stream/kafka-connector.js";
+export {
+	kafkaParallelSource,
+	kafkaSink,
+	kafkaSource,
+} from "./stream/kafka-connector.js";
+export type { KafkaPartitionAssigner } from "./stream/kafka-partition-assigner.js";
+export type { KafkaOffsetAdmin } from "./stream/kafka-offset-initializer.js";
 export type {
 	KafkaByteValue,
 	KafkaConsumerClient,
@@ -245,6 +254,7 @@ export type {
 	KafkaMessage,
 	KafkaOffset,
 	KafkaOffsetCommitFailure,
+	KafkaParallelSourceOptions,
 	KafkaProducerClient,
 	KafkaProducerFactory,
 	KafkaSinkOptions,

@@ -251,6 +251,52 @@ test("async wait preserves ordered results and snapshots requests at barriers", 
 	assert.equal(closed, true);
 });
 
+test("async wait checkpoints isolate pending records and function state", async () => {
+	const release = deferred();
+	const checkpointEmitted = deferred();
+	const record = { value: { count: 1 } };
+	const transform = asyncWaitTransform(
+		() => ({
+			open(runtime) {
+				runtime
+					.getListState(new ListStateDescriptor("requests"))
+					.add({ count: 1 });
+			},
+			asyncInvoke(_value, future) {
+				release.promise.then(() => future.complete([]));
+			},
+		}),
+		() => 5,
+		"async-map",
+		{ capacity: 2, timeoutMs: 1000 },
+	);
+	const task = (async () => {
+		let saved;
+		for await (const element of transform(
+			from([
+				record,
+				{ kind: "checkpoint", checkpointId: 1n, states: new Map() },
+			]),
+			context(),
+		)) {
+			if (element.kind === "checkpoint") {
+				saved = element.states.get("operator:5");
+				checkpointEmitted.resolve();
+			}
+		}
+		return saved;
+	})();
+	await checkpointEmitted.promise;
+	record.value.count = 2;
+	release.resolve();
+	const saved = await task;
+	assert.deepEqual(saved.pendingRecords, [{ value: { count: 1 } }]);
+	assert.deepEqual(
+		[...saved.functionState.entries.values()][0].values.get("requests"),
+		[{ count: 1 }],
+	);
+});
+
 test("async wait emits results in input order by default when requests finish in reverse", async () => {
 	async function run(options) {
 		const env = new StreamExecutionEnvironment();

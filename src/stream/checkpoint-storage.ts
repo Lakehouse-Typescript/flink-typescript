@@ -9,18 +9,20 @@ import {
 	rm,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import {
 	type CheckpointDescriptor,
 	checkpointPhase,
+	type CheckpointEncodingCache,
 	type EncodedCheckpoint,
 	encodeCheckpoint,
 	InvalidCheckpointFileError,
 	isCheckpointSnapshot,
 	materializeCheckpoint,
 	parseCheckpointFile,
+	readCheckpointFile,
 	readReferencedChunkDigests,
+	verifyCheckpoint,
 	VerifiedChunks,
 } from "./checkpoint-file-format.js";
 import {
@@ -42,6 +44,7 @@ import {
 	pruneCheckpointHistory,
 	type SelectedCheckpoint,
 	selectStoredCheckpoint,
+	selectVerifiedCheckpointFile,
 } from "./checkpoint-generations.js";
 import {
 	acquireCheckpointChunkWriter,
@@ -52,7 +55,9 @@ import {
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import { MAX_PARALLELISM } from "./local-exchange.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { mergeCheckpointState } from "./checkpoint-pending.js";
 import type { StreamCheckpointBarrier } from "./types.js";
+import { CheckpointRecoveryFiles } from "./checkpoint-recovery-files.js";
 
 /**
  * Temporary files older than this are leftovers of interrupted writes. Live
@@ -279,20 +284,35 @@ export async function callCheckpointStorage<T>(
 	}
 }
 
+const checkpointEncodingCaches = new WeakMap<
+	StreamCheckpointSnapshot,
+	CheckpointEncodingCache
+>();
+
 /**
  * @internal Saves `snapshot` and reports a failure as a
  * {@link CheckpointStorageError} for the snapshot's checkpoint and phase.
+ * A cache may be shared by the two phases while state values remain immutable.
  */
 export function saveCheckpointSnapshot(
 	storage: StreamCheckpointStorage,
 	snapshot: StreamCheckpointSnapshot,
+	cache?: CheckpointEncodingCache,
 ): Promise<void> {
-	return callCheckpointStorage(() => storage.save(snapshot), {
+	const reuse =
+		cache &&
+		storage instanceof FileCheckpointStorage &&
+		storage.save === FileCheckpointStorage.prototype.save;
+	if (reuse) checkpointEncodingCaches.set(snapshot, cache);
+	const saving = callCheckpointStorage(() => storage.save(snapshot), {
 		jobName: snapshot.jobName,
 		operation: "save",
 		checkpointId: snapshot.checkpointId,
 		phase: checkpointPhase(snapshot),
 	});
+	return reuse
+		? saving.finally(() => checkpointEncodingCaches.delete(snapshot))
+		: saving;
 }
 
 const checkpointSaveQueues = new Map<string, Promise<void>>();
@@ -325,6 +345,60 @@ interface StoredCheckpointRecord {
 	readonly descriptor: CheckpointDescriptor | undefined;
 }
 
+/** Options for filesystem checkpoint storage. */
+export interface FileCheckpointStorageOptions {
+	/**
+	 * Split large serialized states into reusable content-addressed segments.
+	 * Files containing segments require a release that supports format 4.
+	 * Defaults to `false`.
+	 */
+	readonly segmentLargeStates?: boolean;
+	/**
+	 * Stream spill-backed managed state into checkpoint files in bounded parts.
+	 * Files using this option require support for format 5. Defaults to false.
+	 * Worker groups transfer parts through temporary files. Sinks that inspect
+	 * checkpoint state use ordinary snapshots. Supervisor recovery transfers
+	 * spill-backed state in parts. File-spill operators restore keyed values
+	 * from those parts directly into their local stores.
+	 */
+	readonly streamSpillStates?: boolean;
+}
+
+const streamingStorages = new WeakSet<StreamCheckpointStorage>();
+const streamingWrappers = new WeakMap<
+	StreamCheckpointStorage,
+	StreamCheckpointStorage["save"]
+>();
+
+/** Registers an internal wrapper that preserves the underlying streaming save. */
+export function registerCheckpointStreamingWrapper(
+	storage: StreamCheckpointStorage,
+): void {
+	streamingWrappers.set(storage, storage.save);
+}
+
+/** Whether this storage can consume the runtime's captured spill views. */
+export function supportsCheckpointStreaming(
+	storage: StreamCheckpointStorage,
+): boolean {
+	return (
+		streamingWrappers.get(storage) === storage.save ||
+		(streamingStorages.has(storage) &&
+			storage.save === FileCheckpointStorage.prototype.save)
+	);
+}
+
+/** @internal Identity of a save performed by the built-in file storage. */
+export function checkpointSaveDigest(
+	storage: StreamCheckpointStorage,
+	snapshot: StreamCheckpointSnapshot,
+): string | undefined {
+	return storage instanceof FileCheckpointStorage &&
+		storage.save === FileCheckpointStorage.prototype.save
+		? storage.savedManifestDigest(snapshot)
+		: undefined;
+}
+
 /**
  * Saves checkpoints as files in a directory, so a job can resume after the
  * process exits. Each job uses files named after it, and the storage keeps
@@ -333,7 +407,13 @@ interface StoredCheckpointRecord {
  */
 export class FileCheckpointStorage implements StreamCheckpointStorage {
 	private readonly directory: string;
+	private readonly segmentLargeStates: boolean;
+	private readonly streamSpillStates: boolean;
 	private readonly records = new Map<string, StoredCheckpointRecord>();
+	private readonly savedDigests = new WeakMap<
+		StreamCheckpointSnapshot,
+		string
+	>();
 	private readonly chunks = new VerifiedChunks();
 	/** Digests of checkpoint files whose chunks were written or verified. */
 	private readonly validManifests = new Set<string>();
@@ -343,11 +423,24 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	 * current working directory.
 	 * @throws TypeError when `directory` is empty.
 	 */
-	constructor(directory: string) {
+	constructor(directory: string, options: FileCheckpointStorageOptions = {}) {
 		if (!directory) {
 			throw new TypeError("Checkpoint directory must not be empty");
 		}
+		if (
+			!options ||
+			typeof options !== "object" ||
+			(options.segmentLargeStates !== undefined &&
+				typeof options.segmentLargeStates !== "boolean") ||
+			(options.streamSpillStates !== undefined &&
+				typeof options.streamSpillStates !== "boolean")
+		) {
+			throw new TypeError("Checkpoint storage options must be booleans");
+		}
 		this.directory = resolve(directory);
+		this.segmentLargeStates = options.segmentLargeStates ?? false;
+		this.streamSpillStates = options.streamSpillStates ?? false;
+		if (this.streamSpillStates) streamingStorages.add(this);
 	}
 
 	/**
@@ -357,6 +450,93 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	 */
 	async load(jobName: string): Promise<StreamCheckpointSnapshot | undefined> {
 		return (await this.readNewest(jobName))?.snapshot;
+	}
+
+	/** @internal Opens a recovery view whose streamed parts live until close. */
+	async openRecovery(jobName: string): Promise<
+		| {
+				readonly snapshot: StreamCheckpointSnapshot;
+				close(): Promise<void>;
+		  }
+		| undefined
+	> {
+		const paths = checkpointPaths(this.pathFor(jobName));
+		const lease = await acquireCheckpointChunkWriter(paths.chunkDirectory);
+		const files = new CheckpointRecoveryFiles(paths.chunkDirectory);
+		try {
+			const file = await selectVerifiedCheckpointFile(
+				paths,
+				jobName,
+				this.chunks,
+			);
+			if (!file) {
+				await files.close();
+				return undefined;
+			}
+			const snapshot = await materializeCheckpoint(
+				file,
+				paths.chunkDirectory,
+				this.chunks,
+				undefined,
+				(root, parts) => files.open(root, parts),
+			);
+			return { snapshot, close: () => files.close() };
+		} catch (error) {
+			await files.close();
+			throw error;
+		} finally {
+			await releaseCheckpointLease(lease);
+		}
+	}
+
+	/** @internal Identity of the manifest written by the most recent save. */
+	savedManifestDigest(snapshot: StreamCheckpointSnapshot): string | undefined {
+		return this.savedDigests.get(snapshot);
+	}
+
+	/** @internal Verify that a recovery copy still matches the stored checkpoint. */
+	async matchesManifest(jobName: string, digest: string): Promise<boolean> {
+		const file = await selectVerifiedCheckpointFile(
+			checkpointPaths(this.pathFor(jobName)),
+			jobName,
+			this.chunks,
+		);
+		return file?.bytesDigest === digest;
+	}
+
+	/** @internal Loads carried state while validating the complete checkpoint. */
+	async loadSelectedStates(
+		jobName: string,
+		stateKeys: ReadonlySet<string>,
+	): Promise<StreamCheckpointSnapshot | undefined> {
+		return (await this.readNewest(jobName, stateKeys))?.snapshot;
+	}
+
+	/** @internal Loads the exact completed generation used for a savepoint. */
+	async loadCompletedCheckpoint(
+		jobName: string,
+		checkpointId: bigint,
+	): Promise<StreamCheckpointSnapshot> {
+		const paths = checkpointPaths(this.pathFor(jobName));
+		const lease = await acquireCheckpointChunkWriter(paths.chunkDirectory);
+		try {
+			const file = await readCheckpointFile(
+				join(paths.historyDirectory, `${checkpointId}-complete.bin`),
+				jobName,
+			);
+			if (
+				file.descriptor.checkpointId !== checkpointId ||
+				file.descriptor.phase !== "complete"
+			)
+				throw new InvalidCheckpointFileError(jobName);
+			return await materializeCheckpoint(
+				file,
+				paths.chunkDirectory,
+				this.chunks,
+			);
+		} finally {
+			await releaseCheckpointLease(lease);
+		}
 	}
 
 	/**
@@ -370,10 +550,11 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 			throw new TypeError("Invalid checkpoint snapshot");
 		}
 		const path = this.pathFor(snapshot.jobName);
+		const cache = checkpointEncodingCaches.get(snapshot);
 		const previous = checkpointSaveQueues.get(path) ?? Promise.resolve();
 		const save = previous
 			.catch(() => {})
-			.then(() => this.saveLatest(snapshot, checkpointPaths(path)));
+			.then(() => this.saveLatest(snapshot, checkpointPaths(path), cache));
 		checkpointSaveQueues.set(path, save);
 		try {
 			await save;
@@ -386,11 +567,17 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 
 	private async readNewest(
 		jobName: string,
+		stateKeys?: ReadonlySet<string>,
 	): Promise<SelectedCheckpoint | undefined> {
 		const paths = checkpointPaths(this.pathFor(jobName));
 		this.records.delete(paths.path);
 		const fingerprintBefore = await checkpointFingerprint(paths);
-		const selected = await selectStoredCheckpoint(paths, jobName, this.chunks);
+		const selected = await selectStoredCheckpoint(
+			paths,
+			jobName,
+			this.chunks,
+			stateKeys,
+		);
 		if (selected) this.rememberValidManifest(selected.file.bytesDigest);
 		const fingerprint = await checkpointFingerprint(paths);
 		if (fingerprint === fingerprintBefore) {
@@ -405,6 +592,7 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	private async saveLatest(
 		snapshot: StreamCheckpointSnapshot,
 		paths: CheckpointPaths,
+		cache?: CheckpointEncodingCache,
 	): Promise<void> {
 		await mkdir(this.directory, { recursive: true, mode: 0o700 });
 		const saveLease = await acquireCheckpointSaveLock(
@@ -422,11 +610,23 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 					snapshot,
 					paths.chunkDirectory,
 					this.chunks,
+					this.segmentLargeStates,
+					cache,
+					this.streamSpillStates,
 				);
 				await assertCheckpointProgress(
 					previous,
 					encoded.descriptor,
-					snapshot,
+					() =>
+						materializeCheckpoint(
+							parseCheckpointFile(
+								paths.path,
+								encoded.manifestBytes,
+								snapshot.jobName,
+							),
+							paths.chunkDirectory,
+							this.chunks,
+						),
 					async () => (await this.readNewest(snapshot.jobName))?.snapshot,
 				);
 				await this.writeGeneration(encoded, paths);
@@ -445,6 +645,7 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 				fingerprint: await checkpointFingerprint(paths),
 				descriptor: encoded.descriptor,
 			});
+			this.savedDigests.set(snapshot, encoded.manifestDigest);
 		} catch (error) {
 			this.records.delete(paths.path);
 			throw error;
@@ -462,7 +663,22 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 		if (record?.fingerprint === (await checkpointFingerprint(paths))) {
 			return record.descriptor;
 		}
-		return (await this.readNewest(jobName))?.file.descriptor;
+		this.records.delete(paths.path);
+		const fingerprintBefore = await checkpointFingerprint(paths);
+		const file = await selectVerifiedCheckpointFile(
+			paths,
+			jobName,
+			this.chunks,
+		);
+		if (file) this.rememberValidManifest(file.bytesDigest);
+		const fingerprint = await checkpointFingerprint(paths);
+		if (fingerprint === fingerprintBefore) {
+			this.records.set(paths.path, {
+				fingerprint,
+				descriptor: file?.descriptor,
+			});
+		}
+		return file?.descriptor;
 	}
 
 	/**
@@ -548,7 +764,7 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 		const digest = contentDigest(bytes);
 		if (this.validManifests.has(digest)) return true;
 		try {
-			await materializeCheckpoint(
+			await verifyCheckpoint(
 				parseCheckpointFile(paths.path, bytes, jobName),
 				paths.chunkDirectory,
 				this.chunks,
@@ -748,10 +964,16 @@ export function mergeCheckpointStates(
 	const merged = new Map<string, unknown>();
 	for (const states of stateMaps) {
 		for (const [key, state] of states) {
-			if (merged.has(key) && !isDeepStrictEqual(merged.get(key), state)) {
-				throw new Error(`Checkpoint contains conflicting state for ${key}`);
-			}
-			merged.set(key, state);
+			merged.set(
+				key,
+				merged.has(key)
+					? mergeCheckpointState(
+							merged.get(key),
+							state,
+							`Checkpoint contains conflicting state for ${key}`,
+						)
+					: state,
+			);
 		}
 	}
 	return merged;
@@ -760,13 +982,13 @@ export function mergeCheckpointStates(
 function cloneSnapshot(
 	snapshot: StreamCheckpointSnapshot,
 ): StreamCheckpointSnapshot {
-	return structuredClone(snapshot);
+	return cloneCheckpointState(snapshot);
 }
 
 function cloneSavepointSnapshot(
 	snapshot: StreamSavepointSnapshot,
 ): StreamSavepointSnapshot {
-	return structuredClone(snapshot);
+	return cloneCheckpointState(snapshot);
 }
 
 function isSavepointSnapshot(value: unknown): value is StreamSavepointSnapshot {

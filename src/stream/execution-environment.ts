@@ -844,6 +844,7 @@ export class StreamExecutionEnvironment {
 						storage,
 						workerRuntime.checkpoints,
 						workerRuntime.recoverySnapshot,
+						workerRuntime.recoveryFileDigest,
 					)
 				: storage;
 		return new ExecutionAttempt({

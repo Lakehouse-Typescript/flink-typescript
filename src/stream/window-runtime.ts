@@ -1,3 +1,4 @@
+import { types as utilTypes } from "node:util";
 import {
 	asMaybeAsyncIterable,
 	awaitWithAbort,
@@ -23,12 +24,21 @@ import type {
 	TimeWindow,
 } from "./types.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { deferredCheckpointEntries } from "./checkpoint-deferred.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
+import {
+	captureCheckpointState,
+	combineCheckpointStates,
+	type PendingCheckpointState,
+} from "./checkpoint-pending.js";
 import {
 	isKeyedStateSnapshot,
+	isKeyedStateSnapshotHeader,
+	isKeyedStateEntry,
 	KeyedStateBackend,
 	keyedValueToken,
 } from "./managed-state.js";
-import type { KeyedStateSnapshot } from "./managed-state.js";
+import type { KeyedStateSnapshot, StateValueStorage } from "./managed-state.js";
 import {
 	ProcessingTimerRace,
 	type ProcessingTimeTimerScheduler,
@@ -55,27 +65,48 @@ export function recordElement<T>(record: StreamRecord<T>): StreamElement<T> {
  * checkpoints use for every other value.
  */
 export function copyAggregateResult<T>(value: T): T {
+	if (typeof value === "function" || typeof value === "symbol")
+		return cloneCheckpointState(value);
 	if (typeof value !== "object" || value === null) return value;
+	if (utilTypes.isProxy(value)) return cloneCheckpointState(value);
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype === Object.prototype) {
 		const record = value as Record<string, unknown>;
-		for (const key in record) {
-			if (isObjectValue(record[key])) return cloneCheckpointState(value);
+		if (Object.getOwnPropertySymbols(record).length)
+			return cloneCheckpointState(value);
+		for (const key of Object.keys(record)) {
+			const property = Object.getOwnPropertyDescriptor(record, key)!;
+			if (!("value" in property) || !isSimpleValue(property.value))
+				return cloneCheckpointState(value);
 		}
 		return { ...record } as T;
 	}
-	if (prototype === Array.prototype) {
+	if (prototype === Array.prototype && Array.isArray(value)) {
 		const items = value as unknown as readonly unknown[];
-		for (const item of items) {
-			if (isObjectValue(item)) return cloneCheckpointState(value);
+		// Sparse arrays and extra properties need the full clone to preserve
+		// their enumerable own properties without invoking accessors.
+		if (Object.getOwnPropertyNames(items).length !== items.length + 1)
+			return cloneCheckpointState(value);
+		for (let index = 0; index < items.length; index++) {
+			const property = Object.getOwnPropertyDescriptor(items, index);
+			if (
+				!property?.enumerable ||
+				!("value" in property) ||
+				!isSimpleValue(property.value)
+			)
+				return cloneCheckpointState(value);
 		}
 		return items.slice() as T;
 	}
 	return cloneCheckpointState(value);
 }
 
-function isObjectValue(value: unknown): boolean {
-	return typeof value === "object" && value !== null;
+function isSimpleValue(value: unknown): boolean {
+	const type = typeof value;
+	return (
+		value === null ||
+		(type !== "object" && type !== "function" && type !== "symbol")
+	);
 }
 
 function watermarkElement(timestamp: number): StreamWatermark {
@@ -391,6 +422,10 @@ export interface WindowRuntime<K, ACC, OUT> {
 	): MaybePromise<void>;
 	/** Returns window-function state copied away from later updates. */
 	snapshot(): WindowFunctionState<K> | undefined;
+	/** Captures managed state at the barrier, yielding during large heap copies. */
+	captureSnapshot?(
+		signal?: AbortSignal,
+	): WindowFunctionState<K> | PendingCheckpointState<WindowFunctionState<K>>;
 	close(): MaybePromise<void>;
 }
 
@@ -1177,6 +1212,43 @@ export function createAggregateResultRuntime<K, T, ACC, OUT>(
 	};
 }
 
+/** Restores both managed-state stores before opening a window function. */
+export async function restoreProcessWindowRuntime<K, IN, ACC, OUT>(
+	processorOrFactory:
+		| ProcessWindowFunction<IN, OUT, K>
+		| (() => ProcessWindowFunction<IN, OUT, K>),
+	isFactory: boolean,
+	restored: WindowFunctionState<K> | undefined,
+	elements: (value: ACC) => MaybePromise<Iterable<IN>>,
+	metricGroup: MetricGroup,
+	globalStateStorage: StateValueStorage | undefined,
+	windowStateStorage: StateValueStorage | undefined,
+	signal: AbortSignal,
+): Promise<WindowRuntime<K, ACC, OUT>> {
+	const global = await KeyedStateBackend.restore<K | undefined>(
+		restored?.globalState,
+		metricGroup,
+		globalStateStorage,
+		signal,
+	);
+	const window = await KeyedStateBackend.restore<WindowStateKey<K>>(
+		restored?.windowState,
+		metricGroup.addGroup("window-state"),
+		windowStateStorage,
+		signal,
+	);
+	return createProcessWindowRuntime(
+		processorOrFactory,
+		isFactory,
+		restored,
+		elements,
+		metricGroup,
+		globalStateStorage,
+		windowStateStorage,
+		{ global, window },
+	);
+}
+
 export function createProcessWindowRuntime<K, IN, ACC, OUT>(
 	processorOrFactory:
 		| ProcessWindowFunction<IN, OUT, K>
@@ -1187,20 +1259,28 @@ export function createProcessWindowRuntime<K, IN, ACC, OUT>(
 	metricGroup: MetricGroup,
 	globalStateStorage?: import("./managed-state.js").StateValueStorage,
 	windowStateStorage?: import("./managed-state.js").StateValueStorage,
+	backends?: {
+		global: KeyedStateBackend<K | undefined>;
+		window: KeyedStateBackend<WindowStateKey<K>>;
+	},
 ): WindowRuntime<K, ACC, OUT> {
 	const processor = isFactory
 		? (processorOrFactory as () => ProcessWindowFunction<IN, OUT, K>)()
 		: (processorOrFactory as ProcessWindowFunction<IN, OUT, K>);
-	const globalBackend = new KeyedStateBackend<K | undefined>(
-		restored?.globalState,
-		metricGroup,
-		globalStateStorage,
-	);
-	const windowBackend = new KeyedStateBackend<WindowStateKey<K>>(
-		restored?.windowState,
-		metricGroup.addGroup("window-state"),
-		windowStateStorage,
-	);
+	const globalBackend =
+		backends?.global ??
+		new KeyedStateBackend<K | undefined>(
+			restored?.globalState,
+			metricGroup,
+			globalStateStorage,
+		);
+	const windowBackend =
+		backends?.window ??
+		new KeyedStateBackend<WindowStateKey<K>>(
+			restored?.windowState,
+			metricGroup.addGroup("window-state"),
+			windowStateStorage,
+		);
 	let opened = false;
 
 	const withContext = async <TResult>(
@@ -1279,6 +1359,12 @@ export function createProcessWindowRuntime<K, IN, ACC, OUT>(
 			globalState: globalBackend.snapshot(),
 			windowState: windowBackend.snapshot(),
 		}),
+		captureSnapshot: (signal) =>
+			combineCheckpointStates(
+				captureCheckpointState(globalBackend, signal),
+				captureCheckpointState(windowBackend, signal),
+				(globalState, windowState) => ({ globalState, windowState }),
+			),
 		close: async () => {
 			if (opened) {
 				await processor.close?.();
@@ -1373,6 +1459,50 @@ function safeWindowBoundary(value: bigint, edge: string): number {
 }
 
 export function windowCheckpoint<K, T>(value: unknown): WindowCheckpoint<K, T> {
+	const checkpoint = windowCheckpointHeader<K, T>(value);
+	if (
+		checkpoint.globalState !== undefined &&
+		(!isKeyedStateSnapshot<K | undefined>(checkpoint.globalState) ||
+			!isKeyedStateSnapshot<WindowStateKey<K>>(checkpoint.windowState))
+	)
+		throw new Error("Invalid restored event-time window checkpoint");
+	for (const [, entry] of deferredCheckpointEntries(checkpoint.windowState) ??
+		checkpoint.windowState?.entries ??
+		[]) {
+		windowStateOwnerKey((entry as { key: WindowStateKey<K> }).key);
+	}
+	return checkpoint;
+}
+
+/** Validates large window snapshots while allowing cancellation and timers. */
+export async function windowCheckpointAsync<K, T>(
+	value: unknown,
+	signal: AbortSignal,
+): Promise<WindowCheckpoint<K, T>> {
+	signal.throwIfAborted();
+	const checkpoint = windowCheckpointHeader<K, T>(value);
+	const slice = new EventLoopSlicer();
+	for (const state of [checkpoint.globalState, checkpoint.windowState]) {
+		if (state === undefined) continue;
+		if (!isKeyedStateSnapshotHeader(state))
+			throw new Error("Invalid restored event-time window checkpoint");
+		for (const [token, entry] of deferredCheckpointEntries(state) ??
+			state.entries) {
+			if (!isKeyedStateEntry(token, entry))
+				throw new Error("Invalid restored event-time window checkpoint");
+			if (state === checkpoint.windowState)
+				windowStateOwnerKey((entry as { key: WindowStateKey<K> }).key);
+			if (slice.due()) {
+				await slice.yield();
+				signal.throwIfAborted();
+			}
+		}
+	}
+	signal.throwIfAborted();
+	return checkpoint;
+}
+
+function windowCheckpointHeader<K, T>(value: unknown): WindowCheckpoint<K, T> {
 	if (!value || typeof value !== "object") {
 		throw new Error("Invalid restored event-time window checkpoint");
 	}
@@ -1383,18 +1513,11 @@ export function windowCheckpoint<K, T>(value: unknown): WindowCheckpoint<K, T> {
 		snapshot.version !== 2 ||
 		!(snapshot.windows instanceof Map) ||
 		!isWatermarkValue(snapshot.currentWatermark) ||
-		hasGlobalState !== hasWindowState ||
-		(hasGlobalState &&
-			(!isKeyedStateSnapshot<K | undefined>(snapshot.globalState) ||
-				!isKeyedStateSnapshot<WindowStateKey<K>>(snapshot.windowState)))
+		hasGlobalState !== hasWindowState
 	) {
 		throw new Error("Invalid restored event-time window checkpoint");
 	}
-	const checkpoint = snapshot as WindowCheckpoint<K, T>;
-	for (const entry of checkpoint.windowState?.entries.values() ?? []) {
-		windowStateOwnerKey(entry.key);
-	}
-	return checkpoint;
+	return snapshot as WindowCheckpoint<K, T>;
 }
 
 export function cloneWindows<K, T>(

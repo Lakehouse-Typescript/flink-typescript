@@ -1,5 +1,9 @@
 import { EventLoopSlicer } from "./event-loop-slicer.js";
 import { mergeCheckpointStates } from "./checkpoint-storage.js";
+import {
+	hasCheckpointStream,
+	materializeCheckpointBarrier,
+} from "./checkpoint-pending.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamSinkRegistration } from "./graph.js";
 import type {
@@ -129,6 +133,7 @@ type SinkRegistrationCallbacks = Pick<StreamSinkRegistration, "write"> &
 			| "restoreState"
 			| "rescaleState"
 			| "mergeCheckpointState"
+			| "checkpointStateWithoutCommit"
 			| "commitCheckpoint"
 			| "close"
 			| "writeParallel"
@@ -139,7 +144,6 @@ function singleSinkCallbacks<T, TResult>(
 	sink: StreamSink<T, TResult>,
 ): SinkRegistrationCallbacks {
 	return {
-		initialize: async () => {},
 		open: async (context) => {
 			await sink.open?.(context);
 		},
@@ -201,6 +205,12 @@ async function writeSingleSink<T, TResult>(
 			elements,
 			createOperatorInputMetrics(context.getMetricGroup()),
 			async (barrier) => {
+				if (
+					sink.prepareCheckpoint ||
+					sink.commitCheckpoint ||
+					!hasCheckpointStream(barrier.states.values())
+				)
+					barrier = await materializeCheckpointBarrier(barrier);
 				const committable = await sink.prepareCheckpoint?.(barrier, context);
 				if (!context.acknowledgeCheckpoint) {
 					throw new Error("Checkpoint barrier received without a coordinator");
@@ -231,6 +241,25 @@ function parallelSinkCallbacks<T, TResult>(
 		);
 	return {
 		mergeCheckpointState: mergeParallelSinkCheckpointStates,
+		checkpointStateWithoutCommit: (context) => {
+			const group = writerGroupFor(sink, context);
+			if (
+				group.writers.some(
+					(writer) => writer.prepareCheckpoint || writer.commitCheckpoint,
+				)
+			)
+				return undefined;
+			const states = new Map<number, unknown>();
+			for (const [index, writerContext] of group.contexts.entries()) {
+				const state = writerContext.restoredState.get(sink.stateKey);
+				if (state !== undefined)
+					states.set(
+						group.writerSubtaskIndices[index]!,
+						cloneCheckpointState(state),
+					);
+			}
+			return encodeParallelSinkState(group.parallelism, states);
+		},
 		initialize: (context) => initializeWriterGroup(sink, factory, context),
 		open: async (context) => {
 			const group = writerGroupFor(sink, context);
@@ -453,6 +482,12 @@ async function writeParallelSink<T, TResult>(
 			input,
 			createOperatorInputMetrics(writerContext.getMetricGroup()),
 			async (barrier) => {
+				if (
+					writer.prepareCheckpoint ||
+					writer.commitCheckpoint ||
+					!hasCheckpointStream(barrier.states.values())
+				)
+					barrier = await materializeCheckpointBarrier(barrier);
 				const committable = await writer.prepareCheckpoint?.(
 					barrier,
 					writerContext,

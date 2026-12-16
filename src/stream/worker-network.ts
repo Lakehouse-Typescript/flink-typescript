@@ -1,5 +1,13 @@
 import type { Duplex } from "node:stream";
+import { createHash } from "node:crypto";
 import { deserialize, serialize } from "node:v8";
+import {
+	CheckpointTransferReceiver,
+	checkpointTransferHeaderBytes,
+	checkpointTransferPartBytes,
+	isCheckpointTransferMessage,
+	maxCheckpointTransferBytes,
+} from "./checkpoint-transfer.js";
 import type { StreamCheckpointBarrier } from "./types.js";
 
 const defaultMaxFrameBytes = 64 * 1024 * 1024;
@@ -8,7 +16,7 @@ const defaultGracefulCloseTimeoutMs = 5_000;
 const frameHeaderBytes = 5;
 
 /** Version of the framed worker network protocol spoken by this build. */
-export const WORKER_NETWORK_PROTOCOL_VERSION = 2;
+export const WORKER_NETWORK_PROTOCOL_VERSION = 3;
 
 /**
  * Frame kinds. Every frame is a 4-byte big-endian payload length, one kind
@@ -18,6 +26,8 @@ export const WORKER_NETWORK_PROTOCOL_VERSION = 2;
 const heartbeatFrame = 0;
 const jsonFrame = 1;
 const structuredFrame = 2;
+const checkpointStartFrame = 3;
+const checkpointPartFrame = 4;
 const legacyStructuredFrameTag = 0xff;
 
 /** Options for a {@link WorkerSocketChannel}. */
@@ -63,6 +73,10 @@ export class WorkerSocketChannel<TMessage> {
 	private readonly pendingWrites = new Set<{
 		readonly reject: (error: Error) => void;
 	}>();
+	private outgoingTransfer: Promise<void> | undefined;
+	private incomingTransfer: Promise<void> | undefined;
+	private readonly checkpointReceiver = new CheckpointTransferReceiver();
+	private receivingFragment = false;
 	private chunks: Buffer[] = [];
 	private chunkOffset = 0;
 	private bufferedBytes = 0;
@@ -157,6 +171,8 @@ export class WorkerSocketChannel<TMessage> {
 		if (this.closed) {
 			return Promise.reject(this.failure!);
 		}
+		if (this.outgoingTransfer)
+			return this.outgoingTransfer.then(() => this.send(message));
 		let payload: Buffer;
 		try {
 			payload = this.authenticated ? serialize(message) : encodeJson(message);
@@ -167,6 +183,25 @@ export class WorkerSocketChannel<TMessage> {
 			? this.maxFrameBytes
 			: this.maxUnauthenticatedFrameBytes;
 		if (payload.byteLength === 0 || payload.byteLength > limit) {
+			if (
+				this.authenticated &&
+				limit > checkpointTransferHeaderBytes &&
+				payload.byteLength <= maxCheckpointTransferBytes &&
+				isCheckpointTransferMessage(message)
+			) {
+				const transfer = this.sendCheckpointTransfer(payload);
+				this.outgoingTransfer = transfer;
+				void transfer.then(
+					() => {
+						this.outgoingTransfer = undefined;
+					},
+					(error: unknown) => {
+						this.outgoingTransfer = undefined;
+						this.close(error);
+					},
+				);
+				return transfer;
+			}
 			return Promise.reject(
 				new WorkerFrameSizeError(
 					payload.byteLength,
@@ -181,6 +216,23 @@ export class WorkerSocketChannel<TMessage> {
 			this.authenticated ? structuredFrame : jsonFrame,
 			payload,
 		);
+	}
+
+	private async sendCheckpointTransfer(payload: Buffer): Promise<void> {
+		const partBytes = Math.min(this.maxFrameBytes, checkpointTransferPartBytes);
+		const header = Buffer.allocUnsafe(checkpointTransferHeaderBytes);
+		header.writeBigUInt64BE(BigInt(payload.length));
+		createHash("sha256").update(payload).digest().copy(header, 8);
+		const firstBytes = partBytes - header.length;
+		await this.writeFrame(
+			checkpointStartFrame,
+			Buffer.concat([header, payload.subarray(0, firstBytes)]),
+		);
+		for (let offset = firstBytes; offset < payload.length; offset += partBytes)
+			await this.writeFrame(
+				checkpointPartFrame,
+				payload.subarray(offset, offset + partBytes),
+			);
 	}
 
 	/**
@@ -274,7 +326,15 @@ export class WorkerSocketChannel<TMessage> {
 		this.lastReceivedAt = performance.now();
 		this.chunks.push(chunk);
 		this.bufferedBytes += chunk.byteLength;
-		while (!this.closed && this.bufferedBytes >= frameHeaderBytes) {
+		this.drainFrames();
+	}
+
+	private drainFrames(): void {
+		while (
+			!this.closed &&
+			!this.receivingFragment &&
+			this.bufferedBytes >= frameHeaderBytes
+		) {
 			const header = this.peekHeader();
 			const length = header.readUInt32BE(0);
 			const kind = header.readUInt8(4);
@@ -283,11 +343,45 @@ export class WorkerSocketChannel<TMessage> {
 				this.rejectFrame(kind, problem);
 				return;
 			}
+			if (
+				this.checkpointReceiver.active &&
+				kind !== checkpointPartFrame &&
+				kind !== heartbeatFrame
+			) {
+				this.close(
+					new Error("Worker sent a message during a checkpoint transfer"),
+				);
+				return;
+			}
 			if (this.bufferedBytes < length + frameHeaderBytes) return;
 			this.readBytes(frameHeaderBytes);
 			const payload = this.readBytes(length);
-			if (kind !== heartbeatFrame) this.receiveFrame(kind, payload);
+			if (kind === checkpointStartFrame || kind === checkpointPartFrame) {
+				this.receiveCheckpointFragment(kind, payload);
+			} else if (kind !== heartbeatFrame) this.receiveFrame(kind, payload);
 		}
+	}
+
+	private receiveCheckpointFragment(kind: number, payload: Buffer): void {
+		this.receivingFragment = true;
+		this.socket.pause();
+		const task =
+			kind === checkpointStartFrame
+				? this.checkpointReceiver.start(payload)
+				: this.checkpointReceiver.part(payload);
+		this.incomingTransfer = task.then((bytes) => {
+			if (bytes && !this.closed)
+				this.receiveFrame(structuredFrame, bytes, true);
+		});
+		void this.incomingTransfer.then(
+			() => {
+				this.receivingFragment = false;
+				if (this.closed) return;
+				this.drainFrames();
+				if (!this.receivingFragment) this.socket.resume();
+			},
+			(error: unknown) => this.close(error),
+		);
 	}
 
 	private validateFrame(kind: number, length: number): string | undefined {
@@ -302,10 +396,15 @@ export class WorkerSocketChannel<TMessage> {
 				? undefined
 				: `Worker message frame has invalid size ${length}`;
 		}
-		if (kind !== jsonFrame && kind !== structuredFrame) {
+		if (
+			kind !== jsonFrame &&
+			kind !== structuredFrame &&
+			kind !== checkpointStartFrame &&
+			kind !== checkpointPartFrame
+		) {
 			return `Worker message frame has unknown kind ${kind}`;
 		}
-		if (this.authenticated !== (kind === structuredFrame)) {
+		if (this.authenticated !== (kind !== jsonFrame)) {
 			return this.authenticated
 				? "Worker peer sent a registration frame after authentication"
 				: "Worker peer sent a structured frame before authentication";
@@ -336,7 +435,11 @@ export class WorkerSocketChannel<TMessage> {
 		this.close(error);
 	}
 
-	private receiveFrame(kind: number, payload: Buffer): void {
+	private receiveFrame(
+		kind: number,
+		payload: Buffer,
+		checkpointOnly = false,
+	): void {
 		let message: TMessage;
 		try {
 			message =
@@ -347,6 +450,10 @@ export class WorkerSocketChannel<TMessage> {
 			this.close(
 				new Error(`Could not decode worker message: ${asError(error).message}`),
 			);
+			return;
+		}
+		if (checkpointOnly && !isCheckpointTransferMessage(message)) {
+			this.close(new Error("Invalid checkpoint transfer message"));
 			return;
 		}
 		if (kind === jsonFrame) {
@@ -428,6 +535,11 @@ export class WorkerSocketChannel<TMessage> {
 		if (this.closed) return;
 		this.closed = true;
 		this.failure = error;
+		// A fragment may still be creating or writing its temporary file.
+		void Promise.resolve(this.incomingTransfer)
+			.catch(() => {})
+			.then(() => this.checkpointReceiver.close())
+			.catch(() => {});
 		clearInterval(this.heartbeatTimer);
 		this.chunks = [];
 		this.chunkOffset = 0;

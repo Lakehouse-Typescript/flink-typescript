@@ -232,6 +232,51 @@ test("checkpoint listener notifications succeed when no listeners are registered
 	triggers.close();
 });
 
+test("a synchronous listener failure still notifies every checkpoint listener", async () => {
+	for (const method of [
+		"notifyCheckpointComplete",
+		"notifyCheckpointAborted",
+	]) {
+		const triggers = new CheckpointTriggerCoordinator(0n, 1_000);
+		const first = new Error("first");
+		const second = new Error("second");
+		const calls = [];
+		triggers.registerCheckpointListener({
+			[method](id) {
+				calls.push([1, id]);
+				throw first;
+			},
+		});
+		triggers.registerCheckpointListener({
+			async [method](id) {
+				calls.push([2, id]);
+				throw second;
+			},
+		});
+		triggers.registerCheckpointListener({
+			[method](id) {
+				calls.push([3, id]);
+			},
+		});
+		await assert.rejects(
+			method === "notifyCheckpointComplete"
+				? triggers.complete(1n)
+				: triggers.notifyCheckpointAborted(1n),
+			(error) => {
+				assert.ok(error instanceof AggregateError);
+				assert.deepEqual(error.errors, [first, second]);
+				return true;
+			},
+		);
+		assert.deepEqual(calls, [
+			[1, 1n],
+			[2, 1n],
+			[3, 1n],
+		]);
+		triggers.close();
+	}
+});
+
 function wait(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }

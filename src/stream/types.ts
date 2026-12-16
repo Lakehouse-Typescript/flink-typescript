@@ -367,6 +367,12 @@ export interface CheckpointableStreamSource<T> {
 		context: SourceContext,
 		checkpointId?: bigint,
 	) => MaybePromise<unknown>;
+	/** Pause or resume source splits for watermark alignment. */
+	pauseOrResumeSplits?(
+		splitsToPause: readonly string[],
+		splitsToResume: readonly string[],
+		context: SourceContext,
+	): MaybePromise<void>;
 	/**
 	 * Associate a previously captured, safe position with a checkpoint.
 	 * Sources can use this to prepare external acknowledgements or split barriers.

@@ -20,10 +20,17 @@ import {
 } from "./types.js";
 import {
 	checkpointStateKey,
-	withCheckpointState,
 	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
-import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	canCloneCheckpointBatchItem,
+	cloneCheckpointState,
+	isImmutableCheckpointValue,
+} from "./checkpoint-values.js";
+import {
+	mapCheckpointState,
+	PendingCheckpointState,
+} from "./checkpoint-pending.js";
 import { closeUserFunction } from "./rich-functions.js";
 import { ProcessingTimeTimerScheduler } from "./processing-time.js";
 import { EventLoopSlicer } from "./event-loop-slicer.js";
@@ -45,7 +52,7 @@ import {
 	copyAggregateResult,
 	cumulatingWindowsFor,
 	createAggregateResultRuntime,
-	createProcessWindowRuntime,
+	restoreProcessWindowRuntime,
 	createWindowValueRuntime,
 	eventTimeWindowInput,
 	fixedWindowsFor,
@@ -61,6 +68,7 @@ import {
 	validateSessionGap,
 	windowCleanupTime,
 	windowCheckpoint,
+	windowCheckpointAsync,
 	windowMaxTimestamp,
 	windowProcessName,
 	windowReduceName,
@@ -111,17 +119,32 @@ function smallIntegerKey(key: unknown): number | undefined {
  */
 class CountWindowBuffer<K, T> {
 	head = 0;
+	private shared = false;
+	private hasUncloneable = false;
 
 	constructor(
 		readonly key: K,
 		public count: bigint,
 		public nextWindowEnd: bigint,
-		readonly values: T[],
+		private values: T[],
+		private readonly restoredValues = false,
 	) {}
 
 	/** Appends a value and keeps at most the latest `size` values. */
 	push(value: T, size: number): void {
-		this.values.push(value);
+		if (this.shared) {
+			this.values = this.values.slice();
+			this.shared = false;
+		}
+		try {
+			this.values.push(cloneCheckpointState(value));
+		} catch (error) {
+			if (!(error instanceof Error) || error.name !== "DataCloneError")
+				throw error;
+			// Uncloneable records can still be processed until a checkpoint is requested.
+			this.hasUncloneable = true;
+			this.values.push(value);
+		}
 		if (this.values.length - this.head <= size) return;
 		this.head += 1;
 		// Compact once the dead prefix is a full window long, so each value is
@@ -129,14 +152,37 @@ class CountWindowBuffer<K, T> {
 		if (this.head >= size) this.compact();
 	}
 
-	checkpoint(): CountWindowAccumulator<K, T> {
-		this.compact();
+	/** Captures the current buffer until the next write detaches it. */
+	capture() {
+		this.shared = true;
 		return {
 			key: this.key,
 			count: this.count,
 			nextWindowEnd: this.nextWindowEnd,
 			values: this.values,
+			head: this.head,
+			validateGraph: this.restoredValues,
+			copyTogether: this.hasUncloneable,
 		};
+	}
+
+	/** User callbacks receive records they can safely modify. */
+	evaluationValues(): T[] {
+		const values = this.values.slice(this.head);
+		if (!this.hasUncloneable) {
+			return values.every(isImmutableCheckpointValue)
+				? values
+				: cloneCheckpointState(values);
+		}
+		return values.map((value) => {
+			try {
+				return cloneCheckpointState(value);
+			} catch (error) {
+				if (!(error instanceof Error) || error.name !== "DataCloneError")
+					throw error;
+				return value;
+			}
+		});
 	}
 
 	private compact(): void {
@@ -166,10 +212,90 @@ function restoreCountWindows<K, T>(
 				window.count,
 				window.nextWindowEnd,
 				window.values,
+				true,
 			),
 		);
 	}
 	return state;
+}
+
+/** Captures count windows at the barrier and copies owned records in batches. */
+function captureCountWindows<K, T>(
+	state: ReadonlyMap<string, CountWindowBuffer<K, T>>,
+	signal?: AbortSignal,
+):
+	| Map<string, CountWindowAccumulator<K, T>>
+	| PendingCheckpointState<Map<string, CountWindowAccumulator<K, T>>> {
+	signal?.throwIfAborted();
+	const captured = [...state].map(
+		([token, window]) => [token, window.capture()] as const,
+	);
+	const total = captured.reduce(
+		(sum, [, window]) => sum + window.values.length - window.head,
+		0,
+	);
+	const copyTogether = () => {
+		return cloneCheckpointState(
+			new Map(
+				captured.map(([token, window]) => [
+					token,
+					{
+						key: window.key,
+						count: window.count,
+						nextWindowEnd: window.nextWindowEnd,
+						values: window.values.slice(window.head),
+					},
+				]),
+			),
+		);
+	};
+	if (total < 256 || captured.some(([, window]) => window.copyTogether))
+		return copyTogether();
+	const copy = async () => {
+		const result = new Map<string, CountWindowAccumulator<K, T>>();
+		const seen = captured.some(([, window]) => window.validateGraph)
+			? new WeakMap<object, number>()
+			: undefined;
+		if (seen) for (const [, window] of captured) seen.set(window.values, -1);
+		let batchNumber = 0;
+		let copied = 0;
+		let batchStarted = performance.now();
+		for (const [token, window] of captured) {
+			const values: T[] = [];
+			if (seen && !canCloneCheckpointBatchItem(window.key, batchNumber++, seen))
+				return copyTogether();
+			for (let start = window.head; start < window.values.length; ) {
+				const end = Math.min(start + 256, window.values.length);
+				const items = window.values.slice(start, end);
+				if (
+					seen &&
+					items.some(
+						(item) => !canCloneCheckpointBatchItem(item, batchNumber, seen),
+					)
+				)
+					return copyTogether();
+				batchNumber++;
+				const batch = cloneCheckpointState(items);
+				for (const value of batch) values.push(value);
+				copied += end - start;
+				start = end;
+				if (copied >= 256 || performance.now() - batchStarted >= 4) {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					signal?.throwIfAborted();
+					copied = 0;
+					batchStarted = performance.now();
+				}
+			}
+			result.set(token, {
+				key: cloneCheckpointState(window.key),
+				count: window.count,
+				nextWindowEnd: window.nextWindowEnd,
+				values,
+			});
+		}
+		return result;
+	};
+	return new PendingCheckpointState(copy());
 }
 
 async function* runCountWindowTask<K, T, OUT>(
@@ -179,6 +305,7 @@ async function* runCountWindowTask<K, T, OUT>(
 	size: number,
 	slide: number,
 	evaluate: (values: readonly T[], start: number) => MaybePromise<OUT>,
+	signal?: AbortSignal,
 ): AsyncGenerator<StreamElement<OUT>> {
 	const state = restoreCountWindows<K, T>(restored);
 	const slideCount = BigInt(slide);
@@ -186,12 +313,11 @@ async function* runCountWindowTask<K, T, OUT>(
 	for await (const element of input) {
 		if (slicer.due()) await slicer.yield();
 		if (isStreamCheckpointBarrier(element)) {
-			const checkpoint = new Map<string, CountWindowAccumulator<K, T>>();
-			for (const [token, window] of state) {
-				checkpoint.set(token, window.checkpoint());
-			}
-			// withCheckpointState clones the live values synchronously.
-			yield withCheckpointState(element, stateKey, checkpoint);
+			yield withIsolatedCheckpointState(
+				element,
+				stateKey,
+				captureCountWindows(state, signal),
+			);
 			continue;
 		}
 		if (isStreamControlElement(element)) {
@@ -216,7 +342,7 @@ async function* runCountWindowTask<K, T, OUT>(
 		if (window.count === window.nextWindowEnd) {
 			// The result can be a record the window still buffers.
 			const value = copyAggregateResult(
-				await evaluate(window.values, window.head),
+				await evaluate(window.evaluationValues(), 0),
 			);
 			window.nextWindowEnd += slideCount;
 			yield recordElement({ ...element, value });
@@ -332,6 +458,7 @@ export class CountWindowedStream<K, T> {
 							size,
 							slide,
 							evaluate,
+							context.signal,
 						);
 					},
 					false,
@@ -525,8 +652,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => value,
 			reducer,
 			reducer,
-			(restored, metricGroup, createStateStorage) =>
-				createProcessWindowRuntime(
+			(restored, metricGroup, createStateStorage, signal) =>
+				restoreProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
@@ -534,6 +661,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),
+					signal,
 				),
 		);
 	}
@@ -605,8 +733,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			(value) => bufferWindowElement(value),
 			appendWindowElement,
 			mergeWindowElementBuffers,
-			(restored, metricGroup, createStateStorage) =>
-				createProcessWindowRuntime(
+			(restored, metricGroup, createStateStorage, signal) =>
+				restoreProcessWindowRuntime(
 					processorOrFactory,
 					isFactory,
 					restored,
@@ -614,6 +742,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),
+					signal,
 				),
 		);
 	}
@@ -699,8 +828,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			initialize,
 			addValue,
 			mergeValues,
-			(restored, metricGroup, createStateStorage) =>
-				createProcessWindowRuntime(
+			(restored, metricGroup, createStateStorage, signal) =>
+				restoreProcessWindowRuntime(
 					processorOrName,
 					isFactory,
 					restored,
@@ -710,6 +839,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					metricGroup,
 					createStateStorage("window-global-state"),
 					createStateStorage("window-local-state"),
+					signal,
 				),
 		);
 	}
@@ -723,7 +853,8 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 			restored: WindowFunctionState<K> | undefined,
 			metricGroup: MetricGroup,
 			createStateStorage: (storeName: string) => StateValueStorage | undefined,
-		) => WindowRuntime<K, ACC, OUT>,
+			signal: AbortSignal,
+		) => MaybePromise<WindowRuntime<K, ACC, OUT>>,
 		accumulatorFunctionsAreSync = false,
 	): DataStream<OUT> {
 		const { selector, timeDomain, parallelism, selectorIsSync } = this;
@@ -757,25 +888,29 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 							subtaskIndex,
 						);
 						return runWindowTask(taskInput, context.signal, () =>
-							createWindowOperator<K, T, ACC, OUT>({
-								spec,
-								restored: context.restoredState.get(stateKey),
-								stateKey,
-								metrics,
-								createRuntime: (restored) =>
-									createRuntime(
-										restored,
-										subtaskMetricGroup(context.metricGroup, subtaskIndex),
-										// The node context is shared by in-process subtasks, so the
-										// subtask index must come from the keyed operator.
-										(storeName) =>
-											context.createStateValueStorage?.(
-												nodeId,
-												subtaskIndex,
-												storeName,
-											),
-									),
-							}),
+							createWindowOperatorAsync<K, T, ACC, OUT>(
+								{
+									spec,
+									restored: context.restoredState.get(stateKey),
+									stateKey,
+									metrics,
+									createRuntime: (restored) =>
+										createRuntime(
+											restored,
+											subtaskMetricGroup(context.metricGroup, subtaskIndex),
+											// The node context is shared by in-process subtasks, so the
+											// subtask index must come from the keyed operator.
+											(storeName) =>
+												context.createStateValueStorage?.(
+													nodeId,
+													subtaskIndex,
+													storeName,
+												),
+											context.signal,
+										),
+								},
+								context.signal,
+							),
 						);
 					},
 					true,
@@ -817,11 +952,37 @@ export interface WindowOperatorSetup<K, T, ACC, OUT> {
 	readonly spec: WindowOperatorSpec<K, T, ACC>;
 	/** This subtask's checkpointed operator state, when restoring. */
 	readonly restored: unknown;
+	/** The validated checkpoint, when the runtime was prepared asynchronously. */
+	readonly validatedRestored?: WindowCheckpoint<K, ACC>;
 	readonly stateKey: string;
 	readonly metrics: OperatorIoMetrics;
 	readonly createRuntime: (
 		restored: WindowFunctionState<K> | undefined,
 	) => WindowRuntime<K, ACC, OUT>;
+}
+
+async function createWindowOperatorAsync<K, T, ACC, OUT>(
+	setup: Omit<WindowOperatorSetup<K, T, ACC, OUT>, "createRuntime"> & {
+		createRuntime: (
+			restored: WindowFunctionState<K> | undefined,
+		) => MaybePromise<WindowRuntime<K, ACC, OUT>>;
+	},
+	signal: AbortSignal,
+): Promise<WindowOperator<K, T, ACC, OUT>> {
+	const restored =
+		setup.restored === undefined
+			? undefined
+			: await windowCheckpointAsync<K, ACC>(setup.restored, signal);
+	const runtime = await setup.createRuntime(
+		restored?.globalState !== undefined && restored.windowState !== undefined
+			? { globalState: restored.globalState, windowState: restored.windowState }
+			: undefined,
+	);
+	return createWindowOperator({
+		...setup,
+		...(restored && { validatedRestored: restored }),
+		createRuntime: () => runtime,
+	});
 }
 
 export function createWindowOperator<K, T, ACC, OUT>(
@@ -846,9 +1007,9 @@ export function createWindowOperator<K, T, ACC, OUT>(
 export async function* runWindowTask<K, T, ACC, OUT>(
 	input: AsyncIterable<StreamElement<T>>,
 	signal: AbortSignal,
-	createOperator: () => WindowOperator<K, T, ACC, OUT>,
+	createOperator: () => MaybePromise<WindowOperator<K, T, ACC, OUT>>,
 ): AsyncGenerator<StreamElement<OUT>> {
-	const operator = createOperator();
+	const operator = await createOperator();
 	const timerScheduler = operator.timerScheduler;
 	let opened = false;
 	let failing = false;
@@ -880,7 +1041,7 @@ export async function* runWindowTask<K, T, ACC, OUT>(
 			if (fastElement !== undefined) {
 				pending = recordsOnly
 					? operator.processRecord(fastElement as StreamRecord<T>)
-					: operator.processElement(fastElement);
+					: operator.processElement(fastElement, signal);
 			} else {
 				const next = readStreamIteratorNext(iterator);
 				const result = isPromiseLike(next) ? await next : next;
@@ -888,7 +1049,7 @@ export async function* runWindowTask<K, T, ACC, OUT>(
 					inputDone = true;
 					break;
 				}
-				pending = operator.processElement(result.value);
+				pending = operator.processElement(result.value, signal);
 			}
 			if (pending !== EMPTY) {
 				const outputs = isPromiseLike(pending) ? await pending : pending;
@@ -937,9 +1098,10 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		this.stateKey = setup.stateKey;
 		this.metrics = setup.metrics;
 		const restored =
-			setup.restored === undefined
+			setup.validatedRestored ??
+			(setup.restored === undefined
 				? undefined
-				: windowCheckpoint<K, ACC>(setup.restored);
+				: windowCheckpoint<K, ACC>(setup.restored));
 		this.state = cloneWindows<K, ACC>(restored?.windows);
 		const runtime = setup.createRuntime(
 			restored?.globalState !== undefined && restored.windowState !== undefined
@@ -1027,10 +1189,12 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 
 	processElement(
 		element: StreamElement<T>,
+		signal?: AbortSignal,
 	): MaybePromise<readonly StreamElement<OUT>[]> {
 		if (!("kind" in element)) return this.processRecord(element);
 		if (element.kind === "watermark") return this.processWatermark(element);
-		if (element.kind === "checkpoint") return [this.checkpoint(element)];
+		if (element.kind === "checkpoint")
+			return [this.checkpoint(element, signal)];
 		return [element];
 	}
 
@@ -1092,17 +1256,32 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 	}
 
 	/** Saves the windows with one copy; the runtime snapshot is already one. */
-	checkpoint(barrier: StreamCheckpointBarrier): StreamCheckpointBarrier {
-		const runtimeSnapshot = this.runtime.snapshot();
-		return withIsolatedCheckpointState(barrier, this.stateKey, {
-			version: 2,
-			windows: cloneCheckpointState(this.state),
-			currentWatermark: this.eventTimeWatermark,
-			...(runtimeSnapshot && {
-				globalState: runtimeSnapshot.globalState,
-				windowState: runtimeSnapshot.windowState,
-			}),
-		} satisfies WindowCheckpoint<K, ACC>);
+	checkpoint(
+		barrier: StreamCheckpointBarrier,
+		signal?: AbortSignal,
+	): StreamCheckpointBarrier {
+		const runtimeSnapshot = this.runtime.captureSnapshot
+			? this.runtime.captureSnapshot(signal)
+			: this.runtime.snapshot();
+		const windows = cloneCheckpointState(this.state);
+		const currentWatermark = this.eventTimeWatermark;
+		return withIsolatedCheckpointState(
+			barrier,
+			this.stateKey,
+			mapCheckpointState(
+				runtimeSnapshot,
+				(state) =>
+					({
+						version: 2,
+						windows,
+						currentWatermark,
+						...(state && {
+							globalState: state.globalState,
+							windowState: state.windowState,
+						}),
+					}) satisfies WindowCheckpoint<K, ACC>,
+			),
+		);
 	}
 
 	protected abstract addRecord(

@@ -1,3 +1,5 @@
+import { ObservedInput } from "./observed-input.js";
+
 export class ProcessingTimeTimerScheduler {
 	private timeout: ReturnType<typeof setTimeout> | undefined;
 	/** Deadline the pending timeout was armed for. */
@@ -97,6 +99,8 @@ export class ProcessingTimerRace {
 	private armed = false;
 	private fired = false;
 	private waiter: (() => void) | undefined;
+	private input: Promise<unknown> | undefined;
+	private observed: ObservedInput<unknown> | undefined;
 
 	constructor(private readonly scheduler: ProcessingTimeTimerScheduler) {}
 
@@ -107,28 +111,32 @@ export class ProcessingTimerRace {
 	 * for the timer alone.
 	 */
 	next<T>(input?: Promise<T>): Promise<T | ProcessingTimerEvent> {
+		if (input && input !== this.input) {
+			this.input = input;
+			this.observed = new ObservedInput<unknown>(input);
+		}
 		this.arm();
 		return new Promise<T | ProcessingTimerEvent>((resolve, reject) => {
 			let settled = false;
+			let unsubscribe = () => {};
 			const fire = () => {
 				if (settled) return;
 				settled = true;
+				unsubscribe();
 				this.fired = false;
 				this.armed = false;
 				resolve(processingTimerEvent);
 			};
-			input?.then(
-				(value) => {
+			if (input) {
+				unsubscribe = this.observed!.listen((outcome) => {
 					if (settled) return;
 					settled = true;
-					resolve(value);
-				},
-				(error: unknown) => {
-					if (settled) return;
-					settled = true;
-					reject(error);
-				},
-			);
+					if (this.waiter === fire) this.waiter = undefined;
+					if (outcome.ok) resolve(outcome.value as T);
+					else reject(outcome.error);
+				});
+			}
+			if (settled) return;
 			if (this.fired) void Promise.resolve().then(fire);
 			else this.waiter = fire;
 		});

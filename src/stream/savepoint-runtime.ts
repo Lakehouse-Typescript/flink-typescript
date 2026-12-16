@@ -259,11 +259,45 @@ export class RunningSavepointRequests {
 		});
 	}
 
-	checkpointCompleted(snapshot: StreamCheckpointSnapshot): void {
+	checkpointCompleted(
+		snapshot: StreamCheckpointSnapshot,
+		loadSnapshot?: () => Promise<StreamCheckpointSnapshot | undefined>,
+	): Promise<void> {
 		const requests = this.requests.splice(0);
 		if (requests.length === 0) {
-			return;
+			return Promise.resolve();
 		}
+		const complete = (loaded: StreamCheckpointSnapshot | undefined) => {
+			if (
+				!loaded ||
+				loaded.checkpointId !== snapshot.checkpointId ||
+				loaded.jobName !== snapshot.jobName ||
+				loaded.graphSignature !== snapshot.graphSignature
+			)
+				throw new Error(
+					"The checkpoint for this savepoint is no longer available",
+				);
+			this.saveRequests(requests, loaded);
+		};
+		if (!loadSnapshot) {
+			complete(snapshot);
+			return Promise.resolve();
+		}
+		return loadSnapshot()
+			.then(complete)
+			.catch((error: unknown) => {
+				for (const request of requests) request.reject(error);
+			});
+	}
+
+	private saveRequests(
+		requests: {
+			readonly path: string;
+			readonly resolve: (path: string) => void;
+			readonly reject: (error: unknown) => void;
+		}[],
+		snapshot: StreamCheckpointSnapshot,
+	): void {
 		let savepoint: StreamSavepointSnapshot;
 		try {
 			savepoint = checkpointToSavepoint(snapshot, this.graph);
@@ -275,7 +309,9 @@ export class RunningSavepointRequests {
 		}
 		for (const request of requests) {
 			void Promise.resolve()
-				.then(() => this.storage.save(request.path, structuredClone(savepoint)))
+				.then(() =>
+					this.storage.save(request.path, cloneCheckpointState(savepoint)),
+				)
 				.then(
 					() => request.resolve(request.path),
 					(error) => request.reject(error),

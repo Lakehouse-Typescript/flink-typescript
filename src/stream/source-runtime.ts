@@ -42,6 +42,7 @@ import type {
 import { withProducerSubtask } from "./local-exchange.js";
 import { createOperatorIoMetrics, subtaskMetricGroup } from "./metrics.js";
 import type { OperatorIoMetrics } from "./metrics.js";
+import { ObservedInput } from "./observed-input.js";
 
 export function withSubtaskMetricGroup(
 	context: SourceContext,
@@ -86,16 +87,25 @@ export function isParallelCheckpointableStreamSource<T>(
  * a stream of requests cannot hold back the source.
  */
 function raceSourceWithRequest<T>(
-	source: Promise<IteratorResult<T>>,
+	source: ObservedInput<IteratorResult<T>>,
 	request: Promise<bigint>,
 ): Promise<SourceReadEvent<T>> {
-	return Promise.race([
-		source.then((result) => ({ kind: "source" as const, result })),
-		request.then((checkpointId) => ({
-			kind: "checkpoint-request" as const,
-			checkpointId,
-		})),
-	]);
+	return new Promise((resolve, reject) => {
+		const unsubscribe = source.listen((outcome) => {
+			if (outcome.ok) resolve({ kind: "source", result: outcome.value });
+			else reject(outcome.error);
+		});
+		request.then(
+			(checkpointId) => {
+				unsubscribe();
+				resolve({ kind: "checkpoint-request", checkpointId });
+			},
+			(error: unknown) => {
+				unsubscribe();
+				reject(error);
+			},
+		);
+	});
 }
 
 /**
@@ -147,15 +157,17 @@ function waitForCheckpointRequest(
  * `wake`.
  */
 function raceSourceWithRequestWait<T>(
-	source: Promise<IteratorResult<T>>,
+	source: ObservedInput<IteratorResult<T>>,
 	startWait: () => CheckpointRequestWait,
 ): Promise<SourceReadEvent<T>> {
 	return new Promise((resolve, reject) => {
 		let request: CheckpointRequestWait | undefined;
+		let unsubscribe = () => {};
 		// Ends the race once; the source and the request can both settle.
 		const finish = (): boolean => {
 			if (request === undefined || request.wake !== wake) return false;
 			request.wake = undefined;
+			unsubscribe();
 			return true;
 		};
 		const wake = () => {
@@ -167,16 +179,13 @@ function raceSourceWithRequestWait<T>(
 					checkpointId: request!.checkpointId!,
 				});
 		};
-		source.then(
-			(result) => {
-				if (finish()) resolve({ kind: "source", result });
-			},
-			(error: unknown) => {
-				if (finish()) reject(error);
-			},
-		);
 		request = startWait();
 		request.wake = wake;
+		unsubscribe = source.listen((outcome) => {
+			if (!finish()) return;
+			if (outcome.ok) resolve({ kind: "source", result: outcome.value });
+			else reject(outcome.error);
+		});
 	});
 }
 
@@ -635,7 +644,7 @@ class SourceCheckpointSession<T> {
 	 * position it can save first.
 	 */
 	readEvent<R>(
-		next: Promise<IteratorResult<R>>,
+		next: ObservedInput<IteratorResult<R>>,
 		canEmitBarrier = false,
 	): Promise<SourceReadEvent<R>> {
 		if (this.triggerReader) {
@@ -649,7 +658,12 @@ class SourceCheckpointSession<T> {
 				);
 			}
 		}
-		return next.then((result) => ({ kind: "source" as const, result }));
+		return new Promise((resolve, reject) => {
+			next.listen((outcome) => {
+				if (outcome.ok) resolve({ kind: "source", result: outcome.value });
+				else reject(outcome.error);
+			});
+		});
 	}
 
 	markRecordEmitted(): void {
@@ -791,8 +805,15 @@ async function* readSourceEvents<T>(
 	const snapshotAtBoundary =
 		checkpointing && checkpointable.checkpointMode === "read-boundary";
 	const subtaskIndex = context.subtaskIndex ?? 0;
+	let unregisterControl: (() => void) | undefined;
 	let sourceFinished = false;
 	try {
+		unregisterControl = registerSourceSplitControl(
+			id,
+			subtaskIndex,
+			context,
+			checkpointable,
+		);
 		if (snapshotAtBoundary) await session.snapshot();
 		let next = prefetchSourceValue(iterator, context.signal);
 		while (true) {
@@ -862,8 +883,47 @@ async function* readSourceEvents<T>(
 		}
 		if (checkpointing) yield await session.terminalBarrier();
 	} finally {
+		unregisterControl?.();
 		await session.finish(iterator, sourceFinished);
 	}
+}
+
+function registerSourceSplitControl<T>(
+	id: number,
+	subtaskIndex: number,
+	context: SourceContext,
+	source: CheckpointableStreamSource<T>,
+): (() => void) | undefined {
+	if (!context.sourceReaderControl || !source.pauseOrResumeSplits) return;
+	const handle = (pause: readonly string[], resume: readonly string[]) =>
+		source.pauseOrResumeSplits!(pause, resume, context);
+	const unregister = context.sourceReaderControl.registerReader(
+		id,
+		subtaskIndex,
+		handle,
+	);
+	let unregisterRemote: (() => void) | undefined;
+	try {
+		const runtime = context.workerRuntime;
+		if (runtime && runtime.workerCount > 1 && runtime.workerIndex !== 0) {
+			unregisterRemote = runtime.exchange.registerSourceReader(
+				id,
+				subtaskIndex,
+				async (action) => {
+					if (action.kind !== "pause-resume")
+						throw new Error("Unexpected action for checkpointable source");
+					await handle(action.splitsToPause, action.splitsToResume);
+				},
+			);
+		}
+	} catch (error) {
+		unregister();
+		throw error;
+	}
+	return () => {
+		unregisterRemote?.();
+		unregister();
+	};
 }
 
 function sourceEventElement<T>(
@@ -1674,8 +1734,8 @@ function doneResult<T>(): IteratorResult<T> {
 function prefetchSourceValue<T>(
 	iterator: Iterator<T> | AsyncIterator<T>,
 	signal: AbortSignal,
-): Promise<IteratorResult<T>> {
-	return observeRejection(
+): ObservedInput<IteratorResult<T>> {
+	return new ObservedInput(
 		nextSourceValue(
 			() => Promise.resolve().then(() => iterator.next()),
 			signal,

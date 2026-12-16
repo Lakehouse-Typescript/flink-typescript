@@ -27,6 +27,7 @@ import type {
 	StreamExecutionResult,
 } from "./execution-environment.js";
 import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import { WorkerRecoveryStore } from "./worker-recovery-store.js";
 import {
 	DEFAULT_WORKER_CANCEL_TIMEOUT_MS,
 	WorkerGroupCoordinator,
@@ -384,7 +385,7 @@ export class RunningRemoteWorkerGroup {
 			} catch (error) {
 				if (!this.restarting || this.stopped) throw error;
 				const strategy = this.coordinator.configuredRestartStrategy!;
-				const recovery = this.coordinator.latestRecoverySnapshot;
+				const recoveryStore = this.coordinator.recoveryStore;
 				const lastCheckpointId = this.coordinator.lastCheckpointId;
 				for (const channel of this.unauthenticatedChannels) channel.close();
 				await waitBeforeRetry(strategy.delayMs, this.stopping.signal);
@@ -394,7 +395,7 @@ export class RunningRemoteWorkerGroup {
 				this.coordinator = new WorkerGroupCoordinator(this.workers, undefined, {
 					cancelTimeoutMs: this.cancelTimeoutMs,
 					confirmCompletion: true,
-					...(recovery && { recoverySnapshot: recovery }),
+					recoveryStore,
 					lastCheckpointId,
 					previousRestartStrategy: strategy,
 				});
@@ -617,6 +618,7 @@ export class RunningRemoteWorkerGroup {
 	private shutdown(): void {
 		if (this.closed) return;
 		this.closed = true;
+		void this.coordinator.recoveryStore.close().catch(() => {});
 		clearTimeout(this.registrationTimer);
 		// Registered workers are closed by the coordinator after it delivers
 		// the final cancel; connections still registering are dropped now.
@@ -679,6 +681,7 @@ export async function startRemoteWorkerGroup(
 	const coordinator = new WorkerGroupCoordinator(workers, undefined, {
 		cancelTimeoutMs,
 		confirmCompletion: true,
+		recoveryStore: new WorkerRecoveryStore(),
 	});
 	void coordinator.completion.catch(() => {});
 	const pendingSockets: [socket: Duplex, admitted: Duplex][] = [];
@@ -1025,6 +1028,7 @@ class RemoteWorkerSession {
 	private scheduleSettled = false;
 	private taskSchedule: StreamTaskSchedule | undefined;
 	private recoverySnapshot: StreamCheckpointSnapshot | undefined;
+	private recoveryFileDigest: string | undefined;
 	private lastCheckpointId: bigint | undefined;
 	private confirmCompletion = false;
 	private restartEnabled = false;
@@ -1228,6 +1232,9 @@ class RemoteWorkerSession {
 			get recoverySnapshot() {
 				return session.recoverySnapshot;
 			},
+			get recoveryFileDigest() {
+				return session.recoveryFileDigest;
+			},
 			get lastCheckpointId() {
 				return session.lastCheckpointId;
 			},
@@ -1294,11 +1301,29 @@ class RemoteWorkerSession {
 					return;
 				}
 				this.taskSchedule = envelope.schedule;
-				this.recoverySnapshot = envelope.recoverySnapshot;
 				this.lastCheckpointId = envelope.lastCheckpointId;
+				this.recoveryFileDigest = envelope.recoveryFileDigest;
 				this.confirmCompletion = envelope.confirmCompletion ?? false;
 				this.scheduleSettled = true;
-				this.schedule.resolve(envelope.schedule);
+				if (!this.checkpoints) {
+					this.failProtocol("Recovery leader is not ready");
+					return;
+				}
+				void this.checkpoints
+					.restoreRecoverySnapshot(
+						envelope.recoverySnapshot,
+						envelope.recoveryStreamedStates,
+					)
+					.then(
+						(snapshot) => {
+							this.recoverySnapshot = snapshot;
+							this.schedule.resolve(envelope.schedule);
+						},
+						(error) => {
+							this.schedule.reject(error);
+							this.failWorker(error);
+						},
+					);
 				return;
 			case "cancel": {
 				const error = new Error(envelope.reason);

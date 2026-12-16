@@ -5,9 +5,13 @@ import {
 } from "./async-iterable.js";
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	captureCheckpointState,
+	mapCheckpointState,
+} from "./checkpoint-pending.js";
 import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
 	isOperatorStateSnapshot,
@@ -457,7 +461,9 @@ class CoProcessTimers {
 		this.scheduler.close();
 	}
 
-	snapshot(state: OperatorStateSnapshot): CoProcessSnapshot {
+	snapshot<State>(
+		state: State,
+	): Omit<CoProcessSnapshot, "state"> & { state: State } {
 		return {
 			version: 1,
 			state,
@@ -645,10 +651,15 @@ export function coProcessTransform<IN1, IN2, OUT>(
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
 					if (element.isTerminal) yield* finishEventTime();
-					yield withCheckpointState(
+					const state = captureCheckpointState(stateBackend, context.signal);
+					const snapshot = timers.snapshot(undefined);
+					yield withIsolatedCheckpointState(
 						element,
 						stateKey,
-						timers.snapshot(stateBackend.snapshot()),
+						mapCheckpointState(state, (value) => ({
+							...snapshot,
+							state: value,
+						})),
 					);
 					continue;
 				}

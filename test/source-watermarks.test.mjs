@@ -298,6 +298,42 @@ test("bounded watermark strategies emit periodic progress while input stays open
 	);
 });
 
+test("idle input keeps receiving periodic callbacks until the next read completes", async () => {
+	let release;
+	let ticks = 0;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const timeout = setTimeout(release, 2_000);
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent() {},
+		onPeriodicEmit() {
+			if (++ticks === 20) release();
+		},
+	}));
+	const input = (async function* () {
+		yield { value: "first", timestamp: 1 };
+		await gate;
+		yield { value: "last", timestamp: 2 };
+	})();
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			input,
+			context({ autoWatermarkIntervalMs: 2 }),
+			strategy,
+			13,
+		),
+	).finally(() => clearTimeout(timeout));
+	assert.ok(ticks >= 20);
+	assert.deepEqual(
+		output.filter((element) => "value" in element),
+		[
+			{ value: "first", timestamp: 1 },
+			{ value: "last", timestamp: 2 },
+		],
+	);
+});
+
 test("watermark alignment routes split pause and resume controls", async () => {
 	let alignedWatermark = 0;
 	const calls = [];

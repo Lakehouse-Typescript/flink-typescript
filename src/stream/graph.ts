@@ -233,6 +233,8 @@ export interface StreamSinkRegistration {
 		context: SinkContext,
 	) => Promise<unknown>;
 	readonly mergeCheckpointState?: (previous: unknown, next: unknown) => unknown;
+	/** Captures sink state when all local writers have no checkpoint hooks. */
+	readonly checkpointStateWithoutCommit?: (context: SinkContext) => unknown;
 	readonly commitCheckpoint?: (
 		barrier: StreamCheckpointBarrier,
 		committable: unknown,
@@ -611,7 +613,7 @@ export class StreamGraphBuilder {
 						? "keyed"
 						: distribution.partitioner?.kind,
 			),
-			...(rescaleState && { rescaleState }),
+			...(rescaleState && { rescaleState: rescaleTwoInputState(rescaleState) }),
 			sideOutputMode,
 			parents: [...inputIds],
 			create: (inputs, context) =>
@@ -1280,6 +1282,32 @@ function distributeTwoInputStream<T>(
 	}
 	if (parallelism === 1) return [input];
 	return roundRobinShuffle(input, parallelism, context.signal);
+}
+
+/**
+ * Two-input operators run their single subtask with index 0. State rescalers
+ * use an undefined index for single-subtask snapshots.
+ */
+function rescaleTwoInputState(rescale: StateRescaler): StateRescaler {
+	return async (request) => {
+		let states = request.states;
+		if (request.oldParallelism === 1 && states.has(0)) {
+			if (states.has(undefined))
+				throw new Error(
+					"Two-input state has duplicate single-subtask snapshots",
+				);
+			const normalized = new Map(states);
+			normalized.set(undefined, normalized.get(0));
+			normalized.delete(0);
+			states = normalized;
+		}
+		const result = await rescale({ ...request, states });
+		if (request.newParallelism !== 1 || !result.has(undefined)) return result;
+		const indexed = new Map(result);
+		indexed.set(0, indexed.get(undefined));
+		indexed.delete(undefined);
+		return indexed;
+	};
 }
 
 function withOperatorMetricGroup(

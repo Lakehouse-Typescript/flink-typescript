@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { deserialize } from "node:v8";
 import type { StreamExecutionPlan } from "./graph.js";
 import type { StreamExecutionResult } from "./execution-environment.js";
 import type { FixedDelayRestartStrategyOptions } from "./execution-environment.js";
 import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import type { TransferredCheckpointState } from "./checkpoint-stream-spool.js";
+import { WorkerRecoveryStore } from "./worker-recovery-store.js";
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
 import { scheduleExecutionPlan } from "./worker-scheduler.js";
 import {
@@ -55,6 +58,7 @@ type CheckpointMessage<TType extends WorkerCheckpointMessage["type"]> = Extract<
 
 /** Requests the coordinator relays to another worker and routes the reply back. */
 type RelayedRequestType =
+	| "checkpoint-stream-part-request"
 	| "checkpoint-ack-request"
 	| "checkpoint-commit-request"
 	| "watermark-alignment-wait-request"
@@ -77,6 +81,8 @@ export interface WorkerGroupCoordinatorOptions {
 	readonly confirmCompletion?: boolean;
 	/** @internal State retained by the supervisor between group attempts. */
 	readonly recoverySnapshot?: StreamCheckpointSnapshot;
+	/** @internal Recovery storage shared across attempts. */
+	readonly recoveryStore?: WorkerRecoveryStore;
 	/** @internal Highest checkpoint ID used by an earlier attempt. */
 	readonly lastCheckpointId?: bigint;
 	/**
@@ -97,6 +103,15 @@ export class WorkerGroupCoordinator {
 		string,
 		number
 	>();
+	private readonly pendingCheckpointParts = new Map<string, number>();
+	private readonly pendingRecoveryParts = new Map<
+		string,
+		{
+			resolve(): void;
+			reject(error: Error): void;
+		}
+	>();
+	private readonly checkpointPartTargets = new Map<string, number>();
 	private readonly pendingCheckpointCommits = new Map<string, number>();
 	private readonly pendingWatermarkAlignmentWaits = new Map<string, number>();
 	private readonly pendingWatermarkAlignmentStates = new Map<string, number>();
@@ -111,6 +126,8 @@ export class WorkerGroupCoordinator {
 	private settled = false;
 	private plansAccepted = false;
 	private recoverySnapshot: StreamCheckpointSnapshot | undefined;
+	readonly recoveryStore: WorkerRecoveryStore;
+	private readonly ownsRecoveryStore: boolean;
 	private checkpointId: bigint;
 	private cancelled = false;
 	private cancellationTimeout = false;
@@ -140,10 +157,6 @@ export class WorkerGroupCoordinator {
 		);
 	}
 
-	get latestRecoverySnapshot(): StreamCheckpointSnapshot | undefined {
-		return this.recoverySnapshot;
-	}
-
 	get lastCheckpointId(): bigint {
 		return this.checkpointId;
 	}
@@ -162,6 +175,8 @@ export class WorkerGroupCoordinator {
 			"Worker group cancel timeout",
 		);
 		this.recoverySnapshot = options.recoverySnapshot;
+		this.recoveryStore = options.recoveryStore ?? new WorkerRecoveryStore();
+		this.ownsRecoveryStore = options.recoveryStore === undefined;
 		this.confirmCompletion = options.confirmCompletion ?? false;
 		this.previousRestartStrategy = options.previousRestartStrategy;
 		this.checkpointId =
@@ -408,23 +423,53 @@ export class WorkerGroupCoordinator {
 			}
 			const schedule = scheduleExecutionPlan(firstPlan, this.workers);
 			this.plansAccepted = true;
-			for (const [targetWorker] of this.states.entries()) {
-				this.sendControl(targetWorker, {
-					type: "schedule",
-					schedule,
-					...(targetWorker === 0 &&
-						this.recoverySnapshot && {
-							recoverySnapshot: this.recoverySnapshot,
+			const sendSchedules = (
+				recovery?: StreamCheckpointSnapshot,
+				streamedStates?: ReadonlyMap<string, TransferredCheckpointState>,
+				fileDigest?: string,
+			) => {
+				if (this.settled) return;
+				if (recovery && recovery.checkpointId > this.checkpointId)
+					this.checkpointId = recovery.checkpointId;
+				for (const [targetWorker] of this.states.entries()) {
+					this.sendControl(targetWorker, {
+						type: "schedule",
+						schedule,
+						...(targetWorker === 0 &&
+							recovery && {
+								recoverySnapshot: recovery,
+							}),
+						...(targetWorker === 0 &&
+							streamedStates?.size && {
+								recoveryStreamedStates: streamedStates,
+							}),
+						...(targetWorker === 0 &&
+							fileDigest && { recoveryFileDigest: fileDigest }),
+						...(this.checkpointId > 0n && {
+							lastCheckpointId: this.checkpointId,
 						}),
-					...(this.checkpointId > 0n && {
-						lastCheckpointId: this.checkpointId,
-					}),
-					...(this.confirmCompletion &&
-						(restartStrategy?.maxAttempts ?? 0) > 0 && {
-							confirmCompletion: true,
-						}),
-				});
-			}
+						...(this.confirmCompletion &&
+							(restartStrategy?.maxAttempts ?? 0) > 0 && {
+								confirmCompletion: true,
+							}),
+					});
+				}
+			};
+			if (!this.recoveryStore.hasSnapshotOrPendingSave)
+				sendSchedules(this.recoverySnapshot);
+			else
+				void this.recoveryStore
+					.loadForWorker()
+					.then(async (recovery) => {
+						if (recovery?.streamedStates?.size)
+							await this.stageRecoveryParts(recovery.streamedStates);
+						sendSchedules(
+							recovery?.snapshot ?? this.recoverySnapshot,
+							recovery?.streamedStates,
+							recovery?.fileDigest,
+						);
+					})
+					.catch((error) => this.finish(asError(error)));
 		} catch (error) {
 			this.finish(asError(error));
 		}
@@ -490,8 +535,58 @@ export class WorkerGroupCoordinator {
 				reject("watermark-alignment-state-request", requestId);
 			}
 		}
+		for (const [requestId, target] of [...this.checkpointPartTargets]) {
+			if (target === workerIndex)
+				reject("checkpoint-stream-part-request", requestId);
+		}
 		for (const [requestId, owner] of [...this.pendingCheckpointCommits]) {
 			if (owner === workerIndex) reject("checkpoint-commit-request", requestId);
+		}
+	}
+
+	/** Stage parts on the leader before sending its restart schedule. */
+	private async stageRecoveryParts(
+		states: ReadonlyMap<string, TransferredCheckpointState>,
+	): Promise<void> {
+		const endpoint = this.states[0]?.endpoint;
+		if (!endpoint || this.settled)
+			throw new Error("Recovery leader is unavailable");
+		const sent = new Set<string>();
+		for (const transfer of states.values()) {
+			if (sent.has(transfer.transferId)) continue;
+			sent.add(transfer.transferId);
+			for (const digest of new Set(transfer.parts)) {
+				const bytes = await this.recoveryStore.readPart(
+					transfer.transferId,
+					digest,
+				);
+				const requestId = randomUUID();
+				await new Promise<void>((resolve, reject) => {
+					const finish = (error?: Error) => {
+						clearTimeout(timer);
+						this.pendingRecoveryParts.delete(requestId);
+						if (error) reject(error);
+						else resolve();
+					};
+					const timer = startTimeout(300_000, () =>
+						finish(new Error("Recovery part transfer timed out")),
+					);
+					this.pendingRecoveryParts.set(requestId, {
+						resolve: () => finish(),
+						reject: finish,
+					});
+					void endpoint
+						.send({
+							type: "checkpoint-stream-part-request",
+							requestId,
+							transferId: transfer.transferId,
+							targetWorkerIndex: 0,
+							digest,
+							bytes,
+						})
+						.catch((error) => finish(asError(error)));
+				});
+			}
 		}
 	}
 
@@ -539,18 +634,93 @@ export class WorkerGroupCoordinator {
 		message: WorkerCheckpointMessage,
 	): Promise<void> {
 		switch (message.type) {
+			case "checkpoint-stream-part-request":
+				if (message.targetWorkerIndex === -1) {
+					this.requireCheckpointLeader(workerIndex, message.type);
+					try {
+						await this.recoveryStore.putPart(
+							message.transferId,
+							message.digest,
+							message.bytes,
+						);
+						this.sendControl(workerIndex, {
+							type: "checkpoint-stream-part-result",
+							requestId: message.requestId,
+						});
+					} catch (error) {
+						this.sendControl(workerIndex, {
+							type: "checkpoint-stream-part-result",
+							requestId: message.requestId,
+							error: describeWorkerError(error),
+						});
+					}
+					return;
+				}
+				if (
+					!Number.isSafeInteger(message.targetWorkerIndex) ||
+					message.targetWorkerIndex < 0 ||
+					message.targetWorkerIndex >= this.states.length ||
+					message.targetWorkerIndex === workerIndex ||
+					this.pendingCheckpointParts.has(message.requestId)
+				) {
+					throw new Error("Worker sent an invalid checkpoint part request");
+				}
+				this.pendingCheckpointParts.set(message.requestId, workerIndex);
+				this.checkpointPartTargets.set(
+					message.requestId,
+					message.targetWorkerIndex,
+				);
+				this.sendControl(message.targetWorkerIndex, message);
+				return;
+			case "checkpoint-stream-part-result":
+				if (workerIndex === 0) {
+					const pending = this.pendingRecoveryParts.get(message.requestId);
+					if (pending) {
+						if (message.error)
+							pending.reject(restoreWorkerError(message.error));
+						else pending.resolve();
+						return;
+					}
+				}
+				if (this.checkpointPartTargets.get(message.requestId) !== workerIndex)
+					return;
+				this.checkpointPartTargets.delete(message.requestId);
+				this.relayReply(this.pendingCheckpointParts, message);
+				return;
+			case "checkpoint-stream-discard":
+				if (message.targetWorkerIndex === -1) {
+					this.requireCheckpointLeader(workerIndex, message.type);
+					await this.recoveryStore.discardPart(message.transferId);
+					return;
+				}
+				if (
+					!Number.isSafeInteger(message.targetWorkerIndex) ||
+					message.targetWorkerIndex < 0 ||
+					message.targetWorkerIndex >= this.states.length ||
+					message.targetWorkerIndex === workerIndex
+				)
+					throw new Error("Worker sent an invalid checkpoint discard");
+				this.sendControl(message.targetWorkerIndex, message);
+				return;
 			case "checkpoint-store-request": {
 				this.requireCheckpointLeader(workerIndex, message.type);
 				const snapshot = message.snapshot;
 				if (
 					!snapshot ||
 					typeof snapshot.checkpointId !== "bigint" ||
-					(this.recoverySnapshot &&
-						snapshot.checkpointId < this.recoverySnapshot.checkpointId)
+					snapshot.checkpointId <
+						(this.recoveryStore.latestCheckpointId ??
+							this.recoverySnapshot?.checkpointId ??
+							0n)
 				) {
 					throw new Error("Worker sent an invalid recovery snapshot");
 				}
-				this.recoverySnapshot = snapshot;
+				await this.recoveryStore.save(
+					snapshot,
+					message.streamedStates,
+					message.fileDigest,
+				);
+				this.recoverySnapshot = undefined;
 				if (snapshot.checkpointId > this.checkpointId)
 					this.checkpointId = snapshot.checkpointId;
 				this.sendControl(0, {
@@ -560,6 +730,8 @@ export class WorkerGroupCoordinator {
 				return;
 			}
 			case "checkpoint-snapshot":
+				this.routeCheckpointSnapshot(workerIndex, message);
+				return;
 			case "checkpoint-trigger":
 			case "checkpoint-complete":
 			case "checkpoint-aborted":
@@ -763,6 +935,7 @@ export class WorkerGroupCoordinator {
 	private relayReply(
 		pending: Map<string, number>,
 		message: CheckpointMessage<
+			| "checkpoint-stream-part-result"
 			| "checkpoint-ack-result"
 			| "watermark-alignment-wait-result"
 			| "watermark-alignment-state-result"
@@ -772,6 +945,28 @@ export class WorkerGroupCoordinator {
 		if (requester === undefined) return;
 		pending.delete(message.requestId);
 		this.sendControl(requester, message);
+	}
+
+	private routeCheckpointSnapshot(
+		workerIndex: number,
+		message: Extract<WorkerCheckpointMessage, { type: "checkpoint-snapshot" }>,
+	): void {
+		this.requireCheckpointLeader(workerIndex, message.type);
+		if (message.targetWorkerIndex !== undefined) {
+			if (
+				!Number.isSafeInteger(message.targetWorkerIndex) ||
+				message.targetWorkerIndex <= 0 ||
+				message.targetWorkerIndex >= this.states.length
+			)
+				throw new Error("Worker sent an invalid checkpoint snapshot target");
+			this.sendControl(message.targetWorkerIndex, message);
+			return;
+		}
+		if (message.streamedStates?.size)
+			throw new Error("Worker sent an untargeted streamed checkpoint snapshot");
+		for (const peerIndex of this.states.keys()) {
+			if (peerIndex !== workerIndex) this.sendControl(peerIndex, message);
+		}
 	}
 
 	private requireCheckpointLeader(
@@ -806,6 +1001,14 @@ export class WorkerGroupCoordinator {
 	): void {
 		const workerError = describeWorkerError(error);
 		switch (type) {
+			case "checkpoint-stream-part-request":
+				this.checkpointPartTargets.delete(requestId);
+				this.replyWithError(this.pendingCheckpointParts, requestId, {
+					type: "checkpoint-stream-part-result",
+					requestId,
+					error: workerError,
+				});
+				return;
 			case "checkpoint-ack-request":
 				this.replyWithError(this.pendingCheckpointAcknowledgements, requestId, {
 					type: "checkpoint-ack-result",
@@ -851,6 +1054,8 @@ export class WorkerGroupCoordinator {
 	private finish(error?: Error, result?: WorkerGroupExecutionResult): void {
 		if (this.settled) return;
 		this.settled = true;
+		if (this.ownsRecoveryStore) void this.recoveryStore.close().catch(() => {});
+		else void this.recoveryStore.discardUnretainedParts().catch(() => {});
 		clearTimeout(this.cancelTimer);
 		this.abortListener?.();
 		this.exchangeCoordinator.close(
@@ -861,6 +1066,11 @@ export class WorkerGroupCoordinator {
 		}
 		this.pendingSavepoints.clear();
 		this.pendingCheckpointAcknowledgements.clear();
+		this.pendingCheckpointParts.clear();
+		for (const pending of this.pendingRecoveryParts.values())
+			pending.reject(error ?? new Error("Worker group completed"));
+		this.pendingRecoveryParts.clear();
+		this.checkpointPartTargets.clear();
 		this.pendingCheckpointCommits.clear();
 		this.pendingWatermarkAlignmentWaits.clear();
 		this.pendingWatermarkAlignmentStates.clear();
@@ -958,6 +1168,7 @@ function isRelayedRequest(message: {
 	readonly type: string;
 }): message is CheckpointMessage<RelayedRequestType> {
 	switch (message.type) {
+		case "checkpoint-stream-part-request":
 		case "checkpoint-ack-request":
 		case "checkpoint-commit-request":
 		case "watermark-alignment-wait-request":

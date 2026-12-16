@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PendingCheckpointState } from "../dist/stream/checkpoint-pending.js";
 import { submitWorkerGroup } from "../dist/stream/worker-process.js";
 import { WorkerRecoveryStorage } from "../dist/stream/worker-recovery-storage.js";
 import {
@@ -108,6 +109,53 @@ test("recovery storage propagates save failures before publishing a checkpoint",
 		).save({ checkpointId: 1n }),
 		/supervisor failed/u,
 	);
+});
+
+test("recovery storage shares a materialized snapshot with both stores", async () => {
+	const entries = new Map();
+	let closes = 0;
+	const pending = new PendingCheckpointState(undefined, {
+		template: { entries },
+		sections: [
+			{
+				entries,
+				async *read() {
+					yield ["key", 42];
+				},
+				close() {
+					closes++;
+				},
+			},
+		],
+	});
+	const snapshot = {
+		jobName: "job",
+		graphSignature: "graph",
+		checkpointId: 1n,
+		states: new Map([["operator:1", pending]]),
+		pendingSinkCommits: new Map(),
+	};
+	const saved = [];
+	const recovery = new WorkerRecoveryStorage(
+		{
+			async save(value) {
+				saved.push(value);
+			},
+			async load() {},
+		},
+		{
+			async storeRecoverySnapshot(value) {
+				saved.push(value);
+			},
+		},
+		undefined,
+	);
+	await recovery.save(snapshot);
+	assert.equal(saved[0], saved[1]);
+	assert.deepEqual(saved[0].states.get("operator:1"), {
+		entries: new Map([["key", 42]]),
+	});
+	assert.equal(closes, 1);
 });
 
 function verifyCommits(directory) {

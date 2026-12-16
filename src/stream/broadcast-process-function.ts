@@ -1,4 +1,5 @@
 import { mergeStreamElements } from "./async-iterable.js";
+import { captureCheckpointState } from "./checkpoint-pending.js";
 import {
 	checkpointStateKey,
 	withIsolatedCheckpointState,
@@ -147,7 +148,7 @@ export function broadcastProcessTransform<IN1, IN2, OUT>(
 					yield withIsolatedCheckpointState(
 						element,
 						stateKey,
-						stateBackend.snapshot(),
+						captureCheckpointState(stateBackend, context.signal),
 					);
 					continue;
 				}

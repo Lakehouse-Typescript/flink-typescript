@@ -212,6 +212,68 @@ test("split source adapter creates, checkpoints, controls, and closes a reader",
 	assert.equal(observed.enumeratorClosed, 1);
 });
 
+test("split source notifies the enumerator even if the reader fails", async () => {
+	const source = makeSplitSource(events());
+	const createReader = source.createReader.bind(source);
+	const createEnumerator = source.createEnumerator.bind(source);
+	const calls = [];
+	const readerFailure = new Error("reader failed");
+	const enumeratorFailure = new Error("enumerator failed");
+	let failEnumerator = false;
+	source.createReader = async (...args) => {
+		const reader = await createReader(...args);
+		for (const method of [
+			"notifyCheckpointComplete",
+			"notifyCheckpointAborted",
+		]) {
+			reader[method] = (id) => {
+				calls.push(["reader", method, id]);
+				throw readerFailure;
+			};
+		}
+		return reader;
+	};
+	source.createEnumerator = async (...args) => {
+		const enumerator = await createEnumerator(...args);
+		for (const method of [
+			"notifyCheckpointComplete",
+			"notifyCheckpointAborted",
+		]) {
+			enumerator[method] = (id) => {
+				calls.push(["enumerator", method, id]);
+				if (failEnumerator) throw enumeratorFailure;
+			};
+		}
+		return enumerator;
+	};
+	const sourceContext = context({
+		sourceReaderControl: new SourceReaderControlRouter(),
+	});
+	const [reader] = await toParallelCheckpointableSource(
+		source,
+	).createSubtaskSources(1, sourceContext, [undefined]);
+	try {
+		await assert.rejects(
+			reader.notifyCheckpointComplete(1n),
+			(error) => error === readerFailure,
+		);
+		failEnumerator = true;
+		await assert.rejects(reader.notifyCheckpointAborted(2n), (error) => {
+			assert.ok(error instanceof AggregateError);
+			assert.deepEqual(error.errors, [readerFailure, enumeratorFailure]);
+			return true;
+		});
+		assert.deepEqual(calls, [
+			["reader", "notifyCheckpointComplete", 1n],
+			["enumerator", "notifyCheckpointComplete", 1n],
+			["reader", "notifyCheckpointAborted", 2n],
+			["enumerator", "notifyCheckpointAborted", 2n],
+		]);
+	} finally {
+		await reader.close(sourceContext);
+	}
+});
+
 test("split sources create empty readers on workers without local subtasks", async () => {
 	const workerRuntime = {
 		workerCount: 2,

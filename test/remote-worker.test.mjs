@@ -757,7 +757,7 @@ test("remote relay accepts worker exchange messages and routes source requests",
 	try {
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 2,
+			protocolVersion: 3,
 			workerId: "remote-0",
 			token: group.endpoint.token,
 		});
@@ -871,7 +871,7 @@ test("remote worker source requests round-trip through the exchange coordinator"
 	try {
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 2,
+			protocolVersion: 3,
 			workerId: "remote-0",
 			token: group.endpoint.token,
 		});
@@ -988,7 +988,7 @@ test("remote registration rejects bad credentials and duplicate worker IDs", asy
 		const rejection = waitForMessage(channel, "remote-rejected");
 		await channel.send({
 			type: "remote-register",
-			protocolVersion: 2,
+			protocolVersion: 3,
 			workerId: "remote-0",
 			token,
 		});
@@ -1068,7 +1068,7 @@ test("remote relay rejects unregistered and incompatible clients and closes clea
 	});
 	await rejectedChannel.send({
 		type: "remote-register",
-		protocolVersion: 3,
+		protocolVersion: 4,
 		workerId: "remote-0",
 		token: "shared-secret",
 	});
@@ -1123,7 +1123,7 @@ test("remote relay fails workers that send an invalid client protocol message", 
 	});
 	await channel.send({
 		type: "remote-register",
-		protocolVersion: 2,
+		protocolVersion: 3,
 		workerId: "remote-0",
 		token: "shared-secret",
 	});

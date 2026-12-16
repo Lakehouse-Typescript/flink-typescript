@@ -443,7 +443,7 @@ export class CheckpointTriggerCoordinator {
 	): Promise<void> {
 		const listeners = [...this.checkpointListeners.keys()];
 		const results = await Promise.allSettled(
-			listeners.map((listener) => listener[method]?.(checkpointId)),
+			listeners.map(async (listener) => listener[method]?.(checkpointId)),
 		);
 		const errors = results.flatMap((result) =>
 			result.status === "rejected" ? [result.reason] : [],

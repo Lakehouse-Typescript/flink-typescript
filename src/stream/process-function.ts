@@ -2,6 +2,7 @@ import {
 	checkpointStateKey,
 	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
+import { captureCheckpointState } from "./checkpoint-pending.js";
 import { OperatorStateBackend } from "./managed-state.js";
 import type {
 	MaybePromise,
@@ -140,7 +141,7 @@ export function processFunctionTransform<IN, OUT>(
 					yield withIsolatedCheckpointState(
 						element,
 						stateKey,
-						stateBackend.snapshot(),
+						captureCheckpointState(stateBackend, context.signal),
 					);
 					continue;
 				}

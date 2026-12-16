@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { StreamExecutionEnvironment } from "../dist/index.js";
+import { ObservedInput } from "../dist/stream/observed-input.js";
 
 // A checkpointed asynchronous source pays for checkpoint requests once per
 // request, not once per record, and its saved state is still a copy taken
@@ -190,3 +191,49 @@ test("a source state with an own __proto__ key keeps it", async () => {
 	assert.equal(Object.getOwnPropertyDescriptor(state, "__proto__").value, 7);
 	assert.equal(Object.getPrototypeOf(state), Object.prototype);
 });
+
+for (const eventSource of [false, true]) {
+	test(`an idle ${eventSource ? "event" : "record"} source observes its pending read once`, {
+		timeout: 10_000,
+	}, async (t) => {
+		const listens = new WeakMap();
+		let mostListens = 0;
+		const listen = ObservedInput.prototype.listen;
+		ObservedInput.prototype.listen = function (listener) {
+			const count = (listens.get(this) ?? 0) + 1;
+			listens.set(this, count);
+			mostListens = Math.max(mostListens, count);
+			return listen.call(this, listener);
+		};
+		t.after(() => {
+			ObservedInput.prototype.listen = listen;
+		});
+		let completeRead;
+		const pendingRead = new Promise((resolve) => {
+			completeRead = () => resolve({ done: true, value: undefined });
+		});
+		let completed = 0;
+		const open = () => ({
+			next: () => pendingRead,
+			[Symbol.asyncIterator]() {
+				return this;
+			},
+		});
+		const source = {
+			checkpointMode: "request",
+			restoreState() {},
+			snapshotState: () => 0,
+			...(eventSource ? { openWithCheckpoints: open } : { open }),
+			notifyCheckpointComplete() {
+				if (++completed === 6) completeRead();
+			},
+		};
+		const env = new StreamExecutionEnvironment().enableCheckpointing({
+			intervalMs: 10,
+		});
+		env.fromSource(source, "idle").forEach(() => {});
+		await env.execute("idle-read-cost");
+		assert.ok(completed >= 6);
+		assert.ok(mostListens >= 6, "the same read is reused across checkpoints");
+	});
+}

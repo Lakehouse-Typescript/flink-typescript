@@ -5,7 +5,10 @@ import {
 	keyedProcessTransform,
 	rescaleKeyedProcessState,
 } from "../dist/stream/keyed-process-function.js";
-import { keyedValueToken } from "../dist/stream/managed-state.js";
+import {
+	keyedValueToken,
+	ValueStateDescriptor,
+} from "../dist/stream/managed-state.js";
 
 function processSnapshot(key, value, options = {}) {
 	const token = options.token ?? keyedValueToken(key);
@@ -167,6 +170,70 @@ test("keyed process forwards watermark status controls", async () => {
 		kind: "watermark",
 		timestamp: Number.POSITIVE_INFINITY,
 	});
+});
+
+test("keyed checkpoints isolate state, timers, and extension values from later updates", async () => {
+	let valueState;
+	const extensionState = { counts: [0] };
+	const processingTime = Date.now() + 60_000;
+	const transform = keyedProcessTransform(
+		({ key }) => key,
+		{
+			open(runtime) {
+				valueState = runtime.getState(new ValueStateDescriptor("value"));
+			},
+			processElement(value, context) {
+				valueState.update({ count: value.count });
+				extensionState.counts[0] = value.count;
+				const timers = context.timerService();
+				if (value.count === 1) {
+					timers.registerEventTimeTimer(20);
+					timers.registerProcessingTimeTimer(processingTime);
+				} else {
+					timers.deleteEventTimeTimer(20);
+					timers.deleteProcessingTimeTimer(processingTime);
+				}
+			},
+		},
+		() => 9,
+		undefined,
+		{ restore: () => extensionState, snapshot: (state) => state },
+	);
+	const checkpoint = (checkpointId) => ({
+		kind: "checkpoint",
+		checkpointId,
+		states: new Map(),
+	});
+	const output = await collect(
+		transform(
+			(async function* () {
+				yield { value: { key: "a", count: 1 } };
+				yield checkpoint(1n);
+				yield { value: { key: "a", count: 2 } };
+				yield checkpoint(2n);
+			})(),
+			transformContext(),
+		),
+	);
+	const [first, second] = output
+		.filter((element) => element.kind === "checkpoint")
+		.map((element) => element.states.get("operator:9"));
+	const token = keyedValueToken("a");
+	assert.deepEqual(first.state.entries.get(token).values.get("value"), {
+		count: 1,
+	});
+	assert.deepEqual(second.state.entries.get(token).values.get("value"), {
+		count: 2,
+	});
+	assert.deepEqual(first.timers.get(token).timestamps, new Set([20]));
+	assert.deepEqual(
+		first.processingTimers.get(token).timestamps,
+		new Set([processingTime]),
+	);
+	assert.equal(second.timers.size, 0);
+	assert.equal(second.processingTimers.size, 0);
+	assert.deepEqual(first.additionalState, { counts: [1] });
+	assert.deepEqual(second.additionalState, { counts: [2] });
 });
 
 test("keyed process restores and snapshots additional function state", async () => {

@@ -8,6 +8,7 @@ import type {
 	StreamExecutionResult,
 } from "./execution-environment.js";
 import type { WorkerGroupCoordinatorOptions } from "./worker-group-coordinator.js";
+import { WorkerRecoveryStore } from "./worker-recovery-store.js";
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
 import type {
 	WorkerControlMessage,
@@ -273,7 +274,7 @@ class WorkerGroupAttempt {
 		options: Omit<WorkerProcessOptions, "signal"> = {},
 		recovery: Pick<
 			WorkerGroupCoordinatorOptions,
-			"recoverySnapshot" | "lastCheckpointId" | "previousRestartStrategy"
+			"recoveryStore" | "lastCheckpointId" | "previousRestartStrategy"
 		> = {},
 	) {
 		if (children.length === 0) {
@@ -307,9 +308,6 @@ class WorkerGroupAttempt {
 	}
 	get cancellationTimedOut() {
 		return this.coordinator.cancellationTimedOut;
-	}
-	get recoverySnapshot() {
-		return this.coordinator.latestRecoverySnapshot;
 	}
 	get lastCheckpointId() {
 		return this.coordinator.lastCheckpointId;
@@ -376,6 +374,7 @@ export class RunningWorkerGroup {
 	private attempt: WorkerGroupAttempt;
 	private stopped = false;
 	private readonly stopping = new AbortController();
+	private readonly recoveryStore = new WorkerRecoveryStore();
 
 	/** @internal Use submitWorkerGroup to enable process relaunches. */
 	constructor(
@@ -385,8 +384,12 @@ export class RunningWorkerGroup {
 		private readonly options: Omit<WorkerProcessOptions, "signal"> = {},
 		private readonly spawn?: () => readonly ChildProcess[],
 	) {
-		this.attempt = new WorkerGroupAttempt(children, workers, signal, options);
-		this.completion = this.run(children);
+		this.attempt = new WorkerGroupAttempt(children, workers, signal, options, {
+			recoveryStore: this.recoveryStore,
+		});
+		this.completion = this.run(children).finally(() =>
+			this.recoveryStore.close(),
+		);
 	}
 
 	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
@@ -426,7 +429,6 @@ export class RunningWorkerGroup {
 				)
 					throw error;
 				restarts += 1;
-				const recovery = this.attempt.recoverySnapshot;
 				const lastCheckpointId = this.attempt.lastCheckpointId;
 				// No old worker may commit or publish after the next attempt starts.
 				this.attempt.close(error);
@@ -445,7 +447,7 @@ export class RunningWorkerGroup {
 					this.signal,
 					this.options,
 					{
-						...(recovery && { recoverySnapshot: recovery }),
+						recoveryStore: this.recoveryStore,
 						lastCheckpointId,
 						previousRestartStrategy: strategy,
 					},

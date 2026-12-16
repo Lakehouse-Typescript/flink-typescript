@@ -9,7 +9,18 @@ import {
 	isMissingFile,
 	syncDirectory,
 } from "./checkpoint-file-io.js";
+import {
+	checkpointSegments,
+	segmentLargeStateThreshold,
+} from "./checkpoint-segments.js";
 import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import { PendingCheckpointState } from "./checkpoint-pending.js";
+import {
+	decodeCheckpointStream,
+	encodeCheckpointStream,
+	isCheckpointStreamRoot,
+	verifyCheckpointStream,
+} from "./checkpoint-stream-format.js";
 
 export type CheckpointPhase = "prepared" | "complete";
 
@@ -35,6 +46,10 @@ export interface StoredCheckpointFile {
 	readonly descriptor: CheckpointDescriptor;
 	/** The snapshot of formats that store state inline (versions 1 and 2). */
 	readonly inline?: StreamCheckpointSnapshot;
+	/** Segment digests by full serialized-state digest, for version 4 files. */
+	readonly segments?: ReadonlyMap<string, readonly string[]>;
+	/** Part digests for streamed state roots in version 5 files. */
+	readonly streams?: ReadonlyMap<string, readonly string[]>;
 }
 
 interface ChunkedCheckpointManifest {
@@ -44,6 +59,15 @@ interface ChunkedCheckpointManifest {
 	readonly stateChunks: ReadonlyMap<string, string>;
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
 	readonly workerGroupWorkerCount?: number;
+}
+
+interface SegmentedCheckpointManifest extends ChunkedCheckpointManifest {
+	readonly segments: ReadonlyMap<string, readonly string[]>;
+}
+
+interface StreamedCheckpointManifest extends ChunkedCheckpointManifest {
+	readonly streams: ReadonlyMap<string, readonly string[]>;
+	readonly segments?: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -122,6 +146,61 @@ export interface EncodedCheckpoint {
 	readonly descriptor: CheckpointDescriptor;
 }
 
+interface EncodedState {
+	readonly value: unknown;
+	readonly digest: string;
+	readonly parts?: readonly string[];
+	readonly streamParts?: readonly string[];
+}
+
+/** Encodings reused between the prepared and completed phases of one checkpoint. */
+export type CheckpointEncodingCache = Map<string, EncodedState>;
+
+async function hasEncodedState(
+	cached: EncodedState,
+	directory: string,
+	chunks: VerifiedChunks,
+): Promise<boolean> {
+	for (const digest of cached.streamParts
+		? [cached.digest, ...cached.streamParts]
+		: (cached.parts ?? [cached.digest]))
+		if (!(await chunks.has(join(directory, `${digest}.bin`)))) return false;
+	return true;
+}
+
+const checkpointWriteConcurrency = 4;
+const checkpointWriteBatchBytes = 8 * 1024 * 1024;
+
+/** Waits for every write before propagating a failure to the checkpoint writer. */
+async function finishChunkWrites(
+	writes: readonly Promise<void>[],
+): Promise<void> {
+	const results = await Promise.allSettled(writes);
+	for (const result of results) {
+		if (result.status === "rejected") throw result.reason;
+	}
+}
+
+/** @internal Writes segments in bounded batches and preserves their order. */
+export async function writeStateSegments(
+	bytes: Uint8Array,
+	write: (bytes: Uint8Array, digest: string) => Promise<void>,
+): Promise<readonly string[]> {
+	const parts: string[] = [];
+	let writes: Promise<void>[] = [];
+	for (const segment of checkpointSegments(bytes)) {
+		const digest = contentDigest(segment);
+		parts.push(digest);
+		writes.push(write(segment, digest));
+		if (writes.length === checkpointWriteConcurrency) {
+			await finishChunkWrites(writes);
+			writes = [];
+		}
+	}
+	await finishChunkWrites(writes);
+	return parts;
+}
+
 /**
  * Writes each state value as a content-addressed chunk and returns the
  * manifest that references them. Chunks this process already verified are
@@ -131,16 +210,127 @@ export async function encodeCheckpoint(
 	snapshot: StreamCheckpointSnapshot,
 	chunkDirectory: string,
 	chunks: VerifiedChunks,
+	segmentLargeStates = false,
+	cache?: CheckpointEncodingCache,
+	streamSpillStates = false,
 ): Promise<EncodedCheckpoint> {
 	const stateChunks = new Map<string, string>();
+	const segments = new Map<string, readonly string[]>();
+	const streams = new Map<string, readonly string[]>();
+	const streamedStates = new Map<
+		PendingCheckpointState<unknown>,
+		{
+			readonly digest: string;
+			readonly parts: readonly string[];
+		}
+	>();
+	const written = new Set<string>();
+	const writes: Promise<void>[] = [];
+	let queuedBytes = 0;
 	let wroteChunks = false;
-	for (const [stateKey, state] of snapshot.states) {
-		const bytes = serialize(state);
-		const digest = contentDigest(bytes);
+	async function write(bytes: Uint8Array, digest: string): Promise<void> {
+		if (written.has(digest)) return;
+		written.add(digest);
 		if (await writeCheckpointChunk(bytes, digest, chunkDirectory, chunks)) {
 			wroteChunks = true;
 		}
-		stateChunks.set(stateKey, digest);
+	}
+	async function flushWrites(): Promise<void> {
+		const batch = writes.splice(0);
+		queuedBytes = 0;
+		await finishChunkWrites(batch);
+	}
+	function queueWrite(bytes: Uint8Array, digest: string): void {
+		const pending = write(bytes, digest);
+		// The batch reports errors after all writes settle.
+		void pending.catch(() => {});
+		writes.push(pending);
+		queuedBytes += bytes.byteLength;
+	}
+	try {
+		for (const [stateKey, state] of snapshot.states) {
+			const cached = cache?.get(stateKey);
+			if (
+				cached &&
+				Object.is(cached.value, state) &&
+				(await hasEncodedState(cached, chunkDirectory, chunks))
+			) {
+				stateChunks.set(stateKey, cached.digest);
+				if (cached.parts) segments.set(cached.digest, cached.parts);
+				if (cached.streamParts) {
+					streams.set(cached.digest, cached.streamParts);
+					if (state instanceof PendingCheckpointState)
+						streamedStates.set(state, {
+							digest: cached.digest,
+							parts: cached.streamParts,
+						});
+				}
+				continue;
+			}
+			const previousStream =
+				state instanceof PendingCheckpointState
+					? streamedStates.get(state)
+					: undefined;
+			if (previousStream) {
+				stateChunks.set(stateKey, previousStream.digest);
+				streams.set(previousStream.digest, previousStream.parts);
+				continue;
+			}
+			const plan =
+				streamSpillStates && state instanceof PendingCheckpointState
+					? state.takeStream()
+					: undefined;
+			if (plan) {
+				await flushWrites();
+				const encoded = await encodeCheckpointStream(plan, write);
+				const digest = contentDigest(encoded.bytes);
+				await write(encoded.bytes, digest);
+				streams.set(digest, encoded.parts);
+				streamedStates.set(state as PendingCheckpointState<unknown>, {
+					digest,
+					parts: encoded.parts,
+				});
+				stateChunks.set(stateKey, digest);
+				cache?.set(stateKey, {
+					value: state,
+					digest,
+					streamParts: encoded.parts,
+				});
+				continue;
+			}
+			const bytes = serialize(
+				state instanceof PendingCheckpointState ? await state.result : state,
+			);
+			const digest = contentDigest(bytes);
+			if (segmentLargeStates && bytes.length > segmentLargeStateThreshold) {
+				await flushWrites();
+				if (!segments.has(digest)) {
+					segments.set(digest, await writeStateSegments(bytes, write));
+				}
+			} else {
+				if (
+					writes.length &&
+					queuedBytes + bytes.byteLength > checkpointWriteBatchBytes
+				)
+					await flushWrites();
+				queueWrite(bytes, digest);
+				if (
+					writes.length === checkpointWriteConcurrency ||
+					queuedBytes >= checkpointWriteBatchBytes
+				)
+					await flushWrites();
+			}
+			stateChunks.set(stateKey, digest);
+			cache?.set(stateKey, {
+				value: state,
+				digest,
+				...(segments.has(digest) && { parts: segments.get(digest)! }),
+			});
+		}
+		await flushWrites();
+	} catch (error) {
+		await Promise.allSettled(writes);
+		throw error;
 	}
 	if (wroteChunks) await syncDirectory(chunkDirectory);
 	const manifest: ChunkedCheckpointManifest = {
@@ -153,12 +343,33 @@ export async function encodeCheckpoint(
 			workerGroupWorkerCount: snapshot.workerGroupWorkerCount,
 		}),
 	};
-	const manifestBytes = serialize({ formatVersion: 3, snapshot: manifest });
+	const manifestBytes = encodeManifest(manifest, segments, streams);
 	return {
 		manifestBytes,
 		manifestDigest: contentDigest(manifestBytes),
 		descriptor: describeManifest(manifest),
 	};
+}
+
+function encodeManifest(
+	manifest: ChunkedCheckpointManifest,
+	segments: ReadonlyMap<string, readonly string[]>,
+	streams: ReadonlyMap<string, readonly string[]>,
+): Uint8Array {
+	return serialize(
+		streams.size
+			? {
+					formatVersion: 5,
+					snapshot: {
+						...manifest,
+						streams,
+						...(segments.size && { segments }),
+					},
+				}
+			: segments.size
+				? { formatVersion: 4, snapshot: { ...manifest, segments } }
+				: { formatVersion: 3, snapshot: manifest },
+	);
 }
 
 /** Returns true when the chunk file was written. */
@@ -232,14 +443,35 @@ export function parseCheckpointFile(
 		readonly snapshot?: unknown;
 	} | null;
 	const bytesDigest = contentDigest(bytes);
-	if (value?.formatVersion === 3) {
+	if (
+		value?.formatVersion === 3 ||
+		value?.formatVersion === 4 ||
+		value?.formatVersion === 5
+	) {
 		if (
 			!isChunkedCheckpointManifest(value.snapshot) ||
+			(value.formatVersion === 4 &&
+				!isSegmentedCheckpointManifest(value.snapshot)) ||
+			(value.formatVersion === 5 &&
+				!isStreamedCheckpointManifest(value.snapshot)) ||
 			value.snapshot.jobName !== jobName
 		) {
 			throw new InvalidCheckpointFileError(jobName);
 		}
-		return { path, bytesDigest, descriptor: describeManifest(value.snapshot) };
+		return {
+			path,
+			bytesDigest,
+			descriptor: describeManifest(value.snapshot),
+			...(value.formatVersion === 4 && {
+				segments: (value.snapshot as SegmentedCheckpointManifest).segments,
+			}),
+			...(value.formatVersion === 5 && {
+				streams: (value.snapshot as StreamedCheckpointManifest).streams,
+				...((value.snapshot as StreamedCheckpointManifest).segments && {
+					segments: (value.snapshot as StreamedCheckpointManifest).segments!,
+				}),
+			}),
+		};
 	}
 	if (value?.formatVersion !== 1 && value?.formatVersion !== 2) {
 		throw new InvalidCheckpointFileError(jobName);
@@ -264,27 +496,32 @@ export async function materializeCheckpoint(
 	file: StoredCheckpointFile,
 	chunkDirectory: string,
 	chunks: VerifiedChunks,
+	stateKeys?: ReadonlySet<string>,
+	openStream?: (root: Uint8Array, parts: readonly string[]) => Promise<unknown>,
 ): Promise<StreamCheckpointSnapshot> {
-	if (file.inline) return file.inline;
+	if (file.inline) {
+		if (!stateKeys) return file.inline;
+		const states = new Map<string, unknown>();
+		for (const key of stateKeys)
+			if (file.inline.states.has(key))
+				states.set(key, file.inline.states.get(key));
+		return { ...file.inline, states };
+	}
 	const { descriptor } = file;
 	const states = new Map<string, unknown>();
 	for (const [stateKey, digest] of descriptor.stateDigests) {
-		const path = join(chunkDirectory, `${digest}.bin`);
-		let bytes: Uint8Array;
-		try {
-			bytes = await readFile(path);
-		} catch (cause) {
-			throw new InvalidCheckpointFileError(descriptor.jobName, cause);
-		}
-		if (contentDigest(bytes) !== digest) {
-			throw new InvalidCheckpointFileError(descriptor.jobName);
-		}
-		try {
-			states.set(stateKey, deserialize(bytes));
-		} catch (cause) {
-			throw new InvalidCheckpointFileError(descriptor.jobName, cause);
-		}
-		await chunks.add(path);
+		if (stateKeys && !stateKeys.has(stateKey)) continue;
+		states.set(
+			stateKey,
+			await readCheckpointState(
+				file,
+				digest,
+				chunkDirectory,
+				chunks,
+				true,
+				openStream,
+			),
+		);
 	}
 	return {
 		jobName: descriptor.jobName,
@@ -296,6 +533,167 @@ export async function materializeCheckpoint(
 			workerGroupWorkerCount: descriptor.workerGroupWorkerCount,
 		}),
 	};
+}
+
+/** Validates a checkpoint without retaining its streamed state values. */
+export async function verifyCheckpoint(
+	file: StoredCheckpointFile,
+	chunkDirectory: string,
+	chunks: VerifiedChunks,
+): Promise<void> {
+	if (file.inline) return;
+	for (const digest of file.descriptor.stateDigests.values()) {
+		await readCheckpointState(file, digest, chunkDirectory, chunks, false);
+	}
+}
+
+async function readCheckpointState(
+	file: StoredCheckpointFile,
+	digest: string,
+	chunkDirectory: string,
+	chunks: VerifiedChunks,
+	materialize: boolean,
+	openStream?: (root: Uint8Array, parts: readonly string[]) => Promise<unknown>,
+): Promise<unknown> {
+	const { jobName } = file.descriptor;
+	const streamParts = file.streams?.get(digest);
+	if (streamParts) {
+		try {
+			const root = await readVerifiedChunk(
+				digest,
+				jobName,
+				chunkDirectory,
+				chunks,
+			);
+			const read = (part: string) =>
+				readVerifiedChunk(part, jobName, chunkDirectory, chunks);
+			if (materialize && openStream) return await openStream(root, streamParts);
+			return materialize
+				? await decodeCheckpointStream(root, streamParts, read)
+				: await verifyCheckpointStream(root, streamParts, read);
+		} catch (cause) {
+			if (cause instanceof InvalidCheckpointFileError) throw cause;
+			throw new InvalidCheckpointFileError(jobName, cause);
+		}
+	}
+	const parts = file.segments?.get(digest);
+	const bytes = parts
+		? await readSegmentedState(parts, digest, jobName, chunkDirectory, chunks)
+		: await readVerifiedChunk(digest, jobName, chunkDirectory, chunks);
+	try {
+		const state: unknown = deserialize(bytes);
+		if (file.streams && isCheckpointStreamRoot(state))
+			throw new Error("Checkpoint stream reference is missing");
+		return state;
+	} catch (cause) {
+		throw new InvalidCheckpointFileError(jobName, cause);
+	}
+}
+
+async function readVerifiedChunk(
+	digest: string,
+	jobName: string,
+	directory: string,
+	chunks: VerifiedChunks,
+): Promise<Buffer> {
+	const path = join(directory, `${digest}.bin`);
+	let bytes: Buffer;
+	try {
+		bytes = await readFile(path);
+	} catch (cause) {
+		throw new InvalidCheckpointFileError(jobName, cause);
+	}
+	if (contentDigest(bytes) !== digest)
+		throw new InvalidCheckpointFileError(jobName);
+	await chunks.add(path);
+	return bytes;
+}
+
+async function readSegmentedState(
+	parts: readonly string[],
+	digest: string,
+	jobName: string,
+	directory: string,
+	chunks: VerifiedChunks,
+): Promise<Buffer> {
+	let length = 0;
+	const sizes: number[] = [];
+	try {
+		for (const part of parts) {
+			const size = (await stat(join(directory, `${part}.bin`))).size;
+			sizes.push(size);
+			length += size;
+			if (!Number.isSafeInteger(length)) {
+				throw new RangeError("State is too large");
+			}
+		}
+	} catch (cause) {
+		throw new InvalidCheckpointFileError(jobName, cause);
+	}
+	let bytes: Buffer;
+	try {
+		bytes = Buffer.allocUnsafe(length);
+	} catch (cause) {
+		throw new InvalidCheckpointFileError(jobName, cause);
+	}
+	let offset = 0;
+	for (const [index, part] of parts.entries()) {
+		const size = sizes[index]!;
+		await readSegmentInto(
+			part,
+			jobName,
+			directory,
+			chunks,
+			bytes,
+			offset,
+			size,
+		);
+		offset += size;
+	}
+	if (contentDigest(bytes) !== digest)
+		throw new InvalidCheckpointFileError(jobName);
+	return bytes;
+}
+
+/** Reads a verified segment directly into the assembled state buffer. */
+async function readSegmentInto(
+	digest: string,
+	jobName: string,
+	directory: string,
+	chunks: VerifiedChunks,
+	bytes: Buffer,
+	offset: number,
+	size: number,
+): Promise<void> {
+	const path = join(directory, `${digest}.bin`);
+	try {
+		const handle = await open(path, "r");
+		try {
+			let read = 0;
+			while (read < size) {
+				const result = await handle.read(
+					bytes,
+					offset + read,
+					size - read,
+					read,
+				);
+				if (result.bytesRead === 0) throw new Error("Segment was truncated");
+				read += result.bytesRead;
+			}
+			// A file can grow after its size was measured.
+			if ((await handle.stat()).size !== size) {
+				throw new Error("Segment size changed");
+			}
+		} finally {
+			await closeFileHandleQuietly(handle);
+		}
+		if (contentDigest(bytes.subarray(offset, offset + size)) !== digest) {
+			throw new Error("Segment digest changed");
+		}
+		await chunks.add(path);
+	} catch (cause) {
+		throw new InvalidCheckpointFileError(jobName, cause);
+	}
 }
 
 /** Returns the chunk digests referenced by a chunked checkpoint file. */
@@ -319,6 +717,26 @@ export async function readReferencedChunkDigests(
 		readonly formatVersion?: unknown;
 		readonly snapshot?: unknown;
 	} | null;
+	if (
+		value?.formatVersion === 5 &&
+		isStreamedCheckpointManifest(value.snapshot)
+	) {
+		const { stateChunks, streams, segments } = value.snapshot;
+		return [...stateChunks.values()].flatMap((digest) =>
+			streams.has(digest)
+				? [digest, ...streams.get(digest)!]
+				: (segments?.get(digest) ?? [digest]),
+		);
+	}
+	if (
+		value?.formatVersion === 4 &&
+		isSegmentedCheckpointManifest(value.snapshot)
+	) {
+		const { stateChunks, segments } = value.snapshot;
+		return [...stateChunks.values()].flatMap(
+			(digest) => segments.get(digest) ?? [digest],
+		);
+	}
 	return value?.formatVersion === 3 &&
 		isChunkedCheckpointManifest(value.snapshot)
 		? [...value.snapshot.stateChunks.values()]
@@ -376,6 +794,49 @@ function isChunkedCheckpointManifest(
 		(manifest.workerGroupWorkerCount === undefined ||
 			(Number.isSafeInteger(manifest.workerGroupWorkerCount) &&
 				manifest.workerGroupWorkerCount > 1))
+	);
+}
+
+function isSegmentedCheckpointManifest(
+	value: unknown,
+): value is SegmentedCheckpointManifest {
+	if (!isChunkedCheckpointManifest(value)) return false;
+	const manifest = value as Partial<SegmentedCheckpointManifest>;
+	if (!(manifest.segments instanceof Map)) return false;
+	const roots = new Set(value.stateChunks.values());
+	return [...manifest.segments].every(
+		([digest, parts]) =>
+			roots.has(digest) &&
+			Array.isArray(parts) &&
+			parts.length > 0 &&
+			parts.every(
+				(part) => typeof part === "string" && /^[a-f0-9]{64}$/u.test(part),
+			),
+	);
+}
+
+function isStreamedCheckpointManifest(
+	value: unknown,
+): value is StreamedCheckpointManifest {
+	if (!isChunkedCheckpointManifest(value)) return false;
+	const manifest = value as Partial<StreamedCheckpointManifest>;
+	if (!(manifest.streams instanceof Map)) return false;
+	const roots = new Set(value.stateChunks.values());
+	const validDigest = (digest: unknown) =>
+		typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest);
+	if (
+		![...manifest.streams].every(
+			([root, parts]) =>
+				roots.has(root) && Array.isArray(parts) && parts.every(validDigest),
+		)
+	)
+		return false;
+	return (
+		manifest.segments === undefined ||
+		(isSegmentedCheckpointManifest({ ...value, segments: manifest.segments }) &&
+			[...manifest.segments.keys()].every(
+				(root) => !manifest.streams!.has(root),
+			))
 	);
 }
 

@@ -3,6 +3,10 @@ import test from "node:test";
 import { StreamExecutionEnvironment } from "../dist/index.js";
 import { kafkaSink, kafkaSource } from "../dist/stream/kafka-connector.js";
 import { MetricRegistry } from "../dist/stream/metrics.js";
+import { readSourceInput } from "../dist/stream/source-runtime.js";
+import { SourceReaderControlRouter } from "../dist/stream/source-reader-control.js";
+import { generateSplitAwareWatermarks } from "../dist/stream/source-watermarks.js";
+import { WatermarkStrategy } from "../dist/stream/watermarks.js";
 
 function sourceContext(executionId, overrides = {}) {
 	return {
@@ -109,6 +113,7 @@ test("Kafka source bounds buffering and commits the checkpointed next offsets", 
 		value: {
 			kind: "record",
 			value: "first",
+			splitId: '["events",2]',
 			timestamp: 1_700_000_000_000,
 		},
 		done: false,
@@ -361,12 +366,153 @@ class CrashReportingConsumer extends FakeConsumer {
 	}
 
 	/** Reports that the consumer joined its group again after a rebalance. */
-	rejoin() {
+	rejoin(memberAssignment) {
 		for (const listener of this.listeners.get("consumer.group_join") ?? []) {
-			listener({ payload: { groupId: "group", memberId: "member" } });
+			listener({
+				payload: { groupId: "group", memberId: "member", memberAssignment },
+			});
 		}
 	}
 }
+
+test("Kafka partitions register watermark progress and route alignment controls", async () => {
+	const consumer = new CrashReportingConsumer();
+	const controls = [];
+	let remoteControl;
+	let remoteClosed = false;
+	consumer.pause = (topics) => controls.push(["pause", topics]);
+	consumer.resume = (topics) => controls.push(["resume", topics]);
+	const router = new SourceReaderControlRouter();
+	const context = sourceContext("kafka-partition-watermarks", {
+		sourceReaderControl: router,
+		workerRuntime: {
+			workerIndex: 1,
+			workerCount: 2,
+			exchange: {
+				registerSourceReader(id, index, handler) {
+					assert.deepEqual([id, index], [7, 0]);
+					remoteControl = handler;
+					return () => {
+						remoteClosed = true;
+					};
+				},
+			},
+		},
+	});
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	const reader = readSourceInput(7, source, context)[Symbol.asyncIterator]();
+	const first = reader.next();
+	while (!consumer.runOptions)
+		await new Promise((resolve) => setImmediate(resolve));
+	consumer.rejoin({ events: [0, 1] });
+	assert.deepEqual((await first).value, {
+		kind: "watermark-status",
+		status: "active",
+		sourceSplitId: '["events",0]',
+		sourceOperatorId: 7,
+		sourceSubtaskIndex: 0,
+	});
+	assert.equal((await reader.next()).value.sourceSplitId, '["events",1]');
+	await emitPartition(consumer, 1, [kafkaMessage(3, "slow")]);
+	assert.deepEqual((await reader.next()).value, {
+		value: "slow",
+		timestamp: 1_700_000_000_000,
+		sourceSplitId: '["events",1]',
+		sourceOperatorId: 7,
+		sourceSubtaskIndex: 0,
+	});
+	await router.pauseOrResumeSplits(
+		7,
+		0,
+		['["events",1]', '["other",2]'],
+		['["events",0]'],
+	);
+	assert.deepEqual(controls, [
+		[
+			"pause",
+			[
+				{ topic: "events", partitions: [1] },
+				{ topic: "other", partitions: [2] },
+			],
+		],
+		["resume", [{ topic: "events", partitions: [0] }]],
+	]);
+	await remoteControl({
+		kind: "pause-resume",
+		splitsToPause: [],
+		splitsToResume: ['["events",2]'],
+	});
+	assert.deepEqual(controls.at(-1), [
+		"resume",
+		[{ topic: "events", partitions: [2] }],
+	]);
+	await assert.rejects(
+		remoteControl({ kind: "event", event: null }),
+		/Unexpected action/u,
+	);
+	await assert.rejects(
+		router.pauseOrResumeSplits(7, 0, ["invalid"], []),
+		SyntaxError,
+	);
+	await assert.rejects(
+		router.pauseOrResumeSplits(7, 0, ['["events",-1]'], []),
+		/Invalid Kafka split/u,
+	);
+	consumer.rejoin({ events: [1, 2] });
+	assert.equal((await reader.next()).value.status, "idle");
+	assert.equal((await reader.next()).value.sourceSplitId, '["events",2]');
+	delete consumer.pause;
+	delete consumer.resume;
+	await assert.rejects(
+		router.pauseOrResumeSplits(7, 0, ['["events",1]'], []),
+		/pausing/u,
+	);
+	await assert.rejects(
+		router.pauseOrResumeSplits(7, 0, [], ['["events",1]']),
+		/resuming/u,
+	);
+	await reader.return();
+	assert.equal(remoteClosed, true);
+	await assert.rejects(
+		router.pauseOrResumeSplits(7, 0, ['["events",1]'], []),
+		/unavailable/u,
+	);
+});
+
+test("a fast Kafka partition cannot advance past a quiet assigned partition", async () => {
+	const consumer = new CrashReportingConsumer();
+	const context = sourceContext("kafka-watermark-minimum");
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	const input = readSourceInput(7, source, context);
+	const reader = generateSplitAwareWatermarks(
+		input,
+		context,
+		WatermarkStrategy.forBoundedOutOfOrderness(0),
+		8,
+	)[Symbol.asyncIterator]();
+	const first = reader.next();
+	while (!consumer.runOptions)
+		await new Promise((resolve) => setImmediate(resolve));
+	consumer.rejoin({ events: [0, 1] });
+	await emitPartition(consumer, 0, [kafkaMessage(0, "fast", "100")]);
+	assert.equal((await first).value.value, "fast");
+	const second = reader.next();
+	await emitPartition(consumer, 1, [kafkaMessage(0, "slow", "10")]);
+	assert.equal((await second).value.value, "slow");
+	assert.deepEqual((await reader.next()).value, {
+		kind: "watermark",
+		timestamp: 9,
+	});
+	await reader.return();
+});
 
 test("Kafka source keeps reading across a consumer crash that KafkaJS restarts", {
 	timeout: 10_000,
@@ -1069,11 +1215,19 @@ test("Kafka source applies consumer settings, skips stale batches, and drops inv
 
 	const iterator = input[Symbol.asyncIterator]();
 	assert.deepEqual(await iterator.next(), {
-		value: { kind: "record", value: "missing-timestamp" },
+		value: {
+			kind: "record",
+			value: "missing-timestamp",
+			splitId: '["events",2]',
+		},
 		done: false,
 	});
 	assert.deepEqual(await iterator.next(), {
-		value: { kind: "record", value: "invalid-timestamp" },
+		value: {
+			kind: "record",
+			value: "invalid-timestamp",
+			splitId: '["events",2]',
+		},
 		done: false,
 	});
 	await iterator.return();
@@ -1107,7 +1261,12 @@ test("Kafka source ignores each rebalance error and continues consuming", async 
 	}
 	assert.deepEqual(await consumer.emit([kafkaMessage(4, "ready")]), ["4"]);
 	assert.deepEqual(await iterator.next(), {
-		value: { kind: "record", value: "ready", timestamp: 1_700_000_000_000 },
+		value: {
+			kind: "record",
+			value: "ready",
+			timestamp: 1_700_000_000_000,
+			splitId: '["events",2]',
+		},
 		done: false,
 	});
 

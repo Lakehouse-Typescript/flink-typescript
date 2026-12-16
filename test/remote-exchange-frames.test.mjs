@@ -56,6 +56,7 @@ async function publishToPeer(sends, maxFrameBytes) {
 		maxFrameBytes,
 	});
 	const deliveries = [];
+	const acknowledgements = [];
 	const assigned = new Promise((resolve) => {
 		peer.onMessage(async (message) => {
 			if (message.type === "remote-assigned") {
@@ -68,12 +69,18 @@ async function publishToPeer(sends, maxFrameBytes) {
 					deliveryId: message.deliveryId,
 					sourceWorker: message.sourceWorker,
 				});
+			} else if (message.type === "checkpoint-ack-request") {
+				acknowledgements.push(message);
+				await peer.send({
+					type: "checkpoint-ack-result",
+					requestId: message.requestId,
+				});
 			}
 		});
 	});
 	await peer.send({
 		type: "remote-register",
-		protocolVersion: 2,
+		protocolVersion: 3,
 		workerId: "remote-0",
 		token: group.endpoint.token,
 	});
@@ -92,7 +99,7 @@ async function publishToPeer(sends, maxFrameBytes) {
 	if (!outcome.failure) group.close(new Error("test finished"));
 	const groupFailure = await groupOutcome;
 	peer.close();
-	return { deliveries, ...outcome, groupFailure };
+	return { deliveries, acknowledgements, ...outcome, groupFailure };
 }
 
 function records(count, payloadBytes, onRead) {
@@ -181,7 +188,7 @@ test("a remote record larger than a frame names maxFrameBytes", async () => {
 	assert.match(sideOutput.failure.message, /Raise maxFrameBytes/u);
 });
 
-test("checkpoint state larger than a frame names the checkpoint and its operators", async () => {
+test("checkpoint state larger than a frame reaches another worker", async () => {
 	const barrier = {
 		kind: "checkpoint",
 		checkpointId: 7n,
@@ -191,27 +198,16 @@ test("checkpoint state larger than a frame names the checkpoint and its operator
 			["orders-sink", { pending: [] }],
 		]),
 	};
-	const { deliveries, failure, groupFailure } = await publishToPeer(
+	const { deliveries, failure } = await publishToPeer(
 		[{ batch: records(2, 10) }, { element: barrier }],
 		16_384,
 	);
-	assert.equal(deliveries.length, 1, "the records before the barrier arrive");
-	assert.equal(failure.name, "RangeError");
-	assert.match(
-		failure.message,
-		/^Checkpoint 7 state does not fit a worker network frame: the barrier to worker 0 is \d+ bytes, over the maxFrameBytes limit of 16384 bytes\. Largest states: operator:3:0 of Keyed Totals, \d+ bytes; .*source:1:0 of Orders, \d+ bytes.*\. Raise maxFrameBytes in the startRemoteWorkerGroup\(\) options/u,
-	);
-	assert.match(failure.message, /orders-sink, \d+ bytes/u);
-
-	// The relay sees the same error, with its cause, from the worker's report.
-	assert.equal(groupFailure.name, "RangeError");
-	assert.equal(groupFailure.message, failure.message);
-	assert.equal(groupFailure.cause.name, "RangeError");
-	assert.equal(groupFailure.cause.maxFrameBytes, 16_384);
-	assert.ok(groupFailure.cause.messageBytes > 16_384);
+	assert.equal(failure, undefined);
+	assert.equal(deliveries.length, 2);
+	assert.deepEqual(deliveries[1].payload.element, barrier);
 });
 
-test("checkpoint requests that carry state larger than a frame name the checkpoint", async () => {
+test("checkpoint acknowledgements larger than a frame reach the leader", async () => {
 	const barrier = {
 		kind: "checkpoint",
 		checkpointId: 9n,
@@ -221,18 +217,9 @@ test("checkpoint requests that carry state larger than a frame name the checkpoi
 		[{ acknowledge: { sinkId: 2, barrier } }],
 		16_384,
 	);
-	assert.match(
-		acknowledgement.failure.message,
-		/^Checkpoint 9 state does not fit a worker network frame: the acknowledgement from sink 2 is \d+ bytes.*operator:3:0 of Keyed Totals/u,
-	);
-	const commit = await publishToPeer(
-		[{ commit: { sinkId: 4, barrier } }],
-		16_384,
-	);
-	assert.match(
-		commit.failure.message,
-		/^Checkpoint 9 state does not fit a worker network frame: the commit request for sink 4 to worker 0 is \d+ bytes/u,
-	);
+	assert.equal(acknowledgement.failure, undefined);
+	assert.equal(acknowledgement.acknowledgements.length, 1);
+	assert.deepEqual(acknowledgement.acknowledgements[0].barrier, barrier);
 });
 
 test("a transport that measures messages still gets batches split to fit", async () => {

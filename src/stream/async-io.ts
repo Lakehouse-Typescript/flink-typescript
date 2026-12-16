@@ -1,7 +1,8 @@
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import { closeAsyncIteratorWithoutWaiting } from "./async-iterable.js";
 import {
 	closeUserFunction,
@@ -735,7 +736,7 @@ function asyncWaitSnapshot<IN, OUT>(
 		kind: "async-wait",
 		version: 1,
 		functionState: run.stateBackend.snapshot(),
-		pendingRecords,
+		pendingRecords: cloneCheckpointState(pendingRecords),
 	};
 }
 
@@ -746,7 +747,11 @@ function releaseAsyncWaitFence<IN, OUT>(
 	const control = run.fence!;
 	run.fence = undefined;
 	return isStreamCheckpointBarrier(control)
-		? withCheckpointState(control, run.stateKey, asyncWaitSnapshot(run, []))
+		? withIsolatedCheckpointState(
+				control,
+				run.stateKey,
+				asyncWaitSnapshot(run, []),
+			)
 		: (control as StreamElement<OUT>);
 }
 
@@ -773,7 +778,7 @@ function acceptAsyncWaitInput<IN, OUT>(
 			run.fence = element;
 			return undefined;
 		}
-		return withCheckpointState(
+		return withIsolatedCheckpointState(
 			element,
 			run.stateKey,
 			asyncWaitSnapshot(

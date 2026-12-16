@@ -4,9 +4,13 @@ import {
 } from "./async-iterable.js";
 import {
 	checkpointStateKey,
-	withCheckpointState,
+	withIsolatedCheckpointState,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	captureCheckpointState,
+	mapCheckpointState,
+} from "./checkpoint-pending.js";
 import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
 	closeUserFunction,
@@ -15,6 +19,7 @@ import {
 import type { KeyedRichFunction } from "./rich-functions.js";
 import {
 	isKeyedStateSnapshot,
+	isKeyedStateSnapshotHeader,
 	isOperatorStateSnapshot,
 	KeyedStateBackend,
 	keyedValueToken,
@@ -24,6 +29,11 @@ import type {
 	KeyedStateKind,
 	KeyedStateSnapshot,
 } from "./managed-state.js";
+import {
+	enabledTtlConfigurations,
+	mergeStateTtlConfigurations,
+	type ResolvedStateTtlConfig,
+} from "./state-ttl.js";
 import {
 	isStreamCheckpointBarrier,
 	isStreamControlElement,
@@ -94,6 +104,24 @@ export interface KeyedTimerService extends EventTimeTimerService {
 	 * @throws RangeError when `timestamp` is not a safe integer.
 	 */
 	deleteProcessingTimeTimer(timestamp: number): void;
+}
+
+const terminalEventTimeTimer = Symbol("terminalEventTimeTimer");
+
+type InternalKeyedTimerService = KeyedTimerService & {
+	[terminalEventTimeTimer](enabled: boolean): void;
+};
+
+/** @internal Schedule or remove a timer for the terminal watermark. */
+export function setTerminalEventTimeTimer(
+	service: KeyedTimerService,
+	enabled: boolean,
+): void {
+	const setTimer = (service as InternalKeyedTimerService)[
+		terminalEventTimeTimer
+	];
+	if (!setTimer) throw new Error("Terminal event-time timers are unavailable");
+	setTimer(enabled);
 }
 
 /** Context of one `KeyedProcessFunction.processElement()` call. */
@@ -286,7 +314,7 @@ class KeyedTimers<K> {
 	);
 
 	constructor(snapshot: KeyedProcessSnapshot<K> | undefined) {
-		this.eventTimers = cloneTimers(snapshot?.timers);
+		this.eventTimers = cloneTimers(snapshot?.timers, true);
 		this.processingTimers = cloneTimers(snapshot?.processingTimers);
 		for (const [timers, queue] of [
 			[this.eventTimers, this.eventQueue],
@@ -314,8 +342,12 @@ class KeyedTimers<K> {
 	timerService(key: K): KeyedTimerService {
 		const token = keyedValueToken(key);
 		const stableKey = cloneCheckpointState(key);
-		const register = (domain: TimeDomain, timestamp: number) => {
-			validateTimerTimestamp(timestamp);
+		const register = (
+			domain: TimeDomain,
+			timestamp: number,
+			terminal = false,
+		) => {
+			validateTimerTimestamp(timestamp, terminal);
 			const timers = this.domainTimers(domain);
 			let bucket = timers.get(token);
 			if (!bucket) {
@@ -327,8 +359,12 @@ class KeyedTimers<K> {
 			this.domainQueue(domain).push({ token, timestamp });
 			if (domain === "processing-time") this.scheduler.update();
 		};
-		const remove = (domain: TimeDomain, timestamp: number) => {
-			validateTimerTimestamp(timestamp);
+		const remove = (
+			domain: TimeDomain,
+			timestamp: number,
+			terminal = false,
+		) => {
+			validateTimerTimestamp(timestamp, terminal);
 			const timers = this.domainTimers(domain);
 			const bucket = timers.get(token);
 			if (!bucket?.timestamps.delete(timestamp)) return;
@@ -336,7 +372,7 @@ class KeyedTimers<K> {
 			this.domainQueue(domain).remove(scheduledTimerKey({ token, timestamp }));
 			if (domain === "processing-time") this.scheduler.update();
 		};
-		return {
+		const service: InternalKeyedTimerService = {
 			currentProcessingTime: () => Date.now(),
 			currentWatermark: () => this.currentWatermark,
 			registerEventTimeTimer: (timestamp) => register("event-time", timestamp),
@@ -345,7 +381,12 @@ class KeyedTimers<K> {
 				register("processing-time", timestamp),
 			deleteProcessingTimeTimer: (timestamp) =>
 				remove("processing-time", timestamp),
+			[terminalEventTimeTimer]: (enabled) => {
+				if (enabled) register("event-time", Number.POSITIVE_INFINITY, true);
+				else remove("event-time", Number.POSITIVE_INFINITY, true);
+			},
 		};
+		return service;
 	}
 
 	/** Fires every timer of `timeDomain` that is due at `time`, in order. */
@@ -430,6 +471,35 @@ export type KeyedProcessAdditionalStateRescaler = (
 	newParallelism: number,
 ) => ReadonlyMap<number | undefined, unknown>;
 
+function captureKeyedProcessState<K>(
+	backend: KeyedStateBackend<K>,
+	timers: KeyedTimers<K>,
+	signal: AbortSignal,
+	extension: KeyedProcessStateExtension | undefined,
+	additionalState: unknown,
+) {
+	const state = captureCheckpointState(backend, signal);
+	const metadata = {
+		version: 1 as const,
+		timers: cloneCheckpointState(timers.eventTimers),
+		processingTimers: cloneCheckpointState(timers.processingTimers),
+		...(extension && {
+			additionalState: cloneCheckpointState(
+				extension.snapshot(additionalState),
+			),
+		}),
+		currentWatermark: timers.currentWatermark,
+	};
+	return mapCheckpointState(
+		state,
+		(value) =>
+			({
+				...metadata,
+				state: value,
+			}) satisfies KeyedProcessSnapshot<K>,
+	);
+}
+
 export function keyedProcessTransform<K, I, O>(
 	selector: (value: I) => MaybePromise<K>,
 	processor: KeyedProcessFunction<K, I, O>,
@@ -446,9 +516,8 @@ export function keyedProcessTransform<K, I, O>(
 			getOperatorId(),
 			subtaskIndex,
 		);
-		const snapshot = readSnapshot<K>(context.restoredState.get(stateKey));
-		const additionalState = stateExtension?.restore(snapshot?.additionalState);
-		const stateBackend = new KeyedStateBackend<K>(
+		const snapshot = readSnapshot<K>(context.restoredState.get(stateKey), true);
+		const stateBackend = await KeyedStateBackend.restore<K>(
 			snapshot?.state,
 			subtaskMetricGroup(context.metricGroup, subtaskIndex),
 			// Use this subtask's index, not the operator context's: parallel keyed
@@ -459,7 +528,9 @@ export function keyedProcessTransform<K, I, O>(
 				subtaskIndex,
 				"keyed-state",
 			),
+			context.signal,
 		);
+		const additionalState = stateExtension?.restore(snapshot?.additionalState);
 		const timers = new KeyedTimers<K>(snapshot);
 		const fireDue = (time: number, timeDomain: TimeDomain) =>
 			timers.fireDue(time, timeDomain, processor, stateBackend);
@@ -513,16 +584,17 @@ export function keyedProcessTransform<K, I, O>(
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
 					if (element.isTerminal) yield* finishEventTime();
-					yield withCheckpointState(element, stateKey, {
-						version: 1,
-						state: stateBackend.snapshot(),
-						timers: timers.eventTimers,
-						processingTimers: timers.processingTimers,
-						...(stateExtension && {
-							additionalState: stateExtension.snapshot(additionalState),
-						}),
-						currentWatermark: timers.currentWatermark,
-					} satisfies KeyedProcessSnapshot<K>);
+					yield withIsolatedCheckpointState(
+						element,
+						stateKey,
+						captureKeyedProcessState(
+							stateBackend,
+							timers,
+							context.signal,
+							stateExtension,
+							additionalState,
+						),
+					);
 					continue;
 				}
 				if (isStreamWatermark(element)) {
@@ -615,14 +687,15 @@ export function keyedRichOperatorTransform<
 					"that state",
 			);
 		}
-		const stateBackend = new KeyedStateBackend<K>(
-			readSnapshot<K>(restored)?.state,
+		const stateBackend = await KeyedStateBackend.restore<K>(
+			readSnapshot<K>(restored, true)?.state,
 			subtaskMetricGroup(context.metricGroup, context.subtaskIndex),
 			context.createStateValueStorage?.(
 				operatorId,
 				context.subtaskIndex,
 				"keyed-state",
 			),
+			context.signal,
 		);
 		const operator = createFunction();
 		let failing = false;
@@ -638,12 +711,20 @@ export function keyedRichOperatorTransform<
 			for await (const element of input) {
 				context.signal.throwIfAborted();
 				if (isStreamCheckpointBarrier(element)) {
-					yield withCheckpointState(element, stateKey, {
-						version: 1,
-						state: stateBackend.snapshot(),
-						timers: new Map(),
-						currentWatermark: Number.NEGATIVE_INFINITY,
-					} satisfies KeyedProcessSnapshot<K>);
+					yield withIsolatedCheckpointState(
+						element,
+						stateKey,
+						mapCheckpointState(
+							captureCheckpointState(stateBackend, context.signal),
+							(state) =>
+								({
+									version: 1 as const,
+									state,
+									timers: new Map(),
+									currentWatermark: Number.NEGATIVE_INFINITY,
+								}) satisfies KeyedProcessSnapshot<K>,
+						),
+					);
 					continue;
 				}
 				if (isStreamControlElement(element)) {
@@ -728,6 +809,7 @@ export function rescaleKeyedProcessState<K>(
 		rescaleAdditionalState,
 	);
 
+	const ttlConfigurations = enabledTtlConfigurations(merged.ttlConfigurations);
 	const result = new Map<number | undefined, unknown>();
 	for (let index = 0; index < newParallelism; index += 1) {
 		const subtaskIndex = newParallelism === 1 ? undefined : index;
@@ -737,6 +819,7 @@ export function rescaleKeyedProcessState<K>(
 				version: 1,
 				entries: entryBuckets[index]!,
 				descriptorKinds: merged.descriptorKinds,
+				...(ttlConfigurations.size > 0 && { ttlConfigurations }),
 			},
 			timers: timerBuckets[index]!,
 			processingTimers: processingTimerBuckets[index]!,
@@ -765,6 +848,7 @@ interface KeyedStateEntry<K> {
 interface MergedKeyedProcessState<K> {
 	readonly entries: Map<string, KeyedStateEntry<K>>;
 	readonly descriptorKinds: Map<string, KeyedStateKind>;
+	readonly ttlConfigurations: Map<string, ResolvedStateTtlConfig | undefined>;
 	readonly timers: Map<string, TimerBucket<K>>;
 	readonly processingTimers: Map<string, TimerBucket<K>>;
 	readonly additionalStates: Map<number | undefined, unknown>;
@@ -782,6 +866,7 @@ function mergeKeyedProcessSnapshots<K>(
 	const merged: MergedKeyedProcessState<K> = {
 		entries: new Map(),
 		descriptorKinds: new Map(),
+		ttlConfigurations: new Map(),
 		timers: new Map(),
 		processingTimers: new Map(),
 		additionalStates: new Map(),
@@ -812,6 +897,7 @@ function mergeKeyedProcessSnapshots<K>(
 			}
 			merged.descriptorKinds.set(name, kind);
 		}
+		mergeStateTtlConfigurations(merged.ttlConfigurations, snapshot.state);
 		const validateOwner = (token: string, key: K) =>
 			validateKeyedStateOwner(
 				token,
@@ -825,7 +911,7 @@ function mergeKeyedProcessSnapshots<K>(
 			validateOwner(token, entry.key);
 			merged.entries.set(token, cloneCheckpointState(entry));
 		}
-		mergeTimerBuckets(merged.timers, snapshot.timers, validateOwner);
+		mergeTimerBuckets(merged.timers, snapshot.timers, validateOwner, true);
 		mergeTimerBuckets(
 			merged.processingTimers,
 			snapshot.processingTimers,
@@ -839,8 +925,9 @@ function mergeTimerBuckets<K>(
 	target: Map<string, TimerBucket<K>>,
 	source: ReadonlyMap<string, TimerBucket<K>> | undefined,
 	validateOwner: (token: string, key: K) => void,
+	allowTerminal = false,
 ): void {
-	for (const [token, bucket] of cloneTimers(source)) {
+	for (const [token, bucket] of cloneTimers(source, allowTerminal)) {
 		validateOwner(token, bucket.key);
 		if (target.has(token)) {
 			throw new Error(
@@ -976,13 +1063,22 @@ export function sideOutputCollector(
 	};
 }
 
-function validateTimerTimestamp(timestamp: number): void {
-	if (!Number.isSafeInteger(timestamp)) {
+function validateTimerTimestamp(
+	timestamp: number,
+	allowTerminal = false,
+): void {
+	if (
+		!Number.isSafeInteger(timestamp) &&
+		!(allowTerminal && timestamp === Number.POSITIVE_INFINITY)
+	) {
 		throw new RangeError("Timers require safe integer millisecond timestamps");
 	}
 }
 
-function readSnapshot<K>(value: unknown): KeyedProcessSnapshot<K> | undefined {
+function readSnapshot<K>(
+	value: unknown,
+	deferKeyedValidation = false,
+): KeyedProcessSnapshot<K> | undefined {
 	if (value === undefined) {
 		return undefined;
 	}
@@ -998,7 +1094,9 @@ function readSnapshot<K>(value: unknown): KeyedProcessSnapshot<K> | undefined {
 	}
 	if (
 		snapshot.version !== 1 ||
-		!isKeyedStateSnapshot<K>(snapshot.state) ||
+		!(deferKeyedValidation
+			? isKeyedStateSnapshotHeader<K>(snapshot.state)
+			: isKeyedStateSnapshot<K>(snapshot.state)) ||
 		!(snapshot.timers instanceof Map) ||
 		!isValidWatermark(snapshot.currentWatermark)
 	) {
@@ -1022,6 +1120,7 @@ export function isValidWatermark(value: unknown): value is number {
 
 function cloneTimers<K>(
 	timers: ReadonlyMap<string, TimerBucket<K>> | undefined,
+	allowTerminal = false,
 ): Map<string, TimerBucket<K>> {
 	const cloned = new Map<string, TimerBucket<K>>();
 	for (const [token, bucket] of timers ?? []) {
@@ -1039,7 +1138,7 @@ function cloneTimers<K>(
 		}
 		const timestamps = new Set<number>();
 		for (const timestamp of bucket.timestamps) {
-			validateTimerTimestamp(timestamp);
+			validateTimerTimestamp(timestamp, allowTerminal);
 			timestamps.add(timestamp);
 		}
 		cloned.set(token, { key: bucket.key, timestamps });

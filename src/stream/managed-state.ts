@@ -1,10 +1,32 @@
+import type { CheckpointStreamPlan } from "./checkpoint-pending.js";
+import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
+	checkpointStateHeader,
+	deferredCheckpointEntries,
+} from "./checkpoint-deferred.js";
+import { isFileStateValueStorage } from "./file-spill-state.js";
+import {
+	canCloneCheckpointBatchItem,
 	cloneCheckpointState,
 	isImmutableCheckpointValue,
 } from "./checkpoint-values.js";
 import { isDeepStrictEqual, types as utilTypes } from "node:util";
 import { MetricRegistry } from "./metrics.js";
 import type { MetricGroup } from "./metrics.js";
+import {
+	cleanExpiredStateTtl,
+	isStateTtlExpired,
+	isResolvedStateTtl,
+	sameStateTtl,
+	migrateStateTtl,
+	resolveStateTtl,
+	ttlListState,
+	ttlMapState,
+	ttlValueState,
+	type ResolvedStateTtlConfig,
+	type StateTtlConfig,
+	type TtlValue,
+} from "./state-ttl.js";
 export { FileSpillStateBackend } from "./file-spill-state.js";
 export type { FileSpillStateBackendOptions } from "./file-spill-state.js";
 
@@ -77,6 +99,23 @@ function cloneStateKey<K>(key: K): K {
 /** The kind of a state descriptor: value, list, or map state. */
 export type KeyedStateKind = "value" | "list" | "map";
 
+/** A checkpoint-boundary view of a state value store. */
+export interface StateValueStorageSnapshot {
+	/** Before reading, check whether the requested value is unchanged in the live store. */
+	isCurrent(keyToken: string, stateName: string): boolean;
+	/** Read a detached value as it was when the view was opened. Each value is read once. */
+	read(keyToken: string, stateName: string, kind: KeyedStateKind): unknown;
+	/** Optionally read a large value cooperatively, reporting whether it is still current. */
+	readAsync?(
+		keyToken: string,
+		stateName: string,
+		kind: KeyedStateKind,
+		signal?: AbortSignal,
+	): Promise<{ readonly value: unknown; readonly isCurrent: () => boolean }>;
+	/** Release the view and any values retained for it. */
+	close(): void;
+}
+
 /**
  * Holds the state values of one operator subtask store outside the heap,
  * for a custom `StateBackend`. The runtime keeps the keys in memory and
@@ -85,6 +124,24 @@ export type KeyedStateKind = "value" | "list" | "map";
  * back, and it always writes after a change.
  */
 export interface StateValueStorage {
+	/**
+	 * Open a view of the requested values at this instant. Stores implementing
+	 * this must preserve the view across subsequent writes and deletions.
+	 * The runtime closes the view after reading or cancellation.
+	 */
+	beginSnapshot?(
+		values: ReadonlyMap<string, ReadonlyMap<string, KeyedStateKind>>,
+	): StateValueStorageSnapshot;
+	/**
+	 * Read a detached value for a checkpoint. The runtime may retain and
+	 * mutate the returned value without changing the stored state. Map state
+	 * is returned in the same form as `mapState.read`.
+	 */
+	readSnapshot?(
+		keyToken: string,
+		stateName: string,
+		kind: KeyedStateKind,
+	): unknown;
 	/** Returns the value last written for the key and state, or `undefined`. */
 	read(keyToken: string, stateName: string): unknown;
 	/** Stores the value for the key and state, replacing the previous one. */
@@ -193,6 +250,26 @@ export interface StateBackend {
 	cleanupExecution?(executionId: string, storageExecutionId?: string): void;
 }
 
+/** Common configuration for managed state descriptors. */
+class TtlStateDescriptor {
+	private ttlConfiguration: ResolvedStateTtlConfig | undefined;
+
+	constructor(readonly name: string) {
+		validateStateName(name);
+	}
+
+	/** The processing-time expiration configuration, when enabled. */
+	get ttl(): ResolvedStateTtlConfig | undefined {
+		return this.ttlConfiguration;
+	}
+
+	/** Enables processing-time TTL for keyed state using this descriptor. */
+	enableTimeToLive(config: StateTtlConfig): this {
+		this.ttlConfiguration = resolveStateTtl(config);
+		return this;
+	}
+}
+
 /**
  * Describes a value state: one value per key, or per operator subtask in
  * operator state. A function gets the state through its context's
@@ -217,7 +294,7 @@ export interface StateBackend {
  * });
  * ```
  */
-export class ValueStateDescriptor<T> {
+export class ValueStateDescriptor<T> extends TtlStateDescriptor {
 	/** Marks the descriptor as value state. */
 	readonly kind = "value" as const;
 	/** Type-only marker that carries `T`; it holds no value at run time. */
@@ -232,16 +309,16 @@ export class ValueStateDescriptor<T> {
 	 */
 	constructor(
 		/** Identifies the state in the operator and in checkpoints. */
-		readonly name: string,
+		name: string,
 		/** What `value()` returns, as a copy, for a key with no value. */
 		readonly defaultValue?: T,
 	) {
-		validateStateName(name);
+		super(name);
 	}
 }
 
 /** Describes a list state: a list of values per key, or per operator subtask. */
-export class ListStateDescriptor<T> {
+export class ListStateDescriptor<T> extends TtlStateDescriptor {
 	/** Marks the descriptor as list state. */
 	readonly kind = "list" as const;
 	/** Type-only marker that carries `T`; it holds no value at run time. */
@@ -253,9 +330,9 @@ export class ListStateDescriptor<T> {
 	 */
 	constructor(
 		/** Identifies the state in the operator and in checkpoints. */
-		readonly name: string,
+		name: string,
 	) {
-		validateStateName(name);
+		super(name);
 	}
 }
 
@@ -263,7 +340,7 @@ export class ListStateDescriptor<T> {
  * Describes a map state: a map per key, or per operator subtask. It also
  * describes broadcast state.
  */
-export class MapStateDescriptor<UK, UV> {
+export class MapStateDescriptor<UK, UV> extends TtlStateDescriptor {
 	/** Marks the descriptor as map state. */
 	readonly kind = "map" as const;
 	// Takes and returns both types, so a descriptor is invariant in each.
@@ -276,9 +353,9 @@ export class MapStateDescriptor<UK, UV> {
 	 */
 	constructor(
 		/** Identifies the state in the operator and in checkpoints. */
-		readonly name: string,
+		name: string,
 	) {
-		validateStateName(name);
+		super(name);
 	}
 }
 
@@ -376,8 +453,15 @@ export interface ReadOnlyBroadcastState<UK, UV> {
 	isEmpty(): boolean;
 }
 
+/** Shared configuration for state descriptors. */
+interface AnyTtlStateDescriptor {
+	readonly name: string;
+	readonly kind: KeyedStateKind;
+	readonly ttl?: ResolvedStateTtlConfig | undefined;
+}
+
 /** Any map state descriptor, whatever its key and value types. */
-export interface AnyMapStateDescriptor {
+export interface AnyMapStateDescriptor extends AnyTtlStateDescriptor {
 	/** Marks the descriptor as map state. */
 	readonly kind: "map";
 	/** The state's name. */
@@ -387,7 +471,7 @@ export interface AnyMapStateDescriptor {
 }
 
 /** Any value state descriptor, whatever its value type. */
-export interface AnyValueStateDescriptor {
+export interface AnyValueStateDescriptor extends AnyTtlStateDescriptor {
 	/** Marks the descriptor as value state. */
 	readonly kind: "value";
 	/** The state's name. */
@@ -399,7 +483,7 @@ export interface AnyValueStateDescriptor {
 }
 
 /** Any list state descriptor, whatever its element type. */
-export interface AnyListStateDescriptor {
+export interface AnyListStateDescriptor extends AnyTtlStateDescriptor {
 	/** Marks the descriptor as list state. */
 	readonly kind: "list";
 	/** The state's name. */
@@ -512,6 +596,8 @@ export interface KeyedStateSnapshot<K> {
 	readonly entries: ReadonlyMap<string, KeyedStateEntry<K>>;
 	/** The kind of each state name that was used. */
 	readonly descriptorKinds: ReadonlyMap<string, KeyedStateKind>;
+	/** Names whose stored values include processing-time TTL timestamps. */
+	readonly ttlConfigurations?: ReadonlyMap<string, ResolvedStateTtlConfig>;
 }
 
 /**
@@ -545,7 +631,19 @@ export class UnsupportedOperatorStateRedistributionError extends Error {
 
 export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	private readonly entries = new Map<string, KeyedStateEntry<K>>();
+	private snapshotCopies = 0;
+	private restoredState: boolean;
+	// Values copied since the most recent capture can be changed in place.
+	private snapshotWritableValues = new WeakSet<object>();
 	private readonly descriptorKinds = new Map<string, KeyedStateKind>();
+	private readonly ttlStateConfigurations = new Map<
+		string,
+		ResolvedStateTtlConfig
+	>();
+	private readonly openedTtlConfigurations = new Map<
+		string,
+		ResolvedStateTtlConfig | undefined
+	>();
 	private activeKeyToken: string | undefined;
 	private activeKeyValue: K | undefined;
 	private hasActiveKey = false;
@@ -556,6 +654,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		metricGroup?: MetricGroup,
 		private readonly stateValueStorage?: StateValueStorage,
 	) {
+		this.restoredState = snapshot !== undefined;
 		this.metricGroup =
 			metricGroup ?? new MetricRegistry().rootGroup.addGroup("unscoped");
 		if (snapshot === undefined) {
@@ -564,19 +663,83 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		if (!isKeyedStateSnapshot<K>(snapshot)) {
 			throw new Error("Invalid restored keyed state snapshot");
 		}
-		const cloned = cloneCheckpointState(snapshot);
-		for (const [name, kind] of cloned.descriptorKinds) {
+		// A spill store writes each value independently. Copy one value at a
+		// time so restoring it does not also allocate a full second snapshot.
+		const detachedReads = this.stateValueStorage?.readSnapshot !== undefined;
+		const serializedWrites = isFileStateValueStorage(this.stateValueStorage);
+		const cloned = detachedReads ? snapshot : cloneCheckpointState(snapshot);
+		this.restoreMetadata(cloned);
+		for (const [token, entry] of (serializedWrites
+			? deferredCheckpointEntries(cloned)
+			: undefined) ?? cloned.entries) {
+			this.restoreEntry(
+				token,
+				entry as KeyedStateEntry<K>,
+				detachedReads,
+				serializedWrites,
+			);
+		}
+	}
+
+	/** Restore spill state in batches so cancellation and timers can run. */
+	static async restore<K>(
+		snapshot: unknown,
+		metricGroup?: MetricGroup,
+		storage?: StateValueStorage,
+		signal?: AbortSignal,
+	): Promise<KeyedStateBackend<K>> {
+		signal?.throwIfAborted();
+		if (snapshot === undefined || !isFileStateValueStorage(storage))
+			return new KeyedStateBackend<K>(snapshot, metricGroup, storage);
+		if (!isKeyedStateSnapshotHeader<K>(snapshot))
+			throw new Error("Invalid restored keyed state snapshot");
+		const backend = new KeyedStateBackend<K>(undefined, metricGroup, storage);
+		backend.restoredState = true;
+		backend.restoreMetadata(snapshot);
+		const slice = new EventLoopSlicer();
+		for (const [token, entry] of (deferredCheckpointEntries(snapshot) ??
+			snapshot.entries) as Iterable<readonly [string, KeyedStateEntry<K>]>) {
+			if (!isKeyedStateEntry(token, entry))
+				throw new Error("Invalid restored keyed state snapshot");
+			backend.restoreEntry(token, entry, true, true);
+			if (slice.due()) {
+				await slice.yield();
+				signal?.throwIfAborted();
+			}
+		}
+		signal?.throwIfAborted();
+		return backend;
+	}
+
+	private restoreMetadata(snapshot: KeyedStateSnapshot<K>): void {
+		for (const [name, kind] of snapshot.descriptorKinds) {
 			this.descriptorKinds.set(name, kind);
 		}
-		for (const [token, entry] of cloned.entries) {
-			const restoredEntry: KeyedStateEntry<K> = {
-				key: entry.key,
-				values: new Map(),
-			};
-			this.entries.set(token, restoredEntry);
-			for (const [name, value] of entry.values) {
-				this.writeStateValue(token, restoredEntry, name, value);
-			}
+		for (const [name, config] of snapshot.ttlConfigurations ?? []) {
+			this.ttlStateConfigurations.set(name, resolveStateTtl(config));
+		}
+	}
+
+	private restoreEntry(
+		token: string,
+		entry: KeyedStateEntry<K>,
+		detachedReads: boolean,
+		serializedWrites: boolean,
+	): void {
+		const restoredEntry: KeyedStateEntry<K> = {
+			key: detachedReads ? cloneCheckpointState(entry.key) : entry.key,
+			values: new Map(),
+		};
+		this.entries.set(token, restoredEntry);
+		for (const [name, value] of entry.values) {
+			this.writeStateValue(
+				token,
+				restoredEntry,
+				name,
+				detachedReads && !serializedWrites
+					? cloneCheckpointState(value)
+					: value,
+			);
 		}
 	}
 
@@ -601,6 +764,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 
 	mergeKeys(targetKey: K, sourceKeys: readonly K[]): void {
 		const targetToken = keyedValueToken(targetKey);
+		const now = this.ttlStateConfigurations.size > 0 ? Date.now() : 0;
 		for (const sourceKey of sourceKeys) {
 			const sourceToken = keyedValueToken(sourceKey);
 			if (sourceToken === targetToken) continue;
@@ -609,20 +773,27 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 
 			for (const [name, storedSourceValue] of source.values) {
 				const kind = this.descriptorKinds.get(name);
-				const sourceValue = this.readStateValue(
+				const sourceValue = this.readLiveStateValue(
 					sourceToken,
 					name,
 					storedSourceValue,
+					now,
 				);
+				if (sourceValue === undefined) continue;
 				let target = this.entries.get(targetToken);
 				if (!target) {
 					target = { key: cloneStateKey(targetKey), values: new Map() };
 					this.entries.set(targetToken, target);
 				}
-				const targetHasValue = target.values.has(name);
-				const targetValue = targetHasValue
-					? this.readStateValue(targetToken, name, target.values.get(name))
+				const targetValue = target.values.has(name)
+					? this.readLiveStateValue(
+							targetToken,
+							name,
+							target.values.get(name),
+							now,
+						)
 					: undefined;
+				const targetHasValue = targetValue !== undefined;
 				if (kind === "value" && targetValue === undefined) {
 					this.writeStateValue(
 						targetToken,
@@ -680,7 +851,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		descriptor: Descriptor,
 		apply: KeyedStateFunction<K, Descriptor>,
 	): Promise<void> {
-		this.registerDescriptor(descriptor.name, descriptor.kind);
+		this.configureStateTtl(descriptor);
 		const keys = [...this.entries.values()]
 			.filter(({ values }) => values.has(descriptor.name))
 			.map(({ key }) => cloneStateKey(key));
@@ -711,6 +882,20 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	getState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T> {
+		this.configureStateTtl(descriptor);
+		if (descriptor.ttl) {
+			return ttlValueState(
+				this.rawValueState(
+					new ValueStateDescriptor<TtlValue<T>>(descriptor.name),
+				),
+				descriptor.ttl,
+				descriptor.defaultValue,
+			);
+		}
+		return this.rawValueState(descriptor);
+	}
+
+	private rawValueState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
 		return {
 			value: () => {
@@ -745,6 +930,19 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	getListState<T>(descriptor: ListStateDescriptor<T>): ListState<T> {
+		this.configureStateTtl(descriptor);
+		if (descriptor.ttl) {
+			return ttlListState(
+				this.rawListState(
+					new ListStateDescriptor<TtlValue<T>>(descriptor.name),
+				),
+				descriptor.ttl,
+			);
+		}
+		return this.rawListState(descriptor);
+	}
+
+	private rawListState<T>(descriptor: ListStateDescriptor<T>): ListState<T> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
 		return {
 			get: () => {
@@ -778,6 +976,21 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	}
 
 	getMapState<UK, UV>(
+		descriptor: MapStateDescriptor<UK, UV>,
+	): MapState<UK, UV> {
+		this.configureStateTtl(descriptor);
+		if (descriptor.ttl) {
+			return ttlMapState(
+				this.rawMapState(
+					new MapStateDescriptor<UK, TtlValue<UV>>(descriptor.name),
+				),
+				descriptor.ttl,
+			);
+		}
+		return this.rawMapState(descriptor);
+	}
+
+	private rawMapState<UK, UV>(
 		descriptor: MapStateDescriptor<UK, UV>,
 	): MapState<UK, UV> {
 		this.registerDescriptor(descriptor.name, descriptor.kind);
@@ -836,8 +1049,17 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		MapState<UK, UV>,
 		"entries" | "entriesWhere" | "keys" | "values" | "clear"
 	> {
+		const writableMap = (create: boolean) => {
+			const map = readMap(create);
+			if (!map || !this.snapshotCopies || this.snapshotWritableValues.has(map))
+				return map;
+			const copy = new Map(map);
+			this.snapshotWritableValues.add(copy);
+			this.setCurrentStateValue(descriptor.name, copy);
+			return copy;
+		};
 		const putEntries = (items: Iterable<readonly [UK, UV]>) => {
-			const map = readMap(true)!;
+			const map = writableMap(true)!;
 			for (const [key, value] of items) {
 				map.set(keyedValueToken(key), {
 					key: cloneCheckpointState(key),
@@ -859,14 +1081,25 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				if (additions.length > 0) putEntries(additions);
 			},
 			appendToList: (key, value) => {
-				const map = readMap(true)!;
+				const map = writableMap(true)!;
 				const token = keyedValueToken(key);
 				let stored = map.get(token);
+				if (
+					stored &&
+					this.snapshotCopies &&
+					Array.isArray(stored.value) &&
+					!this.snapshotWritableValues.has(stored)
+				) {
+					stored = { ...stored, value: [...stored.value] as UV };
+					this.snapshotWritableValues.add(stored);
+					map.set(token, stored);
+				}
 				if (!stored) {
 					stored = {
 						key: cloneCheckpointState(key),
 						value: [] as unknown as UV,
 					};
+					if (this.snapshotCopies) this.snapshotWritableValues.add(stored);
 					map.set(token, stored);
 				}
 				if (!Array.isArray(stored.value)) {
@@ -876,7 +1109,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				this.setCurrentStateValue(descriptor.name, map);
 			},
 			remove: (key) => {
-				const map = readMap(false);
+				const map = writableMap(false);
 				map?.delete(keyedValueToken(key));
 				if (map?.size === 0) {
 					this.clearValue(descriptor.name);
@@ -995,18 +1228,440 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		};
 	}
 
+	/** Whether this backend can copy its state in batches. */
+	get supportsBatchedSnapshots(): boolean {
+		if (this.stateValueStorage)
+			return (
+				Boolean(this.stateValueStorage.beginSnapshot) &&
+				this.entries.size >= 256
+			);
+		if (this.entries.size >= 256) return true;
+		for (const entry of this.entries.values()) {
+			for (const [name, value] of entry.values) {
+				if (this.isLargeHeapCollection(name, value)) return true;
+			}
+		}
+		return false;
+	}
+
+	private isLargeHeapCollection(name: string, value: unknown): boolean {
+		const kind = this.descriptorKinds.get(name);
+		return (
+			(kind === "list" && Array.isArray(value) && value.length >= 256) ||
+			(kind === "map" && value instanceof Map && value.size >= 256)
+		);
+	}
+
+	/** Captures heap state in batches while preserving the state at the call boundary. */
+	async snapshotAsync(signal?: AbortSignal): Promise<KeyedStateSnapshot<K>> {
+		signal?.throwIfAborted();
+		if (this.stateValueStorage?.beginSnapshot && this.supportsBatchedSnapshots)
+			return this.snapshotSpilledAsync(signal);
+		// A custom store may change independently. Read it at the barrier.
+		if (!this.supportsBatchedSnapshots) return this.snapshot();
+		this.snapshotCopies++;
+		this.snapshotWritableValues = new WeakSet();
+		try {
+			const captured = [...this.entries].map(([token, entry]) => ({
+				token,
+				entry,
+				values: [...entry.values],
+			}));
+			const descriptorKinds = new Map(this.descriptorKinds);
+			const ttlConfigurations = new Map(this.ttlStateConfigurations);
+			const now = ttlConfigurations.size ? Date.now() : 0;
+			const entries = new Map<string, KeyedStateEntry<K>>();
+			let copied = 0;
+			let batchStarted = performance.now();
+			for (const { token, entry, values } of captured) {
+				const result = new Map<string, unknown>();
+				for (const [name, value] of values) {
+					const copiedValue = this.isLargeHeapCollection(name, value)
+						? await this.copyCapturedHeapCollection(
+								token,
+								entry,
+								name,
+								value,
+								descriptorKinds,
+								ttlConfigurations,
+								now,
+								signal,
+							)
+						: this.copyCapturedHeapValue(
+								token,
+								entry,
+								name,
+								value,
+								descriptorKinds,
+								ttlConfigurations,
+								now,
+							);
+					if (copiedValue.present) result.set(name, copiedValue.value);
+					copied++;
+					if (
+						copied % 256 === 0 ||
+						(copied % 16 === 0 && performance.now() - batchStarted >= 4)
+					) {
+						await new Promise<void>((resolve) => setImmediate(resolve));
+						signal?.throwIfAborted();
+						batchStarted = performance.now();
+					}
+				}
+				if (result.size)
+					entries.set(token, { key: cloneStateKey(entry.key), values: result });
+			}
+			return {
+				version: 1,
+				entries,
+				descriptorKinds,
+				...(ttlConfigurations.size > 0 && { ttlConfigurations }),
+			};
+		} finally {
+			this.snapshotCopies--;
+		}
+	}
+
+	/** @internal Captures a spill view for a file checkpoint without copying its values. */
+	captureStreamedSnapshot(
+		signal?: AbortSignal,
+	): CheckpointStreamPlan<KeyedStateSnapshot<K>> | undefined {
+		if (!this.stateValueStorage?.beginSnapshot || this.entries.size === 0)
+			return undefined;
+		return this.captureSpilledSnapshot(signal);
+	}
+
+	private async snapshotSpilledAsync(
+		signal?: AbortSignal,
+	): Promise<KeyedStateSnapshot<K>> {
+		const plan = this.captureSpilledSnapshot(signal);
+		try {
+			for await (const [key, value] of plan.sections[0]!.read()) {
+				(plan.template.entries as Map<string, KeyedStateEntry<K>>).set(
+					key,
+					value as KeyedStateEntry<K>,
+				);
+			}
+			return plan.template;
+		} finally {
+			plan.sections[0]!.close();
+		}
+	}
+
+	private captureSpilledSnapshot(
+		signal?: AbortSignal,
+	): CheckpointStreamPlan<KeyedStateSnapshot<K>> {
+		const kinds = new Map(this.descriptorKinds);
+		const configs = new Map(this.ttlStateConfigurations);
+		const now = configs.size ? Date.now() : 0;
+		const captured = [...this.entries].map(([token, entry]) => ({
+			token,
+			entry,
+			values: [...entry.values],
+		}));
+		const required = new Map<string, Map<string, KeyedStateKind>>();
+		for (const { token, values } of captured) {
+			const names = new Map<string, KeyedStateKind>();
+			for (const [name, value] of values) {
+				if (value === SPILLED_STATE_VALUE) names.set(name, kinds.get(name)!);
+			}
+			if (names.size) required.set(token, names);
+		}
+		const view = this.stateValueStorage!.beginSnapshot!(required);
+		const entries = new Map<string, KeyedStateEntry<K>>();
+		let closed = false;
+		const close = () => {
+			if (closed) return;
+			closed = true;
+			signal?.removeEventListener("abort", close);
+			view.close();
+		};
+		signal?.addEventListener("abort", close, { once: true });
+		if (signal?.aborted) close();
+		const read = async function* (this: KeyedStateBackend<K>) {
+			let copied = 0;
+			let batchStarted = performance.now();
+			try {
+				signal?.throwIfAborted();
+				for (const { token, entry, values } of captured) {
+					const result = new Map<string, unknown>();
+					for (const [name, stored] of values) {
+						const kind = kinds.get(name)!;
+						const config = configs.get(name);
+						let current =
+							config &&
+							(stored === SPILLED_STATE_VALUE
+								? view.isCurrent(token, name)
+								: Object.is(entry.values.get(name), stored));
+						let value: unknown;
+						if (
+							stored === SPILLED_STATE_VALUE &&
+							kind !== "value" &&
+							view.readAsync
+						) {
+							const read = await view.readAsync(token, name, kind, signal);
+							value = read.value;
+							current = config && read.isCurrent();
+						} else {
+							value =
+								stored === SPILLED_STATE_VALUE
+									? view.read(token, name, kind)
+									: cloneCheckpointState(stored);
+							if (stored !== SPILLED_STATE_VALUE && config)
+								current = Object.is(entry.values.get(name), stored);
+						}
+						if (config) {
+							const cleaned = cleanExpiredStateTtl(kind, value, config, now);
+							if (
+								current &&
+								cleaned.changed &&
+								this.entries.get(token) === entry &&
+								this.ttlStateConfigurations.get(name) === config
+							) {
+								if (cleaned.empty) {
+									if (stored === SPILLED_STATE_VALUE)
+										this.stateValueStorage!.delete(token, name);
+									entry.values.delete(name);
+									if (!entry.values.size) this.entries.delete(token);
+								} else
+									this.writeStateValue(
+										token,
+										entry,
+										name,
+										cloneCheckpointState(cleaned.value),
+									);
+							}
+							if (!cleaned.empty) result.set(name, cleaned.value);
+						} else result.set(name, value);
+						copied++;
+						if (
+							copied % 64 === 0 ||
+							(copied % 16 === 0 && performance.now() - batchStarted >= 4)
+						) {
+							await new Promise<void>((resolve) => setImmediate(resolve));
+							signal?.throwIfAborted();
+							batchStarted = performance.now();
+						}
+					}
+					if (result.size)
+						yield [
+							token,
+							{ key: cloneStateKey(entry.key), values: result },
+						] as const;
+				}
+			} catch (error) {
+				signal?.throwIfAborted();
+				throw error;
+			} finally {
+				close();
+			}
+		}.bind(this);
+		return {
+			template: {
+				version: 1,
+				entries,
+				descriptorKinds: kinds,
+				...(configs.size > 0 && { ttlConfigurations: configs }),
+			},
+			sections: [{ entries, read, close }],
+		};
+	}
+
+	/** Copies large collections in batches. Writes use copy-on-write while this runs. */
+	private async copyCapturedHeapCollection(
+		token: string,
+		entry: KeyedStateEntry<K>,
+		name: string,
+		value: unknown,
+		kinds: ReadonlyMap<string, KeyedStateKind>,
+		configs: ReadonlyMap<string, ResolvedStateTtlConfig>,
+		now: number,
+		signal?: AbortSignal,
+	): Promise<{ present: false } | { present: true; value: unknown }> {
+		const config = configs.get(name);
+		const list = Array.isArray(value);
+		const seen = this.restoredState ? new WeakMap<object, number>() : undefined;
+		if (seen) seen.set(value as object, -1);
+		let batchNumber = 0;
+		const fallback = () =>
+			this.copyCapturedHeapValue(
+				token,
+				entry,
+				name,
+				value,
+				kinds,
+				configs,
+				now,
+			);
+		const copiedList: unknown[] = [];
+		const copiedMap = new Map<unknown, unknown>();
+		const retainedList: unknown[] = [];
+		const retainedMap = new Map<unknown, unknown>();
+		const batch: unknown[] = [];
+		let count = 0;
+		let batchStarted = performance.now();
+		const flush = () => {
+			if (!batch.length) return;
+			const copied = cloneCheckpointState(batch);
+			if (list) {
+				for (const item of copied) copiedList.push(item);
+			} else {
+				for (const [key, item] of copied as [unknown, unknown][]) {
+					copiedMap.set(key, item);
+				}
+			}
+			batch.length = 0;
+			batchNumber++;
+		};
+		const collect = (key: unknown, item: unknown) => {
+			const stored = list ? item : (item as { value: unknown }).value;
+			if (config && isStateTtlExpired(stored as TtlValue<unknown>, config, now))
+				return;
+			if (list) {
+				batch.push(item);
+				if (config) retainedList.push(item);
+			} else {
+				batch.push([key, item]);
+				if (config) retainedMap.set(key, item);
+			}
+		};
+		const items: Iterable<readonly [unknown, unknown]> = list
+			? (value as unknown[]).entries()
+			: (value as Map<unknown, unknown>).entries();
+		for (const [key, item] of items) {
+			if (
+				this.restoredState &&
+				list &&
+				!Object.hasOwn(value as object, key as number)
+			)
+				return fallback();
+			if (
+				seen &&
+				(!canCloneCheckpointBatchItem(key, batchNumber, seen) ||
+					!canCloneCheckpointBatchItem(item, batchNumber, seen))
+			)
+				return fallback();
+			collect(key, item);
+			count++;
+			if (
+				count % 256 === 0 ||
+				(count % 16 === 0 && performance.now() - batchStarted >= 4)
+			) {
+				flush();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				signal?.throwIfAborted();
+				batchStarted = performance.now();
+			}
+		}
+		// A restored array can also have enumerable properties beyond its indexes.
+		if (
+			this.restoredState &&
+			list &&
+			Object.keys(value as object).length !== (value as unknown[]).length
+		)
+			return fallback();
+		flush();
+		const empty = list ? copiedList.length === 0 : copiedMap.size === 0;
+		const changed = count !== (list ? copiedList.length : copiedMap.size);
+		if (
+			config &&
+			changed &&
+			this.entries.get(token) === entry &&
+			Object.is(entry.values.get(name), value) &&
+			this.ttlStateConfigurations.get(name) === config
+		) {
+			if (empty) {
+				entry.values.delete(name);
+				if (!entry.values.size) this.entries.delete(token);
+			} else {
+				entry.values.set(name, list ? retainedList : retainedMap);
+			}
+		}
+		return config && empty
+			? { present: false }
+			: { present: true, value: list ? copiedList : copiedMap };
+	}
+
+	private copyCapturedHeapValue(
+		token: string,
+		entry: KeyedStateEntry<K>,
+		name: string,
+		value: unknown,
+		kinds: ReadonlyMap<string, KeyedStateKind>,
+		configs: ReadonlyMap<string, ResolvedStateTtlConfig>,
+		now: number,
+	): { present: false } | { present: true; value: unknown } {
+		const config = configs.get(name);
+		if (config) {
+			const cleaned = cleanExpiredStateTtl(
+				kinds.get(name)!,
+				value,
+				config,
+				now,
+			);
+			const unchanged =
+				this.entries.get(token) === entry &&
+				entry.values.has(name) &&
+				Object.is(entry.values.get(name), value) &&
+				this.ttlStateConfigurations.get(name) === config;
+			if (cleaned.empty) {
+				if (unchanged) {
+					entry.values.delete(name);
+					if (!entry.values.size) this.entries.delete(token);
+				}
+				return { present: false };
+			}
+			if (cleaned.changed) {
+				value = cleaned.value;
+				if (unchanged) entry.values.set(name, value);
+			}
+		}
+		return { present: true, value: cloneCheckpointState(value) };
+	}
+
 	snapshot(): KeyedStateSnapshot<K> {
-		// Keys and values are stored as copies that share no objects, so copying
-		// each one alone gives the same snapshot as cloning them all at once,
-		// and skips the ones that are immutable.
+		// Detached spill reads can be transferred directly into the snapshot.
+		// Other values need copies so subsequent state changes cannot reach it.
+		const now = this.ttlStateConfigurations.size > 0 ? Date.now() : 0;
 		const entries = new Map<string, KeyedStateEntry<K>>();
 		for (const [token, entry] of this.entries) {
 			const values = new Map<string, unknown>();
+			let removed = false;
 			for (const [name, value] of entry.values) {
-				values.set(
-					name,
-					cloneCheckpointState(this.readStateValue(token, name, value)),
-				);
+				const readSnapshot = this.stateValueStorage?.readSnapshot;
+				const kind = this.descriptorKinds.get(name);
+				const detached =
+					value === SPILLED_STATE_VALUE &&
+					readSnapshot !== undefined &&
+					kind !== undefined;
+				let current = detached
+					? readSnapshot.call(this.stateValueStorage, token, name, kind)
+					: this.readStateValue(token, name, value);
+				const config = this.ttlStateConfigurations.get(name);
+				if (config && kind) {
+					const cleaned = cleanExpiredStateTtl(kind, current, config, now);
+					if (cleaned.empty) {
+						if (value === SPILLED_STATE_VALUE)
+							this.stateValueStorage!.delete(token, name);
+						entry.values.delete(name);
+						removed = true;
+						continue;
+					}
+					if (cleaned.changed) {
+						current = cleaned.value;
+						// Keep the snapshot detached even when a custom store retains writes.
+						this.writeStateValue(
+							token,
+							entry,
+							name,
+							cloneCheckpointState(current),
+						);
+					}
+				}
+				values.set(name, detached ? current : cloneCheckpointState(current));
+			}
+			if (removed && entry.values.size === 0) {
+				this.entries.delete(token);
+				continue;
 			}
 			entries.set(token, {
 				key: cloneStateKey(entry.key),
@@ -1017,7 +1672,41 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			version: 1 as const,
 			entries,
 			descriptorKinds: new Map(this.descriptorKinds),
+			...(this.ttlStateConfigurations.size > 0 && {
+				ttlConfigurations: new Map(this.ttlStateConfigurations),
+			}),
 		};
+	}
+
+	private configureStateTtl(descriptor: AnyTtlStateDescriptor): void {
+		const { name, kind, ttl } = descriptor;
+		this.registerDescriptor(name, kind);
+		if (this.openedTtlConfigurations.has(name)) {
+			const previous = this.openedTtlConfigurations.get(name);
+			if (!sameStateTtl(previous, ttl)) {
+				throw new Error(
+					`Keyed state ${name} has inconsistent TTL configuration`,
+				);
+			}
+			return;
+		}
+		const wasEnabled = this.ttlStateConfigurations.has(name);
+		if (wasEnabled !== (ttl !== undefined)) {
+			const now = Date.now();
+			for (const [token, entry] of this.entries) {
+				if (!entry.values.has(name)) continue;
+				const value = this.readStateValue(token, name, entry.values.get(name));
+				this.writeStateValue(
+					token,
+					entry,
+					name,
+					migrateStateTtl(kind, value, ttl !== undefined, now),
+				);
+			}
+		}
+		if (ttl) this.ttlStateConfigurations.set(name, ttl);
+		else this.ttlStateConfigurations.delete(name);
+		this.openedTtlConfigurations.set(name, ttl);
 	}
 
 	private registerDescriptor(name: string, kind: KeyedStateKind): void {
@@ -1090,7 +1779,18 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			return;
 		}
 		const stored = this.currentStateValue(name);
-		const list = stored === undefined ? [] : (stored as unknown[]);
+		let list: unknown[];
+		if (stored === undefined) {
+			list = [];
+		} else if (
+			this.snapshotCopies &&
+			!this.snapshotWritableValues.has(stored as object)
+		) {
+			list = [...(stored as unknown[])];
+		} else {
+			list = stored as unknown[];
+		}
+		if (this.snapshotCopies) this.snapshotWritableValues.add(list);
 		// A loop, not push(...additions): spread arguments overflow the stack
 		// for large batches.
 		for (const addition of additions) list.push(addition);
@@ -1108,6 +1808,24 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				? this.stateValueStorage!.mapState.read(token, name)
 				: this.stateValueStorage!.read(token, name)
 			: stored;
+	}
+
+	private readLiveStateValue(
+		token: string,
+		name: string,
+		stored: unknown,
+		now: number,
+	): unknown {
+		const value = this.readStateValue(token, name, stored);
+		const config = this.ttlStateConfigurations.get(name);
+		if (!config) return value;
+		const result = cleanExpiredStateTtl(
+			this.descriptorKinds.get(name)!,
+			value,
+			config,
+			now,
+		);
+		return result.empty ? undefined : result.value;
 	}
 
 	private writeStateValue(
@@ -1239,6 +1957,7 @@ export class OperatorStateBackend implements OperatorStateContext {
 	}
 
 	getState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T> {
+		this.requireOperatorStateWithoutTtl(descriptor);
 		return this.state.getState(descriptor);
 	}
 
@@ -1253,6 +1972,7 @@ export class OperatorStateBackend implements OperatorStateContext {
 	getMapState<UK, UV>(
 		descriptor: MapStateDescriptor<UK, UV>,
 	): MapState<UK, UV> {
+		this.requireOperatorStateWithoutTtl(descriptor);
 		if (this.broadcastStateNames.has(descriptor.name)) {
 			throw new Error(
 				`Operator map state ${descriptor.name} was restored as broadcast state`,
@@ -1265,6 +1985,7 @@ export class OperatorStateBackend implements OperatorStateContext {
 	getBroadcastState<UK, UV>(
 		descriptor: MapStateDescriptor<UK, UV>,
 	): BroadcastState<UK, UV> {
+		this.requireOperatorStateWithoutTtl(descriptor);
 		if (this.plainMapStateNames.has(descriptor.name)) {
 			throw new Error(
 				`Operator map state ${descriptor.name} was restored as regular map state`,
@@ -1284,10 +2005,45 @@ export class OperatorStateBackend implements OperatorStateContext {
 		};
 	}
 
+	/** Whether this backend can copy its state in batches. */
+	get supportsBatchedSnapshots(): boolean {
+		return this.state.supportsBatchedSnapshots;
+	}
+
+	/** @internal Captures operator metadata alongside a versioned spill view. */
+	captureStreamedSnapshot(
+		signal?: AbortSignal,
+	): CheckpointStreamPlan<OperatorStateSnapshot> | undefined {
+		const plan = this.state.captureStreamedSnapshot(signal);
+		if (!plan) return undefined;
+		return {
+			template: {
+				...plan.template,
+				listStateRedistributions: new Map(this.listStateRedistributions),
+				...(this.broadcastStateNames.size > 0 && {
+					broadcastStateNames: new Set(this.broadcastStateNames),
+				}),
+			},
+			sections: plan.sections,
+		};
+	}
+
+	/** Captures operator metadata with the same boundary as its managed state. */
+	async snapshotAsync(signal?: AbortSignal): Promise<OperatorStateSnapshot> {
+		const metadata = {
+			listStateRedistributions: new Map(this.listStateRedistributions),
+			...(this.broadcastStateNames.size > 0 && {
+				broadcastStateNames: new Set(this.broadcastStateNames),
+			}),
+		};
+		return { ...(await this.state.snapshotAsync(signal)), ...metadata };
+	}
+
 	private getListStateWithRedistribution<T>(
 		descriptor: ListStateDescriptor<T>,
 		redistribution: OperatorListStateRedistribution,
 	): ListState<T> {
+		this.requireOperatorStateWithoutTtl(descriptor);
 		const previous = this.listStateRedistributions.get(descriptor.name);
 		if (previous !== undefined && previous !== redistribution) {
 			throw new Error(
@@ -1299,17 +2055,32 @@ export class OperatorStateBackend implements OperatorStateContext {
 		this.listStateRedistributions.set(descriptor.name, redistribution);
 		return state;
 	}
+
+	private requireOperatorStateWithoutTtl(descriptor: TtlStateDescriptor): void {
+		if (descriptor.ttl)
+			throw new Error(
+				`State TTL is supported for keyed state only: ${descriptor.name}`,
+			);
+	}
 }
 
 export function isOperatorStateSnapshot(
 	value: unknown,
 ): value is OperatorStateSnapshot {
-	if (!isKeyedStateSnapshot<undefined>(value)) {
+	if (!isKeyedStateSnapshotHeader<undefined>(value)) {
 		return false;
 	}
 	const snapshot = value as OperatorStateSnapshot;
-	for (const [token, entry] of snapshot.entries) {
-		if (token !== "undefined" || entry.key !== undefined) {
+	if (snapshot.ttlConfigurations?.size) return false;
+	for (const [token, entry] of (deferredCheckpointEntries(snapshot) ??
+		snapshot.entries) as Iterable<
+		readonly [string, KeyedStateEntry<undefined>]
+	>) {
+		if (
+			token !== "undefined" ||
+			!isKeyedStateEntry(token, entry) ||
+			entry.key !== undefined
+		) {
 			return false;
 		}
 	}
@@ -1708,33 +2479,30 @@ function primitiveArrayKeyToken(value: readonly unknown[]): string | undefined {
 export function isKeyedStateSnapshot<K>(
 	value: unknown,
 ): value is KeyedStateSnapshot<K> {
+	if (!isKeyedStateSnapshotHeader<K>(value)) return false;
+	for (const [token, entry] of deferredCheckpointEntries(value) ??
+		value.entries) {
+		if (!isKeyedStateEntry(token, entry)) return false;
+	}
+	return true;
+}
+
+/** Validates metadata without walking the potentially large keyed entries. */
+export function isKeyedStateSnapshotHeader<K>(
+	value: unknown,
+): value is KeyedStateSnapshot<K> {
 	if (!value || typeof value !== "object") {
 		return false;
 	}
-	const snapshot = value as Partial<KeyedStateSnapshot<K>>;
+	const snapshot = checkpointStateHeader(value) as Partial<
+		KeyedStateSnapshot<K>
+	>;
 	if (
 		snapshot.version !== 1 ||
 		!(snapshot.entries instanceof Map) ||
 		!(snapshot.descriptorKinds instanceof Map)
 	) {
 		return false;
-	}
-	for (const [token, entry] of snapshot.entries) {
-		if (
-			typeof token !== "string" ||
-			!entry ||
-			typeof entry !== "object" ||
-			!(entry.values instanceof Map)
-		) {
-			return false;
-		}
-		try {
-			if (keyedValueToken(entry.key) !== token) {
-				return false;
-			}
-		} catch {
-			return false;
-		}
 	}
 	for (const [name, kind] of snapshot.descriptorKinds) {
 		if (
@@ -1745,7 +2513,36 @@ export function isKeyedStateSnapshot<K>(
 			return false;
 		}
 	}
+	if (
+		snapshot.ttlConfigurations !== undefined &&
+		!(snapshot.ttlConfigurations instanceof Map)
+	)
+		return false;
+	for (const [name, config] of snapshot.ttlConfigurations ?? []) {
+		if (
+			typeof name !== "string" ||
+			!snapshot.descriptorKinds.has(name) ||
+			!isResolvedStateTtl(config)
+		)
+			return false;
+	}
 	return true;
+}
+
+/** Validates one keyed snapshot entry without traversing the other entries. */
+export function isKeyedStateEntry(token: unknown, entry: unknown): boolean {
+	if (
+		typeof token !== "string" ||
+		!entry ||
+		typeof entry !== "object" ||
+		!((entry as Partial<KeyedStateEntry<unknown>>).values instanceof Map)
+	)
+		return false;
+	try {
+		return keyedValueToken((entry as KeyedStateEntry<unknown>).key) === token;
+	} catch {
+		return false;
+	}
 }
 
 function validateStateName(name: string): void {

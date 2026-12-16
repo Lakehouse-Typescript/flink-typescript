@@ -26,6 +26,7 @@ import type { WatermarkGenerator, WatermarkOutput } from "./watermarks.js";
 import { watermarkAlignmentParticipantId } from "./watermark-alignment.js";
 import type { WatermarkAlignmentRuntime } from "./watermark-alignment.js";
 import { validateParallelism } from "./local-exchange.js";
+import { ObservedInput } from "./observed-input.js";
 
 const DEFAULT_SPLIT_KEY = "0";
 const TIMER_TICK = Symbol("watermark-timer-tick");
@@ -314,7 +315,7 @@ class SplitAwareWatermarkGenerator<T> {
 		const iterator = withAbort(input, this.context.signal)[
 			Symbol.asyncIterator
 		]();
-		let nextInput = Promise.resolve(iterator.next());
+		let nextInput = new ObservedInput(Promise.resolve(iterator.next()));
 		try {
 			while (true) {
 				const event = await this.nextEvent(nextInput);
@@ -326,7 +327,7 @@ class SplitAwareWatermarkGenerator<T> {
 				const element = event.value;
 				if ("kind" in element) yield* this.onControlElement(element);
 				else yield* this.onRecord(element);
-				nextInput = Promise.resolve(iterator.next());
+				nextInput = new ObservedInput(Promise.resolve(iterator.next()));
 			}
 		} finally {
 			await iterator.return?.();
@@ -400,26 +401,34 @@ class SplitAwareWatermarkGenerator<T> {
 	}
 
 	/** Wait for the next input element or for the earliest timer deadline. */
-	private async nextEvent(
-		nextInput: Promise<IteratorResult<StreamElement<T>>>,
+	private nextEvent(
+		nextInput: ObservedInput<IteratorResult<StreamElement<T>>>,
 	): Promise<IteratorResult<StreamElement<T>> | typeof TIMER_TICK> {
 		const deadline = this.nextDeadline();
-		if (deadline === Number.POSITIVE_INFINITY) return nextInput;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		try {
-			return await Promise.race([
-				nextInput,
-				new Promise<typeof TIMER_TICK>((resolve) => {
-					timer = setTimeout(
-						resolve,
-						Math.max(1, deadline - Date.now()),
-						TIMER_TICK,
-					);
-				}),
-			]);
-		} finally {
-			if (timer !== undefined) clearTimeout(timer);
-		}
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let unsubscribe = () => {};
+			const cleanup = () => {
+				unsubscribe();
+				if (timer !== undefined) clearTimeout(timer);
+			};
+			unsubscribe = nextInput.listen((outcome) => {
+				settled = true;
+				cleanup();
+				if (outcome.ok) resolve(outcome.value);
+				else reject(outcome.error);
+			});
+			if (!settled && deadline !== Number.POSITIVE_INFINITY) {
+				timer = setTimeout(
+					() => {
+						cleanup();
+						resolve(TIMER_TICK);
+					},
+					Math.max(1, Math.min(deadline - Date.now(), 2_147_483_647)),
+				);
+			}
+		});
 	}
 
 	private nextDeadline(): number {

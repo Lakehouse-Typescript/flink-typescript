@@ -8,6 +8,7 @@ import type { WorkerExchangeMessage } from "./worker-exchange.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { FixedDelayRestartStrategyOptions } from "./execution-environment.js";
 import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import type { TransferredCheckpointState } from "./checkpoint-stream-spool.js";
 
 /** An error sent between processes; see {@link describeWorkerError}. */
 export type WorkerError = WorkerCheckpointError;
@@ -214,6 +215,11 @@ export type WorkerGroupControlMessage =
 			readonly type: "schedule";
 			readonly schedule: StreamTaskSchedule;
 			readonly recoverySnapshot?: StreamCheckpointSnapshot;
+			readonly recoveryFileDigest?: string;
+			readonly recoveryStreamedStates?: ReadonlyMap<
+				string,
+				TransferredCheckpointState
+			>;
 			readonly lastCheckpointId?: bigint;
 			readonly confirmCompletion?: boolean;
 	  };

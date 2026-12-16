@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ValueStateDescriptor } from "../dist/index.js";
+import {
+	materializeCheckpointBarrier,
+	PendingCheckpointState,
+} from "../dist/stream/checkpoint-pending.js";
 import { DataStream } from "../dist/stream/data-stream.js";
 import { ProcessingTimeTimerScheduler } from "../dist/stream/processing-time.js";
 
@@ -237,6 +241,109 @@ test("count-window checkpoints keep the last window values in order", async () =
 	);
 	assert.deepEqual(records(restored), [33]);
 });
+
+test("large count windows preserve captured records across callbacks and restore", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy(() => "all")
+			.countWindow(600)
+			.reduce((left, right) => {
+				left.n += right.n;
+				return left;
+			}),
+	);
+	const values = Array.from({ length: 600 }, () => ({ n: 1 }));
+	const input = (async function* () {
+		for (const value of values.slice(0, 599)) yield { value };
+		yield barrier(1n);
+		yield { value: values[599] };
+		yield barrier(2n);
+	})();
+	const reader = registration
+		.transform(input, context())
+		[Symbol.asyncIterator]();
+	try {
+		const first = (await reader.next()).value;
+		assert.ok(first.states.get("operator:2") instanceof PendingCheckpointState);
+		values[0].n = 100;
+		assert.equal((await reader.next()).value.value.n, 600);
+		const second = (await reader.next()).value;
+		const saved = (await materializeCheckpointBarrier(first)).states.get(
+			"operator:2",
+		);
+		const after = (await materializeCheckpointBarrier(second)).states.get(
+			"operator:2",
+		);
+		assert.equal([...saved.values()][0].values.length, 599);
+		assert.ok([...saved.values()][0].values.every(({ n }) => n === 1));
+		assert.ok([...after.values()][0].values.every(({ n }) => n === 1));
+		const restored = await collect(
+			registration.transform(
+				elements([{ value: { n: 1 } }]),
+				context({ restoredState: new Map([["operator:2", saved]]) }),
+			),
+		);
+		assert.equal(records(restored)[0].n, 600);
+	} finally {
+		await reader.return();
+	}
+});
+
+test("count windows can process uncloneable records without checkpoints", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy(() => "all")
+			.countWindow(2)
+			.reduce((left, right) => ({ n: left.n + right.n })),
+	);
+	const output = await collect(
+		registration.transform(
+			elements([{ value: { n: 1, callback() {} } }, { value: { n: 2 } }]),
+			context(),
+		),
+	);
+	assert.deepEqual(records(output), [{ n: 3 }]);
+});
+
+test("restored count windows batch independent records and preserve shared references", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy(() => "all")
+			.countWindow(600)
+			.reduce((left, right) => ({ n: left.n + right.n })),
+	);
+	for (const mode of ["independent", "shared", "error"]) {
+		const values = Array.from({ length: 599 }, () => ({ n: 1 }));
+		if (mode === "shared") values[598] = values[0];
+		if (mode === "error") values[0].error = new Error("saved");
+		const state = new Map([
+			[
+				'string:"all"',
+				{ key: "all", count: 599n, nextWindowEnd: 600n, values },
+			],
+		]);
+		const reader = registration
+			.transform(
+				elements([barrier(1n), { value: { n: 1 } }]),
+				context({ restoredState: new Map([["operator:2", state]]) }),
+			)
+			[Symbol.asyncIterator]();
+		try {
+			const checkpoint = (await reader.next()).value;
+			assert.ok(
+				checkpoint.states.get("operator:2") instanceof PendingCheckpointState,
+			);
+			assert.equal((await reader.next()).value.value.n, 600);
+			const saved = (await materializeCheckpointBarrier(checkpoint)).states.get(
+				"operator:2",
+			);
+			const records = [...saved.values()][0].values;
+			assert.equal(records[0] === records[598], mode === "shared");
+		} finally {
+			await reader.return();
+		}
+	}
+});
 test("tumbling count windows emit every full window over many records", async () => {
 	const registration = harness((stream) =>
 		stream
@@ -274,8 +381,13 @@ test("tumbling count windows emit every full window over many records", async ()
 		}
 	}
 	assert.deepEqual(records(output), expected);
+	const checkpoint = await materializeCheckpointBarrier(
+		output.find((element) => element.kind === "checkpoint"),
+	);
 	assert.deepEqual(
-		[...savedStates(output)[0].values()].map((state) => state.values),
+		[...checkpoint.states.get("operator:2").values()].map(
+			(state) => state.values,
+		),
 		[0, 1, 2].map((key) =>
 			Array.from(
 				{ length: 1_000 },

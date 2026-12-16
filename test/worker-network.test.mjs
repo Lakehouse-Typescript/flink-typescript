@@ -461,13 +461,13 @@ test("worker socket channels exchange heartbeats and close silent peers", async 
 			callback();
 		},
 	});
+	const started = performance.now();
 	const silent = new WorkerSocketChannel(silentSocket, {
 		heartbeatIntervalMs: 5,
 	});
-	const started = Date.now();
 	const closed = await new Promise((resolve) => silent.onClose(resolve));
 	assert.match(closed.message, /sent nothing for 30 ms/u);
-	assert.ok(Date.now() - started >= 25);
+	assert.ok(performance.now() - started >= 25);
 
 	const pendingSocket = new PassThrough();
 	const pending = new WorkerSocketChannel(pendingSocket, {

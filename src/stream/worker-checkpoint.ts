@@ -1,4 +1,23 @@
-import type { StreamCheckpointSnapshot } from "./checkpoint-storage.js";
+import {
+	checkpointSaveDigest,
+	type StreamCheckpointSnapshot,
+	type StreamCheckpointStorage,
+} from "./checkpoint-storage.js";
+import { randomUUID } from "node:crypto";
+import {
+	closeCheckpointStreams,
+	PendingCheckpointState,
+} from "./checkpoint-pending.js";
+import {
+	encodeCheckpointStream,
+	verifyCheckpointStream,
+} from "./checkpoint-stream-format.js";
+import { checkpointStreamView } from "./checkpoint-stream-view.js";
+import {
+	CheckpointStreamSpool,
+	type TransferredCheckpointBarrier,
+	type TransferredCheckpointState,
+} from "./checkpoint-stream-spool.js";
 import type { StreamCheckpointBarrier } from "./types.js";
 import type {
 	WatermarkAlignmentRuntime,
@@ -38,9 +57,29 @@ const progressDependentRequests = new Set<WorkerCheckpointRequest["type"]>([
  */
 export type WorkerCheckpointMessage =
 	| {
+			readonly type: "checkpoint-stream-part-request";
+			readonly requestId: string;
+			readonly transferId: string;
+			readonly targetWorkerIndex: number;
+			readonly digest: string;
+			readonly bytes: Uint8Array;
+	  }
+	| {
+			readonly type: "checkpoint-stream-part-result";
+			readonly requestId: string;
+			readonly error?: WorkerCheckpointError;
+	  }
+	| {
+			readonly type: "checkpoint-stream-discard";
+			readonly transferId: string;
+			readonly targetWorkerIndex: number;
+	  }
+	| {
 			readonly type: "checkpoint-store-request";
 			readonly requestId: string;
 			readonly snapshot: StreamCheckpointSnapshot;
+			readonly streamedStates?: ReadonlyMap<string, TransferredCheckpointState>;
+			readonly fileDigest?: string;
 	  }
 	| {
 			readonly type: "checkpoint-store-result";
@@ -50,6 +89,8 @@ export type WorkerCheckpointMessage =
 	| {
 			readonly type: "checkpoint-snapshot";
 			readonly snapshot: StreamCheckpointSnapshot | undefined;
+			readonly targetWorkerIndex?: number;
+			readonly streamedStates?: ReadonlyMap<string, TransferredCheckpointState>;
 	  }
 	| { readonly type: "checkpoint-trigger"; readonly checkpointId: bigint }
 	| { readonly type: "checkpoint-complete"; readonly checkpointId: bigint }
@@ -63,6 +104,7 @@ export type WorkerCheckpointMessage =
 			readonly checkpointSinkId: number;
 			readonly barrier: StreamCheckpointBarrier;
 			readonly committable: unknown;
+			readonly streamedStates?: ReadonlyMap<string, TransferredCheckpointState>;
 	  }
 	| {
 			readonly type: "checkpoint-ack-result";
@@ -180,8 +222,25 @@ export interface WorkerCheckpointClientOptions {
  * Methods marked "Worker 0" fail with an `Error` on any other worker.
  */
 export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
+	/** @internal Transfers barrier state to the worker consuming an exchange. */
+	prepareBarrierForWorker?(
+		barrier: StreamCheckpointBarrier,
+		targetWorkerIndex: number,
+		signal?: AbortSignal,
+	): Promise<TransferredCheckpointBarrier>;
+	/** @internal Opens state received through an exchange. */
+	restoreTransferredBarrier?(
+		barrier: TransferredCheckpointBarrier,
+	): StreamCheckpointBarrier;
 	/** Save a recovery copy with the group supervisor before committing sinks. */
-	storeRecoverySnapshot?(snapshot: StreamCheckpointSnapshot): Promise<void>;
+	storeRecoverySnapshot?(
+		snapshot: StreamCheckpointSnapshot,
+		fileDigest?: string,
+	): Promise<void>;
+	storeStreamedRecoverySnapshot?(
+		snapshot: StreamCheckpointSnapshot,
+		storage: StreamCheckpointStorage,
+	): Promise<void>;
 	/** Zero-based position of this worker in the group. */
 	readonly workerIndex: number;
 	/** Number of workers in the group. */
@@ -292,6 +351,13 @@ interface PendingCall {
 
 type WorkerCheckpointRequest =
 	| Omit<
+			Extract<
+				WorkerCheckpointMessage,
+				{ type: "checkpoint-stream-part-request" }
+			>,
+			"requestId"
+	  >
+	| Omit<
 			Extract<WorkerCheckpointMessage, { type: "checkpoint-store-request" }>,
 			"requestId"
 	  >
@@ -324,6 +390,20 @@ type WorkerCheckpointRequest =
 
 /** Provides the worker-side RPC endpoint for group checkpoint coordination. */
 export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
+	private readonly streamSpool = new CheckpointStreamSpool();
+	private readonly transferredStates = new WeakMap<
+		PendingCheckpointState<unknown>,
+		Map<number, Promise<TransferredCheckpointState>>
+	>();
+	private readonly capturedTransfers = new WeakMap<
+		PendingCheckpointState<unknown>,
+		Promise<TransferredCheckpointState>
+	>();
+	private readonly outboundTransfers = new Map<bigint, Set<string>>();
+	private readonly receivedStates = new Map<
+		string,
+		{ state: PendingCheckpointState<unknown>; users: number }
+	>();
 	private sequence = 0;
 	private readonly requestTimeoutMs: number;
 	private readonly describeStateKey:
@@ -426,11 +506,15 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 
 	async storeRecoverySnapshot(
 		snapshot: StreamCheckpointSnapshot,
+		fileDigest?: string,
+		streamedStates?: ReadonlyMap<string, TransferredCheckpointState>,
 	): Promise<void> {
 		this.requireLeader("store a recovery snapshot");
 		const response = await this.request({
 			type: "checkpoint-store-request",
 			snapshot,
+			...(fileDigest && { fileDigest }),
+			...(streamedStates?.size && { streamedStates }),
 		});
 		if (response.type !== "checkpoint-store-result") {
 			throw new Error("Worker received an invalid checkpoint storage response");
@@ -438,11 +522,122 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		if (response.error) throw restoreWorkerError(response.error);
 	}
 
+	/** Save the file and supervisor copies without materializing spilled state. */
+	async storeStreamedRecoverySnapshot(
+		snapshot: StreamCheckpointSnapshot,
+		storage: StreamCheckpointStorage,
+	): Promise<void> {
+		this.requireLeader("store a recovery snapshot");
+		const { barrier, streamedStates } = await this.prepareAcknowledgement(
+			{
+				kind: "checkpoint",
+				checkpointId: snapshot.checkpointId,
+				states: new Map(snapshot.states),
+			},
+			-1,
+		);
+		const states = new Map(barrier.states);
+		try {
+			for (const [key, transfer] of streamedStates)
+				states.set(
+					key,
+					new PendingCheckpointState(
+						undefined,
+						this.streamSpool.plan(transfer),
+					),
+				);
+			const fileSnapshot = { ...snapshot, states };
+			await storage.save(fileSnapshot);
+			await this.storeRecoverySnapshot(
+				{ ...snapshot, states: barrier.states },
+				checkpointSaveDigest(storage, fileSnapshot),
+				streamedStates,
+			);
+		} catch (error) {
+			closeCheckpointStreams(states.values());
+			await this.discardTransferredStates(streamedStates.values(), -1);
+			throw error;
+		}
+	}
+
+	/** Restore staged recovery parts before the worker starts its job. */
+	async restoreRecoverySnapshot(
+		snapshot: StreamCheckpointSnapshot | undefined,
+		streamedStates?: ReadonlyMap<string, TransferredCheckpointState>,
+	): Promise<StreamCheckpointSnapshot | undefined> {
+		if (!snapshot || !streamedStates?.size) return snapshot;
+		const states = new Map(snapshot.states);
+		try {
+			for (const [key, transfer] of streamedStates) {
+				if (!states.has(key) || states.get(key) !== undefined)
+					throw new Error("Invalid transferred recovery state");
+				await verifyCheckpointStream(transfer.root, transfer.parts, (digest) =>
+					this.streamSpool.read(transfer.transferId, digest),
+				);
+				states.set(key, this.streamSpool.defer(transfer));
+			}
+			return { ...snapshot, states };
+		} catch (error) {
+			for (const transfer of streamedStates.values()) {
+				try {
+					this.streamSpool.release(transfer.transferId);
+				} catch {}
+			}
+			throw error;
+		}
+	}
+
 	async publishSnapshot(
 		snapshot: StreamCheckpointSnapshot | undefined,
 	): Promise<void> {
 		this.requireLeader("publish a checkpoint snapshot");
-		await this.transport.send({ type: "checkpoint-snapshot", snapshot });
+		const states = new Map(snapshot?.states);
+		let streamed = false;
+		if (snapshot && this.workerCount > 1) {
+			for (const [key, state] of states) {
+				if (!/^operator:\d+(?::\d+)?$/u.test(key)) continue;
+				const plan = checkpointStreamView(state);
+				if (!plan) continue;
+				states.set(key, new PendingCheckpointState(undefined, plan));
+				streamed = true;
+			}
+		}
+		if (!snapshot || !streamed) {
+			await this.transport.send({ type: "checkpoint-snapshot", snapshot });
+			return;
+		}
+		try {
+			for (
+				let targetWorkerIndex = 1;
+				targetWorkerIndex < this.workerCount;
+				targetWorkerIndex++
+			) {
+				const prepared = await this.prepareAcknowledgement(
+					{
+						kind: "checkpoint",
+						checkpointId: snapshot.checkpointId,
+						states,
+					},
+					targetWorkerIndex,
+				);
+				try {
+					await this.transport.send({
+						type: "checkpoint-snapshot",
+						targetWorkerIndex,
+						snapshot: { ...snapshot, states: prepared.barrier.states },
+						streamedStates: prepared.streamedStates,
+					});
+				} catch (error) {
+					await this.discardTransferredStates(
+						prepared.streamedStates.values(),
+						targetWorkerIndex,
+					);
+					throw error;
+				}
+			}
+		} finally {
+			this.releaseOutbound(snapshot.checkpointId);
+		}
 	}
 
 	waitForSnapshot(
@@ -479,11 +674,13 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 
 	async broadcastComplete(checkpointId: bigint): Promise<void> {
 		this.requireLeader("broadcast checkpoint completion");
+		this.releaseOutbound(checkpointId);
 		await this.transport.send({ type: "checkpoint-complete", checkpointId });
 	}
 
 	async broadcastAborted(checkpointId: bigint): Promise<void> {
 		this.requireLeader("broadcast checkpoint abortion");
+		this.releaseOutbound(checkpointId);
 		await this.transport.send({ type: "checkpoint-aborted", checkpointId });
 	}
 
@@ -567,22 +764,210 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			await this.acknowledger(checkpointSinkId, barrier, committable);
 			return;
 		}
-		const response = await this.requestWithBarrier(
-			{
-				type: "checkpoint-ack-request",
-				checkpointSinkId,
-				barrier,
-				committable,
-			},
-			`the acknowledgement from sink ${checkpointSinkId}`,
+		const { barrier: outgoing, streamedStates } =
+			await this.prepareAcknowledgement(barrier, 0, signal);
+		try {
+			const response = await this.requestWithBarrier(
+				{
+					type: "checkpoint-ack-request",
+					checkpointSinkId,
+					barrier: outgoing,
+					committable,
+					...(streamedStates.size > 0 && { streamedStates }),
+				},
+				`the acknowledgement from sink ${checkpointSinkId}`,
+				signal,
+			);
+			if (response.type !== "checkpoint-ack-result") {
+				throw new Error(
+					"Worker received an invalid checkpoint acknowledgement response",
+				);
+			}
+			if (response.error) throw restoreWorkerError(response.error);
+		} catch (error) {
+			await this.discardTransferredStates(streamedStates.values());
+			throw error;
+		}
+	}
+
+	private async prepareAcknowledgement(
+		barrier: StreamCheckpointBarrier,
+		targetWorkerIndex: number,
+		signal?: AbortSignal,
+	): Promise<{
+		barrier: StreamCheckpointBarrier;
+		streamedStates: Map<string, TransferredCheckpointState>;
+	}> {
+		const states = new Map<string, unknown>();
+		const streamedStates = new Map<string, TransferredCheckpointState>();
+		try {
+			for (const [key, state] of barrier.states) {
+				if (!(state instanceof PendingCheckpointState)) {
+					states.set(key, state);
+					continue;
+				}
+				let transfers = this.transferredStates.get(state);
+				let transfer = transfers?.get(targetWorkerIndex);
+				if (
+					!transfer &&
+					(state.availableStream || this.capturedTransfers.has(state))
+				) {
+					transfer = this.transferState(
+						state,
+						barrier.checkpointId,
+						targetWorkerIndex,
+						signal,
+					);
+					if (!transfers) {
+						transfers = new Map();
+						this.transferredStates.set(state, transfers);
+					}
+					transfers.set(targetWorkerIndex, transfer);
+				}
+				if (transfer) {
+					streamedStates.set(key, await transfer);
+					states.set(key, undefined);
+				} else states.set(key, await state.result);
+			}
+			return { barrier: { ...barrier, states }, streamedStates };
+		} catch (error) {
+			closeCheckpointStreams(barrier.states.values());
+			await this.discardTransferredStates(
+				streamedStates.values(),
+				targetWorkerIndex,
+			);
+			throw error;
+		}
+	}
+
+	async prepareBarrierForWorker(
+		barrier: StreamCheckpointBarrier,
+		targetWorkerIndex: number,
+		signal?: AbortSignal,
+	): Promise<TransferredCheckpointBarrier> {
+		const prepared = await this.prepareAcknowledgement(
+			barrier,
+			targetWorkerIndex,
 			signal,
 		);
-		if (response.type !== "checkpoint-ack-result") {
-			throw new Error(
-				"Worker received an invalid checkpoint acknowledgement response",
+		return {
+			...prepared.barrier,
+			...(prepared.streamedStates.size > 0 && {
+				streamedStates: prepared.streamedStates,
+			}),
+		};
+	}
+
+	restoreTransferredBarrier(
+		barrier: TransferredCheckpointBarrier,
+	): StreamCheckpointBarrier {
+		if (!barrier.streamedStates?.size) return barrier;
+		const { streamedStates, ...rest } = barrier;
+		const states = new Map(rest.states);
+		for (const [key, transfer] of streamedStates) {
+			if (!states.has(key) || states.get(key) !== undefined)
+				throw new Error("Invalid transferred checkpoint state");
+			states.set(key, this.receiveTransferredState(transfer).state);
+		}
+		return { ...rest, states };
+	}
+
+	private receiveTransferredState(transfer: TransferredCheckpointState): {
+		state: PendingCheckpointState<unknown>;
+		users: number;
+	} {
+		let received = this.receivedStates.get(transfer.transferId);
+		if (!received) {
+			received = {
+				state: this.streamSpool.open(transfer, () =>
+					this.receivedStates.delete(transfer.transferId),
+				),
+				users: 0,
+			};
+			this.receivedStates.set(transfer.transferId, received);
+		}
+		return received;
+	}
+
+	private async discardTransferredStates(
+		states: Iterable<TransferredCheckpointState>,
+		targetWorkerIndex = 0,
+	): Promise<void> {
+		const ids = new Set([...states].map((state) => state.transferId));
+		await Promise.allSettled(
+			[...ids].map((transferId) =>
+				Promise.resolve().then(() =>
+					this.transport.send({
+						type: "checkpoint-stream-discard",
+						transferId,
+						targetWorkerIndex,
+					}),
+				),
+			),
+		);
+	}
+
+	private async transferState(
+		state: PendingCheckpointState<unknown>,
+		checkpointId: bigint,
+		targetWorkerIndex: number,
+		signal?: AbortSignal,
+	): Promise<TransferredCheckpointState> {
+		let capture = this.capturedTransfers.get(state);
+		if (!capture) {
+			const plan = state.takeStream();
+			if (!plan) throw new Error("Checkpoint stream was already consumed");
+			const transferId = randomUUID();
+			let transfers = this.outboundTransfers.get(checkpointId);
+			if (!transfers) {
+				transfers = new Set();
+				this.outboundTransfers.set(checkpointId, transfers);
+			}
+			transfers.add(transferId);
+			capture = encodeCheckpointStream(plan, (bytes, digest) =>
+				this.streamSpool.put(transferId, digest, bytes),
+			).then(({ bytes: root, parts }) => ({ transferId, root, parts }));
+			this.capturedTransfers.set(state, capture);
+			state.provideReplayStream(
+				capture.then((captured) => this.streamSpool.plan(captured)),
 			);
 		}
-		if (response.error) throw restoreWorkerError(response.error);
+		const captured = await capture;
+		const { transferId } = captured;
+		try {
+			for (const digest of new Set(captured.parts)) {
+				const bytes = await this.streamSpool.read(transferId, digest);
+				const reply = await this.request(
+					{
+						type: "checkpoint-stream-part-request",
+						transferId,
+						targetWorkerIndex,
+						digest,
+						bytes,
+					},
+					signal,
+				);
+				if (reply.type !== "checkpoint-stream-part-result")
+					throw new Error("Invalid checkpoint stream response");
+				if (reply.error) throw restoreWorkerError(reply.error);
+			}
+			return captured;
+		} catch (error) {
+			await this.transport
+				.send({
+					type: "checkpoint-stream-discard",
+					transferId,
+					targetWorkerIndex,
+				})
+				.catch(() => {});
+			throw error;
+		}
+	}
+
+	private releaseOutbound(checkpointId: bigint): void {
+		for (const id of this.outboundTransfers.get(checkpointId) ?? [])
+			this.streamSpool.release(id);
+		this.outboundTransfers.delete(checkpointId);
 	}
 
 	registerAcknowledger(
@@ -817,18 +1202,51 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 	async handleMessage(message: WorkerCheckpointMessage): Promise<void> {
 		if (this.closed) return;
 		switch (message.type) {
+			case "checkpoint-stream-part-request": {
+				let error: WorkerCheckpointError | undefined;
+				try {
+					await this.streamSpool.put(
+						message.transferId,
+						message.digest,
+						message.bytes,
+					);
+				} catch (cause) {
+					error = describeWorkerError(cause);
+				}
+				await this.transport.send({
+					type: "checkpoint-stream-part-result",
+					requestId: message.requestId,
+					...(error && { error }),
+				});
+				return;
+			}
+			case "checkpoint-stream-discard":
+				// An acknowledgement may still be consuming the same transfer.
+				if (!this.receivedStates.has(message.transferId))
+					this.streamSpool.release(message.transferId);
+				return;
+			case "checkpoint-stream-part-result":
+				this.resolveCall(message);
+				return;
 			case "checkpoint-snapshot":
-				this.resolveSnapshot(message.snapshot);
+				this.resolveSnapshot(
+					await this.restoreRecoverySnapshot(
+						message.snapshot,
+						message.streamedStates,
+					),
+				);
 				return;
 			case "checkpoint-trigger":
 				if (this.triggerHandler) this.triggerHandler(message.checkpointId);
 				else this.pendingTriggers.push(message.checkpointId);
 				return;
 			case "checkpoint-complete":
+				this.releaseOutbound(message.checkpointId);
 				this.notifications.push({ kind: "complete", id: message.checkpointId });
 				await this.drainNotifications();
 				return;
 			case "checkpoint-aborted":
+				this.releaseOutbound(message.checkpointId);
 				this.notifications.push({ kind: "abort", id: message.checkpointId });
 				await this.drainNotifications();
 				return;
@@ -884,6 +1302,9 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 	close(error: unknown = new Error("Worker checkpoint client closed")): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.streamSpool.close();
+		this.outboundTransfers.clear();
+		this.receivedStates.clear();
 		this.failure = asError(error);
 		for (const requestId of [...this.pendingCalls.keys()]) {
 			this.takePendingCall(requestId)?.reject(this.failure);
@@ -927,17 +1348,37 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		>,
 	): Promise<void> {
 		let error: WorkerCheckpointError | undefined;
+		const acquired = new Set<string>();
 		try {
 			if (this.workerIndex !== 0 || !this.acknowledger) {
 				throw new Error("Worker group checkpoint coordinator is not ready");
 			}
+			const states = new Map(message.barrier.states);
+			for (const [key, transfer] of message.streamedStates ?? []) {
+				if (!states.has(key) || states.get(key) !== undefined)
+					throw new Error("Invalid transferred checkpoint state");
+				const received = this.receiveTransferredState(transfer);
+				if (!acquired.has(transfer.transferId)) {
+					acquired.add(transfer.transferId);
+					received.users++;
+				}
+				states.set(key, received.state);
+			}
 			await this.acknowledger(
 				message.checkpointSinkId,
-				message.barrier,
+				{ ...message.barrier, states },
 				message.committable,
 			);
 		} catch (cause) {
 			error = describeWorkerError(cause);
+		} finally {
+			for (const id of acquired) {
+				const received = this.receivedStates.get(id);
+				if (received && --received.users === 0) {
+					received.state.close();
+					this.receivedStates.delete(id);
+				}
+			}
 		}
 		await this.transport.send({
 			type: "checkpoint-ack-result",
@@ -1177,6 +1618,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				type:
 					| "checkpoint-ack-result"
 					| "checkpoint-store-result"
+					| "checkpoint-stream-part-result"
 					| "checkpoint-commit-result"
 					| "watermark-alignment-wait-result"
 					| "watermark-alignment-state-result"
@@ -1244,6 +1686,9 @@ export function isWorkerCheckpointMessage(
 ): value is WorkerCheckpointMessage {
 	if (!value || typeof value !== "object" || !("type" in value)) return false;
 	switch (value.type) {
+		case "checkpoint-stream-part-request":
+		case "checkpoint-stream-part-result":
+		case "checkpoint-stream-discard":
 		case "checkpoint-store-request":
 		case "checkpoint-store-result":
 		case "checkpoint-snapshot":

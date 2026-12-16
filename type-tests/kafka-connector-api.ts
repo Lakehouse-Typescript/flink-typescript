@@ -1,11 +1,24 @@
 import { Kafka } from "kafkajs";
 import {
 	type KafkaConsumerClient,
+	kafkaParallelSource,
 	kafkaSink,
 	kafkaSource,
 } from "../src/index.js";
 
 const kafka = new Kafka({ brokers: ["localhost:9092"] });
+
+kafkaParallelSource({
+	groupId: "parallel-type-contract",
+	createAdmin: () => kafka.admin(),
+	createConsumer: (_context, partitionAssigner) =>
+		kafka.consumer({
+			groupId: "parallel-type-contract",
+			partitionAssigners: [partitionAssigner],
+		}),
+	topics: ["events"],
+	deserialize: ({ message }) => message.value?.toString() ?? "",
+});
 
 kafkaSource({
 	createConsumer: () => kafka.consumer({ groupId: "type-contract" }),

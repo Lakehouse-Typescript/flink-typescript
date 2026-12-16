@@ -2,6 +2,8 @@ import { mergeStreamElements } from "./async-iterable.js";
 import { isStreamCheckpointBarrier, type StreamElement } from "./types.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { WorkerCheckpointRuntime } from "./worker-checkpoint.js";
+import type { TransferredCheckpointBarrier } from "./checkpoint-stream-spool.js";
+import type { StreamCheckpointBarrier } from "./types.js";
 import {
 	oversizedCheckpointError,
 	WorkerFrameSizeError,
@@ -220,6 +222,8 @@ export function isWorkerExchangeMessage(
  * contexts expose it as `workerRuntime`.
  */
 export interface WorkerRuntimeContext {
+	/** @internal Verified file identity associated with the recovery copy. */
+	readonly recoveryFileDigest?: string | undefined;
 	/** @internal Checkpoint retained by the supervisor across group attempts. */
 	readonly recoverySnapshot?:
 		| import("./checkpoint-storage.js").StreamCheckpointSnapshot
@@ -1198,6 +1202,9 @@ export class WorkerExchangeClient {
 			(_, workerIndex) => ({ workerIndex, subtaskIndex: 0 }),
 		),
 		signal?: AbortSignal,
+		restoreBarrier?: (
+			barrier: TransferredCheckpointBarrier,
+		) => StreamCheckpointBarrier,
 	): AsyncIterable<StreamElement<T>> {
 		validateExchangeInput(
 			exchangeId,
@@ -1226,7 +1233,15 @@ export class WorkerExchangeClient {
 				this.channels.set(key, queue);
 			}
 			queues.push(queue);
-			return this.readProducerChannel<T>(queue, workerIndex);
+			const channel = this.readProducerChannel<T>(queue, workerIndex);
+			if (!restoreBarrier) return channel;
+			return (async function* () {
+				for await (const element of channel) {
+					// Restore each producer's state before the channels are aligned.
+					if (isStreamCheckpointBarrier(element)) yield restoreBarrier(element);
+					else yield element;
+				}
+			})();
 		});
 		const merged = mergeStreamElements(channels);
 		if (!signal) return merged;

@@ -16,14 +16,22 @@ import {
 	type RunningSavepointRequests,
 } from "./savepoint-runtime.js";
 import { CheckpointCoordinator } from "./checkpoint-coordinator.js";
+import {
+	FileCheckpointStorage,
+	supportsCheckpointStreaming,
+} from "./checkpoint-storage.js";
+import {
+	enableCheckpointStreaming,
+	hasCheckpointStream,
+} from "./checkpoint-pending.js";
 import type { CheckpointSink } from "./checkpoint-coordinator.js";
 import {
 	attachCheckpointTriggers,
 	type CheckpointFailure,
 	CheckpointTriggerCoordinator,
 } from "./checkpoint-triggers.js";
-import { cloneCheckpointState } from "./checkpoint-values.js";
-import { assertCurrentKeyTokens } from "./key-token-compatibility.js";
+import { cloneRestoredCheckpointStates } from "./checkpoint-deferred.js";
+import { assertCurrentKeyTokensAsync } from "./key-token-compatibility.js";
 import type { StreamGraphBuilder } from "./graph.js";
 import type { StreamSinkRegistration } from "./graph.js";
 import {
@@ -31,7 +39,7 @@ import {
 	workerPartition,
 	workerSubtaskIndices,
 } from "./local-exchange.js";
-import type { StateBackend } from "./managed-state.js";
+import { FileSpillStateBackend, type StateBackend } from "./managed-state.js";
 import { WatermarkAlignmentCoordinator } from "./watermark-alignment.js";
 import { SourceReaderControlRouter } from "./source-reader-control.js";
 import { MetricReporterRuntime } from "./metric-reporter-runtime.js";
@@ -43,6 +51,7 @@ import {
 } from "./metrics.js";
 import type { MetricReporterRegistration } from "./metric-reporter-runtime.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
+import { WorkerCheckpointClient } from "./worker-checkpoint.js";
 import type { StreamElement, SinkContext, SourceContext } from "./types.js";
 import { isPromiseLike, isStreamSideOutput } from "./types.js";
 import {
@@ -157,6 +166,7 @@ interface ExecutionAttemptSettings {
 interface AttemptRuntime {
 	readonly checkpointSnapshot: StreamCheckpointSnapshot | undefined;
 	readonly restoredState: Map<string, unknown>;
+	readonly transferredCheckpointState: boolean;
 	readonly metricRegistry: MetricRegistry;
 	readonly metricReporterRuntime: MetricReporterRuntime;
 	readonly checkpointTriggers: CheckpointTriggerCoordinator | undefined;
@@ -184,6 +194,7 @@ export class ExecutionAttempt {
 	private primaryFailure: unknown;
 	/** Set once the attempt has created its checkpoint coordinator. */
 	private checkpointCoordinator: CheckpointCoordinator | undefined;
+	private closeRecoveryFiles: (() => Promise<void>) | undefined;
 	private hasPrimaryFailure = false;
 	// What the attempt tracks to name an operator or sink that does not stop.
 	/** The reads each node makes; a fused chain shares the reads of its input. */
@@ -210,6 +221,8 @@ export class ExecutionAttempt {
 				: undefined;
 		this.leadsCheckpoints =
 			this.workerGroup === undefined || this.workerGroup.workerIndex === 0;
+		if (supportsCheckpointStreaming(settings.checkpointStorage))
+			enableCheckpointStreaming(this.controller.signal);
 	}
 
 	/**
@@ -229,6 +242,15 @@ export class ExecutionAttempt {
 	};
 
 	async run(): Promise<StreamExecutionResult> {
+		try {
+			return await this.runAttempt();
+		} finally {
+			await this.closeRecoveryFiles?.();
+			this.closeRecoveryFiles = undefined;
+		}
+	}
+
+	private async runAttempt(): Promise<StreamExecutionResult> {
 		const { graph, executionSignal } = this.settings;
 		executionSignal?.throwIfAborted();
 		const runtime = await this.prepare();
@@ -378,9 +400,37 @@ export class ExecutionAttempt {
 		const { graph, jobName, executionId, workerRuntime } = this.settings;
 		const checkpointSnapshot = await this.loadCheckpointSnapshot();
 		this.settings.executionSignal?.throwIfAborted();
-		const restoredState = cloneCheckpointState(
-			new Map(checkpointSnapshot?.states),
-		);
+		// Without recovery callbacks, the coordinator can make the only copy
+		// before the graph opens. Callbacks need their own earlier copy because
+		// they can inspect or change values while restoring sinks.
+		const deferStateCopy =
+			this.leadsCheckpoints &&
+			checkpointSnapshot?.pendingSinkCommits.size === 0 &&
+			!graph.sinks.some((sink) => sink.initialize || sink.restoreState);
+		// The file loader and a worker's received snapshot own fresh values.
+		// Transfer them when this attempt can safely use the original values.
+		const storage = this.settings.checkpointStorage;
+		const checkpoints = this.workerGroup?.checkpoints;
+		const receivedSnapshot =
+			!!this.workerGroup &&
+			!this.leadsCheckpoints &&
+			checkpoints instanceof WorkerCheckpointClient &&
+			checkpoints.waitForSnapshot ===
+				WorkerCheckpointClient.prototype.waitForSnapshot;
+		const transferredCheckpointState =
+			!!checkpointSnapshot &&
+			(receivedSnapshot ||
+				(deferStateCopy &&
+					!this.workerGroup &&
+					storage instanceof FileCheckpointStorage &&
+					storage.load === FileCheckpointStorage.prototype.load));
+		const restoredState = transferredCheckpointState
+			? new Map(checkpointSnapshot!.states)
+			: deferStateCopy
+				? new Map<string, unknown>()
+				: cloneRestoredCheckpointStates(
+						checkpointSnapshot?.states ?? new Map(),
+					);
 		const metricRegistry = new MetricRegistry();
 		registerProcessMetrics(metricRegistry.rootGroup.addGroup("process"));
 		const metricReporterRuntime = new MetricReporterRuntime(
@@ -415,6 +465,7 @@ export class ExecutionAttempt {
 			checkpointSnapshot,
 			checkpointTriggers,
 		);
+		if (transferredCheckpointState) coordinator?.releaseRestoredStates();
 		this.checkpointCoordinator = coordinator;
 		const sinkContexts = this.createSinkContexts(
 			sourceContext,
@@ -432,6 +483,7 @@ export class ExecutionAttempt {
 		return {
 			checkpointSnapshot,
 			restoredState,
+			transferredCheckpointState,
 			metricRegistry,
 			metricReporterRuntime,
 			checkpointTriggers,
@@ -463,10 +515,25 @@ export class ExecutionAttempt {
 				);
 			} else {
 				const storage = this.settings.checkpointStorage;
-				checkpointSnapshot = await callCheckpointStorage(
-					() => storage.load(jobName),
-					{ jobName, operation: "load" },
-				);
+				if (
+					!workerGroup &&
+					this.settings.stateBackend instanceof FileSpillStateBackend &&
+					storage instanceof FileCheckpointStorage &&
+					storage.load === FileCheckpointStorage.prototype.load &&
+					supportsCheckpointStreaming(storage)
+				) {
+					const recovery = await callCheckpointStorage(
+						() => storage.openRecovery(jobName),
+						{ jobName, operation: "load" },
+					);
+					checkpointSnapshot = recovery?.snapshot;
+					this.closeRecoveryFiles = recovery && (() => recovery.close());
+				} else {
+					checkpointSnapshot = await callCheckpointStorage(
+						() => storage.load(jobName),
+						{ jobName, operation: "load" },
+					);
+				}
 			}
 		}
 		if (this.settings.freshRun) {
@@ -488,7 +555,10 @@ export class ExecutionAttempt {
 			for (const [key, state] of checkpointSnapshot.states) {
 				const operator = /^operator:(\d+)(?::\d+)?$/.exec(key);
 				if (operator && keyedIds.has(Number(operator[1]))) {
-					assertCurrentKeyTokens(state);
+					await assertCurrentKeyTokensAsync(
+						state,
+						this.settings.executionSignal,
+					);
 				}
 			}
 			const hasLegacyModuloHash =
@@ -755,7 +825,20 @@ export class ExecutionAttempt {
 					],
 					`Checkpoint ${snapshot.checkpointId} completion notifications failed`,
 				);
-				savepointRequests?.checkpointCompleted(snapshot);
+				await savepointRequests?.checkpointCompleted(
+					snapshot,
+					hasCheckpointStream(snapshot.states.values())
+						? () => {
+								const storage = this.settings.checkpointStorage;
+								return storage instanceof FileCheckpointStorage
+									? storage.loadCompletedCheckpoint(
+											jobName,
+											snapshot.checkpointId,
+										)
+									: storage.load(jobName);
+							}
+						: undefined,
+				);
 			},
 			workerGroup ? workerGroup.workerCount : undefined,
 			async (checkpointId) => {
@@ -877,7 +960,11 @@ export class ExecutionAttempt {
 			registerWorkerGroupCommitter(this.workerGroup, graph.sinks, sinkContexts);
 		}
 
-		if (runtime.coordinator && checkpointSnapshot) {
+		if (
+			runtime.coordinator &&
+			checkpointSnapshot &&
+			!runtime.transferredCheckpointState
+		) {
 			const recovered = await runtime.coordinator.recover(
 				checkpointSnapshot,
 				runtime.checkpointSinks,

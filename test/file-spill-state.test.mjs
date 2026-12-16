@@ -74,6 +74,34 @@ async function withTempDirectory(run) {
 	}
 }
 
+test("spill cleanup leaves an owner file that is still being written", async () => {
+	await withTempDirectory(async (directory) => {
+		const starting = join(directory, "a".repeat(64));
+		const abandoned = join(directory, "b".repeat(64));
+		fs.mkdirSync(starting);
+		fs.mkdirSync(abandoned);
+		await writeFile(join(starting, ".owner"), '{"pid":');
+		await writeFile(join(abandoned, ".owner"), '{"pid":2147483647}');
+		const backend = new FileSpillStateBackend({ directory });
+		try {
+			backend.createStateStorage({
+				jobName: "cleanup-race",
+				executionId: "cleanup-race",
+				operatorId: 1,
+				storeName: "state",
+			});
+			assert.equal(fs.existsSync(starting), true);
+			assert.equal(fs.existsSync(abandoned), false);
+			await writeFile(
+				join(starting, ".owner"),
+				JSON.stringify({ pid: process.pid }),
+			);
+		} finally {
+			backend.cleanupExecution("cleanup-race");
+		}
+	});
+});
+
 test("environment spills keyed and operator state while checkpointing stays authoritative", async () => {
 	await withTempDirectory(async (directory) => {
 		const env = new StreamExecutionEnvironment();

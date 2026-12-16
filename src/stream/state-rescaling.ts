@@ -1,6 +1,11 @@
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import { keyedValueToken, type KeyedStateSnapshot } from "./managed-state.js";
 import {
+	enabledTtlConfigurations,
+	mergeStateTtlConfigurations,
+	type ResolvedStateTtlConfig,
+} from "./state-ttl.js";
+import {
 	FLINK_KEY_GROUP_HASH_ALGORITHM,
 	keyPartitionForToken,
 	validateParallelism,
@@ -372,9 +377,14 @@ function rescaleWindowManagedState<K>(
 			? Kind
 			: never
 	>();
+	const ttlConfigurations = new Map<
+		string,
+		ResolvedStateTtlConfig | undefined
+	>();
 	for (const [subtaskIndex, value] of states) {
 		validateSavedKeyedSubtaskIndex(subtaskIndex, oldParallelism);
 		const snapshot = value as KeyedStateSnapshot<K>;
+		mergeStateTtlConfigurations(ttlConfigurations, snapshot);
 		for (const [name, kind] of snapshot.descriptorKinds) {
 			const existing = descriptorKinds.get(name);
 			if (existing !== undefined && existing !== kind) {
@@ -428,11 +438,13 @@ function rescaleWindowManagedState<K>(
 			)
 		]?.set(token, entry);
 	}
+	const enabledTtl = enabledTtlConfigurations(ttlConfigurations);
 	return mapSubtaskStates(
 		buckets.map((bucket) => ({
 			version: 1 as const,
 			entries: bucket,
 			descriptorKinds: new Map(descriptorKinds),
+			...(enabledTtl.size > 0 && { ttlConfigurations: new Map(enabledTtl) }),
 		})),
 		newParallelism,
 	);

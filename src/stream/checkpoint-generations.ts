@@ -11,6 +11,7 @@ import {
 	readCheckpointFile,
 	readReferencedChunkDigests,
 	type StoredCheckpointFile,
+	verifyCheckpoint,
 	type VerifiedChunks,
 } from "./checkpoint-file-format.js";
 import { isMissingFile, syncDirectory } from "./checkpoint-file-io.js";
@@ -57,7 +58,48 @@ export async function selectStoredCheckpoint(
 	paths: CheckpointPaths,
 	jobName: string,
 	chunks: VerifiedChunks,
+	stateKeys?: ReadonlySet<string>,
 ): Promise<SelectedCheckpoint | undefined> {
+	const selected = await selectCheckpointCopy(
+		paths,
+		jobName,
+		chunks,
+		async (file) => {
+			// A partial read must still reject damage in the rest of the checkpoint.
+			if (stateKeys) await verifyCheckpoint(file, paths.chunkDirectory, chunks);
+			return materializeCheckpoint(
+				file,
+				paths.chunkDirectory,
+				chunks,
+				stateKeys,
+			);
+		},
+	);
+	return selected
+		? { snapshot: selected.value, file: selected.file }
+		: undefined;
+}
+
+/** Selects a valid checkpoint without loading its streamed values. */
+export async function selectVerifiedCheckpointFile(
+	paths: CheckpointPaths,
+	jobName: string,
+	chunks: VerifiedChunks,
+): Promise<StoredCheckpointFile | undefined> {
+	const selected = await selectCheckpointCopy(paths, jobName, chunks, (file) =>
+		verifyCheckpoint(file, paths.chunkDirectory, chunks),
+	);
+	return selected?.file;
+}
+
+async function selectCheckpointCopy<T>(
+	paths: CheckpointPaths,
+	jobName: string,
+	chunks: VerifiedChunks,
+	read: (file: StoredCheckpointFile) => Promise<T>,
+): Promise<
+	{ readonly value: T; readonly file: StoredCheckpointFile } | undefined
+> {
 	const { files, corrupt } = await readHistoryGenerations(paths, jobName);
 	const legacy = new LegacyCheckpointCopies(paths, jobName);
 	const candidates = [...files];
@@ -78,12 +120,7 @@ export async function selectStoredCheckpoint(
 			(candidate) => compareCheckpointPosition(candidate.descriptor, top) === 0,
 		)) {
 			try {
-				const snapshot = await materializeCheckpoint(
-					file,
-					paths.chunkDirectory,
-					chunks,
-				);
-				return { snapshot, file };
+				return { value: await read(file), file };
 			} catch (error) {
 				if (!(error instanceof InvalidCheckpointFileError)) throw error;
 				candidates.splice(candidates.indexOf(file), 1);
@@ -373,7 +410,7 @@ function graphStates<T>(states: ReadonlyMap<string, T>): Map<string, T> {
 export async function assertCheckpointProgress(
 	previous: CheckpointDescriptor | undefined,
 	next: CheckpointDescriptor,
-	nextSnapshot: StreamCheckpointSnapshot,
+	nextSnapshot: () => Promise<StreamCheckpointSnapshot>,
 	loadPrevious: () => Promise<StreamCheckpointSnapshot | undefined>,
 ): Promise<void> {
 	if (!previous) return;
@@ -398,7 +435,7 @@ export async function assertCheckpointProgress(
 		const stored = await loadPrevious();
 		if (
 			stored &&
-			isValidPreparedCompletion(stored, nextSnapshot, isDeepStrictEqual)
+			isValidPreparedCompletion(stored, await nextSnapshot(), isDeepStrictEqual)
 		) {
 			return;
 		}
@@ -407,7 +444,10 @@ export async function assertCheckpointProgress(
 	if (previous.graphSignature !== next.graphSignature) throw conflict;
 	if (!digestsEqual(previous.stateDigests, next.stateDigests)) {
 		const stored = await loadPrevious();
-		if (!stored || !isDeepStrictEqual(stored.states, nextSnapshot.states)) {
+		if (
+			!stored ||
+			!isDeepStrictEqual(stored.states, (await nextSnapshot()).states)
+		) {
 			throw conflict;
 		}
 	}

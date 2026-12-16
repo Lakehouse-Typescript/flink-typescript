@@ -20,13 +20,18 @@ import type {
 	StreamFastNextReaderSet,
 } from "./async-iterable.js";
 import { AsyncBroadcast, readWithAbort } from "./async-broadcast.js";
+import { materializeCheckpointBarrier } from "./checkpoint-pending.js";
 import { keyedValueToken } from "./managed-state.js";
 import { producerSubtaskOf, setProducerSubtask } from "./producer-subtask.js";
 import { hasRoutedKey, routedKeyOf, withRoutedKey } from "./routed-key.js";
 import { MAX_WORKER_EXCHANGE_BATCH_SIZE } from "./worker-exchange.js";
 import type { MaybePromise, StreamElement, StreamRecord } from "./types.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
-import { isStreamControlElement, isPromiseLike } from "./types.js";
+import {
+	isStreamCheckpointBarrier,
+	isStreamControlElement,
+	isPromiseLike,
+} from "./types.js";
 
 const maxExchangeQueueCapacity = 1_024;
 const minExchangeQueueCapacity = 256;
@@ -767,6 +772,9 @@ function workerDistributeStreams<T>(
 					target.subtaskIndex,
 					producerTasks,
 					signal,
+					workerRuntime.checkpoints?.restoreTransferredBarrier?.bind(
+						workerRuntime.checkpoints,
+					),
 				)
 			: emptyStream<T>(),
 	);
@@ -893,12 +901,25 @@ async function sendPartitionToWorker<T>(
 			signal.throwIfAborted();
 			if (isStreamControlElement(element)) {
 				await flushBatch();
+				let outgoing = element;
+				if (
+					target.workerIndex !== workerRuntime.workerIndex &&
+					isStreamCheckpointBarrier(element)
+				) {
+					outgoing = workerRuntime.checkpoints?.prepareBarrierForWorker
+						? await workerRuntime.checkpoints.prepareBarrierForWorker(
+								element,
+								target.workerIndex,
+								signal,
+							)
+						: await materializeCheckpointBarrier(element);
+				}
 				await exchange.send(
 					exchangeId,
 					0,
 					target.workerIndex,
 					target.subtaskIndex,
-					element,
+					outgoing,
 				);
 			} else {
 				batch.push(element);

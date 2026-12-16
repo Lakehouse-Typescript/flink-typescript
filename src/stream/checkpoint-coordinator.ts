@@ -1,19 +1,27 @@
 import {
 	callCheckpointStorage,
+	FileCheckpointStorage,
 	mergeCheckpointStates,
 	saveCheckpointSnapshot,
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import { cloneRestoredCheckpointStates } from "./checkpoint-deferred.js";
+import type { CheckpointEncodingCache } from "./checkpoint-file-format.js";
 import type {
 	StreamCheckpointSnapshot,
 	StreamCheckpointStorage,
 } from "./checkpoint-storage.js";
 import type { SinkContext, StreamCheckpointBarrier } from "./types.js";
+import {
+	closeCheckpointStreams,
+	materializeCheckpointBarrier,
+} from "./checkpoint-pending.js";
 
 export interface CheckpointSink {
 	readonly id: number;
 	readonly stateKey: string;
 	readonly mergeState?: (previous: unknown, next: unknown) => unknown;
+	readonly checkpointStateWithoutCommit?: (context: SinkContext) => unknown;
 	readonly commitCheckpoint?: (
 		barrier: StreamCheckpointBarrier,
 		committable: unknown,
@@ -111,6 +119,14 @@ export class CheckpointCoordinator {
 				: this.lastCompletedCheckpointId) + 1n;
 	}
 
+	/**
+	 * Release the loaded values after ownership passes to the runtime. Missing
+	 * values are then read from storage when a checkpoint carries them forward.
+	 */
+	releaseRestoredStates(): void {
+		this.restoredStates = undefined;
+	}
+
 	async acknowledge(
 		sink: CheckpointSink,
 		barrier: StreamCheckpointBarrier,
@@ -118,6 +134,7 @@ export class CheckpointCoordinator {
 		context: SinkContext,
 	): Promise<void> {
 		if (this.failed) {
+			closeCheckpointStreams(barrier.states.values());
 			throw this.failure;
 		}
 		if (barrier.checkpointId <= this.lastCompletedCheckpointId) {
@@ -133,6 +150,7 @@ export class CheckpointCoordinator {
 		}
 		if (this.discardedCheckpointIds.has(barrier.checkpointId)) {
 			// The checkpoint was aborted; a later checkpoint captures this progress.
+			closeCheckpointStreams(barrier.states.values());
 			return;
 		}
 
@@ -145,6 +163,19 @@ export class CheckpointCoordinator {
 			throw new Error(
 				`Sink ${sink.id} acknowledged checkpoint ${barrier.checkpointId} twice`,
 			);
+		}
+		// Parallel factories may create writers without checkpoint hooks. Their
+		// state can be saved with the barrier without a transactional commit.
+		const sinkState = sink.checkpointStateWithoutCommit?.(context);
+		if (sinkState !== undefined) {
+			const states = new Map(barrier.states);
+			states.set(sink.stateKey, sinkState);
+			barrier = { ...barrier, states };
+			sink = {
+				id: sink.id,
+				stateKey: sink.stateKey,
+				...(sink.mergeState && { mergeState: sink.mergeState }),
+			};
 		}
 		pending.acknowledgements.set(sink.id, {
 			sink,
@@ -199,6 +230,8 @@ export class CheckpointCoordinator {
 				continue;
 			}
 			checkpointIds.add(checkpointId);
+			for (const ack of pending.acknowledgements.values())
+				closeCheckpointStreams(ack.barrier.states.values());
 			pending.reject(error);
 			this.pending.delete(checkpointId);
 		}
@@ -239,7 +272,7 @@ export class CheckpointCoordinator {
 				`Checkpoint for job ${this.jobName} has a different graph signature`,
 			);
 		}
-		const states = cloneCheckpointState(new Map(snapshot?.states));
+		const states = cloneRestoredCheckpointStates(snapshot?.states ?? new Map());
 		if (!snapshot || snapshot.pendingSinkCommits.size === 0) {
 			return states;
 		}
@@ -307,6 +340,8 @@ export class CheckpointCoordinator {
 			return false;
 		}
 		const pending = this.pending.get(checkpointId);
+		for (const ack of pending?.acknowledgements.values() ?? [])
+			closeCheckpointStreams(ack.barrier.states.values());
 		this.discardedCheckpointIds.add(checkpointId);
 		this.pending.delete(checkpointId);
 		pending?.resolve();
@@ -348,15 +383,29 @@ export class CheckpointCoordinator {
 
 	private async complete(pending: PendingCheckpoint): Promise<void> {
 		let checkpointCommitted = false;
+		const acknowledgements = [...pending.acknowledgements.values()];
 		try {
-			const acknowledgements = [...pending.acknowledgements.values()];
-			const checkpointStates = mergeCheckpointStates(
+			let checkpointStates = mergeCheckpointStates(
 				...acknowledgements.map(({ barrier }) => barrier.states),
 			);
+			const sinksCommit = acknowledgements.some(
+				({ sink }) => sink.commitCheckpoint,
+			);
+			if (sinksCommit) {
+				checkpointStates = new Map(
+					(
+						await materializeCheckpointBarrier({
+							kind: "checkpoint",
+							checkpointId: pending.checkpointId,
+							states: checkpointStates,
+						})
+					).states,
+				);
+			}
 			const states = await this.checkpointStates(
 				pending.checkpointId,
 				checkpointStates,
-				acknowledgements.some(({ sink }) => sink.commitCheckpoint),
+				sinksCommit,
 			);
 			const pendingSinkCommits = new Map<number, unknown>();
 			for (const { sink, committable } of acknowledgements) {
@@ -376,10 +425,14 @@ export class CheckpointCoordinator {
 				}),
 			};
 			// A prepared snapshot only matters when sinks have commits to replay.
+			// The detached state values stay unchanged between saves. Sink commits
+			// replace their entries with new copies.
+			const encoding: CheckpointEncodingCache | undefined =
+				pendingSinkCommits.size > 0 ? new Map() : undefined;
 			if (pendingSinkCommits.size > 0) {
 				this.throwIfFailed();
 				pending.preparedSnapshotWriteStarted = true;
-				await this.save(prepared);
+				await this.save(prepared, encoding);
 				this.throwIfFailed();
 				await this.commitSinks(acknowledgements, states);
 			}
@@ -391,7 +444,7 @@ export class CheckpointCoordinator {
 			};
 			this.throwIfFailed();
 			pending.finalSnapshotWriteStarted = true;
-			await this.save(completed);
+			await this.save(completed, encoding);
 			checkpointCommitted = true;
 			this.recordCompletedCheckpoint(
 				pending.checkpointId,
@@ -425,6 +478,9 @@ export class CheckpointCoordinator {
 				}
 			}
 			pending.reject(error);
+		} finally {
+			for (const ack of acknowledgements)
+				closeCheckpointStreams(ack.barrier.states.values());
 		}
 	}
 
@@ -463,8 +519,13 @@ export class CheckpointCoordinator {
 			if (!states.has(key)) states.set(key, take(state));
 		}
 		if (missing.length === 0) return states;
+		const storage = this.storage;
 		const previous = await callCheckpointStorage(
-			() => this.storage.load(this.jobName),
+			() =>
+				storage instanceof FileCheckpointStorage &&
+				storage.load === FileCheckpointStorage.prototype.load
+					? storage.loadSelectedStates(this.jobName, new Set(missing))
+					: storage.load(this.jobName),
 			{
 				jobName: this.jobName,
 				operation: "load",
@@ -541,10 +602,18 @@ export class CheckpointCoordinator {
 			if (discarded < checkpointId)
 				this.discardedCheckpointIds.delete(discarded);
 		}
+		for (const aborted of this.abortedCheckpointIds) {
+			if (aborted <= checkpointId) this.abortedCheckpointIds.delete(aborted);
+		}
 	}
 
 	private notifyCheckpointAborted(checkpointId: bigint): Promise<void> {
-		if (this.abortedCheckpointIds.has(checkpointId)) {
+		// Completed checkpoints also cover earlier aborted IDs, even after their
+		// individual notification records have been released.
+		if (
+			checkpointId <= this.lastCompletedCheckpointId ||
+			this.abortedCheckpointIds.has(checkpointId)
+		) {
 			return Promise.resolve();
 		}
 		this.abortedCheckpointIds.add(checkpointId);
@@ -561,9 +630,12 @@ export class CheckpointCoordinator {
 	 * Saves a snapshot unless the coordinator failed, and tracks the save
 	 * until it settles.
 	 */
-	private save(snapshot: StreamCheckpointSnapshot): Promise<void> {
+	private save(
+		snapshot: StreamCheckpointSnapshot,
+		cache?: CheckpointEncodingCache,
+	): Promise<void> {
 		this.throwIfFailed();
-		const saving = saveCheckpointSnapshot(this.storage, snapshot);
+		const saving = saveCheckpointSnapshot(this.storage, snapshot, cache);
 		this.saves.add(saving);
 		const settle = () => {
 			this.saves.delete(saving);

@@ -8,6 +8,7 @@ import type {
 	StreamTransform,
 } from "./types.js";
 import { isStreamControlElement } from "./types.js";
+import { captureCheckpointState } from "./checkpoint-pending.js";
 import {
 	checkpointStateKey,
 	withIsolatedCheckpointState,
@@ -304,7 +305,7 @@ export function richOperatorTransform<T, U, F extends RichFunction>(
 					yield withIsolatedCheckpointState(
 						element,
 						stateKey,
-						stateBackend.snapshot(),
+						captureCheckpointState(stateBackend, context.signal),
 					);
 					continue;
 				}

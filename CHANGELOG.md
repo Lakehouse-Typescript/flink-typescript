@@ -1,6 +1,54 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-16
+
+- Add event-time temporal joins for versioned tables and SQL `FOR SYSTEM_TIME AS OF`.
+- Add query-scoped SQL `WITH` expressions with column aliases and shared streams.
+- Add SQL `UNNEST` for arrays, multisets, maps, and ROW values, with ordinality
+  and left joins. Add `ARRAY`, `MAP`, and `ROW` constructors.
+- Add Flink SQL `CARDINALITY` for arrays and maps.
+- Add Flink SQL `ELEMENT`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CONCAT`,
+  `ARRAY_REVERSE`, and `ARRAY_SLICE` functions.
+- Add Flink SQL `ARRAY_CONTAINS`, `ARRAY_DISTINCT`, `ARRAY_POSITION`,
+  `ARRAY_REMOVE`, `ARRAY_UNION`, `ARRAY_EXCEPT`, and `ARRAY_INTERSECT` functions.
+- Add Flink SQL `ARRAY_SORT`, `ARRAY_MIN`, `ARRAY_MAX`, and `ARRAY_JOIN` functions.
+- Add Flink SQL `MAP_KEYS`, `MAP_VALUES`, `MAP_CONTAINS_KEY`, `MAP_UNION`, and
+  `MAP_FROM_ARRAYS` functions.
+- Add Flink SQL `MAP_ENTRIES` and `MAP_FROM_ENTRIES` with SQL key equality and
+  last-value-wins duplicate handling.
+- Add SQL aggregate `FILTER (WHERE ...)` for grouped, windowed, and `OVER` queries.
+- Add Flink `COLLECT` multiset aggregation with distinct values and retractions.
+- Add Flink `FIRST_VALUE` and `LAST_VALUE` aggregates for grouped, windowed,
+  and `OVER` queries.
+- Add weighted `PERCENTILE` aggregation with scalar and array percentages.
+- Add the typed `SUM0` aggregate with zero results for all-null groups.
+- Add Flink variance and standard deviation aggregates with distinct inputs and retractions.
+- Add Flink SQL `LISTAGG` with optional separators and changelog retractions.
+- Add Flink SQL `ARRAY_AGG` with DISTINCT, NULL handling, and retractions.
+- Add Flink SQL `JSON_ARRAYAGG` and `JSON_OBJECTAGG` with NULL policies and
+  retractions.
+- Parse predicates in SQL `IF` conditions and support Boolean-valued `IF` and
+  `CASE` branches with lazy evaluation.
+- Add Flink SQL `MD5`, `SHA1`, `SHA224`, `SHA256`, `SHA384`, `SHA512`, and
+  `SHA2` functions.
+- Add Flink SQL `JSON_QUOTE`, `JSON_UNQUOTE`, `IS JSON`, `IS_VALID_UTF8`, and
+  `MAKE_VALID_UTF8`.
+- Add Flink SQL `JSON_STRING` serialization for scalar and nested runtime values.
+- Add Flink SQL `JSON_ARRAY` and `JSON_OBJECT` constructors with null policies.
+- Add Flink SQL `JSON` values for inserting parsed text into those constructors.
+- Add Flink SQL JSON path unions, slices, recursive descent, filters, and tail functions.
+- Add Flink SQL `JSON_TYPE` and `JSON_LENGTH` with JSON path access.
+- Add Flink SQL `JSON_VALUE` scalar extraction, typed conversion, and fallback behavior.
+- Add Flink SQL `JSON_QUERY` wrappers, typed arrays, and fallback behavior.
+- Match Flink SQL `JSON_EXISTS` first-value, JSON-null, wildcard, and filter semantics.
+- Match Flink's literal replacement behavior in SQL `REGEXP_REPLACE`.
+- Extend the Table API and SQL with ordering, set operations, derived tables,
+  scalar and correlated subqueries, window functions, and additional scalar
+  expressions.
+- Add segmented checkpoint encoding and recovery, state TTL, and observed-input
+  support.
+- Improve cancellation, restore, rescaling, and table behavior with focused
+  regression coverage.
 
 ## 0.3.0 — 2026-12-15
 

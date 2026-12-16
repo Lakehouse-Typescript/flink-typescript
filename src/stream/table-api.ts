@@ -852,7 +852,14 @@ function planSqlJoin(
 			left.eventTimeColumn && `${join.leftAlias}.${left.eventTimeColumn}`,
 		);
 	const result = join.temporal
-		? applySqlTemporalJoin(l, r, left.eventTimeColumn!, right, join, joinOptions)
+		? applySqlTemporalJoin(
+				l,
+				r,
+				left.eventTimeColumn!,
+				right,
+				join,
+				joinOptions,
+			)
 		: applySqlJoin(l, r, join, joinOptions);
 	const multisets = new Set<string>();
 	for (const column of left.multisetColumns ?? [])
@@ -1064,7 +1071,8 @@ function planSqlJoins(
 	validateChainedViews(query, views, joins);
 	const base = views.get(query.viewAlias)!;
 	const previous = new Map([[query.viewAlias, base]]);
-	let probeTime = base.eventTimeColumn && `${query.viewAlias}.${base.eventTimeColumn}`;
+	let probeTime =
+		base.eventTimeColumn && `${query.viewAlias}.${base.eventTimeColumn}`;
 	let table: Table<Record<string, unknown>>;
 	let bounds = new Map<string, WindowBounds>();
 	let start = 0;

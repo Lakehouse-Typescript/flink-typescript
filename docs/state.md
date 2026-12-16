@@ -8,6 +8,7 @@ On this page
 
 - [Rolling aggregations](#rolling-aggregations)
 - [Keep keyed state and use timers](#keep-keyed-state-and-use-timers)
+- [Expire keyed state](#expire-keyed-state)
 - [Send records to a side output](#send-records-to-a-side-output)
 - [Use rich functions and operator state](#use-rich-functions-and-operator-state)
 - [Spill managed state to local files](#spill-managed-state-to-local-files)
@@ -126,6 +127,34 @@ Both timers then fire and read the current total of 46.
 - A record output inherits the input timestamp. A timer output
   inherits the timer timestamp. Pass a timestamp to `collect()`
   to set it explicitly.
+
+## Expire keyed state
+
+Enable a processing-time TTL on a keyed state descriptor. This example
+expires an account total ten minutes after its last update.
+
+```ts
+import { ValueStateDescriptor, type StateTtlConfig } from 'flink-typescript';
+
+const ttl: StateTtlConfig = { ttlMs: 10 * 60_000 };
+const total = new ValueStateDescriptor<number>('account-total', 0)
+  .enableTimeToLive(ttl);
+```
+
+Use the descriptor with `context.getState()` in `open()`. List and map
+descriptors support the same configuration. Each list element and map
+entry has its own expiration time.
+
+Set `updateOnRead: true` to refresh the expiration time when a value is
+read. Expired values are hidden by default. Set
+`visibility: 'return-expired-if-not-cleaned-up'` to allow one final read
+of an expired value before it is removed.
+
+State is cleaned up on access and during checkpoints. Restored state
+retains its timestamps. Enabling TTL for previously saved state starts
+its expiration clock when the descriptor is opened. Disabling TTL
+preserves the saved values. TTL applies to keyed state, including keyed
+window state.
 
 ## Send records to a side output
 
@@ -264,10 +293,17 @@ however long the list is. What stays in memory:
   wrote and keep only state keys and content digests. The exception is state
   of finished tasks, which the coordinator keeps to carry into later
   checkpoints.
-- **During a checkpoint:** each operator materializes all of its state in the
-  heap to build its snapshot. The snapshots of all operators stay in memory
-  until the checkpoint storage has written the checkpoint, so plan heap for
-  the job's full state while a checkpoint runs.
+- **During a checkpoint:** large spill-backed snapshots read values in batches
+  while operators continue processing. Lists and maps also yield between
+  batches within a single state value. Writes preserve files still needed by
+  an active snapshot using hard links, with file copies as a fallback. Appends
+  detach linked files before changing them. The snapshot releases preserved
+  files after reading them. With `FileCheckpointStorage`, the
+  `streamSpillStates` option writes captured state by key as it is read.
+  Ordinary snapshots and callbacks that inspect checkpoint state keep their
+  values in the heap. See [file checkpoints](checkpoints.md#keep-checkpoints-in-files)
+  for the format and worker-group behavior. The file backend restores values
+  one at a time.
 
 The execution runtime scopes files by job, operator, worker, and subtask, then
 removes the execution directory after the job ends. If a process exits without

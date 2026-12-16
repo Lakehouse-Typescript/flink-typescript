@@ -83,16 +83,31 @@ For bounded jobs, the final watermark closes remaining event-time
 windows. Pending async results also drain before the terminal
 checkpoint, which captures the final output.
 
+Memory checkpoints copy fixed-size shared buffers and their views. Coordinate
+concurrent writers while a copy is taken when the bytes must form a consistent
+snapshot. For file checkpoints and savepoints, use ordinary `ArrayBuffer` values
+or views backed by them. Growable shared buffers and shared WebAssembly memory
+can be converted to ordinary buffers before storing them in managed state.
+
 ## Space out checkpoints
 
-Operators copy their state into each checkpoint on the event loop, so
-records wait while a large state is copied. After a checkpoint
+Heap-backed keyed state with many keys or large lists and maps is copied
+in batches. Operators
+can continue processing after the barrier while the copy finishes.
+The runtime waits for the copy before sink preparation or transfer to
+another worker. Small states and custom state stores are copied
+synchronously. After a checkpoint
 completes, the interval timer does not trigger the next one until
 `minPauseBetweenCheckpointsMs` has passed. The default pause is as long
 as the previous checkpoint took, which keeps checkpoints to about half
 of the job's time at most, even when they take longer than the
 interval. Set a pause to keep a fixed share of time for records, or 0 to
 trigger on every interval as earlier releases did.
+
+Keyed process, co-process, async, and process-window operators attach their
+managed-state snapshots directly to the barrier. Process windows capture
+global and per-window state in batches. Window accumulators, timers, and
+pending records are copied at the barrier to preserve the checkpoint.
 
 ```js
 env.enableCheckpointing({
@@ -152,9 +167,60 @@ checkpoint ID is never reused within one `execute()` call.
 `FileCheckpointStorage` writes each state value once as a content-addressed
 chunk and records a manifest for each checkpoint. Unchanged state values
 reuse their chunks, so a checkpoint writes only the values that changed.
+The store writes up to four chunks concurrently and syncs the chunk directory
+before publishing the manifest.
 The store keeps the manifests of the two newest checkpoints, and a copy of
 the newest at `<job>.checkpoint`. Between saves it keeps only content
 digests in memory, no state values.
+
+When a checkpoint commits sink output, the file store reuses the verified
+encodings of unchanged state between the prepared and completed phases.
+State changed by a sink commit is encoded in the completed phase.
+
+For large state values, enable `segmentLargeStates` to reuse unchanged parts
+of their serialized bytes across checkpoints. Small values still use one
+chunk. For example
+
+```js
+import { FileCheckpointStorage } from 'flink-typescript';
+
+const storage = new FileCheckpointStorage('./checkpoints', {
+  segmentLargeStates: true,
+});
+```
+
+Segmented files use checkpoint format 4. Readers from this release can load
+both formats. Use the default setting when checkpoints also need to be read
+by earlier releases. Operators still build full snapshots in memory and
+serialize each value on the event loop.
+Segmentation also scans each serialized value and can write several files
+per value. It is most useful when large values change only in small regions.
+
+For jobs using `FileSpillStateBackend`, enable `streamSpillStates` to write
+managed state to checkpoint files in parts as the captured view is read.
+
+```js
+import { FileCheckpointStorage } from 'flink-typescript';
+
+const storage = new FileCheckpointStorage('./checkpoints', {
+  streamSpillStates: true,
+});
+```
+
+This uses format 5, which this release can read alongside earlier formats.
+The default format remains available for earlier readers. State is streamed
+by key, so the largest individual key and snapshot metadata still need heap
+space. Worker groups transfer spill-backed state in parts through temporary
+files on each receiving worker. Sinks that inspect or commit checkpoint state
+receive materialized snapshots. Groups configured to restart also transfer
+spill-backed recovery copies in parts. The leader sends keyed state to followers
+in parts. File-spill operators restore keyed values from those parts directly
+into their local stores. Callbacks that access the full restored state can
+materialize it in memory. Worker recovery parts remain available until the
+worker closes. Local recovery pins checkpoint parts until the attempt ends, so
+checkpoint cleanup can continue during the job. Savepoint requests load the
+completed checkpoint before writing the savepoint. The two file options can be
+enabled together.
 
 When a job restores, the store reads only the newest checkpoint and checks
 every chunk against its SHA-256 digest. If one copy of the newest checkpoint

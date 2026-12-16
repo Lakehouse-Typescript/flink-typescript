@@ -112,7 +112,9 @@ defaults to the size. A smaller slide creates overlapping windows.
 Results fire after each slide's worth of records, beginning at the first
 slide. Sliding count windows can therefore emit partial windows until they
 reach `size`. Count-window reductions and aggregates are checkpointed by key
-and can move between subtasks on savepoint restore.
+and can move between subtasks on savepoint restore. Count windows copy
+checkpointable records into the buffer and pass copies to callbacks.
+Large buffers built during processing are copied in batches at checkpoints.
 
 ## Handle late records
 

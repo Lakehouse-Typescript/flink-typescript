@@ -41,6 +41,9 @@ attempt and saves its position in checkpoints:
 
 Optional `notifyCheckpointComplete()`, `notifyCheckpointAborted()`, and
 `close()` hooks follow the checkpoints and the end of reading.
+For per-split watermark alignment, emit records with a `splitId` from
+`openWithCheckpoints()` and implement `pauseOrResumeSplits()` to control
+those splits.
 
 For sources that advance their position during a pending read, set
 `checkpointMode: "read-boundary"`. The runtime saves the position before

@@ -254,8 +254,17 @@ Use replayable sources and idempotent sink commits. A disconnected remote
 process can outlive its connection, so external systems should fence
 writes from an older attempt. Configure persistent checkpoint storage on
 worker 0 to recover after the supervisor itself stops.
-For remote groups, size `maxFrameBytes` to hold a complete checkpoint
-snapshot when restarts are enabled.
+During a running group, the supervisor keeps its latest recovery copy in
+its temporary directory and removes it when the group closes. Provide enough
+temporary disk space for the recovery copy and its replacement.
+With `streamSpillStates` enabled, workers also spool transferred spill state
+in parts until the checkpoint completes or aborts. The supervisor keeps its
+recovery parts on disk and sends them to the leader on restart. Provide temporary
+disk space on each worker and the supervisor for these parts. Workers retain
+recovery parts until they close so callbacks can access restored state on demand.
+Remote groups transfer oversized checkpoint messages in bounded frames, up to
+1 GiB per serialized message. The receiving process uses a temporary file
+during transfer.
 
 The default strategy reports failures through `completion`. A configured
 strategy reports the failure after its final attempt.
@@ -362,18 +371,13 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 outside loopback. On a network that already authenticates and encrypts
 traffic, set `allowInsecure: true` to connect without TLS.
 
-Every message between the relay and a worker must fit in
-`maxFrameBytes`, 64 MiB by default; workers take the limit from
-`group.endpoint`. Exchanges split record batches to fit, but a single
-record must fit in one message. So must a checkpoint's state where it
-crosses between workers: a checkpoint barrier carries the state
-snapshots of the operators it has passed, and a sink on another worker
-sends the barrier to worker 0 when it acknowledges the checkpoint.
-When a record or a checkpoint's state does not fit, the job fails with
-a `RangeError` that gives its size and the limit. For a checkpoint, the
-error names the checkpoint and its largest states, with the operator
-that each belongs to. Raise `maxFrameBytes` in the
-`startRemoteWorkerGroup()` options to allow larger messages.
+`maxFrameBytes` limits each frame between the relay and a worker to 64 MiB
+by default. Exchanges split record batches to fit, and a single record must
+fit in one frame. Checkpoint barriers, recovery snapshots, and checkpoint
+requests can span multiple frames, up to 1 GiB per serialized message.
+The receiver spools these transfers to its temporary directory and verifies
+their checksum before decoding. State is still materialized when a message
+is decoded. Raise `maxFrameBytes` to send larger individual records.
 
 A worker tries again when the relay refuses or resets its connection,
 or closes it before assigning the worker, for example while the relay
@@ -409,7 +413,7 @@ them. The relay cannot signal processes on other hosts: after
 `cancelTimeoutMs` it fails the group and closes the worker
 connections, and each `runRemoteWorkerModule()` call then rejects.
 
-Relays and workers speak worker network protocol version 2. Until a
+Relays and workers speak worker network protocol version 3. Until a
 worker registers, both sides exchange only small JSON messages; the
 relay decodes structured job data only from registered workers.
 Upgrade relays and workers together: a relay rejects a worker on

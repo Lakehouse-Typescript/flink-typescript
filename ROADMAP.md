@@ -46,15 +46,70 @@ find a task in the [guides](README.md#guides).
 - [x] Convert append-only DataStreams to typed Tables and back
 - [x] Apply typed row filters, field projections, and computed projections
 - [x] Query registered streams with a SQL `SELECT`/`WHERE` subset
+- [x] Query singleton rows and inline SQL VALUES tables with column aliases
+- [x] Query derived tables with aliases, joins, set operations, and streaming changes
+- [x] Share query-scoped SQL WITH expressions across references
+- [x] Join event-time rows to checkpointed table versions with temporal joins
+- [x] Evaluate SQL arithmetic in projections, predicates, and inline values
+- [x] Evaluate arithmetic in SQL aggregate inputs and results
+- [x] Evaluate Flink SQL CARDINALITY for arrays and maps
+- [x] Evaluate Flink SQL ELEMENT and array append, prepend, concat, reverse, and slice functions
+- [x] Evaluate Flink SQL array membership, positional, distinct, removal, and set functions
+- [x] Evaluate Flink SQL array ordering, extrema, and string joining functions
+- [x] Evaluate Flink SQL map key, value, entry, union, membership, and array construction functions
+- [x] Expand arrays, multisets, maps, and ROW values with SQL UNNEST and ordinality
+- [x] Aggregate multiset values with COLLECT, DISTINCT, and retractions
+- [x] Return zero for typed SUM0 aggregates with all-null input
+- [x] Aggregate first and last non-null values in grouped, windowed, and OVER
+  queries
+- [x] Compute weighted PERCENTILE values with scalar and array percentages
+- [x] Compute Flink variance and standard deviation aggregates with retractions
+- [x] Concatenate aggregate values with LISTAGG and custom separators
+- [x] Aggregate native arrays with ARRAY_AGG, DISTINCT, and NULL policies
+- [x] Aggregate JSON arrays and objects with JSON_ARRAYAGG and JSON_OBJECTAGG
+- [x] Filter individual SQL aggregates in grouped, windowed, and OVER queries
+- [x] Evaluate SQL CASE, CAST, and TRY_CAST expressions
+- [x] Evaluate SQL IF conditions and Boolean-valued IF and CASE branches
+- [x] Evaluate Flink SQL MD5 and SHA hash functions
+- [x] Evaluate Flink SQL JSON_QUOTE, JSON_UNQUOTE, and IS JSON expressions
+- [x] Serialize Flink SQL JSON_STRING scalar and nested runtime values
+- [x] Evaluate Flink SQL JSON_ARRAY and JSON_OBJECT constructors
+- [x] Insert parsed JSON text into Flink SQL JSON_ARRAY and JSON_OBJECT values
+- [x] Evaluate Flink SQL JSON_TYPE and JSON_LENGTH functions with JSON paths,
+  unions, slices, recursive descent, filters, and tail functions
+- [x] Extract Flink SQL JSON_VALUE scalars with typed returns and fallback behavior
+- [x] Select Flink SQL JSON_QUERY values with wrappers, typed arrays, and fallback behavior
+- [x] Evaluate Flink SQL IS_VALID_UTF8 for binary values
+- [x] Evaluate Flink SQL MAKE_VALID_UTF8 binary decoding
+- [x] Evaluate checkpointed SQL OVER aggregates with row and value frames
 - [x] Group and aggregate updating tables with checkpointed keyed state and SQL changelogs
+- [x] Compute SQL grouping sets, rollups, cubes, and grouping identifiers over expressions
 - [x] Filter streaming SQL groups with `HAVING` expressions
 - [x] Aggregate event-time SQL windows with checkpointed session assignments and changelog inputs
 - [x] Project and aggregate SQL window relations on event time and processing time
 - [x] Group window relations with ordinary streaming aggregates and changelog output
 - [x] Join updating tables with checkpointed inner and outer equi-joins
 - [x] Emit final SQL window joins and release their keyed state at window close
+- [x] Preserve full outer window bounds through SQL COALESCE projections
 - [x] Rank streaming tables with checkpointed SQL `ROW_NUMBER` Top-N queries
+- [x] Include ties in checkpointed SQL `RANK` and `DENSE_RANK` Top-N queries
+- [x] Maintain full ranking projections and integer rank comparisons in `QUALIFY`
 - [x] Emit final, state-clearing SQL Top-N results for window relations
+- [x] Order SQL results by columns, positions, expressions, and aggregates with checkpointed limits
+- [x] Emit append-only SQL event-time ordering as watermarks advance
+- [x] Order typed Tables with scalar keys, limits, and event-time attributes
+- [x] Evaluate streaming SQL EXISTS and IN predicates with correlated and windowed state
+- [x] Join registered views inside SQL subqueries with scoped column resolution
+- [x] Evaluate grouped and correlated aggregate subqueries with SQL empty-group semantics
+- [x] Resolve nested SQL subqueries across lexical scopes in WHERE and HAVING
+- [x] Parallelize nested subqueries with keyed outer state and broadcast inner changes
+- [x] Parallelize subqueries with non-equality correlations and rescale broadcast state
+- [x] Index equality correlations within nested SQL predicates
+- [x] Maintain SQL and typed table UNION, INTERSECT and EXCEPT results with duplicate counts and retractions
+- [x] Evaluate correlated set expressions inside SQL IN and EXISTS predicates
+- [x] Apply ordered limits to each correlated SQL predicate subquery
+- [x] Evaluate scalar SQL subqueries in projections, aggregate inputs, and predicates
+- [x] Evaluate SQL BETWEEN and NOT BETWEEN with three-valued null logic
 
 ## State storage
 
@@ -77,6 +132,7 @@ find a task in the [guides](README.md#guides).
 ## Kafka integration
 
 - [x] KafkaJS consumer source with bounded buffering and checkpointed offsets
+- [x] Parallel Kafka readers with deterministic partition ownership and rescaled offsets
 - [x] Restore Kafka partitions to the checkpointed offsets and commit them on completion
 - [x] KafkaJS producer sink with per-writer producers, topic batches, and checkpoint flushing
 
@@ -116,6 +172,7 @@ find a task in the [guides](README.md#guides).
 - [x] Run local worker groups with per-worker runtime contexts and backpressured IPC exchange primitives
 - [x] Apply worker-slot schedules to local worker groups with graph-wide task placement and stage exchanges
 - [x] Store file checkpoint state in content-addressed chunks with full-manifest restore and generation cleanup
+- [x] Reuse content-defined segments of large serialized file checkpoint values
 - [x] Coordinate checkpoint triggers, merged state, sink commits, savepoints, and watermark alignment across worker groups
 - [x] Flink-style user counters, gauges, meters, and histograms with operator-subtask result snapshots
 - [x] Automatic per-subtask record counts, rolling rates, watermark gauges, and late-window drop counts

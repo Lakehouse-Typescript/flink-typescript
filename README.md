@@ -93,6 +93,8 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Find public types and methods | [API reference](docs/api-reference.md) |
 | See how it differs from Flink and what it does not do yet | [Differences and limitations](docs/limitations.md) |
 
+See [CHANGELOG.md](CHANGELOG.md) for version-by-version updates.
+
 ## Choose an import
 
 | Import | APIs |

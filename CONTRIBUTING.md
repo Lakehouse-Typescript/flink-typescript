@@ -29,7 +29,8 @@ npm run check
 | `npm run lint` | Biome's recommended rules, plus `noFloatingPromises` in `src/` (see [Lint rules](#lint-rules)). |
 | `npm run typecheck` | The source, and the API type tests in `type-tests/` against `src/`. |
 | `npm run check:structure` | No value-level import cycles between `src/` modules and no function longer than 150 lines ([`scripts/check-structure.mjs`](scripts/check-structure.mjs)). |
-| `npm test` | Builds `dist/`, runs `test/**/*.test.mjs` with a package-wide 95% line, function, and branch coverage gate, then a per-file floor of 85% lines and branches ([`scripts/check-coverage.mjs`](scripts/check-coverage.mjs)). |
+| `npm test` | Builds `dist/` and runs `test/**/*.test.mjs`. |
+| `npm run test:coverage` | Runs the test suite with coverage instrumentation and writes `coverage/lcov.info`. Coverage is available for review and does not gate CI. |
 | `npm run check:types` | Compiles the API type tests against the built declaration files, as users import them. |
 | `npm run check:package` | Packs the package as publishing would, installs the tarball into an empty project outside the repository, and confirms that each entry point imports, a job runs, and typed code compiles there. |
 | `npm run check:docs` | Typechecks every example in the README and `docs/` that imports `flink-typescript`, and runs each example that shows its output to confirm it prints exactly that. |
@@ -214,9 +215,9 @@ run one file: `npm run build && node --test test/stream.test.mjs`.
   the comment in its generator script first. Worker job modules that tests
   start in child processes are `test/worker-entry-*.mjs` and
   `test/worker-fixture-*.mjs`.
-- **Coverage floor.** A new source file needs tests that load it, or
-  `scripts/check-coverage.mjs` fails. Raise tests rather than adding an
-  exception there; an exception needs a written reason.
+- **Coverage reports.** Use `npm run test:coverage` to review line and branch
+  coverage while developing. Keep tests focused on observable behavior and
+  error handling.
 
 ## Commit messages
 

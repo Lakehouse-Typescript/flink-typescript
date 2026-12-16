@@ -38,16 +38,75 @@ env.fromSource(orders, 'Kafka Orders')
 await env.execute('order-analytics');
 ```
 
-The Kafka source always runs as one source reader: its parallelism is fixed
-at 1, and calling `setParallelism()` with any other value on the source stream
-throws. One KafkaJS consumer reads every assigned partition. Set
+The `kafkaSource()` reader runs at parallelism 1. One KafkaJS consumer reads
+every assigned partition. Set
 `partitionsConsumedConcurrently` to let that consumer process several
 partitions concurrently, and give downstream operators their own parallelism
 to spread the work. In a [worker group](workers.md#run-a-local-worker-group),
 the reader runs on one worker and exchanges carry its records to the others.
 
+### Parallel readers
+
+Use `kafkaParallelSource()` to run one KafkaJS consumer per source subtask.
+Pass the supplied partition assigner to each consumer and use the same
+exclusive group ID for all readers.
+
+```ts
+import { Kafka } from 'kafkajs';
+import { StreamExecutionEnvironment, kafkaParallelSource } from 'flink-typescript';
+
+const kafka = new Kafka({ brokers: ['localhost:9092'] });
+const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+const orders = kafkaParallelSource({
+  groupId: 'order-analytics-parallel',
+  createAdmin: () => kafka.admin(),
+  createConsumer: (_context, partitionAssigner) => kafka.consumer({
+    groupId: 'order-analytics-parallel',
+    partitionAssigners: [partitionAssigner],
+  }),
+  topics: ['orders'],
+  fromBeginning: true,
+  deserialize: ({ message }) => String(message.value),
+});
+
+env.fromSource(orders, 'Kafka Orders')
+  .setParallelism(3)
+  .uid('orders-source')
+  .forEach(console.log);
+await env.execute('parallel-orders');
+```
+
+Each topic starts at a subtask selected from its name, and its partitions
+are assigned round-robin from there. Group rejoins retain this ownership.
+Partitions for a subtask become available when that subtask joins. Restoring
+a savepoint at a new parallelism redistributes the saved next offsets using
+the new ownership. Keep the source UID stable across restores.
+
+The admin client resolves starting offsets before readers open. This includes
+partitions that have yet to emit a record, so their positions are saved in
+checkpoints. The client needs permission to read topic offsets and the group's
+committed offsets. Newly discovered partitions start at the earliest retained
+offset.
+
 Source state records the next offset for each topic partition. The source uses
 bounded buffering, controlled with `maxBufferedRecords`.
+
+The broker integration test exercises savepoint restoration at a new
+parallelism with committed offsets ahead of the savepoint. Run it against a
+Kafka broker with permission to create and delete topics and consumer groups.
+
+```sh
+npm run build
+KAFKA_BROKERS=localhost:9092 node --test test/kafka-broker.test.mjs
+```
+
+With a watermark strategy, Kafka partitions track event time independently.
+Use `withIdleness()` to let quiet partitions leave the watermark minimum
+until they receive another record. With watermark alignment enabled, the
+source pauses and resumes individual Kafka partitions. Custom consumers can
+provide `pause()` and `resume()` for alignment and report
+`memberAssignment` in group-join events to register partitions before their
+first records arrive.
 
 ### Where reading starts
 

@@ -34,17 +34,18 @@ On this page
 
 ## Checkpoints and state
 
-- **Snapshots are synchronous full copies.** At each checkpoint an
-  operator copies all of its state with `structuredClone` on the event
-  loop. There are no incremental or asynchronous snapshots, and no RocksDB
-  backend. Records wait while a large state is copied, so the interval
+- **Snapshots materialize by default.** Heap and file-spill keyed state
+  with many keys is copied in batches while operators continue processing.
+  File checkpoints can [stream spilled state](checkpoints.md#keep-checkpoints-in-files)
+  by key, including transfers between workers and to the supervisor. The runtime
+  materializes state for sink preparation and when callbacks access full
+  restored state. Worker recovery keeps temporary parts until the worker closes.
+  Small states,
+  custom stores without snapshot views, and individual
+  values are copied synchronously. The interval
   timer leaves a pause after each checkpoint, by default as long as the
   checkpoint took; see
   [Space out checkpoints](checkpoints.md#space-out-checkpoints).
-- **The spill backend still materializes state at checkpoints.**
-  `FileSpillStateBackend` keeps state values on disk between checkpoints,
-  but each checkpoint builds the operator's full state in memory. See
-  [State and process functions](state.md).
 - **Checkpoint state travels with the barriers.** Operator snapshots are
   attached to the barrier that triggered them and collected by the sinks,
   rather than uploaded to shared storage by each task.
@@ -58,14 +59,16 @@ On this page
 - **Sources that cannot split run on one worker.** Function sources,
   `fromAsyncIterable()`, and `kafkaSource()` read on the worker that runs
   subtask 0, and exchanges carry their records to the other workers.
+  Use `kafkaParallelSource()` for partitioned Kafka readers.
 - **Keyed records can cross workers twice.** A keyed operator in a group
   receives records through a forward exchange and then the keyed exchange.
 
 ## Connectors
 
-- **Kafka:** the sink delivers at least once; it does not use Kafka
-  transactions. The source runs as one reader at parallelism 1. The tests
-  run the connector against fakes of the KafkaJS client, not a broker.
+- **Kafka:** the sink delivers at least once. Parallel sources use a dedicated
+  consumer group, an admin client for starting offsets, and deterministic
+  partition ownership. The [broker integration test](kafka.md#parallel-readers)
+  runs against a Kafka broker when configured.
 - **Iceberg:** see the [Iceberg connector](iceberg.md) for the supported
   catalog and the commit protocol.
 
@@ -94,15 +97,21 @@ On this page
 - **Shared functions need factories above parallelism 1.** Pass a factory
   that creates a function per subtask for `process()`, rich functions, and
   `asyncWait()`; a single instance works only at parallelism 1.
-- **SQL covers streaming projections and aggregation.** `sqlQuery()` accepts
-  one `SELECT` over a registered view, with aliases, `WHERE`, `GROUP BY`, `HAVING`, and
-  `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX`. SQL joins support chained inner, left,
+- **SQL uses a streaming subset.** `sqlQuery()` supports projections, filtering,
+  grouping, ordering, set operations, derived tables, and scalar and predicate
+  subqueries.
+  Aggregates include `COUNT`, `SUM`, `AVG`, `STDDEV_POP`, `STDDEV_SAMP`,
+  `VAR_POP`, `VAR_SAMP`, `VARIANCE`, `FIRST_VALUE`, `LAST_VALUE`, `PERCENTILE`,
+  `MIN`, `MAX`, `COLLECT`, `ARRAY_AGG`, `LISTAGG`, `JSON_ARRAYAGG`, and
+  `JSON_OBJECTAGG`.
+  SQL joins support chained inner, left,
   right, and full equi-joins. Event-time and processing-time SQL windows support
   `TUMBLE`, `HOP`, `CUMULATE`, and `SESSION` projections and aggregation. See
   [Table API and SQL](table-api.md).
-- **SQL Top-N uses `ROW_NUMBER` and `QUALIFY`.** Ranked results use
-  changelog output and checkpointed state. Register a grouped result as a
-  temporary view to rank its rows. See [Streaming Top-N](table-api.md#streaming-top-n).
+- **SQL ordering follows the input lifetime.** Global sorts emit when the
+  input ends. Limits and ranking functions with `QUALIFY` maintain a checkpointed
+  changelog as rows change. See [SQL ordering](table-api.md#sql-ordering-and-limits)
+  and [Streaming Top-N](table-api.md#streaming-top-n).
 - **Errors are the ones your code throws.** A failure in a user function
   reaches `execute()` or `completion` as that function's error, with no
   wrapper that names the job or operator.

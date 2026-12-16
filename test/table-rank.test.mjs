@@ -165,9 +165,9 @@ test("rank validation and invalid retractions fail clearly", async () => {
 		columns: ["id"],
 	});
 	for (const query of [
-		"SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM T",
-		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (ORDER BY id) <= 0",
-		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 2",
+		"SELECT ROW_NUMBER(1) OVER (ORDER BY id) AS rn FROM T",
+		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (ORDER BY id) <=",
+		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (ORDER BY id) = missing",
 		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (PARTITION BY id) <= 1",
 		"SELECT id FROM T QUALIFY ROW_NUMBER() OVER (ORDER BY missing) <= 1",
 		"SELECT id FROM T QUALIFY id <= 1",
@@ -369,4 +369,525 @@ test("rank projections can include all input columns", async () => {
 		/Duplicate output column/u,
 	);
 	assert.throws(() => tables.sqlQuery("SELECT *, id FROM T"), TableQueryError);
+});
+
+test("RANK and DENSE_RANK include ties with their respective gaps", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		env.fromElements(
+			{ team: "a", id: 1, score: 10 },
+			{ team: "a", id: 2, score: 10 },
+			{ team: "a", id: 3, score: 9 },
+			{ team: "a", id: 4, score: 8 },
+			{ team: "b", id: 5, score: null },
+			{ team: "b", id: 6, score: null },
+		),
+		{ columns: ["team", "id", "score"] },
+	);
+	const rank = tables
+		.sqlQuery(`
+		SELECT id, RANK() OVER (PARTITION BY team ORDER BY score DESC NULLS LAST) AS r
+		FROM T QUALIFY r <= 2
+	`)
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const dense = tables
+		.sqlQuery(
+			`
+		SELECT id, DENSE_RANK() OVER (PARTITION BY team ORDER BY score DESC NULLS LAST) AS r
+		FROM T QUALIFY r <= 2
+	`,
+			{ rank: { uid: "dense", parallelism: 2 } },
+		)
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const inline = tables
+		.sqlQuery(`
+		SELECT id FROM T QUALIFY RANK() OVER (PARTITION BY team ORDER BY score DESC NULLS LAST) = 1
+	`)
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const result = await env.execute();
+	const rows = (sink) =>
+		materialize(sink.valueFrom(result).map(({ value }) => value)).sort(
+			(a, b) => a.id - b.id,
+		);
+	assert.deepEqual(rows(rank), [
+		{ id: 1, r: 1 },
+		{ id: 2, r: 1 },
+		{ id: 5, r: 1 },
+		{ id: 6, r: 1 },
+	]);
+	assert.deepEqual(rows(dense), [
+		{ id: 1, r: 1 },
+		{ id: 2, r: 1 },
+		{ id: 3, r: 2 },
+		{ id: 5, r: 1 },
+		{ id: 6, r: 1 },
+	]);
+	assert.deepEqual(rows(inline), [{ id: 1 }, { id: 2 }, { id: 5 }, { id: 6 }]);
+});
+
+test("tied ranks match a reference through insertions and retractions", async () => {
+	let seed = 87;
+	const random = (max) => {
+		seed = (seed * 48271) % 2147483647;
+		return seed % max;
+	};
+	const active = new Map();
+	const events = [];
+	for (let index = 0; index < 120; index++) {
+		const id = random(16);
+		const previous = active.get(id);
+		if (previous) {
+			events.push({ kind: "delete", row: previous });
+			active.delete(id);
+		}
+		if (!previous || random(3)) {
+			const row = { id, team: id % 3, score: random(5) };
+			events.push({ kind: "insert", row });
+			active.set(id, row);
+		}
+	}
+	for (const kind of ["RANK", "DENSE_RANK"]) {
+		const env = new StreamExecutionEnvironment();
+		const tables = TableEnvironment.create(env);
+		tables.createTemporaryView(
+			"T",
+			tables.fromChangelogStream(env.fromCollection(events)),
+			{
+				columns: ["id", "team", "score"],
+			},
+		);
+		const actual = materialize(
+			await changes(
+				env,
+				tables.sqlQuery(
+					`
+			SELECT id, ${kind}() OVER (PARTITION BY team ORDER BY score DESC) AS r
+			FROM T QUALIFY r <= 3
+		`,
+					{ rank: { parallelism: 3 } },
+				),
+			),
+		).sort((a, b) => a.id - b.id);
+		const expected = [];
+		for (const team of [0, 1, 2]) {
+			const rows = [...active.values()]
+				.filter((row) => row.team === team)
+				.sort((a, b) => b.score - a.score);
+			let rank = 0;
+			for (const [index, row] of rows.entries()) {
+				if (!index || rows[index - 1].score !== row.score)
+					rank = kind === "RANK" ? index + 1 : rank + 1;
+				if (rank <= 3) expected.push({ id: row.id, r: rank });
+			}
+		}
+		assert.deepEqual(
+			actual,
+			expected.sort((a, b) => a.id - b.id),
+		);
+	}
+});
+
+test("windowed tied ranks emit final rows and clear state", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		env.fromElements(
+			{ id: 1, t: 1, score: 8 },
+			{ id: 2, t: 2, score: 8 },
+			{ id: 3, t: 3, score: 7 },
+			{ id: 4, t: 11, score: 4 },
+		),
+		{ columns: ["id", "t", "score"], eventTimeColumn: "t" },
+	);
+	const sink = tables
+		.sqlQuery(`
+		SELECT id, DENSE_RANK() OVER (
+		  PARTITION BY window_start, window_end ORDER BY score DESC
+		) AS r FROM TUMBLE(TABLE T, DESCRIPTOR(t), INTERVAL '10' MILLISECONDS)
+		QUALIFY r <= 2
+	`)
+		.toDataStream()
+		.sinkTo(collectSink());
+	const rows = sink
+		.valueFrom(await env.execute())
+		.map(({ value }) => value)
+		.sort((a, b) => a.id - b.id);
+	assert.deepEqual(rows, [
+		{ id: 1, r: 1 },
+		{ id: 2, r: 1 },
+		{ id: 3, r: 2 },
+		{ id: 4, r: 1 },
+	]);
+});
+
+test("ranking functions validate qualifiers and combinations", () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView("T", env.fromElements({ id: 1 }), {
+		columns: ["id"],
+	});
+	for (const sql of [
+		"SELECT RANK(1) OVER (ORDER BY id) AS r FROM T",
+		"SELECT RANK() OVER (ORDER BY id) AS r, DENSE_RANK() OVER (ORDER BY missing) AS d FROM T QUALIFY r <= 2",
+		"SELECT id FROM T QUALIFY DENSE_RANK() OVER (ORDER BY missing) <= 1.5",
+		"SELECT RANK() OVER (ORDER BY id) AS r FROM T QUALIFY DENSE_RANK() OVER (ORDER BY missing) <= 2",
+	])
+		assert.throws(() => tables.sqlQuery(sql), TableQueryError, sql);
+});
+
+test("tied ranks restore after rescaling and validate the rank function", async () => {
+	const snapshots = new Map();
+	const storage = {
+		async save(path, snapshot) {
+			snapshots.set(path, snapshot);
+		},
+		async load(path) {
+			return structuredClone(snapshots.get(path));
+		},
+	};
+	const firstRows = [
+		{ id: 1, team: "a", score: 9 },
+		{ id: 2, team: "a", score: 9 },
+		{ id: 3, team: "a", score: 8 },
+	];
+	let ready;
+	const started = new Promise((resolve) => {
+		ready = resolve;
+	});
+	function source() {
+		let restored = false;
+		return {
+			checkpointMode: "request",
+			restoreState(state) {
+				restored = state?.started === true;
+			},
+			snapshotState() {
+				return { started: true };
+			},
+			openWithCheckpoints(context) {
+				if (restored)
+					return [
+						{ kind: "record", value: { kind: "delete", row: firstRows[0] } },
+						{
+							kind: "record",
+							value: { kind: "insert", row: { id: 4, team: "a", score: 10 } },
+						},
+					];
+				return (async function* () {
+					for (const row of firstRows)
+						yield { kind: "record", value: { kind: "insert", row } };
+					ready();
+					await new Promise((resolve) =>
+						context.signal.addEventListener("abort", resolve, { once: true }),
+					);
+					context.signal.throwIfAborted();
+				})();
+			},
+		};
+	}
+	function build(parallelism, kind = "DENSE_RANK") {
+		const env = new StreamExecutionEnvironment().enableCheckpointing(1000);
+		env.setSavepointStorage(storage);
+		const tables = TableEnvironment.create(env);
+		tables.createTemporaryView(
+			"T",
+			tables.fromChangelogStream(env.fromSource(source()).uid("source")),
+			{
+				columns: ["id", "team", "score"],
+			},
+		);
+		const table = tables.sqlQuery(
+			`
+			SELECT id, ${kind}() OVER (PARTITION BY team ORDER BY score DESC) AS r
+			FROM T QUALIFY r <= 2
+		`,
+			{ rank: { uid: "tied-rank", parallelism } },
+		);
+		return { env, table };
+	}
+	const first = build(1);
+	const initial = [];
+	first.table.toChangelogStream().forEach((change) => {
+		initial.push(change);
+	});
+	const running = first.env.submit();
+	await started;
+	await running.triggerSavepoint("memory://tied-rank");
+	running.cancel(new Error("saved"));
+	await assert.rejects(running.completion, /saved/u);
+	const restored = build(2);
+	restored.env.restoreFromSavepoint("memory://tied-rank");
+	const updates = await changes(restored.env, restored.table);
+	assert.deepEqual(
+		materialize([...initial, ...updates]).sort((a, b) => a.id - b.id),
+		[
+			{ id: 2, r: 2 },
+			{ id: 4, r: 1 },
+		],
+	);
+	const changed = build(1, "RANK");
+	changed.env.restoreFromSavepoint("memory://tied-rank");
+	await assert.rejects(
+		changes(changed.env, changed.table),
+		/different definition/u,
+	);
+});
+
+test("ranking functions share named windows in projections and qualifiers", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		env.fromElements(
+			{ id: 1, team: "a", score: 5 },
+			{ id: 2, team: "a", score: 5 },
+			{ id: 3, team: "a", score: 4 },
+		),
+		{ columns: ["id", "team", "score"] },
+	);
+	const projected = tables
+		.sqlQuery(`
+		SELECT id, DENSE_RANK() OVER w AS r FROM T
+		WINDOW w AS (PARTITION BY team ORDER BY score DESC)
+		QUALIFY r <= 2
+	`)
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const inline = tables
+		.sqlQuery(`
+		SELECT id FROM T WINDOW w AS (PARTITION BY team ORDER BY score DESC)
+		QUALIFY RANK() OVER w = 1
+	`)
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const result = await env.execute();
+	const rows = (sink) =>
+		materialize(sink.valueFrom(result).map(({ value }) => value)).sort(
+			(a, b) => a.id - b.id,
+		);
+	assert.deepEqual(rows(projected), [
+		{ id: 1, r: 1 },
+		{ id: 2, r: 1 },
+		{ id: 3, r: 2 },
+	]);
+	assert.deepEqual(rows(inline), [{ id: 1 }, { id: 2 }]);
+	assert.throws(
+		() =>
+			tables.sqlQuery("SELECT RANK() OVER missing AS r FROM T QUALIFY r <= 1"),
+		/Unknown window/u,
+	);
+	assert.throws(
+		() =>
+			tables.sqlQuery(
+				"SELECT RANK() OVER (ORDER BY score ROWS CURRENT ROW) AS r FROM T QUALIFY r <= 1",
+			),
+		/frame clause/u,
+	);
+});
+
+test("ranking projections without QUALIFY maintain full results", async () => {
+	const rows = [
+		{ id: 1, team: "a", score: 2 },
+		{ id: 2, team: "a", score: 5 },
+		{ id: 3, team: "a", score: 5 },
+		{ id: 4, team: "b", score: 1 },
+	];
+	for (const kind of ["ROW_NUMBER", "RANK", "DENSE_RANK"]) {
+		const env = new StreamExecutionEnvironment();
+		const tables = TableEnvironment.create(env);
+		tables.createTemporaryView("T", env.fromCollection(rows), {
+			columns: ["id", "team", "score"],
+		});
+		const order = kind === "ROW_NUMBER" ? "score DESC, id" : "score DESC";
+		const table = tables.sqlQuery(`
+			SELECT *, ${kind}() OVER (PARTITION BY team ORDER BY ${order}) AS r FROM T
+		`);
+		assert.throws(() => table.toDataStream(), /toChangelogStream/u);
+		const actual = materialize(await changes(env, table)).sort(
+			(a, b) => a.id - b.id,
+		);
+		assert.deepEqual(
+			actual,
+			rows.map((row) => ({
+				...row,
+				r:
+					row.id === 1
+						? kind === "DENSE_RANK"
+							? 2
+							: 3
+						: row.id === 3 && kind === "ROW_NUMBER"
+							? 2
+							: 1,
+			})),
+		);
+	}
+});
+
+test("unbounded ranking projections retract and finalize within windows", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		tables.fromChangelogStream(
+			env.fromElements(
+				{ kind: "insert", row: { id: 1, score: 1 } },
+				{ kind: "insert", row: { id: 2, score: 2 } },
+				{ kind: "delete", row: { id: 2, score: 2 } },
+			),
+		),
+		{ columns: ["id", "score"] },
+	);
+	const actual = materialize(
+		await changes(
+			env,
+			tables.sqlQuery(
+				"SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS r FROM T",
+			),
+		),
+	);
+	assert.deepEqual(actual, [{ id: 1, r: 1 }]);
+
+	const windowEnv = new StreamExecutionEnvironment();
+	const windows = TableEnvironment.create(windowEnv);
+	windows.createTemporaryView(
+		"T",
+		windowEnv.fromElements(
+			{ id: 1, t: 1, score: 4 },
+			{ id: 2, t: 2, score: 8 },
+			{ id: 3, t: 11, score: 1 },
+		),
+		{ columns: ["id", "t", "score"], eventTimeColumn: "t" },
+	);
+	const sink = windows
+		.sqlQuery(`
+		SELECT id, RANK() OVER (PARTITION BY window_start, window_end ORDER BY score DESC) AS r
+		FROM TUMBLE(TABLE T, DESCRIPTOR(t), INTERVAL '10' MILLISECONDS)
+	`)
+		.toDataStream()
+		.sinkTo(collectSink());
+	assert.deepEqual(
+		sink
+			.valueFrom(await windowEnv.execute())
+			.map(({ value }) => value)
+			.sort((a, b) => a.id - b.id),
+		[
+			{ id: 1, r: 2 },
+			{ id: 2, r: 1 },
+			{ id: 3, r: 1 },
+		],
+	);
+});
+
+test("integer rank comparisons match materialized results", async () => {
+	const input = [
+		{ id: 1, score: 4 },
+		{ id: 2, score: 4 },
+		{ id: 3, score: 3 },
+		{ id: 4, score: 2 },
+	];
+	const predicates = {
+		"=": (a, b) => a === b,
+		"!=": (a, b) => a !== b,
+		"<>": (a, b) => a !== b,
+		"<": (a, b) => a < b,
+		"<=": (a, b) => a <= b,
+		">": (a, b) => a > b,
+		">=": (a, b) => a >= b,
+	};
+	const reverse = {
+		"=": "=",
+		"!=": "!=",
+		"<>": "<>",
+		"<": ">",
+		"<=": ">=",
+		">": "<",
+		">=": "<=",
+	};
+	for (const kind of ["ROW_NUMBER", "RANK", "DENSE_RANK"])
+		for (const projected of [true, false]) {
+			const env = new StreamExecutionEnvironment();
+			const tables = TableEnvironment.create(env);
+			tables.createTemporaryView(
+				"T",
+				tables.fromChangelogStream(
+					env.fromElements(
+						...input.map((row) => ({ kind: "insert", row })),
+						{ kind: "delete", row: input[0] },
+						{ kind: "insert", row: input[0] },
+					),
+				),
+				{ columns: ["id", "score"] },
+			);
+			const order = kind === "ROW_NUMBER" ? "score DESC, id" : "score DESC";
+			const expr = `${kind}() OVER (ORDER BY ${order})`;
+			const checks = [];
+			for (const [op, predicate] of Object.entries(predicates))
+				for (const limit of [-1, 0, 1, 2, 4, 7]) {
+					for (const reversed of [false, true]) {
+						const operand = projected ? "r" : expr;
+						const comparison = reversed
+							? `${limit} ${reverse[op]} ${operand}`
+							: `${operand} ${op} ${limit}`;
+						const sql = projected
+							? `SELECT id, ${expr} AS r FROM T QUALIFY ${comparison}`
+							: `SELECT id FROM T QUALIFY ${comparison}`;
+						const sink = tables
+							.sqlQuery(sql)
+							.toChangelogStream()
+							.sinkTo(collectSink());
+						checks.push({ sink, predicate, limit });
+					}
+				}
+			const result = await env.execute();
+			const ranks =
+				kind === "ROW_NUMBER"
+					? [1, 2, 3, 4]
+					: kind === "RANK"
+						? [1, 1, 3, 4]
+						: [1, 1, 2, 3];
+			for (const { sink, predicate, limit } of checks) {
+				const actual = materialize(
+					sink.valueFrom(result).map(({ value }) => value),
+				).sort((a, b) => a.id - b.id);
+				const expected = input.flatMap((row, index) =>
+					predicate(ranks[index], limit)
+						? [projected ? { id: row.id, r: ranks[index] } : { id: row.id }]
+						: [],
+				);
+				assert.deepEqual(actual, expected);
+			}
+		}
+});
+
+test("windowed rank comparisons emit only matching final ranks", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		env.fromElements(
+			{ id: 1, t: 1, score: 9 },
+			{ id: 2, t: 2, score: 9 },
+			{ id: 3, t: 3, score: 8 },
+			{ id: 4, t: 11, score: 1 },
+		),
+		{ columns: ["id", "t", "score"], eventTimeColumn: "t" },
+	);
+	const sink = tables
+		.sqlQuery(`
+		SELECT id, RANK() OVER (PARTITION BY window_start, window_end ORDER BY score DESC) AS r
+		FROM TUMBLE(TABLE T, DESCRIPTOR(t), INTERVAL '10' MILLISECONDS)
+		QUALIFY r >= 2
+	`)
+		.toDataStream()
+		.sinkTo(collectSink());
+	assert.deepEqual(
+		sink.valueFrom(await env.execute()).map(({ value }) => value),
+		[{ id: 3, r: 3 }],
+	);
 });

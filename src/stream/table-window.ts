@@ -14,6 +14,9 @@ import {
 } from "./table-aggregation.js";
 import {
 	readSqlColumn,
+	readSqlProjection,
+	sqlAggregationColumns,
+	sqlHasAggregate,
 	TableQueryError,
 	type ParsedSelectQuery,
 	type ParsedSqlWindow,
@@ -45,7 +48,7 @@ export function isWindowProjection(query: ParsedSelectQuery): boolean {
 		!query.groupBy &&
 		!query.having &&
 		(query.projections === "*" ||
-			query.projections.every((item) => !("aggregate" in item)))
+			query.projections.every((item) => !sqlHasAggregate(item)))
 	);
 }
 
@@ -53,7 +56,11 @@ export function isWindowProjection(query: ParsedSelectQuery): boolean {
 export function hasWindowBounds(query: ParsedSelectQuery): boolean {
 	return Boolean(
 		query.groupBy?.includes("window_start") &&
-			query.groupBy.includes("window_end"),
+			query.groupBy.includes("window_end") &&
+			(!query.groupingSets ||
+				query.groupingSets.sets.every(
+					(set) => set.includes("window_start") && set.includes("window_end"),
+				)),
 	);
 }
 
@@ -66,6 +73,10 @@ export function planSqlWindowRows(
 	processingTimeColumn: string | undefined,
 	drainOnEnd: boolean | (() => boolean) = false,
 ): DataStream<Change> {
+	const prefix = `${query.viewAlias}.`;
+	const qualified = [
+		...new Set(query.columnReferences.map(({ column }) => column)),
+	].filter((column) => column.startsWith(prefix));
 	return planSqlWindowRelation(
 		input,
 		query.window!,
@@ -74,24 +85,44 @@ export function planSqlWindowRows(
 		processingTimeColumn,
 		drainOnEnd,
 	).flatMap<Change>(function* (change) {
-		if (query.predicate && !query.predicate(change.row)) return;
+		const row = qualifiedWindowRow(change.row, qualified, prefix);
+		if (query.predicate && !query.predicate(row)) return;
 		if (query.projections === "*") {
 			yield change;
 			return;
 		}
-		const row: Row = {};
+		const projected: Row = {};
 		for (const projection of query.projections) {
 			if ("aggregate" in projection)
 				throw new TableQueryError("Unexpected window aggregate");
-			Object.defineProperty(row, projection.alias, {
-				value: readSqlColumn(change.row, projection.column),
+			Object.defineProperty(projected, projection.alias, {
+				value: readSqlProjection(row, projection),
 				enumerable: true,
 				writable: true,
 				configurable: true,
 			});
 		}
-		yield { kind: change.kind, row };
+		yield { kind: change.kind, row: projected };
 	}, "SQL Window Projection");
+}
+
+function qualifiedWindowRow(
+	row: Row,
+	columns: readonly string[],
+	prefix: string,
+): Row {
+	if (!columns.length) return row;
+	const result = { ...row };
+	for (const column of columns) {
+		if (Object.hasOwn(row, column)) continue;
+		Object.defineProperty(result, column, {
+			value: readSqlColumn(row, column.slice(prefix.length)),
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	}
+	return result;
 }
 
 /** Builds the windowed relation for projection or ordinary aggregation. */
@@ -192,7 +223,7 @@ export function planSqlWindow(
 ): DataStream<Row> {
 	const spec = query.window!;
 	const groupBy = query.groupBy;
-	if (!groupBy?.includes("window_start") || !groupBy.includes("window_end"))
+	if (!hasWindowBounds(query) || !groupBy)
 		throw new TableQueryError(
 			"Window aggregation requires window_start and window_end in GROUP BY",
 		);
@@ -200,7 +231,12 @@ export function planSqlWindow(
 		throw new TableQueryError("Window aggregation requires named projections");
 	const groups = groupBy.filter((column) => !windowColumns.has(column));
 	const { aggregates, projections } = windowProjections(query, groups);
-	const keyedColumns = spec.kind === "session" ? spec.partitionBy : groups;
+	const keyedColumns =
+		spec.kind === "session"
+			? spec.partitionBy
+			: query.groupingSets
+				? []
+				: groups;
 	const { events, processingSession } = prepareWindowEvents(
 		input,
 		spec,
@@ -251,7 +287,7 @@ export function planSqlWindow(
 			options,
 		);
 		const regrouped = assigned.keyBySync((event) => [
-			...groups.map((column) =>
+			...(query.groupingSets ? [] : groups).map((column) =>
 				normalizeNumeric(readSqlColumn(event.change.row, column)),
 			),
 			event.bounds!.start,
@@ -272,11 +308,18 @@ export function planSqlWindow(
 	}
 	const windows = sqlWindows(partitioned, spec);
 	if (
+		!query.groupingSets &&
 		!updating &&
 		!query.predicate &&
 		aggregates.every(
-			({ column, distinct }) =>
-				!distinct && (column === undefined || !windowColumns.has(column)),
+			({ column, distinct, expression, filter }) =>
+				!distinct &&
+				!expression &&
+				(!filter ||
+					filter.columns.every(
+						(name) => !name.includes(".") && !windowColumns.has(name),
+					)) &&
+				(column === undefined || !windowColumns.has(column)),
 		)
 	) {
 		const result = windows.aggregate<AppendWindowState, Row, Row>(
@@ -449,23 +492,18 @@ function windowProjections(
 } {
 	if (query.projections === "*")
 		throw new TableQueryError("Window aggregation requires named projections");
-	const aggregates: TableAggregate[] = (query.having?.aggregates ?? []).map(
-		(projection) => tableAggregateProjection(projection, projection.alias),
+	const { aggregates, columns } = sqlAggregationColumns(
+		query.projections,
+		[...groups, ...windowColumns],
+		query.having?.aggregates ?? [],
+		"__window_aggregate_",
 	);
-	const used = new Set([
-		...groups,
-		...windowColumns,
-		...aggregates.map(({ as }) => as),
-	]);
-	const projections = query.projections.map((projection, index) => {
-		if (!("aggregate" in projection)) return projection;
-		let name = `__window_aggregate_${index}`;
-		while (used.has(name)) name += "_";
-		used.add(name);
-		aggregates.push(tableAggregateProjection(projection, name));
-		return { column: name, alias: projection.alias };
-	});
-	return { aggregates, projections };
+	return {
+		aggregates: aggregates.map((projection) =>
+			tableAggregateProjection(projection, projection.alias),
+		),
+		projections: [...columns],
+	};
 }
 
 function windowProcessor(
@@ -474,6 +512,10 @@ function windowProcessor(
 	aggregates: readonly TableAggregate[],
 	projections: readonly SqlColumnProjection[],
 ) {
+	const prefix = `${query.viewAlias}.`;
+	const qualified = [
+		...new Set(query.columnReferences.map(({ column }) => column)),
+	].filter((column) => column.startsWith(prefix));
 	return {
 		process(
 			_key: unknown[],
@@ -489,7 +531,11 @@ function windowProcessor(
 			function* changes(): Iterable<Change> {
 				let event: IteratorResult<WindowEvent> = first;
 				while (!event.done) {
-					const row = { ...event.value.change.row, ...metadata };
+					const row = qualifiedWindowRow(
+						{ ...event.value.change.row, ...metadata },
+						qualified,
+						prefix,
+					);
 					if (!query.predicate || query.predicate(row))
 						yield { kind: event.value.change.kind, row };
 					event = iterator.next();
@@ -499,6 +545,8 @@ function windowProcessor(
 				changes(),
 				groups,
 				aggregates,
+				false,
+				query.groupingSets,
 			)) {
 				emitWindowRow(group, bounds, query, projections, output);
 			}
@@ -522,11 +570,20 @@ function emitWindowRow(
 	output: { collect(row: Row): void },
 ): void {
 	const row = { ...group, ...windowMetadata(bounds) };
+	if (query.groupingSets) {
+		const index = group[query.groupingSets.marker];
+		const set =
+			typeof index === "number" ? query.groupingSets.sets[index] : undefined;
+		if (!set) throw new TableQueryError("Missing grouping set identity");
+		for (const column of query.groupBy ?? [])
+			if (windowColumns.has(column) && !set.includes(column))
+				row[column] = null;
+	}
 	if (query.having && !query.having.predicate(row)) return;
 	const result: Row = {};
-	for (const { column, alias } of projections)
-		Object.defineProperty(result, alias, {
-			value: readSqlColumn(row, column),
+	for (const projection of projections)
+		Object.defineProperty(result, projection.alias, {
+			value: readSqlProjection(row, projection),
 			enumerable: true,
 			writable: true,
 			configurable: true,
@@ -550,7 +607,10 @@ export function validateWindowColumns(
 	if (new Set(spec.partitionBy).size !== spec.partitionBy.length)
 		throw new TableQueryError("Duplicate session partition column");
 	for (const { column, position } of query.columnReferences) {
-		if (!windowColumns.has(column) && columns && !columns.has(column))
+		const local = column.startsWith(`${query.viewAlias}.`)
+			? column.slice(query.viewAlias.length + 1)
+			: column;
+		if (!windowColumns.has(local) && columns && !columns.has(local))
 			throw new TableQueryError(`Unknown column ${column}`, position);
 	}
 }

@@ -130,6 +130,38 @@ test("aggregation results copy plain records directly and other values as clones
 	assert.notEqual(copyAggregateResult(rows)[0], rows[0]);
 });
 
+test("aggregation copies preserve structured clone behavior for unusual records", () => {
+	const symbol = Symbol("metadata");
+	const record = { count: 1, [symbol]: { count: 2 } };
+	assert.deepEqual(copyAggregateResult(record), structuredClone(record));
+	let reads = 0;
+	const accessor = {
+		get count() {
+			return ++reads;
+		},
+	};
+	assert.deepEqual(copyAggregateResult(accessor), { count: 1 });
+	assert.equal(reads, 1);
+	const array = [1, 2];
+	array.extra = { count: 3 };
+	const copied = copyAggregateResult(array);
+	assert.deepEqual(copied, structuredClone(array));
+	assert.notEqual(copied.extra, array.extra);
+	const hiddenIndex = [1, 2];
+	Object.defineProperty(hiddenIndex, 0, { value: 3, enumerable: false });
+	assert.deepEqual(
+		copyAggregateResult(hiddenIndex),
+		structuredClone(hiddenIndex),
+	);
+	assert.throws(() => copyAggregateResult({ callback() {} }), {
+		name: "DataCloneError",
+	});
+	assert.throws(() => copyAggregateResult(new Proxy({}, {})), {
+		name: "DataCloneError",
+	});
+	assert.throws(() => copyAggregateResult(symbol), { name: "DataCloneError" });
+});
+
 function windowHarness(build) {
 	let transform;
 	const environment = {

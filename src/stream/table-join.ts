@@ -13,7 +13,7 @@ import {
 } from "./table-aggregation.js";
 import { readSqlColumn, TableQueryError } from "./table-sql.js";
 
-/** A scalar or tuple of scalars used for an equi-join. Null keys never match. */
+/** A scalar or tuple of scalars used for an equi-join. */
 export type TableJoinKey =
 	| string
 	| number
@@ -31,6 +31,8 @@ export interface TableJoinOptions<
 > {
 	readonly leftKey: (row: Left) => TableJoinKey;
 	readonly rightKey: (row: Right) => TableJoinKey;
+	/** Match nulls in the indicated key positions using SQL null-safe equality. */
+	readonly nullSafeKeys?: readonly boolean[];
 	readonly select: (left: Left, right: Right) => Result;
 	/** Additional deterministic condition evaluated for rows with equal keys. */
 	readonly matches?: (left: Left, right: Right) => boolean;
@@ -86,7 +88,13 @@ export function windowJoinTables(
 	kind: TableJoinKind,
 	bounds: WindowJoinBounds,
 ): DataStream<SqlRow> {
-	const definition = JSON.stringify([kind, bounds, Boolean(options.matches)]);
+	validateNullSafeKeys(options.nullSafeKeys);
+	const definition = JSON.stringify([
+		kind,
+		bounds,
+		Boolean(options.matches),
+		...(options.nullSafeKeys?.some(Boolean) ? [options.nullSafeKeys] : []),
+	]);
 	const tagged = left
 		.mapSync<JoinInput<SqlRow, SqlRow>>(
 			(change) => ({ side: "left", change }),
@@ -105,7 +113,7 @@ export function windowJoinTables(
 			input.side === "left"
 				? options.leftKey(input.change.row)
 				: options.rightKey(input.change.row);
-		return [start, end, ...joinKey(key, input.side)];
+		return [start, end, ...joinKey(key, input.side, options.nullSafeKeys)];
 	});
 	const partitioned =
 		options.parallelism === undefined
@@ -253,8 +261,13 @@ export function joinTables<
 			"Table joins require two key selectors and a projection",
 		);
 	}
-	const { leftKey, rightKey, select, matches } = options;
-	const definition = `${kind}:${matches ? "conditional" : "equi"}`;
+	const { leftKey, rightKey, select, matches, nullSafeKeys } = options;
+	validateNullSafeKeys(nullSafeKeys);
+	const definition =
+		`${kind}:${matches ? "conditional" : "equi"}` +
+		(nullSafeKeys?.some(Boolean)
+			? `:null-safe:${nullSafeKeys.map(Number).join("")}`
+			: "");
 	const leftOuter = kind === "left" || kind === "full";
 	const rightOuter = kind === "right" || kind === "full";
 	const tagged = left
@@ -271,10 +284,10 @@ export function joinTables<
 	const keyed = tagged.keyBySync((input) => {
 		if (input.side === "left") {
 			assertTableChange(input.change);
-			return joinKey(leftKey(input.change.row), "left");
+			return joinKey(leftKey(input.change.row), "left", nullSafeKeys);
 		}
 		assertTableChange(input.change);
-		return joinKey(rightKey(input.change.row), "right");
+		return joinKey(rightKey(input.change.row), "right", nullSafeKeys);
 	});
 	const partitioned =
 		options.parallelism === undefined
@@ -479,14 +492,33 @@ function processMatchingChange<Own extends object, Other extends object>(
 	else own.put(token, { row, count, matchCount });
 }
 
-/** Null and NaN keys are isolated by side, so they never produce matches. */
-function joinKey(
+export function validateNullSafeKeys(
+	keys: readonly boolean[] | undefined,
+): void {
+	if (
+		keys !== undefined &&
+		(!Array.isArray(keys) ||
+			!keys.length ||
+			keys.some((key) => typeof key !== "boolean"))
+	)
+		throw new TableQueryError(
+			"Null-safe key positions must be a nonempty boolean array",
+		);
+}
+
+/** Ordinary nulls and NaN are isolated by side. */
+export function joinKey(
 	key: TableJoinKey,
 	side: "left" | "right",
+	nullSafeKeys?: readonly boolean[],
 ): readonly unknown[] {
 	const parts: readonly unknown[] = Array.isArray(key) ? key : [key];
 	if (parts.length === 0)
 		throw new TableQueryError("Join keys must not be empty");
+	if (nullSafeKeys && nullSafeKeys.length !== parts.length)
+		throw new TableQueryError(
+			"Null-safe key positions must match the join key length",
+		);
 	for (const part of parts) {
 		if (
 			part != null &&
@@ -497,13 +529,17 @@ function joinKey(
 	}
 	if (
 		parts.some(
-			(part) =>
-				part == null || (typeof part === "number" && Number.isNaN(part)),
+			(part, index) =>
+				(part == null && !nullSafeKeys?.[index]) ||
+				(typeof part === "number" && Number.isNaN(part)),
 		)
 	) {
 		return [0, side];
 	}
-	return [1, ...parts.map(normalizeNumeric)];
+	return [
+		1,
+		...parts.map((part) => (part == null ? null : normalizeNumeric(part))),
+	];
 }
 
 function checkBagChange<Row extends object>(

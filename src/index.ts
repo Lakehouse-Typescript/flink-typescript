@@ -24,6 +24,7 @@ export type {
 } from "./stream/table-api.js";
 export type {
 	TableAggregate,
+	TableAggregateKind,
 	TableAggregation,
 	TableAggregationResult,
 	TableChange,
@@ -31,6 +32,12 @@ export type {
 } from "./stream/table-aggregation.js";
 export type { SqlAggregateFunction } from "./stream/table-sql.js";
 export type { TableDistinctOptions } from "./stream/table-distinct.js";
+export type { TableSetOptions } from "./stream/table-set.js";
+export type {
+	TableOrderColumn,
+	TableOrderKey,
+	TableOrderOptions,
+} from "./stream/table-order-options.js";
 export type {
 	TableFullJoinOptions,
 	TableJoinKey,
@@ -38,6 +45,11 @@ export type {
 	TableLeftJoinOptions,
 	TableRightJoinOptions,
 } from "./stream/table-join.js";
+export type {
+	TableEventTime,
+	TableLeftTemporalJoinOptions,
+	TableTemporalJoinOptions,
+} from "./stream/table-temporal-join.js";
 export { TableQueryError } from "./stream/table-sql.js";
 export { CheckpointExpiredError } from "./stream/checkpoint-triggers.js";
 export { InvalidCheckpointFileError } from "./stream/checkpoint-file-format.js";

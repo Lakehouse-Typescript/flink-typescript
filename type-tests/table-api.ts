@@ -3,6 +3,7 @@ import {
 	StreamExecutionEnvironment,
 	TableEnvironment,
 	type Table,
+	type TableSetOptions,
 } from "../src/index.js";
 
 interface Purchase {
@@ -25,7 +26,41 @@ const selected = purchases
 	.where((purchase) => purchase.active && purchase.amount > 0)
 	.select((purchase) => ({ customer: purchase.customerId }));
 const columns = purchases.selectColumns("customerId", "amount");
+const _ordered: Table<Purchase> = purchases.orderBy({
+	by: [{ column: "amount", direction: "desc" }, { column: "customerId" }],
+	offset: 1,
+	fetch: 3,
+	uid: "purchase-order",
+});
+// @ts-expect-error Ordering keys must be columns of the table.
+purchases.orderBy({ by: [{ column: "missing" }] });
+const nested = tableEnvironment.fromDataStream(
+	environment.fromElements({ id: 1, detail: { name: "a" } }),
+);
+// @ts-expect-error Objects are not scalar ordering keys.
+nested.orderBy({ by: [{ column: "detail" }] });
+// @ts-expect-error Direction must be asc or desc.
+purchases.orderBy({ by: [{ column: "amount", direction: "up" }] });
 const table: Table<{ customerId: string; amount: number }> = columns;
+const setOptions: TableSetOptions = { uid: "purchase-set", parallelism: 2 };
+const _combined: Table<Purchase> = purchases
+	.union(purchases, setOptions)
+	.unionAll(purchases)
+	.intersect(purchases)
+	.intersectAll(purchases)
+	.minus(purchases)
+	.minusAll(purchases);
+const incompatible = tableEnvironment.fromDataStream(
+	environment.fromElements({ id: 1 }),
+);
+// @ts-expect-error Set operands must have compatible row types.
+purchases.union(incompatible);
+tableEnvironment.sqlQuery(
+	"SELECT DISTINCT amount FROM purchases UNION ALL SELECT amount FROM purchases",
+	{
+		set: { parallelism: 2, left: { distinct: { uid: "left" } } },
+	},
+);
 const sqlResult: Table<Record<string, unknown>> = tableEnvironment.sqlQuery(
 	"SELECT customerId, amount FROM purchases WHERE amount >= 10",
 );
@@ -37,6 +72,29 @@ tableEnvironment.createTemporaryView("rawPurchases", purchases.toDataStream());
 tableEnvironment.createTemporaryView("livePurchases", purchases, {
 	columns: ["customerId", "amount", "active"],
 	processingTimeColumn: "procTime",
+});
+tableEnvironment.createTemporaryView("eventPurchases", purchases, {
+	columns: ["customerId", "amount", "active"],
+	eventTimeColumn: "amount",
+});
+tableEnvironment.createTemporaryView("orderedPurchases", purchases, {
+	columns: ["customerId", "amount", "active"],
+	orderedColumn: "amount",
+});
+tableEnvironment.sqlQuery(
+	"SELECT SUM(amount) OVER (PARTITION BY customerId ORDER BY amount ROWS 1 PRECEDING) AS total FROM orderedPurchases",
+	{ over: { uid: "purchase-over", parallelism: 2 } },
+);
+tableEnvironment.createTemporaryView("invalidOrder", purchases, {
+	// @ts-expect-error Ordered columns are named with strings.
+	orderedColumn: 42,
+});
+tableEnvironment.sqlQuery("SELECT amount FROM eventPurchases ORDER BY amount", {
+	order: { uid: "purchase-order", parallelism: 1 },
+});
+tableEnvironment.createTemporaryView("invalidTime", purchases, {
+	// @ts-expect-error Event time columns are named with strings.
+	eventTimeColumn: 42,
 });
 tableEnvironment.sqlQuery(
 	"SELECT customerId, window_start FROM TUMBLE(TABLE livePurchases, DESCRIPTOR(procTime), INTERVAL '1' MINUTE)",

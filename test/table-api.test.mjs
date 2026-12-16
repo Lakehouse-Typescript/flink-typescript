@@ -394,14 +394,14 @@ test("SQL fails the job when a comparison mixes types, whatever the operator", a
 		"n <= '5'",
 		"flag = 1",
 		"flag < 1",
-		"when = when",
-		"when > when",
+		"when = 5",
+		"when > '1970-01-01'",
 	]) {
 		await assert.rejects(
 			sqlIds(rows, [where]),
 			(error) =>
 				error instanceof TableQueryError &&
-				/same scalar type \(number, string, or boolean\)/u.test(error.message),
+				/same (?:scalar|SQL) type/u.test(error.message),
 			where,
 		);
 	}

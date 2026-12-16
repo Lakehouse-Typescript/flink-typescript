@@ -22,6 +22,7 @@ type Entry = {
 	readonly token: string;
 	readonly ordinal: number;
 };
+type RankedEntry = { readonly entry: Entry; readonly rank: number };
 interface RankState {
 	readonly definition: string;
 	readonly entries: Entry[];
@@ -49,6 +50,8 @@ export function rankTable(
 		updating,
 		spec.projectionIndex !== undefined,
 		inputColumns ?? null,
+		...(spec.kind ? [spec.kind] : []),
+		...(spec.filter ? [{ filter: spec.filter }] : []),
 	]);
 	const keyed = input
 		.keyBySync((change) => {
@@ -75,14 +78,31 @@ export function rankTable(
 					throw new TableQueryError(
 						"Restored ranking has a different definition",
 					);
-				const before = current.entries.slice(0, spec.limit);
+				if (spec.limit === 0) return;
+				const tiedBefore = spec.kind
+					? rankedEntries(current.entries, spec)
+					: [];
+				const before = spec.kind ? [] : current.entries.slice(0, spec.limit);
+				const emit = (value: TableChange<RankedRow>) => {
+					if (matchesRank(value.row.rank, spec)) output.collect(value);
+				};
+				const includeRank =
+					spec.projectionIndex !== undefined || spec.filter !== undefined;
 				applyRankChange(current, change, spec, updating);
-				emitRankChanges(
-					before,
-					current.entries.slice(0, spec.limit),
-					spec.projectionIndex !== undefined,
-					(value) => output.collect(value),
-				);
+				if (spec.kind)
+					emitTiedRankChanges(
+						tiedBefore,
+						rankedEntries(current.entries, spec),
+						includeRank,
+						emit,
+					);
+				else
+					emitRankChanges(
+						before,
+						current.entries.slice(0, spec.limit),
+						includeRank,
+						emit,
+					);
 				if (current.entries.length) state.update(current);
 				else state.clear();
 			},
@@ -107,6 +127,8 @@ export function windowRankTable(
 		updating,
 		endColumn,
 		inputColumns ?? null,
+		...(spec.kind ? [spec.kind] : []),
+		...(spec.filter ? [{ filter: spec.filter }] : []),
 	]);
 	const keyed = input
 		.keyBySync((change) => {
@@ -138,6 +160,7 @@ export function windowRankTable(
 					throw new TableQueryError(
 						"Restored ranking has a different definition",
 					);
+				if (spec.limit === 0) return;
 				applyRankChange(current, change, spec, updating);
 				if (current.entries.length) {
 					state.update(current);
@@ -154,10 +177,9 @@ export function windowRankTable(
 					throw new TableQueryError(
 						"Restored ranking has a different definition",
 					);
-				for (const [index, entry] of current.entries
-					.slice(0, spec.limit)
-					.entries())
-					output.collect({ row: entry.row, rank: index + 1 }, timestamp);
+				for (const { entry, rank } of rankedEntries(current.entries, spec))
+					if (matchesRank(rank, spec))
+						output.collect({ row: entry.row, rank }, timestamp);
 				state.clear();
 			},
 		};
@@ -165,7 +187,7 @@ export function windowRankTable(
 	return options.uid === undefined ? result : result.uid(options.uid);
 }
 
-function rowToken(row: Row): string {
+export function rowToken(row: Row): string {
 	return keyedValueToken(
 		Object.fromEntries(
 			Object.entries(row)
@@ -206,7 +228,69 @@ function applyRankChange(
 	}
 	state.entries.splice(low, 0, entry);
 	if (!updating && state.entries.length > spec.limit)
-		state.entries.length = spec.limit;
+		state.entries.length = spec.kind
+			? rankedEntries(state.entries, spec).length
+			: spec.limit;
+}
+
+function rankedEntries(
+	entries: readonly Entry[],
+	spec: ParsedSqlRank,
+): RankedEntry[] {
+	if (!spec.kind)
+		return entries
+			.slice(0, spec.limit)
+			.map((entry, index) => ({ entry, rank: index + 1 }));
+	const result: RankedEntry[] = [];
+	let rank = 0;
+	for (const [index, entry] of entries.entries()) {
+		if (!index || compareRows(entries[index - 1]!.row, entry.row, spec) !== 0)
+			rank = spec.kind === "rank" ? index + 1 : rank + 1;
+		if (rank > spec.limit) break;
+		result.push({ entry, rank });
+	}
+	return result;
+}
+
+function matchesRank(rank: number, spec: ParsedSqlRank): boolean {
+	const filter = spec.filter;
+	if (!filter) return true;
+	switch (filter.operator) {
+		case "eq":
+			return rank === filter.value;
+		case "ne":
+			return rank !== filter.value;
+		case "gt":
+			return rank > filter.value;
+		case "ge":
+			return rank >= filter.value;
+	}
+}
+
+function emitTiedRankChanges(
+	before: readonly RankedEntry[],
+	after: readonly RankedEntry[],
+	includeRank: boolean,
+	emit: (change: TableChange<RankedRow>) => void,
+): void {
+	const counts = (entries: readonly RankedEntry[]) => {
+		const result = new Map<string, { value: RankedRow; count: number }>();
+		for (const { entry, rank } of entries) {
+			const key = JSON.stringify([entry.token, includeRank ? rank : null]);
+			const previous = result.get(key);
+			if (previous) previous.count++;
+			else result.set(key, { value: { row: entry.row, rank }, count: 1 });
+		}
+		return result;
+	};
+	const old = counts(before);
+	const next = counts(after);
+	for (const [key, { value, count }] of old)
+		for (let i = next.get(key)?.count ?? 0; i < count; i++)
+			emit({ kind: "delete", row: value });
+	for (const [key, { value, count }] of next)
+		for (let i = old.get(key)?.count ?? 0; i < count; i++)
+			emit({ kind: "insert", row: value });
 }
 
 function rankScalar(
@@ -225,7 +309,11 @@ function rankScalar(
 	);
 }
 
-function compareRows(left: Row, right: Row, spec: ParsedSqlRank): number {
+export function compareRows(
+	left: Row,
+	right: Row,
+	spec: Pick<ParsedSqlRank, "orderBy">,
+): number {
 	for (const order of spec.orderBy) {
 		const a = rankScalar(readSqlColumn(left, order.column));
 		const b = rankScalar(readSqlColumn(right, order.column));

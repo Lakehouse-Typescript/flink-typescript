@@ -608,6 +608,47 @@ test("aggregate input errors fail the job", async () => {
 	await assert.rejects(env.execute("invalid retract"), /missing group/u);
 });
 
+test("date groups and extrema preserve values across duplicate retractions", async () => {
+	const env = new StreamExecutionEnvironment();
+	const first = new Date("2024-01-01T00:00:00Z");
+	const second = new Date("2024-01-02T00:00:00Z");
+	const table = TableEnvironment.create(env).fromChangelogStream(
+		env.fromElements(
+			{ kind: "insert", row: { at: second } },
+			{ kind: "insert", row: { at: first } },
+			{ kind: "insert", row: { at: new Date(first) } },
+			{ kind: "delete", row: { at: new Date(first) } },
+			{ kind: "delete", row: { at: new Date(first) } },
+		),
+	);
+	const grouped = table
+		.aggregate({
+			groupBy: ["at"],
+			aggregates: [{ function: "count", as: "n" }],
+		})
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const extrema = table
+		.aggregate({
+			groupBy: [],
+			aggregates: [
+				{ function: "min", column: "at", as: "low" },
+				{ function: "max", column: "at", as: "high" },
+			],
+		})
+		.toChangelogStream()
+		.sinkTo(collectSink());
+	const result = await env.execute();
+	assert.deepEqual(grouped.valueFrom(result).at(-1).value, {
+		kind: "delete",
+		row: { at: first, n: 1 },
+	});
+	assert.deepEqual(extrema.valueFrom(result).at(-1).value, {
+		kind: "update-after",
+		row: { low: second, high: second },
+	});
+});
+
 test("aggregate state restores after a checkpoint and retry", {
 	timeout: 30000,
 }, async () => {

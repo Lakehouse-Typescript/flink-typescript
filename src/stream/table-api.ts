@@ -1,15 +1,34 @@
+import { createHash } from "node:crypto";
 import type { DataStream } from "./data-stream.js";
 import type { StreamExecutionEnvironment } from "./execution-environment.js";
 import type { MaybePromise } from "./types.js";
+import { ListStateDescriptor } from "./managed-state.js";
 import {
 	TableQueryError,
-	parseSelectQuery,
+	evaluateSubqueryPredicate,
 	readSqlColumn,
+	readSqlProjection,
+	sqlProjectionColumns,
+	sqlNullCoalesceColumns,
+	sqlAggregationColumns,
+	sqlHasAggregate,
+	validateSqlGrouping,
+	validateSqlGroupingDeterminism,
 } from "./table-sql.js";
 import type {
 	ParsedSelectQuery,
 	ParsedSqlJoin,
+	ParsedSqlTableJoin,
+	ParsedSqlUnnestJoin,
+	ParsedSqlSubquery,
 	SqlColumnProjection,
+	SqlAggregateProjection,
+	SqlDerived,
+	SqlCommonTableExpression,
+	SqlGroupingSourceResolver,
+	SqlValues,
+	SqlOverAggregate,
+	SqlOverNavigation,
 } from "./table-sql.js";
 import {
 	aggregateTable,
@@ -29,7 +48,32 @@ import {
 	processingTimeRow,
 } from "./table-processing-time.js";
 import { distinctTable, type TableDistinctOptions } from "./table-distinct.js";
+import {
+	setOperationTable,
+	type TableSetOperation,
+	type TableSetOptions,
+} from "./table-set.js";
+import {
+	parseSetExpression,
+	type SqlSetExpression,
+} from "./table-set-query.js";
 import { rankTable, windowRankTable } from "./table-rank.js";
+import { overTable } from "./table-over.js";
+import { navigationTable } from "./table-navigation.js";
+import { sqlUnnestNullRow, sqlUnnestRows } from "./table-unnest.js";
+import { orderTable } from "./table-order.js";
+import {
+	tableOrderSpec,
+	type TableOrderColumn,
+	type TableOrderOptions,
+} from "./table-order-options.js";
+import type { SqlOrderSpec } from "./table-order-query.js";
+import {
+	planNestedSubqueryMark,
+	planSubqueryMark,
+	type SubqueryRow,
+	type SubquerySource,
+} from "./table-subquery.js";
 import type {
 	TableAggregation,
 	TableAggregationResult,
@@ -45,14 +89,42 @@ import {
 	type TableLeftJoinOptions,
 	type TableRightJoinOptions,
 } from "./table-join.js";
+import { compareSqlEquality } from "./table-sql-comparison.js";
+import {
+	temporalJoinTables,
+	type TableEventTime,
+	type TableLeftTemporalJoinOptions,
+	type TableTemporalJoinOptions,
+} from "./table-temporal-join.js";
 
 interface WindowBounds {
 	readonly start: string;
 	readonly end: string;
 	readonly drain?: { required: boolean };
+	/** Both sides of a full join can be null until their bounds are coalesced. */
+	readonly nullable?: { readonly start: string; readonly end: string };
 }
 
 const windowBounds = new WeakMap<object, WindowBounds>();
+const eventTimeColumns = new WeakMap<object, string>();
+const orderedColumns = new WeakMap<object, string>();
+const sqlMultisetColumns = new WeakMap<object, ReadonlySet<string>>();
+
+function withOrderedColumn<Row extends object>(
+	table: Table<Row>,
+	column: string | undefined,
+): Table<Row> {
+	if (column) orderedColumns.set(table, column);
+	return table;
+}
+
+function withEventTimeColumn<Row extends object>(
+	table: Table<Row>,
+	column: string | undefined,
+): Table<Row> {
+	if (column) eventTimeColumns.set(table, column);
+	return table;
+}
 
 function withWindowBounds<Row extends object>(
 	table: Table<Row>,
@@ -62,6 +134,37 @@ function withWindowBounds<Row extends object>(
 	return table;
 }
 
+function withSqlMultisetColumns<Row extends object>(
+	table: Table<Row>,
+	columns: ReadonlySet<string> | undefined,
+): Table<Row> {
+	if (columns?.size) sqlMultisetColumns.set(table, columns);
+	return table;
+}
+
+function projectedSqlMultisets(
+	columns: ReadonlySet<string> | undefined,
+	projections: ParsedSelectQuery["projections"],
+	alias: string,
+): ReadonlySet<string> | undefined {
+	if (!columns?.size || projections === "*") return columns;
+	const result = new Set<string>();
+	for (const projection of projections) {
+		if ("star" in projection && projection.star) {
+			for (const column of columns) result.add(column);
+		} else if (
+			!("aggregate" in projection) &&
+			!projection.expression &&
+			!projection.coalesce &&
+			(columns.has(projection.column) ||
+				columns.has(singleTableColumn(projection.column, alias)))
+		) {
+			result.add(projection.alias);
+		}
+	}
+	return result;
+}
+
 function projectedWindowBounds(
 	bounds: WindowBounds | undefined,
 	projections: ParsedSelectQuery["projections"],
@@ -69,10 +172,14 @@ function projectedWindowBounds(
 ): WindowBounds | undefined {
 	if (!bounds || projections === "*") return bounds;
 	if (projections.some((item) => "star" in item)) return bounds;
+	if (bounds.nullable)
+		return projectedNullableBounds(bounds, projections, alias);
 	const name = (column: string) =>
 		projections.find(
 			(item) =>
-				"column" in item &&
+				!("aggregate" in item) &&
+				!("coalesce" in item) &&
+				!("expression" in item) &&
 				(item.column === column ||
 					(alias !== undefined &&
 						singleTableColumn(item.column, alias) === column)),
@@ -84,12 +191,59 @@ function projectedWindowBounds(
 		: undefined;
 }
 
+function projectedNullableBounds(
+	bounds: WindowBounds,
+	projections: Exclude<ParsedSelectQuery["projections"], "*">,
+	alias?: string,
+): WindowBounds | undefined {
+	const other = bounds.nullable!;
+	const same = (column: unknown, expected: string) =>
+		typeof column === "string" &&
+		(column === expected ||
+			(alias !== undefined && singleTableColumn(column, alias) === expected));
+	const coalesced = (first: string, second: string) =>
+		projections.find((item) => {
+			if (!("coalesce" in item) || !item.coalesce) return false;
+			const columns = sqlNullCoalesceColumns(item.coalesce);
+			return (
+				columns?.length === 2 &&
+				((same(columns[0], first) && same(columns[1], second)) ||
+					(same(columns[0], second) && same(columns[1], first)))
+			);
+		})?.alias;
+	const start = coalesced(bounds.start, other.start);
+	const end = coalesced(bounds.end, other.end);
+	if (start !== undefined && end !== undefined) return { start, end };
+	const renamed = (column: string) =>
+		projections.find(
+			(item) =>
+				!("aggregate" in item) &&
+				!("coalesce" in item) &&
+				!("expression" in item) &&
+				same(item.column, column),
+		)?.alias;
+	const leftStart = renamed(bounds.start);
+	const leftEnd = renamed(bounds.end);
+	const rightStart = renamed(other.start);
+	const rightEnd = renamed(other.end);
+	return leftStart !== undefined &&
+		leftEnd !== undefined &&
+		rightStart !== undefined &&
+		rightEnd !== undefined
+		? {
+				start: leftStart,
+				end: leftEnd,
+				nullable: { start: rightStart, end: rightEnd },
+			}
+		: undefined;
+}
+
 function groupedWindowBounds(
 	bounds: WindowBounds | undefined,
 	groupBy: readonly string[],
 	alias: string,
 ): WindowBounds | undefined {
-	if (!bounds) return undefined;
+	if (!bounds || bounds.nullable) return undefined;
 	const name = (column: string) =>
 		groupBy.find(
 			(group) => group === column || singleTableColumn(group, alias) === column,
@@ -168,14 +322,26 @@ export class Table<Row extends object> {
 					}),
 					name,
 				);
-			return withWindowBounds(
-				Table.fromChangelogStream(this.environment, changes),
-				windowBounds.get(this),
+			return withOrderedColumn(
+				withEventTimeColumn(
+					withWindowBounds(
+						Table.fromChangelogStream(this.environment, changes),
+						windowBounds.get(this),
+					),
+					eventTimeColumns.get(this),
+				),
+				orderedColumns.get(this),
 			);
 		}
-		return withWindowBounds(
-			new Table(this.environment, this.stream.filter(predicate, name)),
-			windowBounds.get(this),
+		return withOrderedColumn(
+			withEventTimeColumn(
+				withWindowBounds(
+					new Table(this.environment, this.stream.filter(predicate, name)),
+					windowBounds.get(this),
+				),
+				eventTimeColumns.get(this),
+			),
+			orderedColumns.get(this),
 		);
 	}
 
@@ -245,22 +411,79 @@ export class Table<Row extends object> {
 			windowBounds.get(this),
 			columns.map((column) => ({ column, alias: column })),
 		);
+		const time = eventTimeColumns.get(this);
+		const timeColumn =
+			time && columns.includes(time as Column) ? time : undefined;
+		const ordered = orderedColumns.get(this);
+		const orderedColumn =
+			ordered && columns.includes(ordered as Column) ? ordered : undefined;
 		if (this.changes) {
-			return withWindowBounds(
-				Table.fromChangelogStream(
-					this.environment,
-					this.changes.mapSync(
-						(change) => ({ kind: change.kind, row: select(change.row) }),
-						"Table Select",
+			return withOrderedColumn(
+				withEventTimeColumn(
+					withWindowBounds(
+						Table.fromChangelogStream(
+							this.environment,
+							this.changes.mapSync(
+								(change) => ({ kind: change.kind, row: select(change.row) }),
+								"Table Select",
+							),
+						),
+						bounds,
 					),
+					timeColumn,
 				),
-				bounds,
+				orderedColumn,
 			);
 		}
-		return withWindowBounds(
-			new Table(this.environment, this.stream.mapSync(select, "Table Select")),
-			bounds,
+		return withOrderedColumn(
+			withEventTimeColumn(
+				withWindowBounds(
+					new Table(
+						this.environment,
+						this.stream.mapSync(select, "Table Select"),
+					),
+					bounds,
+				),
+				timeColumn,
+			),
+			orderedColumn,
 		);
+	}
+
+	/**
+	 * Order rows by scalar columns. A limit maintains a streaming changelog.
+	 * An event-time column declared on a view can emit rows on watermarks.
+	 */
+	orderBy(options: TableOrderOptions<TableOrderColumn<Row>>): Table<Row> {
+		const { orderBy, offset, fetch } = tableOrderSpec(options);
+		const time = eventTimeColumns.get(this);
+		const eventTime =
+			!this.isUpdating &&
+			time === orderBy[0]!.column &&
+			!orderBy[0]!.descending;
+		const ordered = orderTable(
+			this.toChangelogStream() as unknown as DataStream<
+				TableChange<Record<string, unknown>>
+			>,
+			orderBy,
+			offset,
+			fetch,
+			this.isUpdating,
+			eventTime,
+			options,
+		);
+		const table =
+			ordered.kind === "rows"
+				? new Table(
+						this.environment,
+						ordered.stream as unknown as DataStream<Row>,
+					)
+				: Table.fromChangelogStream(
+						this.environment,
+						ordered.stream as unknown as DataStream<TableChange<Row>>,
+					);
+		if (time) eventTimeColumns.set(table, time);
+		return table;
 	}
 
 	/** Keep one row for each distinct value, tracking retractions when needed. */
@@ -273,6 +496,61 @@ export class Table<Row extends object> {
 					changes.mapSync((change) => change.row, "Distinct Rows"),
 				);
 		return withWindowBounds(result, windowBounds.get(this));
+	}
+
+	/** Combine distinct rows from both tables. */
+	union(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "union", false, options);
+	}
+
+	/** Combine all rows from both tables, preserving duplicates. */
+	unionAll(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "union", true, options);
+	}
+
+	/** Keep distinct rows present in both tables. */
+	intersect(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "intersect", false, options);
+	}
+
+	/** Keep each row as many times as it occurs in both tables. */
+	intersectAll(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "intersect", true, options);
+	}
+
+	/** Keep distinct rows from this table that are absent from the other. */
+	minus(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "except", false, options);
+	}
+
+	/** Subtract the other table's row counts from this table's counts. */
+	minusAll(other: Table<Row>, options: TableSetOptions = {}): Table<Row> {
+		return this.setTable(other, "except", true, options);
+	}
+
+	private setTable(
+		other: Table<Row>,
+		operation: TableSetOperation,
+		all: boolean,
+		options: TableSetOptions,
+	): Table<Row> {
+		if (other.environment !== this.environment)
+			throw new Error(
+				"Set tables must belong to the same execution environment",
+			);
+		const changes = setOperationTable(
+			this.toChangelogStream(),
+			other.toChangelogStream(),
+			operation,
+			all,
+			options,
+		);
+		return !this.isUpdating && !other.isUpdating && operation !== "except"
+			? new Table(
+					this.environment,
+					changes.mapSync((change) => change.row),
+				)
+			: Table.fromChangelogStream(this.environment, changes);
 	}
 
 	/**
@@ -296,7 +574,10 @@ export class Table<Row extends object> {
 		const groups = new Set<string>(options.groupBy);
 		return withWindowBounds(
 			result,
-			bounds && groups.has(bounds.start) && groups.has(bounds.end)
+			bounds &&
+				!bounds.nullable &&
+				groups.has(bounds.start) &&
+				groups.has(bounds.end)
 				? bounds
 				: undefined,
 		);
@@ -332,6 +613,44 @@ export class Table<Row extends object> {
 		options: TableFullJoinOptions<Row, Other, Result>,
 	): Table<Result> {
 		return this.joinTable(other, options, "full");
+	}
+
+	/** Join each row to the latest version at its event time. */
+	temporalJoin<Other extends object, Result extends object>(
+		other: Table<Other>,
+		options: TableTemporalJoinOptions<Row, Other, Result>,
+	): Table<Result> {
+		return this.temporalJoinTable(other, options, false);
+	}
+
+	/** Keep each row even when no version exists at its event time. */
+	leftTemporalJoin<Other extends object, Result extends object>(
+		other: Table<Other>,
+		options: TableLeftTemporalJoinOptions<Row, Other, Result>,
+	): Table<Result> {
+		return this.temporalJoinTable(other, options, true);
+	}
+
+	private temporalJoinTable<Other extends object, Result extends object>(
+		other: Table<Other>,
+		options:
+			| TableTemporalJoinOptions<Row, Other, Result>
+			| TableLeftTemporalJoinOptions<Row, Other, Result>,
+		outer: boolean,
+	): Table<Result> {
+		if (other.environment !== this.environment)
+			throw new Error(
+				"Joined tables must belong to the same execution environment",
+			);
+		return temporalResult(
+			this,
+			temporalJoinTables(
+				this.toChangelogStream(),
+				other.toChangelogStream(),
+				options,
+				outer,
+			),
+		);
 	}
 
 	private joinTable<Other extends object, Result extends object>(
@@ -391,6 +710,12 @@ export interface TemporaryViewOptions {
 	readonly columns?: readonly string[];
 	/** A virtual column containing the processing time in epoch milliseconds. */
 	readonly processingTimeColumn?: string;
+	/** A timestamp column whose stream supplies matching event-time watermarks. */
+	readonly eventTimeColumn?: string;
+	/** Columns identifying each versioned row for event-time temporal joins. */
+	readonly primaryKey?: readonly string[];
+	/** A column whose values arrive in ascending order within each OVER partition. */
+	readonly orderedColumn?: string;
 }
 
 /** Options for operators created while planning a SQL query. */
@@ -402,13 +727,48 @@ export interface SqlQueryOptions {
 	readonly distinct?: TableDistinctOptions;
 	/** State and parallelism for a ROW_NUMBER Top-N query. */
 	readonly rank?: Pick<TableAggregation, "parallelism" | "uid">;
+	/** State and parallelism for ordered OVER aggregates. */
+	readonly over?: Pick<TableAggregation, "parallelism" | "uid">;
+	/** State and parallelism for SQL ordering. */
+	readonly order?: Pick<TableAggregation, "parallelism" | "uid"> & {
+		readonly input?: SqlQueryOptions;
+	};
+	/** State and parallelism for SQL subquery predicates. */
+	readonly subquery?: Pick<TableAggregation, "parallelism" | "uid">;
+	/** Configure a set operation and its two query operands. */
+	readonly set?: TableSetOptions & {
+		readonly left?: SqlQueryOptions;
+		readonly right?: SqlQueryOptions;
+	};
 }
 
 interface TemporaryView {
 	readonly table: unknown;
 	readonly columns: ReadonlySet<string> | undefined;
+	readonly multisetColumns?: ReadonlySet<string>;
 	readonly processingTimeColumn?: string;
 	readonly processingTimeSource?: unknown;
+	readonly eventTimeColumn?: string;
+	readonly primaryKey?: readonly string[];
+	readonly orderedColumn?: string;
+}
+
+interface PlannedSqlTable {
+	readonly table: Table<Record<string, unknown>>;
+	readonly columns: readonly string[] | undefined;
+	readonly primaryKey?: readonly string[];
+}
+
+function validateSqlOperatorOptions(
+	query: ParsedSelectQuery,
+	options: SqlQueryOptions,
+): void {
+	if (options.join && !query.join)
+		throw new TableQueryError("Join options require a JOIN query");
+	if (options.window && !isWindowProjection(query))
+		throw new TableQueryError(
+			"Window options require an ungrouped window projection",
+		);
 }
 
 interface JoinColumn {
@@ -423,6 +783,8 @@ function planSqlJoin(
 	options: SqlQueryOptions["join"],
 ): Table<Record<string, unknown>> {
 	const join = query.join!;
+	if (join.source !== "table")
+		throw new TableQueryError("Expected a table join");
 	if (query.projections === "*") {
 		if ((join.kind === "left" || join.kind === "full") && !right.columns) {
 			throw new TableQueryError(
@@ -471,6 +833,7 @@ function planSqlJoin(
 			join.leftKeys.map((key) => readSqlColumn(row, key)) as TableJoinKey,
 		rightKey: (row: Record<string, unknown>) =>
 			join.rightKeys.map((key) => readSqlColumn(row, key)) as TableJoinKey,
+		...(join.nullSafeKeys && { nullSafeKeys: join.nullSafeKeys }),
 		select,
 		...(join.condition && {
 			matches: (l: Record<string, unknown>, r: Record<string, unknown>) =>
@@ -483,13 +846,147 @@ function planSqlJoin(
 	};
 	const l = left.table as Table<Record<string, unknown>>;
 	const r = right.table as Table<Record<string, unknown>>;
-	return applySqlJoin(l, r, join, joinOptions);
+	if (join.temporal)
+		validateTemporalProbeTime(
+			join,
+			left.eventTimeColumn && `${join.leftAlias}.${left.eventTimeColumn}`,
+		);
+	const result = join.temporal
+		? applySqlTemporalJoin(l, r, left.eventTimeColumn!, right, join, joinOptions)
+		: applySqlJoin(l, r, join, joinOptions);
+	const multisets = new Set<string>();
+	for (const column of left.multisetColumns ?? [])
+		multisets.add(`${join.leftAlias}.${column}`);
+	for (const column of right.multisetColumns ?? [])
+		multisets.add(`${join.rightAlias}.${column}`);
+	for (const [name, { side, column }] of columns)
+		if ((side === "left" ? left : right).multisetColumns?.has(column))
+			multisets.add(name);
+	return withSqlMultisetColumns(result, multisets);
+}
+
+function validateTemporalProbeTime(
+	join: ParsedSqlTableJoin,
+	probeTime: string | undefined,
+): void {
+	if (!probeTime || join.temporal?.leftTime !== probeTime)
+		throw new TableQueryError(
+			"Temporal join requires a live probe event-time column",
+		);
+}
+
+function applySqlTemporalJoin(
+	left: Table<Record<string, unknown>>,
+	right: Table<Record<string, unknown>>,
+	leftTime: string,
+	rightView: TemporaryView,
+	join: ParsedSqlTableJoin,
+	options: TableFullJoinOptions<
+		Record<string, unknown>,
+		Record<string, unknown>,
+		Record<string, unknown>
+	>,
+): Table<Record<string, unknown>> {
+	const temporal = join.temporal!;
+	const rightTime = rightView.eventTimeColumn;
+	const primaryKey = rightView.primaryKey;
+	if (!rightTime || !primaryKey?.length)
+		throw new TableQueryError(
+			"Temporal join requires a versioned view with an event-time column and primary key",
+		);
+	const indexes = primaryKey.map((key) => join.rightKeys.indexOf(key));
+	if (indexes.some((index) => index < 0))
+		throw new TableQueryError(
+			"Temporal join equality must cover the versioned view's primary key",
+		);
+	const extra = join.rightKeys
+		.map((_, index) => index)
+		.filter((index) => !indexes.includes(index));
+	const select = (
+		l: Record<string, unknown>,
+		r: Record<string, unknown> | null,
+	) => options.select(l, r);
+	const matches =
+		join.condition || extra.length
+			? (l: Record<string, unknown>, r: Record<string, unknown>) =>
+					(!join.condition || join.condition(select(l, r))) &&
+					extra.every(
+						(index) =>
+							compareSqlEquality(
+								readSqlColumn(l, join.leftKeys[index]!),
+								readSqlColumn(r, join.rightKeys[index]!),
+								Boolean(join.nullSafeKeys?.[index]),
+							) === true,
+					)
+			: undefined;
+	const changes = temporalJoinTables(
+		left.toChangelogStream(),
+		right.toChangelogStream(),
+		{
+			leftKey: (row) =>
+				indexes.map((index) =>
+					readSqlColumn(row, join.leftKeys[index]!),
+				) as TableJoinKey,
+			rightKey: (row) =>
+				primaryKey.map((key) => {
+					const value = readSqlColumn(row, key);
+					if (
+						typeof value !== "string" &&
+						typeof value !== "number" &&
+						typeof value !== "bigint" &&
+						typeof value !== "boolean"
+					)
+						throw new TableQueryError(
+							"Temporal join primary keys must be non-null scalar values",
+						);
+					return value;
+				}),
+			leftTime: (row) => readSqlColumn(row, leftTime) as TableEventTime,
+			rightTime: (row) => readSqlColumn(row, rightTime) as TableEventTime,
+			...(join.nullSafeKeys && {
+				nullSafeKeys: indexes.map(
+					(index) => join.nullSafeKeys![index] ?? false,
+				),
+			}),
+			...(matches && { matches }),
+			select,
+			...(options.uid !== undefined && { uid: options.uid }),
+			...(options.parallelism !== undefined && {
+				parallelism: options.parallelism,
+			}),
+		},
+		join.kind === "left",
+		JSON.stringify([
+			join.kind,
+			join.viewName,
+			temporal,
+			primaryKey,
+			rightTime,
+			join.leftKeys,
+			join.rightKeys,
+			join.nullSafeKeys,
+		]),
+		true,
+	);
+	return temporalResult(left, changes);
+}
+
+function temporalResult<Row extends object, Result extends object>(
+	left: Table<Row>,
+	changes: DataStream<TableChange<Result>>,
+): Table<Result> {
+	return left.isUpdating
+		? Table.fromChangelogStream(left.environment, changes)
+		: new Table(
+				left.environment,
+				changes.mapSync((change) => change.row, "Temporal Join Rows"),
+			);
 }
 
 function applySqlJoin(
 	left: Table<Record<string, unknown>>,
 	right: Table<Record<string, unknown>>,
-	join: ParsedSqlJoin,
+	join: ParsedSqlTableJoin,
 	options: TableFullJoinOptions<
 		Record<string, unknown>,
 		Record<string, unknown>,
@@ -504,7 +1001,14 @@ function applySqlJoin(
 		join.leftKeys.some(
 			(key, index) => key === a && join.rightKeys[index] === b,
 		);
-	if (l && r && equal(l.start, r.start) && equal(l.end, r.end)) {
+	if (
+		l &&
+		r &&
+		!l.nullable &&
+		!r.nullable &&
+		equal(l.start, r.start) &&
+		equal(l.end, r.end)
+	) {
 		if (l.drain) l.drain.required = true;
 		if (r.drain) r.drain.required = true;
 		const rows = windowJoinTables(
@@ -522,17 +1026,20 @@ function applySqlJoin(
 			},
 		);
 		const result = new Table(left.environment, rows);
-		if (join.kind === "full") return result;
+		const leftName = (column: string) =>
+			leftQualified ? column : `${join.leftAlias}.${column}`;
+		const rightName = (column: string) => `${join.rightAlias}.${column}`;
+		if (join.kind === "full")
+			return withWindowBounds(result, {
+				start: leftName(l.start),
+				end: leftName(l.end),
+				nullable: { start: rightName(r.start), end: rightName(r.end) },
+			});
 		const bounds = join.kind === "right" ? r : l;
-		const prefix =
-			join.kind === "right"
-				? join.rightAlias
-				: leftQualified
-					? undefined
-					: join.leftAlias;
+		const name = join.kind === "right" ? rightName : leftName;
 		return withWindowBounds(result, {
-			start: prefix === undefined ? bounds.start : `${prefix}.${bounds.start}`,
-			end: prefix === undefined ? bounds.end : `${prefix}.${bounds.end}`,
+			start: name(bounds.start),
+			end: name(bounds.end),
 		});
 	}
 	switch (join.kind) {
@@ -555,33 +1062,59 @@ function planSqlJoins(
 	const first = query.join!;
 	const joins = [first, ...(query.additionalJoins ?? [])];
 	validateChainedViews(query, views, joins);
-	const left = views.get(first.leftAlias)!;
-	const right = views.get(first.rightAlias)!;
-	let table = planSqlJoin(
-		{ ...query, projections: [], columnReferences: [] },
-		left,
-		right,
-		options,
-	);
-	const previous = new Map([
-		[first.leftAlias, left],
-		[first.rightAlias, right],
-	]);
-	let bounds = joinedAliasBounds(
-		new Map(),
-		first.leftAlias,
-		windowBounds.get(left.table as object),
-		"inner",
-	);
-	bounds = joinedAliasBounds(
-		bounds,
-		first.rightAlias,
-		windowBounds.get(right.table as object),
-		first.kind,
-	);
-	if (!windowBounds.has(table)) bounds.clear();
-	for (let index = 1; index < joins.length; index += 1) {
+	const base = views.get(query.viewAlias)!;
+	const previous = new Map([[query.viewAlias, base]]);
+	let probeTime = base.eventTimeColumn && `${query.viewAlias}.${base.eventTimeColumn}`;
+	let table: Table<Record<string, unknown>>;
+	let bounds = new Map<string, WindowBounds>();
+	let start = 0;
+	if (first.source === "table") {
+		const right = views.get(first.rightAlias)!;
+		table = planSqlJoin(
+			{ ...query, projections: [], columnReferences: [] },
+			base,
+			right,
+			options,
+		);
+		previous.set(first.rightAlias, right);
+		if (!first.temporal) probeTime = undefined;
+		bounds = joinedAliasBounds(
+			new Map(),
+			query.viewAlias,
+			windowBounds.get(base.table as object),
+			"inner",
+		);
+		bounds = joinedAliasBounds(
+			bounds,
+			first.rightAlias,
+			windowBounds.get(right.table as object),
+			first.kind,
+		);
+		if (!windowBounds.has(table)) bounds.clear();
+		start = 1;
+	} else {
+		table = qualifySqlSourceTable(
+			base.table as Table<Record<string, unknown>>,
+			query.viewAlias,
+			base,
+		);
+		bounds = joinedAliasBounds(
+			new Map(),
+			query.viewAlias,
+			windowBounds.get(base.table as object),
+			"inner",
+		);
+		if (!windowBounds.has(table)) bounds.clear();
+	}
+	for (let index = start; index < joins.length; index += 1) {
 		const join = joins[index]!;
+		if (join.source === "unnest") {
+			const priorBounds = [...bounds.values()][0];
+			table = planSqlUnnest(table, previous, join);
+			if (priorBounds) withWindowBounds(table, priorBounds);
+			previous.set(join.rightAlias, views.get(join.rightAlias)!);
+			continue;
+		}
 		const next = views.get(join.rightAlias)!;
 		const leftBounds = [...bounds.values()].find(
 			(candidate) =>
@@ -600,8 +1133,10 @@ function planSqlJoins(
 			next,
 			join,
 			stepOptions,
+			probeTime,
 			leftBounds,
 		);
+		if (!join.temporal) probeTime = undefined;
 		bounds = windowBounds.has(table)
 			? joinedAliasBounds(
 					bounds,
@@ -641,15 +1176,52 @@ function planSqlJoins(
 				projectedWindowBounds(candidate, query.projections) !== undefined,
 		);
 	if (selectedBounds) withWindowBounds(table, selectedBounds);
-	if (!aliases.size) return table;
-	return withWindowBounds(
-		table.select((row) => {
-			const result = { ...row };
-			for (const [name, qualified] of aliases)
-				putColumn(result, name, readSqlColumn(row, qualified));
-			return result;
-		}),
-		windowBounds.get(table),
+	const nullable = windowBounds.get(table);
+	if (nullable?.nullable) {
+		const exposed = exposedNullableBounds(nullable, exposedNames).find(
+			(candidate) =>
+				projectedWindowBounds(candidate, query.projections) !== undefined,
+		);
+		if (exposed) withWindowBounds(table, exposed);
+	}
+	const inheritedMultisets = new Set<string>();
+	for (const [alias, view] of previous)
+		for (const column of view.multisetColumns ?? [])
+			inheritedMultisets.add(`${alias}.${column}`);
+	for (const [name, qualified] of aliases)
+		if (inheritedMultisets.has(qualified)) inheritedMultisets.add(name);
+	if (aliases.size)
+		table = withWindowBounds(
+			table.select((row) => {
+				const result = { ...row };
+				for (const [name, qualified] of aliases)
+					putColumn(
+						result,
+						name,
+						readChainedColumn(row, name, qualified, views),
+					);
+				return result;
+			}),
+			windowBounds.get(table),
+		);
+	return withSqlMultisetColumns(table, inheritedMultisets);
+}
+
+function exposedNullableBounds(
+	bounds: WindowBounds,
+	names: (column: string) => readonly string[],
+): WindowBounds[] {
+	const other = bounds.nullable!;
+	return names(bounds.start).flatMap((start) =>
+		names(bounds.end).flatMap((end) =>
+			names(other.start).flatMap((otherStart) =>
+				names(other.end).map((otherEnd) => ({
+					start,
+					end,
+					nullable: { start: otherStart, end: otherEnd },
+				})),
+			),
+		),
 	);
 }
 
@@ -689,7 +1261,12 @@ function validateChainedViews(
 		preceding.push(join.rightAlias);
 	}
 	for (const alias of nullable) {
-		if (!views.get(alias)?.columns)
+		if (
+			!views.get(alias)?.columns &&
+			!joins.some(
+				(join) => join.source === "unnest" && join.rightAlias === alias,
+			)
+		)
 			throw new TableQueryError(
 				"SELECT * requires columns for each nullable view",
 			);
@@ -698,7 +1275,7 @@ function validateChainedViews(
 
 function resolveChainedColumn(
 	name: string,
-	position: number,
+	position: number | undefined,
 	views: ReadonlyMap<string, TemporaryView>,
 ): string {
 	for (const [alias, view] of views) {
@@ -709,27 +1286,75 @@ function resolveChainedColumn(
 		return name;
 	}
 	const candidates: string[] = [];
+	const unknown: string[] = [];
 	for (const [alias, view] of views) {
-		if (!view.columns)
-			throw new TableQueryError(`Qualify join column ${name}`, position);
-		if (view.columns.has(name)) candidates.push(`${alias}.${name}`);
+		if (!view.columns) unknown.push(alias);
+		else if (view.columns.has(name)) candidates.push(`${alias}.${name}`);
 	}
-	if (candidates.length !== 1)
-		throw new TableQueryError(
-			`${candidates.length ? "Ambiguous" : "Unknown"} column ${name}`,
-			position,
-		);
-	return candidates[0]!;
+	if (candidates.length > 1)
+		throw new TableQueryError(`Ambiguous column ${name}`, position);
+	if (candidates.length === 1) return candidates[0]!;
+	if (unknown.length === 1) return `${unknown[0]}.${name}`;
+	if (unknown.length > 1)
+		throw new TableQueryError(`Qualify join column ${name}`, position);
+	throw new TableQueryError(`Unknown column ${name}`, position);
+}
+
+function readChainedColumn(
+	row: Readonly<Record<string, unknown>>,
+	name: string,
+	qualified: string,
+	views: ReadonlyMap<string, TemporaryView>,
+): unknown {
+	if (!name.includes("."))
+		for (const [alias, view] of views) {
+			const candidate = `${alias}.${name}`;
+			if (
+				!view.columns &&
+				candidate !== qualified &&
+				Object.hasOwn(row, candidate)
+			)
+				throw new TableQueryError(`Ambiguous column ${name}`);
+		}
+	return readSqlColumn(row, qualified);
+}
+
+function prepareJoinedSubquery(
+	subquery: ParsedSqlSubquery,
+	views: ReadonlyMap<string, TemporaryView>,
+	table: Table<Record<string, unknown>>,
+): Table<Record<string, unknown>> {
+	const aliases = new Map<string, string>();
+	for (const column of subquery.innerColumns) {
+		const resolved = resolveChainedColumn(column, undefined, views);
+		if (column !== resolved) aliases.set(column, resolved);
+	}
+	if (!aliases.size) return table;
+	return withWindowBounds(
+		table.select((row) => {
+			const result = { ...row };
+			for (const [column, resolved] of aliases)
+				putColumn(
+					result,
+					column,
+					readChainedColumn(row, column, resolved, views),
+				);
+			return result;
+		}),
+		windowBounds.get(table),
+	);
 }
 
 function planChainedJoin(
 	left: Table<Record<string, unknown>>,
 	previous: ReadonlyMap<string, TemporaryView>,
 	right: TemporaryView,
-	join: ParsedSqlJoin,
+	join: ParsedSqlTableJoin,
 	options: NonNullable<SqlQueryOptions["join"]>,
+	probeTime: string | undefined,
 	leftBounds?: WindowBounds,
 ): Table<Record<string, unknown>> {
+	if (join.temporal) validateTemporalProbeTime(join, probeTime);
 	const select = (
 		l: Record<string, unknown> | null,
 		r: Record<string, unknown> | null,
@@ -749,6 +1374,7 @@ function planChainedJoin(
 			join.leftKeys.map((key) => readSqlColumn(row, key)) as TableJoinKey,
 		rightKey: (row: Record<string, unknown>) =>
 			join.rightKeys.map((key) => readSqlColumn(row, key)) as TableJoinKey,
+		...(join.nullSafeKeys && { nullSafeKeys: join.nullSafeKeys }),
 		select,
 		...(join.condition && {
 			matches: (l: Record<string, unknown>, r: Record<string, unknown>) =>
@@ -757,13 +1383,156 @@ function planChainedJoin(
 		...options,
 	};
 	const r = right.table as Table<Record<string, unknown>>;
+	if (join.temporal)
+		return applySqlTemporalJoin(left, r, probeTime!, right, join, joinOptions);
 	return applySqlJoin(left, r, join, joinOptions, true, leftBounds);
+}
+
+function qualifySqlSourceTable(
+	table: Table<Record<string, unknown>>,
+	alias: string,
+	view: TemporaryView,
+): Table<Record<string, unknown>> {
+	const qualified = table.select((row) => {
+		const result: Record<string, unknown> = {};
+		addJoinColumns(result, alias, row, view.columns);
+		return result;
+	});
+	const qualify = (column: string) => `${alias}.${column}`;
+	const bounds = windowBounds.get(table);
+	const time = view.eventTimeColumn ?? eventTimeColumns.get(table);
+	const order = view.orderedColumn ?? orderedColumns.get(table);
+	return withOrderedColumn(
+		withEventTimeColumn(
+			withWindowBounds(
+				qualified,
+				bounds && {
+					...bounds,
+					start: qualify(bounds.start),
+					end: qualify(bounds.end),
+					...(bounds.nullable && {
+						nullable: {
+							start: qualify(bounds.nullable.start),
+							end: qualify(bounds.nullable.end),
+						},
+					}),
+				},
+			),
+			time && qualify(time),
+		),
+		order && qualify(order),
+	);
+}
+
+function planSqlUnnest(
+	table: Table<Record<string, unknown>>,
+	previous: ReadonlyMap<string, TemporaryView>,
+	join: ParsedSqlUnnestJoin,
+): Table<Record<string, unknown>> {
+	const references = join.unnest.collectionReferences.map((reference) => ({
+		...reference,
+		resolved: resolveChainedColumn(
+			reference.column,
+			reference.position,
+			previous,
+		),
+	}));
+	const multiset =
+		isSqlMultisetColumn(join.unnest.collectionColumn, previous) ||
+		(join.unnest.collectionKind !== "map" &&
+			Boolean(join.unnest.columnAliases) &&
+			join.unnest.columnAliases!.length -
+				(join.unnest.withOrdinality ? 1 : 0) ===
+				1);
+	const options = {
+		...(join.unnest.columnAliases && {
+			columnAliases: join.unnest.columnAliases,
+		}),
+		...(join.unnest.withOrdinality && { withOrdinality: true }),
+		...(join.unnest.collectionKind === "map"
+			? { multiset: false }
+			: multiset
+				? { multiset: true }
+				: {}),
+	};
+	const expand = function* (input: Record<string, unknown>) {
+		const expressionRow = { ...input };
+		for (const { column, resolved } of references) {
+			const value = readChainedColumn(input, column, resolved, previous);
+			if (!Object.hasOwn(expressionRow, column))
+				putColumn(expressionRow, column, value);
+			if (!Object.hasOwn(expressionRow, resolved))
+				putColumn(expressionRow, resolved, value);
+		}
+		const collection = join.unnest.collection(expressionRow);
+		const merge = (child: Readonly<Record<string, unknown>>) => {
+			const row = { ...input };
+			for (const [column, value] of Object.entries(child))
+				putColumn(row, `${join.rightAlias}.${column}`, value);
+			return row;
+		};
+		let emitted = false;
+		for (const child of sqlUnnestRows(collection, options)) {
+			emitted = true;
+			yield merge(child);
+		}
+		if (!emitted && join.kind === "left")
+			yield merge(
+				sqlUnnestNullRow(collection, {
+					...options,
+					...(!join.unnest.columnAliases &&
+						join.unnest.defaultColumns && {
+							columnAliases: join.unnest.defaultColumns,
+						}),
+				}),
+			);
+	};
+	const result = table.isUpdating
+		? Table.fromChangelogStream(
+				table.environment,
+				table
+					.toChangelogStream()
+					.flatMap<TableChange<Record<string, unknown>>>(function* (change) {
+						const kind =
+							change.kind === "update-before"
+								? "delete"
+								: change.kind === "update-after"
+									? "insert"
+									: change.kind;
+						for (const row of expand(change.row)) yield { kind, row };
+					}, "SQL UNNEST"),
+			)
+		: new Table(
+				table.environment,
+				table.toDataStream().flatMap(expand, "SQL UNNEST"),
+			);
+	return withOrderedColumn(
+		withEventTimeColumn(
+			withWindowBounds(result, windowBounds.get(table)),
+			eventTimeColumns.get(table),
+		),
+		orderedColumns.get(table),
+	);
+}
+
+function isSqlMultisetColumn(
+	column: string | undefined,
+	views: ReadonlyMap<string, TemporaryView>,
+): boolean {
+	if (!column) return false;
+	for (const [alias, view] of views) {
+		const local = column.startsWith(`${alias}.`)
+			? column.slice(alias.length + 1)
+			: column;
+		if (view.multisetColumns?.has(local)) return true;
+	}
+	return false;
 }
 
 function resolveJoinColumn(
 	name: string,
 	position: number,
-	join: NonNullable<ParsedSelectQuery["join"]>,
+	join: ParsedSqlTableJoin,
 	left: TemporaryView,
 	right: TemporaryView,
 ): JoinColumn {
@@ -813,6 +1582,104 @@ function singleTableColumn(column: string, alias: string): string {
 		: column;
 }
 
+function orderExpressionGroups(
+	query: ParsedSelectQuery | undefined,
+	columns: readonly string[] | undefined,
+	inputs: readonly string[],
+	normalize: (column: string) => string,
+): readonly (readonly [string, string])[] | undefined {
+	if (!columns) return undefined;
+	const missing = inputs.some((name) => !columns.includes(name));
+	if (missing) {
+		if (!query || query.distinct || query.projections === "*") return undefined;
+		const projections = query.projections;
+		const usesAlias = inputs.some((name) => {
+			const projection = projections.find(({ alias }) => alias === name);
+			return (
+				projection &&
+				("aggregate" in projection ||
+					projection.expression ||
+					projection.coalesce ||
+					normalize(projection.column) !== name)
+			);
+		});
+		if (!usesAlias) return undefined;
+	}
+	const groups: [string, string][] = [];
+	for (const name of inputs) {
+		if (columns.includes(name)) continue;
+		let key = !query?.distinct
+			? query?.groupBy?.find((column) => normalize(column) === normalize(name))
+			: undefined;
+		if (
+			key === undefined &&
+			query &&
+			!query.distinct &&
+			!query.sourceLess &&
+			!query.groupBy &&
+			!query.having &&
+			query.projections !== "*" &&
+			!query.projections.some(sqlHasAggregate)
+		)
+			key = normalize(name);
+		if (key === undefined) return undefined;
+		groups.push([name, key]);
+	}
+	return groups;
+}
+
+function preservesSqlSourceOrder(query: ParsedSelectQuery): boolean {
+	return (
+		!query.join ||
+		(query.join.source === "unnest" &&
+			!query.additionalJoins?.some((join) => join.source !== "unnest"))
+	);
+}
+
+function hasTemporalProbeTime(query: ParsedSelectQuery): boolean {
+	if (!query.join) return false;
+	const joins = [query.join, ...(query.additionalJoins ?? [])];
+	return (
+		joins.some((join) => join.source === "table" && join.temporal) &&
+		joins.every((join) => join.source === "unnest" || join.temporal)
+	);
+}
+
+function standaloneUnnestAlias(query: ParsedSelectQuery): string | undefined {
+	return query.unnestSource &&
+		query.join?.source === "unnest" &&
+		!query.additionalJoins?.length
+		? query.join.rightAlias
+		: undefined;
+}
+
+function unqualifyUnnestColumns(
+	row: Record<string, unknown>,
+	alias: string,
+	projected: ReadonlySet<string> = new Set(),
+): Record<string, unknown> {
+	const result: Record<string, unknown> = {};
+	const prefix = `${alias}.`;
+	for (const [column, value] of Object.entries(row)) {
+		if (column.startsWith(prefix))
+			putColumn(result, column.slice(prefix.length), value);
+		else if (projected.has(column)) putColumn(result, column, value);
+	}
+	return result;
+}
+
+function validateSingleTableColumns(
+	view: TemporaryView,
+	query: ParsedSelectQuery,
+): void {
+	if (!view.columns || query.join) return;
+	for (const { column, position } of query.columnReferences) {
+		const local = singleTableColumn(column, query.viewAlias);
+		if (!view.columns.has(column) && !view.columns.has(local))
+			throw new TableQueryError(`Unknown column ${column}`, position);
+	}
+}
+
 function qualifySingleRow(
 	row: Record<string, unknown>,
 	columns: readonly string[],
@@ -850,6 +1717,19 @@ function putColumn(
  */
 export class TableEnvironment {
 	private readonly views = new Map<string, TemporaryView>();
+	private readonly sqlScopes: Map<string, TemporaryView>[] = [];
+	private readonly inlineViews = new WeakMap<SqlValues, TemporaryView>();
+	private readonly derivedViews = new WeakMap<SqlDerived, TemporaryView>();
+	private derivedDepth = 0;
+	private singletonView: TemporaryView | undefined;
+
+	private singleRowView(): TemporaryView {
+		this.singletonView ??= {
+			table: this.fromDataStream(this.executionEnvironment.fromElements({})),
+			columns: new Set<string>(),
+		};
+		return this.singletonView;
+	}
 
 	private constructor(
 		/** The execution environment whose streams this environment converts. */
@@ -892,7 +1772,17 @@ export class TableEnvironment {
 	 * @throws TypeError if `name` is empty.
 	 */
 	from<Row extends object = Record<string, unknown>>(name: string): Table<Row> {
-		return this.view(name).table as Table<Row>;
+		const view = this.view(name);
+		const table = view.table as Table<Row>;
+		if ((view.eventTimeColumn || view.orderedColumn) && !table.isUpdating)
+			return withOrderedColumn(
+				withEventTimeColumn(
+					table.select((row) => row),
+					view.eventTimeColumn,
+				),
+				view.orderedColumn,
+			);
+		return table;
 	}
 
 	/**
@@ -917,6 +1807,45 @@ export class TableEnvironment {
 		}
 		let columns = viewColumns(options);
 		const processingTimeColumn = options?.processingTimeColumn;
+		const eventTimeColumn = options?.eventTimeColumn;
+		const orderedColumn = options?.orderedColumn;
+		const primaryKey = options?.primaryKey;
+		if (
+			primaryKey !== undefined &&
+			(!Array.isArray(primaryKey) ||
+				!primaryKey.length ||
+				primaryKey.some(
+					(key) =>
+						typeof key !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key),
+				) ||
+				new Set(primaryKey).size !== primaryKey.length ||
+				(columns !== undefined && primaryKey.some((key) => !columns!.has(key))))
+		)
+			throw new TypeError(
+				"Primary key must contain distinct declared SQL columns",
+			);
+		if (
+			orderedColumn !== undefined &&
+			(typeof orderedColumn !== "string" ||
+				!/^[A-Za-z_][A-Za-z0-9_]*$/.test(orderedColumn) ||
+				(columns !== undefined &&
+					!columns.has(orderedColumn) &&
+					orderedColumn !== processingTimeColumn))
+		)
+			throw new TypeError("Ordered column must be a declared SQL identifier");
+		if (eventTimeColumn !== undefined) {
+			if (
+				typeof eventTimeColumn !== "string" ||
+				!/^[A-Za-z_][A-Za-z0-9_]*$/.test(eventTimeColumn)
+			)
+				throw new TypeError("Event time column must be an SQL identifier");
+			if (columns && !columns.has(eventTimeColumn))
+				throw new TypeError(
+					"Event time column must be declared in the view columns",
+				);
+			if (eventTimeColumn === processingTimeColumn)
+				throw new TypeError("Event and processing time columns must differ");
+		}
 		if (
 			processingTimeColumn !== undefined &&
 			(typeof processingTimeColumn !== "string" ||
@@ -932,8 +1861,28 @@ export class TableEnvironment {
 				"Temporary views must belong to the same execution environment",
 			);
 		}
+		const inheritedTime = eventTimeColumns.get(table);
+		const timeColumn =
+			eventTimeColumn ??
+			(inheritedTime && (!columns || columns.has(inheritedTime))
+				? inheritedTime
+				: undefined);
+		const inheritedOrder = orderedColumns.get(table);
+		const inheritedMultisets = sqlMultisetColumns.get(table);
+		const orderColumn =
+			orderedColumn ??
+			(inheritedOrder && (!columns || columns.has(inheritedOrder))
+				? inheritedOrder
+				: undefined);
 		if (processingTimeColumn === undefined) {
-			this.views.set(normalizedName, { table, columns });
+			this.views.set(normalizedName, {
+				table,
+				columns,
+				...(primaryKey && { primaryKey: [...primaryKey] }),
+				...(inheritedMultisets && { multisetColumns: inheritedMultisets }),
+				...(timeColumn && { eventTimeColumn: timeColumn }),
+				...(orderColumn && { orderedColumn: orderColumn }),
+			});
 			return;
 		}
 		const exposed = table.isUpdating
@@ -957,11 +1906,16 @@ export class TableEnvironment {
 						Date.now(),
 					),
 				);
+		withSqlMultisetColumns(exposed, inheritedMultisets);
 		this.views.set(normalizedName, {
 			table: exposed,
 			columns,
+			...(primaryKey && { primaryKey: [...primaryKey] }),
+			...(inheritedMultisets && { multisetColumns: inheritedMultisets }),
 			processingTimeColumn,
 			processingTimeSource: table,
+			...(timeColumn && { eventTimeColumn: timeColumn }),
+			...(orderColumn && { orderedColumn: orderColumn }),
 		});
 	}
 
@@ -975,8 +1929,8 @@ export class TableEnvironment {
 	}
 
 	/**
-	 * Plan a single `SELECT` over a temporary view and return its rows as a
-	 * table. The query selects `*` or named columns with optional aliases,
+	 * Plan a SQL query over views, derived tables, or inline values.
+	 * The query selects `*` or named columns with optional aliases,
 	 * and may use `WHERE`, `GROUP BY`, `HAVING`, and aggregate functions. A column that
 	 * a row lacks reads as SQL NULL. Aggregated tables expose a changelog.
 	 *
@@ -987,13 +1941,668 @@ export class TableEnvironment {
 		statement: string,
 		options: SqlQueryOptions = {},
 	): Table<Record<string, unknown>> {
-		const query = parseSelectQuery(statement);
+		return this.planSqlExpression(
+			parseSetExpression(statement, this.sqlGroupingResolver),
+			options,
+		).table;
+	}
+
+	private readonly sqlGroupingResolver: SqlGroupingSourceResolver = (
+		source,
+		scopes,
+	) => {
+		const resolve = (index: number): ReturnType<SqlGroupingSourceResolver> => {
+			if (index < scopes.length)
+				return this.withSqlCtes(scopes[index], () => resolve(index + 1));
+			const views = new Map<string, TemporaryView>();
+			if (!source.unnestSource)
+				views.set(
+					source.viewAlias,
+					this.view(source.viewName, undefined, source.derived),
+				);
+			for (const join of source.join
+				? [source.join, ...(source.additionalJoins ?? [])]
+				: []) {
+				if (join.source === "table")
+					views.set(
+						join.rightAlias,
+						this.view(join.viewName, undefined, join.derived),
+					);
+				else {
+					const columns =
+						join.unnest.columnAliases ?? join.unnest.defaultColumns;
+					views.set(join.rightAlias, {
+						table: undefined,
+						columns: columns && new Set(columns),
+					});
+				}
+			}
+			const cache = new Map<string, string>();
+			return (column, position) => {
+				let resolved = cache.get(column);
+				if (resolved === undefined) {
+					resolved = resolveChainedColumn(column, position, views);
+					cache.set(column, resolved);
+				}
+				return resolved;
+			};
+		};
+		return resolve(0);
+	};
+
+	private planSqlExpression(
+		expression: SqlSetExpression,
+		options: SqlQueryOptions,
+	): PlannedSqlTable {
+		if (expression.kind === "with")
+			return this.withSqlCtes(expression.definitions, () =>
+				this.planSqlExpression(expression.input, options),
+			);
+		if (expression.kind === "order") {
+			const { order, ...inputOptions } = options;
+			return this.planOrderedSqlExpression(
+				expression.input,
+				expression.spec,
+				{ ...inputOptions, ...order?.input },
+				order,
+			);
+		}
+		if (expression.kind !== "select") {
+			if (Object.keys(options).some((key) => key !== "set"))
+				throw new TableQueryError(
+					"Configure set operands through set.left and set.right",
+				);
+			const { left, right, ...settings } = options.set ?? {};
+			const l = this.planSqlExpression(expression.left, left ?? {});
+			const r = this.planSqlExpression(expression.right, right ?? {});
+			if (!l.columns || !r.columns)
+				throw new TableQueryError(
+					"Set operations with SELECT * require declared view columns",
+				);
+			if (l.columns.length !== r.columns.length)
+				throw new TableQueryError(
+					"Set operation operands must have the same number of columns",
+				);
+			const align = (
+				table: Table<Record<string, unknown>>,
+				columns: readonly string[],
+			) =>
+				table.select((row) => {
+					const result: Record<string, unknown> = {};
+					for (const [index, column] of columns.entries())
+						putColumn(result, l.columns![index]!, readSqlColumn(row, column));
+					return result;
+				});
+			const a = align(l.table, l.columns);
+			const b = align(r.table, r.columns);
+			const table =
+				expression.kind === "union"
+					? expression.all
+						? a.unionAll(b, settings)
+						: a.union(b, settings)
+					: expression.kind === "intersect"
+						? expression.all
+							? a.intersectAll(b, settings)
+							: a.intersect(b, settings)
+						: expression.all
+							? a.minusAll(b, settings)
+							: a.minus(b, settings);
+			return { table, columns: l.columns };
+		}
+		if (options.set)
+			throw new TableQueryError("Set options require a set operation");
+		if (options.order)
+			throw new TableQueryError(
+				"Order options require ORDER BY or a row limit",
+			);
+		const query = expression.query;
 		if (options.distinct && !query.distinct)
 			throw new TableQueryError("Distinct options require SELECT DISTINCT");
-		if (options.rank && !query.rank)
-			throw new TableQueryError("Rank options require a ROW_NUMBER query");
+		if (options.rank && !query.rank && !query.rankings)
+			throw new TableQueryError("Rank options require a ranking query");
+		if (options.over && !query.over)
+			throw new TableQueryError("OVER options require an OVER expression");
+		if (
+			options.subquery &&
+			!query.subqueries &&
+			!query.having?.subqueries &&
+			!query.projectionSubqueries
+		)
+			throw new TableQueryError(
+				"Subquery options require a subquery predicate",
+			);
 		const table = this.planSqlQuery(query, options);
-		return query.distinct ? table.distinct(options.distinct) : table;
+		const primaryKey = this.sqlPrimaryKey(query);
+		return {
+			table: this.carrySqlOrder(
+				query,
+				this.carrySqlEventTime(
+					query,
+					query.distinct ? table.distinct(options.distinct) : table,
+				),
+			),
+			columns: this.queryOutputColumns(query),
+			...(primaryKey && { primaryKey }),
+		};
+	}
+
+	private sqlPrimaryKey(
+		query: ParsedSelectQuery,
+	): readonly string[] | undefined {
+		if (
+			query.sourceLess ||
+			query.unnestSource ||
+			query.join ||
+			query.window ||
+			query.groupBy ||
+			query.having ||
+			query.distinct ||
+			query.rank ||
+			query.rankings ||
+			query.qualify ||
+			query.over ||
+			query.subqueries ||
+			query.projectionSubqueries ||
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
+		)
+			return undefined;
+		const key = this.queryView(query).primaryKey;
+		if (!key || query.projections === "*") return key;
+		const projections = query.projections;
+		const aliases = key.map(
+			(column) =>
+				projections.find(
+					(item) =>
+						!("aggregate" in item) &&
+						!item.star &&
+						!item.expression &&
+						!item.coalesce &&
+						singleTableColumn(item.column, query.viewAlias) === column,
+				)?.alias,
+		);
+		return aliases.every((alias): alias is string => alias !== undefined)
+			? aliases
+			: undefined;
+	}
+
+	private withSqlCtes<T>(
+		definitions: readonly SqlCommonTableExpression[] | undefined,
+		plan: () => T,
+	): T {
+		if (!definitions?.length) return plan();
+		const scope = new Map<string, TemporaryView>();
+		this.sqlScopes.push(scope);
+		try {
+			for (const { name, derived } of definitions)
+				scope.set(normalizeViewName(name), this.derivedView(derived));
+			return plan();
+		} finally {
+			this.sqlScopes.pop();
+		}
+	}
+
+	private carrySqlEventTime(
+		query: ParsedSelectQuery,
+		table: Table<Record<string, unknown>>,
+	): Table<Record<string, unknown>> {
+		if (
+			(table.isUpdating && (query.subqueries || query.projectionSubqueries)) ||
+			query.sourceLess ||
+			(!preservesSqlSourceOrder(query) && !hasTemporalProbeTime(query)) ||
+			query.window ||
+			query.groupBy ||
+			query.having ||
+			query.distinct ||
+			query.rank ||
+			query.rankings ||
+			query.qualify ||
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
+		)
+			return table;
+		const view = this.queryView(query);
+		const time = view.eventTimeColumn;
+		if (!time) return table;
+		if (
+			query.over?.some(
+				(projection) =>
+					("navigation" in projection && projection.navigation.distance > 0) ||
+					projection.window.orderBy.descending ||
+					singleTableColumn(
+						projection.window.orderBy.column,
+						query.viewAlias,
+					) !== time,
+			)
+		)
+			return table;
+		const projection =
+			query.projections === "*"
+				? undefined
+				: query.projections.find(
+						(item) =>
+							!("aggregate" in item) &&
+							(item.star ||
+								(!item.expression &&
+									!item.coalesce &&
+									singleTableColumn(item.column, query.viewAlias) === time)),
+					);
+		const column =
+			query.projections === "*" ||
+			(projection && "star" in projection && projection.star)
+				? query.join
+					? `${query.viewAlias}.${time}`
+					: time
+				: projection?.alias;
+		if (!column) return table;
+		// A view can share its underlying table with another declaration.
+		const result = table === view.table ? table.select((row) => row) : table;
+		eventTimeColumns.set(result, column);
+		return result;
+	}
+
+	private carrySqlOrder(
+		query: ParsedSelectQuery,
+		table: Table<Record<string, unknown>>,
+	): Table<Record<string, unknown>> {
+		if (
+			table.isUpdating ||
+			query.sourceLess ||
+			!preservesSqlSourceOrder(query) ||
+			query.window ||
+			query.groupBy ||
+			query.having ||
+			query.distinct ||
+			query.rank ||
+			query.rankings ||
+			query.qualify ||
+			query.over ||
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
+		)
+			return table;
+		const view = this.queryView(query);
+		const source = view.orderedColumn;
+		if (!source) return table;
+		const projection =
+			query.projections === "*"
+				? undefined
+				: query.projections.find(
+						(item) =>
+							!("aggregate" in item) &&
+							(item.star ||
+								(!item.expression &&
+									!item.coalesce &&
+									singleTableColumn(item.column, query.viewAlias) === source)),
+					);
+		const column =
+			query.projections === "*" ||
+			(projection && "star" in projection && projection.star)
+				? query.join
+					? `${query.viewAlias}.${source}`
+					: source
+				: projection?.alias;
+		if (!column) return table;
+		return withOrderedColumn(
+			table === view.table ? table.select((row) => row) : table,
+			column,
+		);
+	}
+
+	private resolveSqlOrder(
+		input: SqlSetExpression,
+		columns: readonly string[] | undefined,
+		spec: SqlOrderSpec,
+	) {
+		let expression = input;
+		const query = input.kind === "select" ? input.query : undefined;
+		const hidden: (SqlColumnProjection | SqlAggregateProjection)[] = [];
+		const references: string[] = [];
+		const computed: {
+			alias: string;
+			projection: SqlColumnProjection;
+			columns: readonly string[];
+			bindings: Map<string, string>;
+		}[] = [];
+		const hiddenGroups = new Map<string, string>();
+		let joinedColumn: ReturnType<SqlGroupingSourceResolver> | undefined;
+		const normalize = (column: string) => {
+			if (!query) return column;
+			if (!query.join) return singleTableColumn(column, query.viewAlias);
+			joinedColumn ??= this.sqlGroupingResolver(query, []);
+			try {
+				return joinedColumn(column);
+			} catch (error) {
+				if (error instanceof TableQueryError) return column;
+				throw error;
+			}
+		};
+		const hiddenAlias = (definition: string) => {
+			let alias = `__order_by_${createHash("sha256").update(definition).digest("hex").slice(0, 16)}`;
+			while (
+				columns?.includes(alias) ||
+				hidden.some((item) => item.alias === alias) ||
+				computed.some((item) => item.alias === alias)
+			)
+				alias += "_";
+			return alias;
+		};
+		const orderBy = spec.orderBy.map((order) => {
+			let column = order.column;
+			if (typeof column === "object") {
+				const { projection, references: inputs, definition } = column;
+				const alias = hiddenAlias(definition);
+				const groupInputs = orderExpressionGroups(
+					query,
+					columns,
+					inputs,
+					normalize,
+				);
+				const canCompute =
+					!sqlHasAggregate(projection) &&
+					(query?.projections === "*" || groupInputs !== undefined);
+				if (canCompute && !("aggregate" in projection)) {
+					const bindings = new Map<string, string>();
+					computed.push({ alias, projection, columns: inputs, bindings });
+					for (const [name, key] of groupInputs ?? []) {
+						let hiddenName = hiddenGroups.get(key);
+						if (!hiddenName) {
+							hiddenName = hiddenAlias(JSON.stringify(["group", key]));
+							hiddenGroups.set(key, hiddenName);
+							hidden.push({ column: key, alias: hiddenName });
+							references.push(key);
+						}
+						bindings.set(name, hiddenName);
+					}
+				} else {
+					if (
+						!query ||
+						query.projections === "*" ||
+						query.distinct ||
+						query.sourceLess
+					)
+						throw new TableQueryError(
+							"ORDER BY expression must use projected columns",
+						);
+					hidden.push({ ...projection, alias });
+					references.push(...inputs);
+				}
+				column = alias;
+			} else if (typeof column === "number") {
+				if (!columns || column > columns.length)
+					throw new TableQueryError(
+						`ORDER BY position ${column} is out of range`,
+					);
+				column = columns[column - 1]!;
+			} else if (!columns?.includes(column) && query) {
+				const source = normalize(column);
+				if (columns?.includes(source)) column = source;
+				else if (query.projections === "*") {
+					const matches = columns?.filter((name) =>
+						name.endsWith(`.${source}`),
+					);
+					if (matches?.length === 1) column = matches[0]!;
+					else if (columns)
+						throw new TableQueryError(
+							`Unknown or ambiguous ORDER BY column ${column}`,
+						);
+					else column = source;
+				} else {
+					if (query.sourceLess)
+						throw new TableQueryError(`Unknown ORDER BY column ${column}`);
+					const projection = query.projections.find(
+						(item) =>
+							!("aggregate" in item) &&
+							!item.expression &&
+							!item.coalesce &&
+							!item.star &&
+							normalize(item.column) === source,
+					);
+					if (projection) column = projection.alias;
+					else {
+						const grouped = query.groupBy?.find(
+							(key) => normalize(key) === source,
+						);
+						const aggregate =
+							query.having || query.projections.some(sqlHasAggregate);
+						if (query.distinct || ((query.groupBy || aggregate) && !grouped))
+							throw new TableQueryError(
+								`ORDER BY column ${column} must be projected or grouped`,
+							);
+						const key = grouped ?? source;
+						const alias = hiddenAlias(key);
+						hidden.push({ column: key, alias });
+						references.push(key);
+						column = alias;
+					}
+				}
+			} else if (!columns && query?.projections === "*")
+				column = normalize(column);
+			if (typeof column !== "string")
+				throw new TableQueryError("Expected an ORDER BY column");
+			return { ...order, column };
+		});
+		if (hidden.length && query && query.projections !== "*") {
+			const orderedQuery: ParsedSelectQuery = {
+				...query,
+				projections: [...query.projections, ...hidden],
+				columnReferences: [
+					...query.columnReferences,
+					...references.map((column) => ({ column, position: 0 })),
+				],
+			};
+			validateSqlGrouping(orderedQuery);
+			expression = { kind: "select", query: orderedQuery };
+		}
+		return { expression, orderBy, computed, hidden };
+	}
+
+	private planOrderedSqlExpression(
+		input: SqlSetExpression,
+		spec: SqlOrderSpec,
+		options: SqlQueryOptions,
+		orderOptions: SqlQueryOptions["order"],
+	): PlannedSqlTable {
+		const preplanned =
+			input.kind === "select"
+				? undefined
+				: this.planSqlExpression(input, options);
+		const columns =
+			input.kind === "select"
+				? this.queryOutputColumns(input.query)
+				: preplanned?.columns;
+		const { expression, orderBy, computed, hidden } = this.resolveSqlOrder(
+			input,
+			columns,
+			spec,
+		);
+		const planned = preplanned ?? this.planSqlExpression(expression, options);
+		if (input.kind !== "select" && spec.orderBy.length) {
+			for (const { column } of orderBy)
+				if (
+					!planned.columns?.includes(column) &&
+					!computed.some(({ alias }) => alias === column)
+				)
+					throw new TableQueryError(`Unknown ORDER BY column ${column}`);
+		}
+		if (
+			orderOptions?.parallelism !== undefined &&
+			orderOptions.parallelism !== 1
+		)
+			throw new RangeError("Global ordering requires parallelism 1");
+		const settings = {
+			...(orderOptions?.uid === undefined ? {} : { uid: orderOptions.uid }),
+			...(orderOptions?.parallelism === undefined
+				? {}
+				: { parallelism: orderOptions.parallelism }),
+		};
+		let inputTable = planned.table;
+		if (computed.length) {
+			inputTable = inputTable.select((row) => {
+				const result = { ...row };
+				for (const {
+					alias,
+					projection,
+					columns: inputs,
+					bindings,
+				} of computed) {
+					if (Object.hasOwn(row, alias))
+						throw new TableQueryError(`Duplicate ORDER BY column ${alias}`);
+					const values = { ...row };
+					for (const name of inputs) {
+						const local =
+							input.kind === "select" && !input.query.join
+								? singleTableColumn(name, input.query.viewAlias)
+								: name;
+						const binding = bindings.get(name);
+						const value = binding
+							? readSqlColumn(row, binding)
+							: Object.hasOwn(row, name)
+								? readSqlColumn(row, name)
+								: readSqlColumn(row, local);
+						if (!Object.hasOwn(values, name)) values[name] = value;
+						if (input.kind === "select" && !input.query.join) {
+							const grouped = input.query.groupBy?.find(
+								(key) =>
+									singleTableColumn(key, input.query.viewAlias) === local,
+							);
+							if (grouped && !Object.hasOwn(values, grouped))
+								values[grouped] = value;
+						}
+					}
+					putColumn(result, alias, readSqlProjection(values, projection));
+				}
+				return result;
+			});
+		}
+		const eventTimeOrder =
+			!inputTable.isUpdating &&
+			orderBy[0] !== undefined &&
+			!orderBy[0].descending &&
+			(this.isEventTimeOrder(expression, orderBy[0].column) ||
+				(input.kind === "with" &&
+					eventTimeColumns.get(planned.table) === orderBy[0].column));
+		const ordered = orderTable(
+			inputTable.toChangelogStream(),
+			orderBy,
+			spec.offset,
+			spec.fetch,
+			inputTable.isUpdating,
+			eventTimeOrder,
+			settings,
+		);
+		let table =
+			ordered.kind === "rows"
+				? new Table(this.executionEnvironment, ordered.stream)
+				: Table.fromChangelogStream(this.executionEnvironment, ordered.stream);
+		if ((hidden.length || computed.length) && columns) {
+			table = table.select((row) => {
+				const result: Record<string, unknown> = {};
+				for (const column of columns)
+					putColumn(result, column, readSqlColumn(row, column));
+				return result;
+			});
+		} else if (computed.length) {
+			table = table.select((row) => {
+				const result = { ...row };
+				for (const { alias } of computed) delete result[alias];
+				return result;
+			});
+		}
+		const timeColumn = eventTimeColumns.get(planned.table);
+		if (timeColumn && (!columns || columns.includes(timeColumn)))
+			eventTimeColumns.set(table, timeColumn);
+		const primaryKey =
+			spec.fetch === undefined && spec.offset === 0
+				? input.kind === "select"
+					? this.sqlPrimaryKey(input.query)
+					: planned.primaryKey
+				: undefined;
+		return {
+			table,
+			columns: columns ?? planned.columns,
+			...(primaryKey && { primaryKey }),
+		};
+	}
+
+	private isEventTimeOrder(
+		expression: SqlSetExpression,
+		column: string,
+	): boolean {
+		if (expression.kind !== "select") return false;
+		const query = expression.query;
+		if (
+			query.sourceLess ||
+			(query.join && !hasTemporalProbeTime(query)) ||
+			query.window ||
+			query.groupBy ||
+			query.having ||
+			query.distinct ||
+			query.rank ||
+			query.rankings ||
+			query.qualify ||
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
+		)
+			return false;
+		const time = this.queryView(query).eventTimeColumn;
+		if (!time) return false;
+		const projection =
+			query.projections === "*"
+				? undefined
+				: query.projections.find((item) => item.alias === column);
+		if (
+			projection &&
+			("aggregate" in projection ||
+				projection.expression ||
+				projection.coalesce ||
+				projection.star)
+		)
+			return false;
+		const source =
+			projection && "column" in projection ? projection.column : column;
+		return singleTableColumn(source, query.viewAlias) === time;
+	}
+
+	private queryOutputColumns(
+		query: ParsedSelectQuery,
+	): readonly string[] | undefined {
+		if (query.sourceLess) {
+			return query.projections === "*"
+				? []
+				: query.projections.map(({ alias }) => alias);
+		}
+		if (
+			query.projections !== "*" &&
+			!query.projections.some((item) => "star" in item)
+		)
+			return query.projections.map(({ alias }) => alias);
+		const columns: string[] = [];
+		const unnestAlias = standaloneUnnestAlias(query);
+		const root = this.queryView(query);
+		if (!root.columns) return undefined;
+		for (const column of root.columns)
+			columns.push(query.join ? `${query.viewAlias}.${column}` : column);
+		if (query.join) {
+			for (const join of [query.join, ...(query.additionalJoins ?? [])]) {
+				if (join.source === "unnest") {
+					const declared =
+						join.unnest.columnAliases ?? join.unnest.defaultColumns;
+					if (!declared) return undefined;
+					for (const column of declared)
+						columns.push(unnestAlias ? column : `${join.rightAlias}.${column}`);
+					continue;
+				}
+				const view = this.view(join.viewName, undefined, join.derived);
+				if (!view.columns) return undefined;
+				for (const column of view.columns)
+					columns.push(`${join.rightAlias}.${column}`);
+			}
+		}
+		if (query.window)
+			for (const column of ["window_start", "window_end", "window_time"])
+				if (!columns.includes(column)) columns.push(column);
+		return query.projections === "*"
+			? columns
+			: query.projections.flatMap((item) =>
+					"star" in item ? columns : [item.alias],
+				);
 	}
 
 	private planSqlQuery(
@@ -1002,51 +2611,29 @@ export class TableEnvironment {
 		viewOverride?: TemporaryView,
 		drainWindowOnEnd = false,
 	): Table<Record<string, unknown>> {
-		const view = viewOverride ?? this.view(query.viewName);
+		const view = viewOverride ?? this.queryView(query);
 		if (query.rank) return this.planRankQuery(query, options, view);
-		if (options.join && !query.join) {
-			throw new TableQueryError("Join options require a JOIN query");
-		}
-		if (options.window && !isWindowProjection(query))
-			throw new TableQueryError(
-				"Window options require an ungrouped window projection",
-			);
+		if (query.rankings || query.qualify)
+			return this.planWindows(query, options, view);
+		validateSqlOperatorOptions(query, options);
 		if (query.window)
-			return this.planWindowQuery(query, options, view, drainWindowOnEnd);
-		if (view.columns && !query.join) {
-			for (const { column, position } of query.columnReferences) {
-				const local = singleTableColumn(column, query.viewAlias);
-				if (!view.columns.has(column) && !view.columns.has(local)) {
-					throw new TableQueryError(`Unknown column ${column}`, position);
-				}
-			}
-		}
+			return this.planWindowInputQuery(query, options, view, drainWindowOnEnd);
+		validateSingleTableColumns(view, query);
 		const isAggregate = Boolean(
 			query.groupBy ||
 				query.having ||
-				(query.projections !== "*" &&
-					query.projections.some((projection) => "aggregate" in projection)),
+				(query.projections !== "*" && query.projections.some(sqlHasAggregate)),
 		);
 		if (options.aggregate && !isAggregate) {
 			throw new TableQueryError(
 				"Aggregate options require a grouped or aggregate query",
 			);
 		}
-		let table: Table<Record<string, unknown>>;
-		if (query.join && query.additionalJoins) {
-			const views = new Map<string, TemporaryView>([[query.viewAlias, view]]);
-			for (const join of [query.join, ...query.additionalJoins])
-				views.set(join.rightAlias, this.view(join.viewName));
-			table = planSqlJoins(query, views, options.join);
-		} else if (query.join) {
-			table = planSqlJoin(
-				query,
-				view,
-				this.view(query.join.viewName),
-				options.join,
-			);
-		} else table = view.table as Table<Record<string, unknown>>;
+		let table = this.planSqlInput(query, options, view);
+		const inputMultisets =
+			sqlMultisetColumns.get(table) ?? view.multisetColumns;
 		let predicate = query.predicate;
+		const qualifiedColumns: string[] = [];
 		if (!query.join) {
 			const columns = query.columnReferences
 				.map(({ column }) => column)
@@ -1056,6 +2643,7 @@ export class TableEnvironment {
 						!view.columns?.has(column),
 				);
 			if (columns.length) {
+				qualifiedColumns.push(...columns);
 				const qualify = (row: Record<string, unknown>) =>
 					qualifySingleRow(row, columns, query.viewAlias);
 				if (query.projections === "*" && !isAggregate) {
@@ -1068,47 +2656,26 @@ export class TableEnvironment {
 					);
 			}
 		}
-		if (predicate) {
-			table = table.where(predicate);
-		}
-		if (isAggregate) {
-			const groupBy = query.groupBy ?? [];
-			const projections = query.projections;
-			if (projections === "*")
-				throw new TableQueryError("SELECT * cannot be used with GROUP BY");
-			const aggregates: TableAggregation["aggregates"][number][] =
-				query.having?.aggregates.map((projection) =>
-					tableAggregateProjection(projection, projection.alias),
-				) ?? [];
-			const used = new Set([...groupBy, ...aggregates.map(({ as }) => as)]);
-			const columns: SqlColumnProjection[] = projections.map(
-				(projection, index) => {
-					if (!("aggregate" in projection)) return projection;
-					let name = `__aggregate_${index}`;
-					while (used.has(name)) name += "_";
-					used.add(name);
-					aggregates.push(tableAggregateProjection(projection, name));
-					return { column: name, alias: projection.alias };
-				},
-			);
-			const { uid, parallelism } = options.aggregate ?? {};
-			let result = table.aggregate({
-				groupBy,
-				aggregates,
-				...(uid !== undefined && { uid }),
-				...(parallelism !== undefined && { parallelism }),
-			});
-			withWindowBounds(
-				result,
-				groupedWindowBounds(windowBounds.get(table), groupBy, query.viewAlias),
-			);
-			if (query.having) result = result.where(query.having.predicate);
-			return withWindowBounds(
-				result.select((row) => projectColumns(row, columns)),
-				projectedWindowBounds(windowBounds.get(result), columns),
-			);
-		}
+		table = this.applySqlPredicate(table, query, options, predicate);
+		table = this.planProjectionSubqueries(
+			table,
+			query,
+			options.subquery,
+			"input",
+		);
+		if (query.over)
+			table = this.planOver(table, query, options, view, query.over);
+		if (isAggregate) return this.planSqlAggregation(table, query, options);
+		table = this.planProjectionSubqueries(
+			table,
+			query,
+			options.subquery,
+			"result",
+		);
 		if (query.projections === "*") {
+			const unnestAlias = standaloneUnnestAlias(query);
+			if (unnestAlias)
+				return table.select((row) => unqualifyUnnestColumns(row, unnestAlias));
 			if (query.join) {
 				const aliases = [
 					query.viewAlias,
@@ -1121,29 +2688,576 @@ export class TableEnvironment {
 							!aliases.some((alias) => column.startsWith(`${alias}.`)),
 					)
 				) {
-					return table.select((row) => {
-						const result: Record<string, unknown> = {};
-						for (const [key, value] of Object.entries(row))
-							if (aliases.some((alias) => key.startsWith(`${alias}.`)))
-								putColumn(result, key, value);
-						return result;
-					});
+					return withSqlMultisetColumns(
+						table.select((row) => {
+							const result: Record<string, unknown> = {};
+							for (const [key, value] of Object.entries(row))
+								if (aliases.some((alias) => key.startsWith(`${alias}.`)))
+									putColumn(result, key, value);
+							return result;
+						}),
+						inputMultisets,
+					);
 				}
 			}
-			return table;
+			return withSqlMultisetColumns(table, inputMultisets);
 		}
 		const projections = query.projections;
-		const result = table.select((row) =>
-			projectColumns(row, projections as readonly SqlColumnProjection[]),
+		const unnestAlias = standaloneUnnestAlias(query);
+		const hasStar = projections.some((projection) => "star" in projection);
+		const projectedAliases = new Set(
+			projections
+				.filter((projection) => !("star" in projection))
+				.map(({ alias }) => alias),
 		);
-		return withWindowBounds(
+		const result = table.select((row) => {
+			const projected = projectColumns(
+				row,
+				projections as readonly SqlColumnProjection[],
+				[
+					...(query.over?.map(({ column }) => column) ?? []),
+					...qualifiedColumns,
+					...(query.projectionSubqueries?.flatMap(({ resultColumn }) =>
+						resultColumn ? [resultColumn] : [],
+					) ?? []),
+				],
+			);
+			return unnestAlias && hasStar
+				? unqualifyUnnestColumns(projected, unnestAlias, projectedAliases)
+				: projected;
+		});
+		return withSqlMultisetColumns(
+			withWindowBounds(
+				result,
+				projectedWindowBounds(
+					windowBounds.get(table),
+					projections,
+					query.viewAlias,
+				),
+			),
+			projectedSqlMultisets(inputMultisets, projections, query.viewAlias),
+		);
+	}
+
+	private planSqlAggregation(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+	): Table<Record<string, unknown>> {
+		validateSqlGroupingDeterminism(query.groupingSets, table.isUpdating);
+		const groupBy = query.groupBy ?? [];
+		const projections = query.projections;
+		if (projections === "*")
+			throw new TableQueryError("SELECT * cannot be used with GROUP BY");
+		const { aggregates: parsed, columns } = sqlAggregationColumns(
+			projections,
+			groupBy,
+			query.having?.aggregates ?? [],
+		);
+		const aggregates = parsed.map((projection) =>
+			tableAggregateProjection(projection, projection.alias),
+		);
+		const { uid, parallelism } = options.aggregate ?? {};
+		const aggregation = {
+			groupBy,
+			aggregates,
+			...(uid !== undefined && { uid }),
+			...(parallelism !== undefined && { parallelism }),
+		};
+		let result: Table<Record<string, unknown>> = query.groupingSets
+			? Table.fromChangelogStream(
+					this.executionEnvironment,
+					aggregateTable(
+						table.toChangelogStream(),
+						aggregation,
+						query.groupingSets,
+					),
+				)
+			: table.aggregate(aggregation);
+		withWindowBounds(
 			result,
+			groupedWindowBounds(windowBounds.get(table), groupBy, query.viewAlias),
+		);
+		result = this.applyHaving(result, query, options);
+		result = this.planProjectionSubqueries(
+			result,
+			query,
+			options.subquery,
+			"result",
+		);
+		const output = withWindowBounds(
+			result.select((row) => projectColumns(row, columns)),
+			projectedWindowBounds(windowBounds.get(result), columns),
+		);
+		const multisets = new Set(
+			projections.flatMap((projection) =>
+				"aggregate" in projection && projection.aggregate === "collect"
+					? [projection.alias]
+					: [],
+			),
+		);
+		return withSqlMultisetColumns(output, multisets);
+	}
+
+	private planSqlInput(
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+	): Table<Record<string, unknown>> {
+		if (
+			query.join &&
+			(query.additionalJoins || query.join.source === "unnest")
+		) {
+			return planSqlJoins(query, this.sqlJoinViews(query, view), options.join);
+		}
+		if (query.join?.source === "table") {
+			return planSqlJoin(
+				query,
+				view,
+				this.view(query.join.viewName, undefined, query.join.derived),
+				options.join,
+			);
+		}
+		return view.table as Table<Record<string, unknown>>;
+	}
+
+	private sqlJoinViews(
+		query: ParsedSelectQuery,
+		view: TemporaryView,
+	): Map<string, TemporaryView> {
+		const views = new Map<string, TemporaryView>([[query.viewAlias, view]]);
+		for (const join of query.join
+			? [query.join, ...(query.additionalJoins ?? [])]
+			: []) {
+			if (join.source === "table") {
+				views.set(
+					join.rightAlias,
+					this.view(join.viewName, undefined, join.derived),
+				);
+				continue;
+			}
+			const columns = join.unnest.columnAliases ?? join.unnest.defaultColumns;
+			views.set(join.rightAlias, {
+				table: undefined,
+				columns: columns && new Set(columns),
+			});
+		}
+		return views;
+	}
+
+	private applySqlPredicate(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		predicate: ParsedSelectQuery["predicate"],
+	): Table<Record<string, unknown>> {
+		if (query.subqueries)
+			return this.planSubqueries(table, query, options.subquery, predicate!);
+		return predicate ? table.where(predicate) : table;
+	}
+
+	private planOver(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+		over: NonNullable<ParsedSelectQuery["over"]>,
+	): Table<Record<string, unknown>> {
+		if (table.isUpdating)
+			throw new TableQueryError("OVER requires append-only input");
+		const windows = new Map<string, typeof over>();
+		for (const projection of over) {
+			const key = JSON.stringify(projection.window);
+			windows.set(key, [...(windows.get(key) ?? []), projection]);
+		}
+		const needsFuture = over.some(
+			(projection) =>
+				"navigation" in projection && projection.navigation.distance > 0,
+		);
+		for (const [index, projections] of [...windows.values()].entries()) {
+			const order = projections[0]!.window.orderBy.column;
+			const column = singleTableColumn(order, query.viewAlias);
+			const mode =
+				!preservesSqlSourceOrder(query) || needsFuture
+					? "bounded"
+					: column === view.eventTimeColumn
+						? "event"
+						: column === view.processingTimeColumn
+							? "processing"
+							: column === view.orderedColumn &&
+									!projections[0]!.window.orderBy.descending &&
+									!projections[0]!.window.thenBy &&
+									over.every(
+										({ window }) =>
+											window.orderBy.column === order &&
+											JSON.stringify(window.partitionBy) ===
+												JSON.stringify(projections[0]!.window.partitionBy),
+									)
+								? "ordered"
+								: "bounded";
+			const aggregates = projections.filter(
+				(p): p is SqlOverAggregate => "aggregate" in p,
+			);
+			const navigation = projections.filter(
+				(p): p is SqlOverNavigation => "navigation" in p,
+			);
+			const uid = options.over?.uid;
+			const base =
+				uid === undefined
+					? undefined
+					: over.length === 1
+						? uid
+						: `${uid}/${index}`;
+			const parallelism = options.over?.parallelism;
+			for (const kind of ["navigation", "aggregate"] as const) {
+				if (kind === "navigation" ? !navigation.length : !aggregates.length)
+					continue;
+				const operatorUid =
+					base === undefined
+						? undefined
+						: navigation.length && aggregates.length
+							? `${base}/${kind}`
+							: base;
+				const settings = {
+					...(parallelism !== undefined && { parallelism }),
+					...(operatorUid !== undefined && { uid: operatorUid }),
+				};
+				const input = table.toChangelogStream();
+				const changes =
+					kind === "navigation"
+						? navigationTable(input, navigation, mode, settings)
+						: overTable(input, aggregates, mode, settings);
+				table = new Table(
+					this.executionEnvironment,
+					changes.mapSync((change) => change.row),
+				);
+			}
+		}
+		return table;
+	}
+
+	private applyHaving(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+	): Table<Record<string, unknown>> {
+		const having = query.having;
+		if (!having) return table;
+		if (!having.subqueries) return table.where(having.predicate);
+		const havingOptions =
+			options.subquery?.uid === undefined
+				? options.subquery
+				: { ...options.subquery, uid: `${options.subquery.uid}/having` };
+		return this.planSubqueries(
+			table,
+			{ ...query, subqueries: having.subqueries },
+			havingOptions,
+			having.predicate,
+		);
+	}
+
+	private planWindowInputQuery(
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+		drainOnEnd: boolean,
+	): Table<Record<string, unknown>> {
+		if (
+			query.having?.subqueries &&
+			!query.subqueries &&
+			!query.projectionSubqueries &&
+			hasWindowBounds(query)
+		)
+			return this.planWindowHaving(query, options, view, drainOnEnd);
+		if (
+			query.subqueries ||
+			query.having?.subqueries ||
+			query.projectionSubqueries
+		)
+			return this.planWindowSubqueries(query, options, view, drainOnEnd);
+		return this.planWindowQuery(query, options, view, drainOnEnd);
+	}
+
+	private planWindowHaving(
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+		drainOnEnd: boolean,
+	): Table<Record<string, unknown>> {
+		if (query.projections === "*")
+			throw new TableQueryError(
+				"Window aggregation requires named projections",
+			);
+		const groupBy = query.groupBy ?? [];
+		const { aggregates, columns } = sqlAggregationColumns(
+			query.projections,
+			groupBy,
+			query.having?.aggregates ?? [],
+		);
+		const base = {
+			...query,
+			projections: [
+				...groupBy.map((column) => ({ column, alias: column })),
+				...aggregates,
+			],
+		};
+		delete base.having;
+		const relation = this.planWindowQuery(base, options, view, drainOnEnd);
+		const filtered = this.applyHaving(relation, query, options);
+		return withWindowBounds(
+			filtered.select((row) => projectColumns(row, columns)),
 			projectedWindowBounds(
-				windowBounds.get(table),
-				projections,
+				windowBounds.get(filtered),
+				columns,
 				query.viewAlias,
 			),
 		);
+	}
+
+	private planWindowSubqueries(
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+		drainOnEnd: boolean,
+	): Table<Record<string, unknown>> {
+		const base = { ...query, projections: "*" as const, columnReferences: [] };
+		delete base.predicate;
+		delete base.subqueries;
+		delete base.projectionSubqueries;
+		delete base.rank;
+		delete base.distinct;
+		delete base.groupBy;
+		delete base.having;
+		const windowOptions = { ...options };
+		delete windowOptions.aggregate;
+		const relation = this.planWindowQuery(
+			base,
+			windowOptions,
+			view,
+			drainOnEnd,
+		);
+		const ordinary = { ...query };
+		delete ordinary.window;
+		const ordinaryOptions = { ...options };
+		delete ordinaryOptions.window;
+		const columns = view.columns
+			? new Set([...view.columns, "window_start", "window_end", "window_time"])
+			: undefined;
+		return this.planSqlQuery(ordinary, ordinaryOptions, {
+			table: relation,
+			columns,
+		});
+	}
+
+	private planSubqueries(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions["subquery"],
+		predicate: NonNullable<ParsedSelectQuery["predicate"]>,
+	): Table<Record<string, unknown>> {
+		let bounds = windowBounds.get(table);
+		let changes = table
+			.toChangelogStream()
+			.mapSync<TableChange<SubqueryRow>>((change) => ({
+				kind: change.kind,
+				row: { row: change.row, marks: [] },
+			}));
+		let windowed = false;
+		for (const [index, subquery] of query.subqueries!.entries()) {
+			const markOptions = {
+				...(options?.parallelism !== undefined && {
+					parallelism: options.parallelism,
+				}),
+				...(options?.uid !== undefined && { uid: `${options.uid}/${index}` }),
+			};
+			if (
+				subquery.kind === "scalar" ||
+				subquery.subqueries ||
+				subquery.projectionSubqueries ||
+				subquery.aggregation?.havingSubqueries ||
+				subquery.setOperations ||
+				(subquery.order && subquery.resultProjections === "*")
+			) {
+				const sources: SubquerySource[] = [];
+				this.collectSubquerySources(subquery, sources);
+				changes = planNestedSubqueryMark(
+					changes,
+					sources,
+					query,
+					subquery,
+					markOptions,
+				);
+				bounds = undefined;
+				windowed = false;
+				continue;
+			}
+			const right = this.planSubqueryRight(subquery);
+			const next = planSubqueryMark(
+				changes,
+				right.toChangelogStream(),
+				query,
+				subquery,
+				bounds,
+				windowBounds.get(right),
+				markOptions,
+			);
+			changes = next.changes;
+			windowed = next.windowed;
+			if (!windowed) bounds = undefined;
+		}
+		const resultColumns = query.subqueries!.map(
+			({ resultColumn }) => resultColumn,
+		);
+		const selected = changes
+			.filterSync((change) =>
+				evaluateSubqueryPredicate(predicate, change.row.row, change.row.marks),
+			)
+			.mapSync((change) => {
+				if (!resultColumns.some(Boolean))
+					return { kind: change.kind, row: change.row.row };
+				const row = { ...change.row.row };
+				for (const [index, column] of resultColumns.entries()) {
+					if (!column) continue;
+					if (Object.hasOwn(row, column))
+						throw new TableQueryError(`Reserved scalar column ${column}`);
+					row[column] = change.row.marks[index];
+				}
+				return { kind: change.kind, row };
+			});
+		const result = windowed
+			? new Table(
+					this.executionEnvironment,
+					selected.mapSync((change) => change.row),
+				)
+			: Table.fromChangelogStream(this.executionEnvironment, selected);
+		return withWindowBounds(result, bounds);
+	}
+
+	private planProjectionSubqueries(
+		table: Table<Record<string, unknown>>,
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions["subquery"],
+		stage: "input" | "result",
+	): Table<Record<string, unknown>> {
+		const subqueries = query.projectionSubqueries?.filter(
+			(item) =>
+				item.resultColumn !== undefined &&
+				Boolean(item.beforeAggregation) === (stage === "input"),
+		);
+		if (!subqueries?.length) return table;
+		const scopedOptions =
+			options?.uid === undefined
+				? options
+				: { ...options, uid: `${options.uid}/projection-${stage}` };
+		return this.planSubqueries(
+			table,
+			{ ...query, subqueries },
+			scopedOptions,
+			() => true,
+		);
+	}
+
+	private collectSubquerySources(
+		subquery: ParsedSqlSubquery,
+		sources: SubquerySource[],
+		setOperand = false,
+	): number | undefined {
+		return this.withSqlCtes(subquery.with, () =>
+			this.collectScopedSubquerySources(subquery, sources, setOperand),
+		);
+	}
+
+	private collectScopedSubquerySources(
+		subquery: ParsedSqlSubquery,
+		sources: SubquerySource[],
+		setOperand: boolean,
+	): number | undefined {
+		const columns =
+			subquery.resultProjections === "*"
+				? this.subqueryStarColumns(subquery)
+				: undefined;
+		const count =
+			subquery.resultProjections === "*"
+				? columns?.length
+				: subquery.resultProjections.length;
+		if (subquery.kind === "scalar" && count !== 1)
+			throw new TableQueryError(
+				"Scalar subquery requires one projected column",
+			);
+		if ((setOperand || subquery.setOperations) && count === undefined)
+			throw new TableQueryError(
+				"Set subqueries with SELECT * require declared view columns",
+			);
+		sources.push({
+			subquery,
+			changes: this.planSubqueryRightInScope(subquery).toChangelogStream(),
+			columns,
+		});
+		if (subquery.setBase)
+			this.collectSubquerySources(subquery.setBase, sources, true);
+		else {
+			for (const child of subquery.subqueries ?? [])
+				this.collectSubquerySources(child, sources);
+			for (const child of subquery.projectionSubqueries ?? [])
+				this.collectSubquerySources(child, sources);
+			for (const child of subquery.aggregation?.havingSubqueries ?? [])
+				this.collectSubquerySources(child, sources);
+		}
+		for (const operation of subquery.setOperations ?? []) {
+			const rightCount = this.collectSubquerySources(
+				operation.right,
+				sources,
+				true,
+			);
+			if (count !== rightCount)
+				throw new TableQueryError(
+					"Set operation operands must have the same number of columns",
+				);
+		}
+		return count;
+	}
+
+	private subqueryStarColumns(
+		subquery: ParsedSqlSubquery,
+	): readonly string[] | undefined {
+		const base = subquery.setBase;
+		return base
+			? this.withSqlCtes(base.with, () => this.subqueryStarColumns(base))
+			: this.queryOutputColumns(subquery.query);
+	}
+
+	private planSubqueryRight(
+		subquery: ParsedSqlSubquery,
+	): Table<Record<string, unknown>> {
+		return this.withSqlCtes(subquery.with, () =>
+			this.planSubqueryRightInScope(subquery),
+		);
+	}
+
+	private planSubqueryRightInScope(
+		subquery: ParsedSqlSubquery,
+	): Table<Record<string, unknown>> {
+		if (subquery.setBase) return this.planSubqueryRight(subquery.setBase);
+		validateSqlGroupingDeterminism(subquery.aggregation?.groupingSets, true);
+		const query = subquery.query;
+		const view = this.queryView(query);
+		if (query.join) {
+			const views = this.sqlJoinViews(query, view);
+			const table = this.planSqlQuery(query, {}, view);
+			return prepareJoinedSubquery(subquery, views, table);
+		}
+		const columns =
+			view.columns &&
+			new Set([
+				...view.columns,
+				...(query.window ? ["window_start", "window_end", "window_time"] : []),
+			]);
+		for (const column of subquery.innerColumns)
+			if (columns && !columns.has(column))
+				throw new TableQueryError(
+					`Unknown column ${query.sourceLess ? column : `${subquery.innerAlias}.${column}`}`,
+				);
+		return this.planSqlQuery(query, {}, view);
 	}
 
 	private planWindowQuery(
@@ -1162,6 +3276,7 @@ export class TableEnvironment {
 				? view.table
 				: view.processingTimeSource
 		) as Table<Record<string, unknown>>;
+		validateSqlGroupingDeterminism(query.groupingSets, table.isUpdating);
 		if (isWindowProjection(query)) {
 			if (options.aggregate)
 				throw new TableQueryError(
@@ -1241,6 +3356,145 @@ export class TableEnvironment {
 		);
 	}
 
+	private planWindows(
+		query: ParsedSelectQuery,
+		options: SqlQueryOptions,
+		view: TemporaryView,
+	): Table<Record<string, unknown>> {
+		if (
+			query.groupBy ||
+			query.having ||
+			options.aggregate ||
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
+		)
+			throw new TableQueryError(
+				"Window expressions require an ungrouped input",
+			);
+		const star =
+			query.projections === "*" ||
+			query.projections.some((item) => "star" in item);
+		if (star && query.join)
+			throw new TableQueryError("Ranked joins require named projections");
+		const rankings = query.rankings ?? [];
+		for (const { column } of rankings)
+			if (view.columns?.has(column))
+				throw new TableQueryError(`Reserved window column ${column}`);
+		if (star && query.projections !== "*")
+			for (const item of query.projections)
+				if (
+					!("star" in item) &&
+					(view.columns?.has(item.alias) ||
+						(query.window &&
+							["window_start", "window_end", "window_time"].includes(
+								item.alias,
+							)))
+				)
+					throw new TableQueryError(`Duplicate output column ${item.alias}`);
+		const references = [
+			...new Set(query.columnReferences.map(({ column }) => column)),
+		];
+		const base = {
+			...query,
+			projections: query.join
+				? references.map((column) => ({ column, alias: column }))
+				: ("*" as const),
+		};
+		delete base.rankings;
+		delete base.qualify;
+		delete base.over;
+		delete base.projectionSubqueries;
+		delete base.distinct;
+		const baseOptions = { ...options };
+		delete baseOptions.rank;
+		delete baseOptions.over;
+		delete baseOptions.distinct;
+		const drain = rankings
+			.slice(0, 1)
+			.some(({ spec }) =>
+				["window_start", "window_end"].every((column) =>
+					spec.partitionBy.includes(column),
+				),
+			);
+		if (
+			drain &&
+			query.window &&
+			options.rank?.uid !== undefined &&
+			!baseOptions.window
+		)
+			baseOptions.window = { uid: `${options.rank.uid}/window` };
+		let table = this.planSqlQuery(base, baseOptions, view, drain);
+		const qualified = query.join
+			? []
+			: references.filter(
+					(column) =>
+						singleTableColumn(column, query.viewAlias) !== column &&
+						!view.columns?.has(column),
+				);
+		if (qualified.length)
+			table = withWindowBounds(
+				table.select((row) =>
+					qualifySingleRow(row, qualified, query.viewAlias),
+				),
+				windowBounds.get(table),
+			);
+		table = this.planProjectionSubqueries(
+			table,
+			query,
+			options.subquery,
+			"input",
+		);
+		if (query.over)
+			table = this.planOver(table, query, options, view, query.over);
+		let canFinalize = true;
+		for (const [index, ranking] of rankings.entries()) {
+			const settings = { ...options.rank };
+			if (settings.uid !== undefined && rankings.length > 1)
+				settings.uid = `${settings.uid}/${index}`;
+			const end = canFinalize
+				? rankingWindowEnd(
+						table,
+						ranking.spec,
+						query.join ? undefined : query.viewAlias,
+					)
+				: undefined;
+			if (end === undefined) canFinalize = false;
+			table = applySqlRanking(
+				this.executionEnvironment,
+				table,
+				ranking,
+				settings,
+				end,
+			);
+		}
+		table = this.planProjectionSubqueries(
+			table,
+			query,
+			options.subquery,
+			"result",
+		);
+		if (query.qualify) table = table.where(query.qualify, "SQL Qualify");
+		const projections =
+			query.projections === "*"
+				? [{ column: "*", alias: "*", star: true as const }]
+				: (query.projections as readonly SqlColumnProjection[]);
+		const hidden = [
+			...rankings.map(({ column }) => column),
+			...(query.over?.map(({ column }) => column) ?? []),
+			...(query.projectionSubqueries?.flatMap(({ resultColumn }) =>
+				resultColumn ? [resultColumn] : [],
+			) ?? []),
+			...qualified,
+		];
+		return withWindowBounds(
+			table.select((row) => projectWindowColumns(row, projections, hidden)),
+			projectedWindowBounds(
+				windowBounds.get(table),
+				query.projections,
+				query.viewAlias,
+			),
+		);
+	}
+
 	private planRankQuery(
 		query: ParsedSelectQuery,
 		options: SqlQueryOptions,
@@ -1250,8 +3504,7 @@ export class TableEnvironment {
 			query.groupBy ||
 			query.having ||
 			options.aggregate ||
-			(query.projections !== "*" &&
-				query.projections.some((item) => "aggregate" in item))
+			(query.projections !== "*" && query.projections.some(sqlHasAggregate))
 		)
 			throw new TableQueryError("Rank queries require an ungrouped input");
 		const rank = query.rank!;
@@ -1267,16 +3520,7 @@ export class TableEnvironment {
 			)
 				throw new TableQueryError(`Duplicate output column ${alias}`);
 		}
-		const columns = new Set([
-			...rank.partitionBy,
-			...rank.orderBy.map(({ column }) => column),
-		]);
-		if (projections !== "*" && !star) {
-			projections.forEach((item, index) => {
-				if (index !== rank.projectionIndex && "column" in item)
-					columns.add(item.column);
-			});
-		}
+		const columns = rankInputColumns(rank, projections, star);
 		if (star && query.join)
 			throw new TableQueryError("Ranked joins require named projections");
 		let bounds = query.join
@@ -1295,6 +3539,11 @@ export class TableEnvironment {
 			bounds &&
 			rank.partitionBy.find((column) => sourceColumn(column) === bounds?.end);
 		let windowed = start !== undefined && end !== undefined;
+		if (bounds?.nullable) {
+			start = undefined;
+			end = undefined;
+			windowed = false;
+		}
 		if (windowed && bounds?.drain) bounds.drain.required = true;
 		const base = {
 			...query,
@@ -1319,11 +3568,13 @@ export class TableEnvironment {
 			bounds = windowBounds.get(table);
 			const joinedBounds = bounds;
 			start =
-				joinedBounds &&
-				rank.partitionBy.find((column) => column === joinedBounds.start);
+				joinedBounds && !joinedBounds.nullable
+					? rank.partitionBy.find((column) => column === joinedBounds.start)
+					: undefined;
 			end =
-				joinedBounds &&
-				rank.partitionBy.find((column) => column === joinedBounds.end);
+				joinedBounds && !joinedBounds.nullable
+					? rank.partitionBy.find((column) => column === joinedBounds.end)
+					: undefined;
 			windowed = start !== undefined && end !== undefined;
 		}
 		const rankColumn = (column: string) =>
@@ -1392,13 +3643,167 @@ export class TableEnvironment {
 		);
 	}
 
-	private view(name: string): TemporaryView {
-		const view = this.views.get(normalizeViewName(name));
+	private queryView(query: ParsedSelectQuery): TemporaryView {
+		return query.sourceLess || query.unnestSource
+			? this.singleRowView()
+			: this.view(query.viewName, query.values, query.derived);
+	}
+
+	private derivedView(derived: SqlDerived): TemporaryView {
+		const cached = this.derivedViews.get(derived);
+		if (cached) return cached;
+		if (this.derivedDepth >= 100)
+			throw new TableQueryError("Derived tables exceed 100 levels");
+		this.derivedDepth++;
+		try {
+			const result = this.planSqlExpression(
+				parseSetExpression(derived.statement, this.sqlGroupingResolver),
+				{},
+			);
+			let columns = result.columns;
+			let projections: readonly SqlColumnProjection[] | undefined;
+			if (derived.columns) {
+				if (!columns || columns.length !== derived.columns.length)
+					throw new TableQueryError(
+						"Derived table aliases must match the declared column count",
+					);
+				projections = columns.map((column, index) => ({
+					column,
+					alias: derived.columns![index]!,
+				}));
+				columns = derived.columns;
+			}
+			const projected = result.table.select((row) =>
+				projections ? projectColumns(row, projections) : row,
+			);
+			const sourceMultisets = sqlMultisetColumns.get(result.table);
+			const multisets = projections
+				? new Set(
+						projections
+							.filter(({ column }) => sourceMultisets?.has(column))
+							.map(({ alias }) => alias),
+					)
+				: sourceMultisets;
+			const table = withSqlMultisetColumns(
+				withWindowBounds(
+					guardDerivedTable(
+						projected,
+						sqlDefinitionName("SQL Derived", derived),
+					),
+					projectedWindowBounds(
+						windowBounds.get(result.table),
+						projections ?? "*",
+					),
+				),
+				multisets,
+			);
+			const sourceTime = eventTimeColumns.get(result.table);
+			const timeColumn =
+				sourceTime &&
+				(projections
+					? projections.find(({ column }) => column === sourceTime)?.alias
+					: sourceTime);
+			if (timeColumn) eventTimeColumns.set(table, timeColumn);
+			const sourceOrder = orderedColumns.get(result.table);
+			const orderColumn =
+				sourceOrder &&
+				(projections
+					? projections.find(({ column }) => column === sourceOrder)?.alias
+					: sourceOrder);
+			if (orderColumn) orderedColumns.set(table, orderColumn);
+			const primaryKey =
+				result.primaryKey &&
+				(projections
+					? result.primaryKey.map(
+							(key) => projections!.find(({ column }) => column === key)!.alias,
+						)
+					: result.primaryKey);
+			const view = {
+				table,
+				columns: columns && new Set(columns),
+				...(primaryKey && { primaryKey }),
+				...(multisets?.size && { multisetColumns: multisets }),
+				...(timeColumn && { eventTimeColumn: timeColumn }),
+				...(orderColumn && { orderedColumn: orderColumn }),
+			};
+			this.derivedViews.set(derived, view);
+			return view;
+		} finally {
+			this.derivedDepth--;
+		}
+	}
+
+	private view(
+		name: string,
+		values?: SqlValues,
+		derived?: SqlDerived,
+	): TemporaryView {
+		if (derived) return this.derivedView(derived);
+		if (values) {
+			let view = this.inlineViews.get(values);
+			if (!view) {
+				view = {
+					table: this.fromDataStream(
+						this.executionEnvironment.fromCollection(
+							values.rows,
+							sqlDefinitionName("SQL VALUES", values),
+						),
+					),
+					columns: new Set(values.columns),
+				};
+				this.inlineViews.set(values, view);
+			}
+			return view;
+		}
+		const normalized = normalizeViewName(name);
+		for (let index = this.sqlScopes.length - 1; index >= 0; index--) {
+			const view = this.sqlScopes[index]!.get(normalized);
+			if (view) return view;
+		}
+		const view = this.views.get(normalized);
 		if (!view) {
 			throw new TableQueryError(`Unknown temporary view ${name}`);
 		}
 		return view;
 	}
+}
+
+function guardDerivedTable<Row extends object>(
+	table: Table<Row>,
+	definition: string,
+): Table<Row> {
+	const descriptor = new ListStateDescriptor<string>("sql-derived-definition");
+	const guard = <T>(stream: DataStream<T>): DataStream<T> =>
+		stream.mapRich(
+			() => ({
+				open(context) {
+					const state = context.getUnionListState(descriptor);
+					if (state.get().some((previous) => previous !== definition))
+						throw new TableQueryError(
+							"Derived table definition changed for restored state",
+						);
+					state.update([definition]);
+				},
+				map: (value) => value,
+			}),
+			definition,
+		);
+	return table.isUpdating
+		? Table.fromChangelogStream(
+				table.environment,
+				guard(table.toChangelogStream()),
+			)
+		: new Table(table.environment, guard(table.toDataStream()));
+}
+
+function sqlDefinitionName(
+	name: string,
+	value: SqlValues | SqlDerived,
+): string {
+	const definition = JSON.stringify(value, (_key, value: unknown) =>
+		typeof value === "bigint" ? { bigint: value.toString() } : value,
+	);
+	return `${name} ${createHash("sha256").update(definition).digest("hex")}`;
 }
 
 function viewColumns(
@@ -1438,18 +3843,128 @@ function assertTableRow(
 function projectColumns(
 	row: Readonly<Record<string, unknown>>,
 	projections: readonly SqlColumnProjection[],
+	hidden: readonly string[] = [],
 ): Record<string, unknown> {
 	assertTableRow(row);
 	const projected: Record<string, unknown> = {};
-	for (const { column, alias } of projections) {
+	for (const projection of projections) {
+		if (projection.star) {
+			for (const [column, value] of Object.entries(row))
+				if (!hidden.includes(column)) putColumn(projected, column, value);
+			continue;
+		}
+		const { alias } = projection;
 		Object.defineProperty(projected, alias, {
 			configurable: true,
 			enumerable: true,
-			value: readSqlColumn(row, column),
+			value: readSqlProjection(row, projection),
 			writable: true,
 		});
 	}
 	return projected;
+}
+
+function projectWindowColumns(
+	row: Record<string, unknown>,
+	projections: readonly SqlColumnProjection[],
+	hidden: readonly string[],
+): Record<string, unknown> {
+	if (projections.some((item) => item.star))
+		for (const item of projections)
+			if (
+				!item.star &&
+				!hidden.includes(item.alias) &&
+				Object.hasOwn(row, item.alias)
+			)
+				throw new TableQueryError(`Duplicate output column ${item.alias}`);
+	return projectColumns(row, projections, hidden);
+}
+
+function rankingWindowEnd(
+	table: Table<Record<string, unknown>>,
+	spec: NonNullable<ParsedSelectQuery["rankings"]>[number]["spec"],
+	alias: string | undefined,
+): string | undefined {
+	const bounds = windowBounds.get(table);
+	if (!bounds || bounds.nullable) return undefined;
+	const matches = (name: string, expected: string) =>
+		name === expected ||
+		(alias !== undefined && singleTableColumn(name, alias) === expected);
+	return spec.partitionBy.some((name) => matches(name, bounds.start))
+		? spec.partitionBy.find((name) => matches(name, bounds.end))
+		: undefined;
+}
+
+function applySqlRanking(
+	environment: StreamExecutionEnvironment,
+	table: Table<Record<string, unknown>>,
+	{ column, spec }: NonNullable<ParsedSelectQuery["rankings"]>[number],
+	options: SqlQueryOptions["rank"],
+	end: string | undefined,
+): Table<Record<string, unknown>> {
+	const bounds = windowBounds.get(table);
+	const rank = { ...spec, limit: Number.MAX_SAFE_INTEGER, projectionIndex: 0 };
+	const attach = ({
+		row,
+		rank: position,
+	}: {
+		row: Record<string, unknown>;
+		rank: number;
+	}) => {
+		if (Object.hasOwn(row, column))
+			throw new TableQueryError(`Reserved window column ${column}`);
+		const result = { ...row };
+		putColumn(result, column, position);
+		return result;
+	};
+	if (bounds && end !== undefined) {
+		if (bounds.drain) bounds.drain.required = true;
+		const ranked = windowRankTable(
+			table.toChangelogStream(),
+			rank,
+			table.isUpdating,
+			end,
+			options,
+		);
+		return withWindowBounds(
+			new Table(environment, ranked.mapSync(attach)),
+			bounds,
+		);
+	}
+	const ranked = rankTable(
+		table.toChangelogStream(),
+		rank,
+		table.isUpdating,
+		options,
+	);
+	return withWindowBounds(
+		Table.fromChangelogStream(
+			environment,
+			ranked.mapSync((change) => ({
+				kind: change.kind,
+				row: attach(change.row),
+			})),
+		),
+		bounds,
+	);
+}
+
+function rankInputColumns(
+	rank: NonNullable<ParsedSelectQuery["rank"]>,
+	projections: ParsedSelectQuery["projections"],
+	star: boolean,
+): Set<string> {
+	const columns = new Set([
+		...rank.partitionBy,
+		...rank.orderBy.map(({ column }) => column),
+	]);
+	if (projections !== "*" && !star) {
+		projections.forEach((item, index) => {
+			if (index !== rank.projectionIndex && !("aggregate" in item))
+				for (const column of sqlProjectionColumns(item)) columns.add(column);
+		});
+	}
+	return columns;
 }
 
 function projectRankedColumns(
@@ -1468,8 +3983,8 @@ function projectRankedColumns(
 			if (Object.hasOwn(result, item.alias))
 				throw new TableQueryError(`Duplicate output column ${item.alias}`);
 			putColumn(result, item.alias, position);
-		} else if ("column" in item)
-			putColumn(result, item.alias, readSqlColumn(row, item.column));
+		} else if (!("aggregate" in item))
+			putColumn(result, item.alias, readSqlProjection(row, item));
 	});
 	return result;
 }

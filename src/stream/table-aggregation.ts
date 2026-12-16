@@ -6,10 +6,15 @@ import {
 	type MapState,
 	type ValueState,
 } from "./managed-state.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
+import { serializeSqlJson } from "./table-json.js";
 import { readSqlColumn, TableQueryError } from "./table-sql.js";
 import type {
+	SqlAggregateFilter,
 	SqlAggregateFunction,
+	SqlAggregateInput,
 	SqlAggregateProjection,
+	SqlGroupingSets,
 } from "./table-sql.js";
 
 /** The kind of a row in a table changelog. */
@@ -25,14 +30,47 @@ export interface TableChange<Row extends object> {
 	readonly row: Row;
 }
 
+/** Functions available to typed table aggregations. */
+export type TableAggregateKind = SqlAggregateFunction | "sum0";
+
 /** An aggregate column in a grouped table. COUNT without a column counts rows. */
 export interface TableAggregate<Column extends string = string> {
-	readonly function: SqlAggregateFunction;
+	readonly function: TableAggregateKind;
 	readonly column?: Column;
+	/** Separator for `listagg`; defaults to `,`. */
+	readonly separator?: string;
+	/** Column used as the `listagg` separator for each input row. */
+	readonly separatorColumn?: Column;
+	/** The key column for `json_objectagg`. */
+	readonly keyColumn?: Column;
+	/** Percentage, or array of percentages, for `percentile`. */
+	readonly percentage?: number | readonly number[];
+	/** Column containing percentile values. */
+	readonly percentageColumn?: Column;
+	/** Constant integer frequency for `percentile`; defaults to one. */
+	readonly frequency?: number | bigint | null;
+	/** Frequency column for `percentile`. */
+	readonly frequencyColumn?: Column;
 	/** Multiple columns for COUNT DISTINCT. */
 	readonly columns?: readonly Column[];
-	/** Aggregate each distinct non-null value once. */
+	/** Aggregate each distinct value once; NULL handling follows the function. */
 	readonly distinct?: boolean;
+	/** Skip SQL NULL values for `array_agg`. */
+	readonly ignoreNulls?: boolean;
+	/** @internal */
+	readonly expression?: SqlAggregateInput;
+	/** @internal */
+	readonly percentageExpression?: SqlAggregateInput;
+	/** @internal */
+	readonly frequencyExpression?: SqlAggregateInput;
+	/** @internal */
+	readonly separatorExpression?: SqlAggregateInput;
+	/** @internal */
+	readonly keyExpression?: SqlAggregateInput;
+	/** JSON aggregate behavior for SQL NULL values. */
+	readonly onNull?: "NULL" | "ABSENT";
+	/** @internal */
+	readonly filter?: SqlAggregateFilter;
 	readonly as: string;
 }
 
@@ -57,21 +95,70 @@ type NumericSum<Value> =
 	| (Extract<Value, number> extends never ? never : number)
 	| (Extract<Value, bigint> extends never ? never : bigint);
 
+type Sum0Result<Row, Aggregate> =
+	unknown extends ColumnValue<Row, Aggregate>
+		? number | bigint
+		: Extract<ColumnValue<Row, Aggregate>, bigint> extends never
+			? number
+			: number | bigint;
+
+type PercentileResult<Row, Aggregate> = Aggregate extends {
+	readonly percentage: readonly number[];
+}
+	? number[] | null
+	: Aggregate extends { readonly percentage: number }
+		? number | null
+		: Aggregate extends { readonly percentageColumn: infer Column }
+			? Column extends keyof Row
+				? NonNullable<Row[Column]> extends readonly unknown[]
+					? number[] | null
+					: NonNullable<Row[Column]> extends number | bigint
+						? number | null
+						: number | number[] | null
+				: number | number[] | null
+			: number | number[] | null;
+
 type AggregateResultValue<Row, Aggregate> = Aggregate extends {
 	readonly function: "count";
 }
 	? number
-	: Aggregate extends { readonly function: "avg" }
-		? number | null
-		: Aggregate extends { readonly function: "sum" }
-			?
-					| (unknown extends ColumnValue<Row, Aggregate>
-							? number | bigint
-							: NumericSum<ColumnValue<Row, Aggregate>>)
-					| null
-			: Aggregate extends { readonly function: "min" | "max" }
-				? ColumnValue<Row, Aggregate> | null
-				: unknown;
+	: Aggregate extends { readonly function: "collect" }
+		? Map<ColumnValue<Row, Aggregate>, number>
+		: Aggregate extends { readonly function: "first_value" | "last_value" }
+			? ColumnValue<Row, Aggregate> | null
+			: Aggregate extends { readonly function: "percentile" }
+				? PercentileResult<Row, Aggregate>
+				: Aggregate extends { readonly function: "sum0" }
+					? Sum0Result<Row, Aggregate>
+					: Aggregate extends { readonly function: "listagg" }
+						? string | null
+						: Aggregate extends { readonly function: "array_agg" }
+							? Aggregate extends { readonly ignoreNulls: true }
+								? Array<ColumnValue<Row, Aggregate>> | null
+								: Array<ColumnValue<Row, Aggregate> | null> | null
+							: Aggregate extends {
+										readonly function:
+											| "stddev_pop"
+											| "stddev_samp"
+											| "var_pop"
+											| "var_samp";
+									}
+								? number | null
+								: Aggregate extends {
+											readonly function: "json_arrayagg" | "json_objectagg";
+										}
+									? string
+									: Aggregate extends { readonly function: "avg" }
+										? number | null
+										: Aggregate extends { readonly function: "sum" }
+											?
+													| (unknown extends ColumnValue<Row, Aggregate>
+															? number | bigint
+															: NumericSum<ColumnValue<Row, Aggregate>>)
+													| null
+											: Aggregate extends { readonly function: "min" | "max" }
+												? ColumnValue<Row, Aggregate> | null
+												: unknown;
 
 /** The row produced by a typed table aggregation. */
 export type TableAggregationResult<
@@ -91,12 +178,38 @@ export type TableAggregationResult<
 	>;
 };
 
-type SqlScalar = string | number | bigint | boolean;
+type SqlScalar = string | number | bigint | boolean | Date;
 
 interface ExtremumEntry {
 	readonly index: number;
 	readonly value: SqlScalar;
 	readonly count: number;
+}
+
+interface ArrayAggregateItem {
+	readonly token: string;
+	readonly distinctToken?: string;
+	readonly value: unknown;
+}
+
+interface ListAggregateItem {
+	readonly value: string;
+	readonly separator: string | null;
+}
+
+interface CollectAggregateItem {
+	readonly value: unknown;
+	count: number;
+}
+
+interface FirstLastAggregateItem {
+	readonly token: string;
+	readonly value: unknown;
+}
+
+interface PercentileAggregateItem {
+	readonly value: number;
+	count: bigint;
 }
 
 type ExtremumStore = Pick<
@@ -108,6 +221,21 @@ interface AggregateValue {
 	count: number;
 	sum?: number | bigint;
 	extreme?: SqlScalar;
+	arrayAggItems?: ArrayAggregateItem[];
+	arrayAggDistinctCounts?: Map<string, number>;
+	listAggItems?: ListAggregateItem[];
+	collectItems?: Map<string, CollectAggregateItem>;
+	firstLastItems?: FirstLastAggregateItem[];
+	firstValue?: unknown;
+	lastValue?: unknown;
+	percentilePercentages?: number[];
+	percentileKind?: "scalar" | "array";
+	percentileItems?: Map<string, PercentileAggregateItem>;
+	mean?: number;
+	m2?: number;
+	jsonArrayItems?: { readonly ordinal: number; readonly value: string }[];
+	jsonArrayNextOrdinal?: number;
+	jsonObjectEntries?: { readonly key: string; readonly value: string }[];
 }
 
 interface GroupState {
@@ -118,14 +246,109 @@ interface GroupState {
 }
 
 type AggregateInput =
-	| TableChange<Record<string, unknown>>
-	| { readonly kind: "initialize" };
+	| (TableChange<Record<string, unknown>> & { readonly groupingIndex?: number })
+	| { readonly kind: "initialize"; readonly groupingIndex?: number }
+	| { readonly kind: "initialize-definition" };
 
 export type AppendWindowState = GroupState | undefined;
 
+/** State for an ordered frame, including values needed for retractions. */
+export interface OverAccumulator {
+	readonly values: AggregateValue[];
+	readonly extrema: Map<string, ExtremumEntry>;
+}
+
+export function createOverAccumulator(
+	aggregates: readonly TableAggregate[],
+): OverAccumulator {
+	return { values: aggregates.map(() => ({ count: 0 })), extrema: new Map() };
+}
+
+export function updateOverAccumulator(
+	state: OverAccumulator,
+	aggregates: readonly TableAggregate[],
+	row: Record<string, unknown>,
+	positive: boolean,
+	retractable: boolean,
+): void {
+	const retained = memoryExtrema(state.extrema);
+	const appendOnly = memoryExtrema(new Map());
+	for (const [index, aggregate] of aggregates.entries()) {
+		if (
+			aggregate.function === "json_arrayagg" ||
+			aggregate.function === "json_objectagg"
+		)
+			throw new TableQueryError(
+				"JSON_ARRAYAGG and JSON_OBJECTAGG do not support OVER windows",
+			);
+		const value = state.values[index]!;
+		if (
+			!retractable &&
+			positive &&
+			!aggregate.distinct &&
+			(aggregate.function === "first_value" ||
+				aggregate.function === "last_value")
+		) {
+			if (!aggregate.filter || aggregate.filter.evaluate(row))
+				updateFirstLastAppendOnly(
+					value,
+					aggregate.function,
+					aggregateInputValue(aggregate, row),
+				);
+			continue;
+		}
+		if (
+			!retractable &&
+			!aggregate.distinct &&
+			!aggregate.filter &&
+			aggregate.function !== "array_agg" &&
+			aggregate.function !== "listagg" &&
+			aggregate.function !== "collect" &&
+			aggregate.function !== "percentile" &&
+			aggregate.function !== "first_value" &&
+			aggregate.function !== "last_value"
+		) {
+			updateAggregate(
+				value,
+				aggregate.function,
+				aggregateInputValue(aggregate, row),
+				positive,
+				appendOnly,
+				index,
+			);
+		} else
+			updateTableAggregate(value, aggregate, row, positive, retained, index);
+	}
+}
+
+export function overAccumulatorResult(
+	state: OverAccumulator,
+	aggregates: readonly TableAggregate[],
+): Record<string, unknown> {
+	return resultRow([], aggregates, {
+		signature: "over",
+		key: [],
+		rows: 0,
+		values: state.values,
+	});
+}
+
 /** Converts a parsed SQL aggregate to a table aggregate. */
 export function tableAggregateProjection(
-	{ aggregate, column, columns, distinct }: SqlAggregateProjection,
+	{
+		aggregate,
+		column,
+		columns,
+		distinct,
+		expression,
+		percentageExpression,
+		frequencyExpression,
+		keyExpression,
+		separatorExpression,
+		ignoreNulls,
+		onNull,
+		filter,
+	}: SqlAggregateProjection,
 	as: string,
 ): TableAggregate {
 	return {
@@ -133,6 +356,14 @@ export function tableAggregateProjection(
 		...(column !== undefined && { column }),
 		...(columns && { columns }),
 		...(distinct && { distinct }),
+		...(expression && { expression }),
+		...(percentageExpression && { percentageExpression }),
+		...(frequencyExpression && { frequencyExpression }),
+		...(separatorExpression && { separatorExpression }),
+		...(keyExpression && { keyExpression }),
+		...(ignoreNulls && { ignoreNulls }),
+		...(onNull && { onNull }),
+		...(filter && { filter }),
 		as,
 	};
 }
@@ -155,12 +386,10 @@ export function appendWindowRow(
 	const store = memoryExtrema(new Map());
 	for (let index = 0; index < aggregates.length; index++) {
 		const aggregate = aggregates[index]!;
-		const value =
-			aggregate.column === undefined ? 1 : readSqlColumn(row, aggregate.column);
-		updateAggregate(
+		updateTableAggregate(
 			current.values[index]!,
-			aggregate.function,
-			value,
+			aggregate,
+			row,
 			true,
 			store,
 			index,
@@ -200,70 +429,99 @@ export function aggregateWindowChanges(
 	changes: Iterable<TableChange<Record<string, unknown>>>,
 	groupBy: readonly string[],
 	aggregates: readonly TableAggregate[],
+	emitEmptyGlobal = false,
+	grouping?: SqlGroupingSets,
 ): Record<string, unknown>[] {
 	const groups = new Map<
 		string,
-		{ state: GroupState; extrema: Map<string, ExtremumEntry> }
+		{ state: GroupState; extrema: Map<string, ExtremumEntry>; index: number }
 	>();
+	const sets = grouping?.sets ?? [groupBy];
+	function newGroup(key: GroupState["key"], index: number) {
+		return {
+			state: {
+				signature: "window",
+				key,
+				rows: 0,
+				values: aggregates.map(() => ({ count: 0 })),
+			},
+			extrema: new Map<string, ExtremumEntry>(),
+			index,
+		};
+	}
+	if (emitEmptyGlobal)
+		for (const [index, set] of sets.entries())
+			if (!set.length) {
+				const key = groupBy.map(() => null);
+				groups.set(
+					keyedValueToken([...(grouping ? [index] : []), ...key]),
+					newGroup(key, index),
+				);
+			}
 	for (const change of changes) {
 		assertTableChange(change);
-		const key = groupBy.map((column) => groupValue(change.row, column));
-		const token = keyedValueToken(key.map(normalizeNumeric));
-		let group = groups.get(token);
-		const positive = change.kind === "insert" || change.kind === "update-after";
-		if (!group) {
-			if (!positive)
-				throw new TableQueryError("Cannot retract a missing window group");
-			group = {
-				state: {
-					signature: "window",
-					key,
-					rows: 0,
-					values: aggregates.map(() => ({ count: 0 })),
-				},
-				extrema: new Map(),
-			};
-			groups.set(token, group);
-		}
-		const { state, extrema } = group;
-		const store = memoryExtrema(extrema);
-		state.rows += positive ? 1 : -1;
-		for (let index = 0; index < aggregates.length; index += 1) {
-			const aggregate = aggregates[index]!;
-			updateTableAggregate(
-				state.values[index]!,
-				aggregate,
-				change.row,
-				positive,
-				store,
-				index,
+		const row = groupingInputRow(change.row, grouping);
+		for (const [index, set] of sets.entries()) {
+			const key = groupBy.map((column) =>
+				!grouping || set.includes(column) ? groupValue(row, column) : null,
 			);
+			const token = keyedValueToken([
+				...(grouping ? [index] : []),
+				...key.map(normalizeNumeric),
+			]);
+			let group = groups.get(token);
+			const positive =
+				change.kind === "insert" || change.kind === "update-after";
+			if (!group) {
+				if (!positive)
+					throw new TableQueryError("Cannot retract a missing window group");
+				group = newGroup(key, index);
+				groups.set(token, group);
+			}
+			const { state, extrema } = group;
+			const store = memoryExtrema(extrema);
+			state.rows += positive ? 1 : -1;
+			for (let index = 0; index < aggregates.length; index += 1) {
+				const aggregate = aggregates[index]!;
+				updateTableAggregate(
+					state.values[index]!,
+					aggregate,
+					change.row,
+					positive,
+					store,
+					index,
+				);
+			}
+			if (state.rows === 0 && !(emitEmptyGlobal && !set.length))
+				groups.delete(token);
 		}
-		if (state.rows === 0) groups.delete(token);
 	}
-	return [...groups.values()].map(({ state }) =>
-		resultRow(groupBy, aggregates, state),
-	);
+	return [...groups.values()].map(({ state, index }) => {
+		const row = resultRow(groupBy, aggregates, state);
+		if (grouping) putGroupingIndex(row, grouping.marker, index);
+		return row;
+	});
 }
 
 /** Builds a checkpointed, retractable aggregation over row changes. */
 export function aggregateTable(
 	input: DataStream<TableChange<Record<string, unknown>>>,
 	options: TableAggregation,
+	grouping?: SqlGroupingSets,
 ): DataStream<TableChange<Record<string, unknown>>> {
-	validateAggregation(options);
+	validateAggregation(options, grouping);
 	const groupBy = [...options.groupBy];
-	const aggregates = options.aggregates.map((aggregate) => ({ ...aggregate }));
-	const signature = JSON.stringify([
-		groupBy,
-		aggregates.map(({ function: fn, column, columns, distinct, as }) => [
-			fn,
-			column ?? null,
-			as,
-			...(distinct ? [true, columns ?? null] : []),
-		]),
-	]);
-	const global = groupBy.length === 0;
+	const aggregates = options.aggregates.map((aggregate) => ({
+		...aggregate,
+		...(Array.isArray(aggregate.percentage) && {
+			percentage: [...aggregate.percentage],
+		}),
+	}));
+	const definition = tableAggregateSignature(groupBy, aggregates);
+	const signature = grouping
+		? JSON.stringify([definition, grouping])
+		: definition;
+	const global = !grouping && groupBy.length === 0;
 	if (
 		global &&
 		options.parallelism !== undefined &&
@@ -275,26 +533,29 @@ export function aggregateTable(
 	const extremaDescriptor = new MapStateDescriptor<string, ExtremumEntry>(
 		"table-aggregate-extrema",
 	);
-	let source: DataStream<AggregateInput> = input as DataStream<AggregateInput>;
-	if (global) {
-		const environment = input.environment;
-		const node = environment.addTransform<
-			TableChange<Record<string, unknown>>,
-			AggregateInput
-		>(input.nodeId, "Initialize Global Aggregate", async function* (records) {
-			// The global group exists even when the input is empty. On restore,
-			// the keyed state already contains it and initialization is a no-op.
-			yield { value: { kind: "initialize" }, timestamp: undefined };
-			for await (const record of records) yield record;
-		});
-		source = environment.stream<AggregateInput>(node);
-	}
-	const keyed = source.keyBySync((change) => {
-		if (change.kind === "initialize") return [];
-		assertTableChange(change);
-		return groupBy.map((column) =>
-			normalizeNumeric(groupValue(change.row, column)),
+	const source = grouping
+		? expandGroupingSets(input, grouping)
+		: initializeGlobalAggregate(input, global);
+	const key = (row: Record<string, unknown>, index?: number) =>
+		groupBy.map((column) =>
+			grouping && !grouping.sets[index!]!.includes(column)
+				? null
+				: groupValue(row, column),
 		);
+	const resultRowFor = (state: GroupState, index?: number) => {
+		const row = resultRow(groupBy, aggregates, state);
+		if (grouping) putGroupingIndex(row, grouping.marker, index!);
+		return row;
+	};
+	const keyed = source.keyBySync((change) => {
+		if (change.kind === "initialize-definition") return ["grouping-definition"];
+		if (change.kind === "initialize")
+			return grouping ? [change.groupingIndex, ...groupBy.map(() => null)] : [];
+		assertTableChange(change);
+		return [
+			...(grouping ? [change.groupingIndex] : []),
+			...key(change.row, change.groupingIndex).map(normalizeNumeric),
+		];
 	});
 	// KeyedStream.setParallelism returns a new stream.
 	const partitioned =
@@ -317,18 +578,23 @@ export function aggregateTable(
 							"Restored table aggregate has a different definition",
 						);
 					}
+					if (change.kind === "initialize-definition") {
+						if (!previous)
+							state.update({ signature, key: [], rows: 0, values: [] });
+						return;
+					}
 					if (change.kind === "initialize") {
 						if (!previous) {
 							const initial = {
 								signature,
-								key: [],
+								key: grouping ? groupBy.map(() => null) : [],
 								rows: 0,
 								values: aggregates.map(() => ({ count: 0 })),
 							};
 							state.update(initial);
 							output.collect({
 								kind: "insert",
-								row: resultRow(groupBy, aggregates, initial),
+								row: resultRowFor(initial, change.groupingIndex),
 							});
 						}
 						return;
@@ -340,12 +606,12 @@ export function aggregateTable(
 						throw new TableQueryError("Cannot retract a missing group");
 					const current: GroupState = previous ?? {
 						signature,
-						key: groupBy.map((column) => groupValue(change.row, column)),
+						key: key(change.row, change.groupingIndex),
 						rows: 0,
 						values: aggregates.map(() => ({ count: 0 })),
 					};
 					const before = previous
-						? resultRow(groupBy, aggregates, previous)
+						? resultRowFor(previous, change.groupingIndex)
 						: undefined;
 					current.rows += positive ? 1 : -1;
 					if (current.rows < 0)
@@ -361,7 +627,10 @@ export function aggregateTable(
 							index,
 						);
 					}
-					if (current.rows === 0 && !global) {
+					const keepEmpty =
+						global ||
+						(grouping && grouping.sets[change.groupingIndex!]!.length === 0);
+					if (current.rows === 0 && !keepEmpty) {
 						state.clear();
 						extrema.clear();
 						if (before) output.collect({ kind: "delete", row: before });
@@ -369,7 +638,7 @@ export function aggregateTable(
 					}
 					state.update(current);
 					if (before && aggregates.length === 0) return;
-					const after = resultRow(groupBy, aggregates, current);
+					const after = resultRowFor(current, change.groupingIndex);
 					if (before) output.collect({ kind: "update-before", row: before });
 					output.collect({
 						kind: before ? "update-after" : "insert",
@@ -383,7 +652,147 @@ export function aggregateTable(
 	return options.uid === undefined ? result : result.uid(options.uid);
 }
 
-function validateAggregation(options: TableAggregation): void {
+function tableAggregateSignature(
+	groupBy: readonly string[],
+	aggregates: readonly TableAggregate[],
+): string {
+	return JSON.stringify([
+		groupBy,
+		aggregates.map(
+			({
+				function: fn,
+				column,
+				separator,
+				separatorColumn,
+				keyColumn,
+				percentage,
+				percentageColumn,
+				frequency,
+				frequencyColumn,
+				columns,
+				distinct,
+				expression,
+				percentageExpression,
+				frequencyExpression,
+				separatorExpression,
+				keyExpression,
+				ignoreNulls,
+				onNull,
+				filter,
+				as,
+			}) => [
+				fn,
+				column ?? null,
+				separator ?? null,
+				separatorColumn ?? null,
+				keyColumn ?? null,
+				as,
+				...(distinct ? [true, columns ?? null] : []),
+				...(expression ? [expression.definition] : []),
+				...(separatorExpression
+					? [{ separator: separatorExpression.definition }]
+					: []),
+				...(keyExpression ? [{ key: keyExpression.definition }] : []),
+				...(ignoreNulls ? [{ ignoreNulls: true }] : []),
+				...(onNull ? [{ onNull }] : []),
+				...(filter ? [{ filter: filter.definition }] : []),
+				...(fn === "percentile"
+					? [
+							{
+								percentage: percentage ?? null,
+								percentageColumn: percentageColumn ?? null,
+								frequency: percentileFrequencySignature(frequency),
+								frequencyColumn: frequencyColumn ?? null,
+								percentageExpression: percentageExpression?.definition ?? null,
+								frequencyExpression: frequencyExpression?.definition ?? null,
+							},
+						]
+					: []),
+			],
+		),
+	]);
+}
+
+function putGroupingIndex(
+	row: Record<string, unknown>,
+	marker: string,
+	index: number,
+): void {
+	Object.defineProperty(row, marker, {
+		value: index,
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
+}
+
+function groupingInputRow(
+	row: Record<string, unknown>,
+	grouping: SqlGroupingSets | undefined,
+): Record<string, unknown> {
+	if (!grouping?.expressions?.length) return row;
+	const result = { ...row };
+	for (const expression of grouping.expressions)
+		result[expression.column] = expression.evaluate(row);
+	return result;
+}
+
+function expandGroupingSets(
+	input: DataStream<TableChange<Record<string, unknown>>>,
+	grouping: SqlGroupingSets,
+): DataStream<AggregateInput> {
+	const environment = input.environment;
+	const node = environment.addTransform<
+		TableChange<Record<string, unknown>>,
+		AggregateInput
+	>(input.nodeId, "Expand Grouping Sets", async function* (records) {
+		yield { value: { kind: "initialize-definition" }, timestamp: undefined };
+		for (const [groupingIndex, set] of grouping.sets.entries())
+			if (!set.length)
+				yield {
+					value: { kind: "initialize", groupingIndex },
+					timestamp: undefined,
+				};
+		for await (const record of records) {
+			if ("kind" in record) {
+				yield record;
+				continue;
+			}
+			assertTableChange(record.value);
+			const row = groupingInputRow(record.value.row, grouping);
+			for (
+				let groupingIndex = 0;
+				groupingIndex < grouping.sets.length;
+				groupingIndex++
+			)
+				yield { ...record, value: { ...record.value, row, groupingIndex } };
+		}
+	});
+	return environment.stream<AggregateInput>(node);
+}
+
+function initializeGlobalAggregate(
+	input: DataStream<TableChange<Record<string, unknown>>>,
+	global: boolean,
+): DataStream<AggregateInput> {
+	if (!global) return input as DataStream<AggregateInput>;
+	const environment = input.environment;
+	const node = environment.addTransform<
+		TableChange<Record<string, unknown>>,
+		AggregateInput
+	>(input.nodeId, "Initialize Global Aggregate", async function* (records) {
+		// The global group exists even when the input is empty. On restore,
+		// the keyed state already contains it and initialization is a no-op.
+		yield { value: { kind: "initialize" }, timestamp: undefined };
+		for await (const record of records) yield record;
+	});
+	return environment.stream<AggregateInput>(node);
+}
+
+function validateAggregation(
+	options: TableAggregation,
+	grouping?: SqlGroupingSets,
+): void {
 	if (
 		!options ||
 		!Array.isArray(options.groupBy) ||
@@ -393,7 +802,11 @@ function validateAggregation(options: TableAggregation): void {
 			"Table aggregation requires grouping and aggregate columns",
 		);
 	}
-	if (options.groupBy.length === 0 && options.aggregates.length === 0) {
+	if (
+		!grouping &&
+		options.groupBy.length === 0 &&
+		options.aggregates.length === 0
+	) {
 		throw new TypeError("Table aggregation requires at least one column");
 	}
 	const names = new Set<string>();
@@ -405,37 +818,178 @@ function validateAggregation(options: TableAggregation): void {
 		}
 		names.add(column);
 	}
-	for (const aggregate of options.aggregates) {
-		if (
-			!aggregate ||
-			!["count", "sum", "avg", "min", "max"].includes(aggregate.function) ||
-			typeof aggregate.as !== "string" ||
-			!aggregate.as ||
-			names.has(aggregate.as) ||
-			(aggregate.distinct !== undefined &&
-				typeof aggregate.distinct !== "boolean") ||
-			(aggregate.distinct &&
-				aggregate.column === undefined &&
-				aggregate.columns === undefined) ||
-			(aggregate.columns !== undefined &&
-				(!aggregate.distinct ||
-					aggregate.function !== "count" ||
-					aggregate.column !== undefined ||
-					!Array.isArray(aggregate.columns) ||
-					aggregate.columns.length < 2 ||
-					aggregate.columns.some(
-						(column: unknown) => typeof column !== "string" || !column,
-					))) ||
-			(aggregate.column === undefined &&
-				aggregate.columns === undefined &&
-				aggregate.function !== "count") ||
-			(aggregate.column !== undefined &&
-				(typeof aggregate.column !== "string" || !aggregate.column))
-		) {
-			throw new TypeError("Invalid or duplicate table aggregate");
-		}
-		names.add(aggregate.as);
+	for (const aggregate of options.aggregates)
+		validateTableAggregate(aggregate, names);
+}
+
+function validateTableAggregate(
+	aggregate: TableAggregate,
+	names: Set<string>,
+): void {
+	const isListAgg = aggregate?.function === "listagg";
+	const isArray = aggregate?.function === "array_agg";
+	const isJsonArray = aggregate?.function === "json_arrayagg";
+	const isJsonObject = aggregate?.function === "json_objectagg";
+	const isPercentile = aggregate?.function === "percentile";
+	const isFirstLast =
+		aggregate?.function === "first_value" ||
+		aggregate?.function === "last_value";
+	const percentileSourceCount = [
+		aggregate?.percentage !== undefined,
+		aggregate?.percentageColumn !== undefined,
+		aggregate?.percentageExpression !== undefined,
+	].filter(Boolean).length;
+	const percentileFrequencySourceCount = [
+		aggregate?.frequency !== undefined,
+		aggregate?.frequencyColumn !== undefined,
+		aggregate?.frequencyExpression !== undefined,
+	].filter(Boolean).length;
+	const isJson = isJsonArray || isJsonObject;
+	if (
+		!aggregate ||
+		![
+			"count",
+			"sum",
+			"avg",
+			"sum0",
+			"stddev_pop",
+			"stddev_samp",
+			"var_pop",
+			"var_samp",
+			"first_value",
+			"last_value",
+			"percentile",
+			"min",
+			"max",
+			"collect",
+			"listagg",
+			"array_agg",
+			"json_arrayagg",
+			"json_objectagg",
+		].includes(aggregate.function) ||
+		typeof aggregate.as !== "string" ||
+		!aggregate.as ||
+		names.has(aggregate.as) ||
+		(aggregate.distinct !== undefined &&
+			typeof aggregate.distinct !== "boolean") ||
+		(isListAgg && aggregate.distinct) ||
+		(isFirstLast && aggregate.distinct) ||
+		(isPercentile && aggregate.distinct) ||
+		(isJson && aggregate.distinct) ||
+		(isPercentile && percentileSourceCount !== 1) ||
+		(isPercentile && percentileFrequencySourceCount > 1) ||
+		(isPercentile &&
+			aggregate.percentage !== undefined &&
+			!validPercentilePercentage(aggregate.percentage)) ||
+		(aggregate.frequency !== undefined &&
+			!validPercentileFrequency(aggregate.frequency)) ||
+		(!isPercentile &&
+			(percentileSourceCount > 0 ||
+				aggregate.frequency !== undefined ||
+				aggregate.frequencyColumn !== undefined ||
+				aggregate.frequencyExpression !== undefined)) ||
+		(aggregate.percentageColumn !== undefined &&
+			(typeof aggregate.percentageColumn !== "string" ||
+				!aggregate.percentageColumn)) ||
+		(aggregate.frequencyColumn !== undefined &&
+			(typeof aggregate.frequencyColumn !== "string" ||
+				!aggregate.frequencyColumn)) ||
+		(aggregate.percentageExpression !== undefined &&
+			typeof aggregate.percentageExpression.evaluate !== "function") ||
+		(aggregate.frequencyExpression !== undefined &&
+			typeof aggregate.frequencyExpression.evaluate !== "function") ||
+		(aggregate.percentageColumn !== undefined &&
+			aggregate.percentageExpression !== undefined) ||
+		(aggregate.frequency !== undefined &&
+			(aggregate.frequencyColumn !== undefined ||
+				aggregate.frequencyExpression !== undefined)) ||
+		(aggregate.frequencyColumn !== undefined &&
+			aggregate.frequencyExpression !== undefined) ||
+		(aggregate.onNull !== undefined &&
+			(!isJson || !["NULL", "ABSENT"].includes(aggregate.onNull))) ||
+		(aggregate.ignoreNulls !== undefined &&
+			(!isArray || typeof aggregate.ignoreNulls !== "boolean")) ||
+		(aggregate.separator !== undefined &&
+			(!isListAgg || typeof aggregate.separator !== "string")) ||
+		(aggregate.separatorColumn !== undefined &&
+			(!isListAgg ||
+				typeof aggregate.separatorColumn !== "string" ||
+				!aggregate.separatorColumn)) ||
+		(aggregate.separatorExpression !== undefined &&
+			(!isListAgg ||
+				typeof aggregate.separatorExpression.evaluate !== "function")) ||
+		(aggregate.separator !== undefined &&
+			(aggregate.separatorColumn !== undefined ||
+				aggregate.separatorExpression !== undefined)) ||
+		(aggregate.separatorColumn !== undefined &&
+			aggregate.separatorExpression !== undefined) ||
+		(aggregate.keyColumn !== undefined &&
+			(typeof aggregate.keyColumn !== "string" || !aggregate.keyColumn)) ||
+		(aggregate.keyExpression !== undefined &&
+			typeof aggregate.keyExpression.evaluate !== "function") ||
+		(aggregate.keyColumn !== undefined &&
+			aggregate.keyExpression !== undefined) ||
+		(isJsonObject &&
+			aggregate.keyColumn === undefined &&
+			aggregate.keyExpression === undefined) ||
+		(!isJsonObject &&
+			(aggregate.keyColumn !== undefined ||
+				aggregate.keyExpression !== undefined)) ||
+		(aggregate.distinct &&
+			aggregate.column === undefined &&
+			aggregate.columns === undefined &&
+			aggregate.expression === undefined) ||
+		(aggregate.expression !== undefined &&
+			(typeof aggregate.expression.evaluate !== "function" ||
+				aggregate.column !== undefined ||
+				aggregate.columns !== undefined)) ||
+		(aggregate.filter !== undefined &&
+			typeof aggregate.filter.evaluate !== "function") ||
+		(aggregate.columns !== undefined &&
+			(!aggregate.distinct ||
+				aggregate.function !== "count" ||
+				aggregate.column !== undefined ||
+				!Array.isArray(aggregate.columns) ||
+				aggregate.columns.length < 2 ||
+				aggregate.columns.some(
+					(column: unknown) => typeof column !== "string" || !column,
+				))) ||
+		(aggregate.column === undefined &&
+			aggregate.columns === undefined &&
+			aggregate.expression === undefined &&
+			aggregate.function !== "count") ||
+		(aggregate.column !== undefined &&
+			(typeof aggregate.column !== "string" || !aggregate.column))
+	) {
+		throw new TypeError("Invalid or duplicate table aggregate");
 	}
+	names.add(aggregate.as);
+}
+
+function validPercentilePercentage(value: unknown): boolean {
+	const valid = (item: unknown) =>
+		typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 1;
+	return Array.isArray(value) ? value.every(valid) : valid(value);
+}
+
+function validPercentileFrequency(value: unknown): boolean {
+	if (value === null) return true;
+	if (typeof value === "number") return Number.isSafeInteger(value);
+	return (
+		typeof value === "bigint" &&
+		value >= -(1n << 63n) &&
+		value <= (1n << 63n) - 1n
+	);
+}
+
+export function percentileFrequencySignature(
+	frequency: number | bigint | null | undefined,
+): string | null {
+	if (frequency === undefined) return "1";
+	if (frequency === null) return null;
+	return typeof frequency === "bigint"
+		? frequency.toString()
+		: BigInt(frequency).toString();
 }
 
 export function assertTableChange<Row extends object>(
@@ -457,7 +1011,10 @@ function groupValue(
 ): SqlScalar | null {
 	const value = readSqlColumn(row, column);
 	if (value == null) return null;
-	if (!["string", "number", "bigint", "boolean"].includes(typeof value)) {
+	if (
+		!["string", "number", "bigint", "boolean"].includes(typeof value) &&
+		!(value instanceof Date && Number.isFinite(value.getTime()))
+	) {
 		throw new TableQueryError("Grouping columns must contain scalar values");
 	}
 	return value as SqlScalar;
@@ -470,6 +1027,35 @@ export function normalizeNumeric(value: unknown): unknown {
 		: value;
 }
 
+function aggregateInputValue(
+	aggregate: TableAggregate,
+	row: Record<string, unknown>,
+): unknown {
+	if (aggregate.expression) return aggregate.expression.evaluate(row);
+	return aggregate.column === undefined
+		? 1
+		: readSqlColumn(row, aggregate.column);
+}
+
+function aggregateInputWithMetadata(
+	aggregate: TableAggregate,
+	row: Record<string, unknown>,
+): { readonly value: unknown; readonly jsonVariant: boolean } {
+	const evaluated = aggregate.expression?.evaluateValue?.(row);
+	return evaluated
+		? { value: evaluated.value, jsonVariant: evaluated.jsonVariant === true }
+		: { value: aggregateInputValue(aggregate, row), jsonVariant: false };
+}
+
+function serializeAggregateJsonValue(
+	value: unknown,
+	jsonVariant: boolean,
+): string {
+	return jsonVariant && typeof value === "string"
+		? value
+		: serializeSqlJson(value);
+}
+
 function updateTableAggregate(
 	state: AggregateValue,
 	aggregate: TableAggregate,
@@ -478,8 +1064,54 @@ function updateTableAggregate(
 	extrema: ExtremumStore,
 	index: number,
 ): void {
-	const value =
-		aggregate.column === undefined ? 1 : readSqlColumn(row, aggregate.column);
+	if (aggregate.filter && !aggregate.filter.evaluate(row)) return;
+	const input = aggregateInputWithMetadata(aggregate, row);
+	const { value } = input;
+	if (aggregate.function === "listagg") {
+		updateListAggregate(state, aggregate, row, value, positive);
+		return;
+	}
+	if (aggregate.function === "array_agg") {
+		updateArrayAggregate(state, aggregate, value, positive);
+		return;
+	}
+	if (aggregate.function === "json_arrayagg") {
+		updateJsonArrayAggregate(
+			state,
+			aggregate,
+			value,
+			input.jsonVariant,
+			positive,
+		);
+		return;
+	}
+	if (aggregate.function === "json_objectagg") {
+		updateJsonObjectAggregate(
+			state,
+			aggregate,
+			row,
+			value,
+			input.jsonVariant,
+			positive,
+		);
+		return;
+	}
+	if (aggregate.function === "collect") {
+		updateCollectAggregate(state, aggregate, value, positive);
+		return;
+	}
+	if (aggregate.function === "percentile") {
+		updatePercentileAggregate(state, aggregate, row, value, positive);
+		return;
+	}
+	if (
+		aggregate.function === "first_value" ||
+		aggregate.function === "last_value"
+	) {
+		updateFirstLastAggregate(state, aggregate.function, value, positive);
+		return;
+	}
+	if (value == null) return;
 	if (aggregate.distinct) {
 		const values = aggregate.columns?.map((column) =>
 			readSqlColumn(row, column),
@@ -504,9 +1136,486 @@ function updateTableAggregate(
 	updateAggregate(state, aggregate.function, value, positive, extrema, index);
 }
 
+function updateListAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	row: Record<string, unknown>,
+	value: unknown,
+	positive: boolean,
+): void {
+	if (value == null) return;
+	if (typeof value !== "string")
+		throw new TableQueryError("LISTAGG values must be strings");
+	const evaluatedSeparator = aggregate.separatorExpression
+		? aggregate.separatorExpression.evaluate(row)
+		: aggregate.separatorColumn !== undefined
+			? readSqlColumn(row, aggregate.separatorColumn)
+			: (aggregate.separator ?? ",");
+	if (evaluatedSeparator != null && typeof evaluatedSeparator !== "string")
+		throw new TableQueryError("LISTAGG separators must be strings or NULL");
+	const separator = evaluatedSeparator == null ? null : evaluatedSeparator;
+	let items = state.listAggItems;
+	if (items === undefined) {
+		items = [];
+		state.listAggItems = items;
+	}
+	if (positive) {
+		items.push({ value, separator });
+		return;
+	}
+	const itemIndex = items.findIndex(
+		(item) => item.value === value && item.separator === separator,
+	);
+	if (itemIndex < 0)
+		throw new TableQueryError("Cannot retract a missing LISTAGG value");
+	items.splice(itemIndex, 1);
+}
+
+function updateCollectAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	value: unknown,
+	positive: boolean,
+): void {
+	if (value == null) return;
+	const distinct = aggregate.distinct === true;
+	const token = arrayAggregateValueToken(
+		value,
+		distinct,
+		new Set<object>(),
+		"COLLECT",
+	);
+	let items = state.collectItems;
+	if (items === undefined) {
+		items = new Map();
+		state.collectItems = items;
+	}
+	const existing = items.get(token);
+	if (positive) {
+		if (existing) existing.count += 1;
+		else items.set(token, { value: cloneCheckpointState(value), count: 1 });
+		return;
+	}
+	if (!existing)
+		throw new TableQueryError("Cannot retract a missing COLLECT value");
+	if (existing.count > 1) existing.count -= 1;
+	else items.delete(token);
+}
+
+function updateFirstLastAggregate(
+	state: AggregateValue,
+	fn: "first_value" | "last_value",
+	value: unknown,
+	positive: boolean,
+): void {
+	if (value == null) return;
+	const token = arrayAggregateValueToken(
+		value,
+		false,
+		new Set<object>(),
+		fn.toUpperCase(),
+	);
+	let items = state.firstLastItems;
+	if (items === undefined) {
+		items = [];
+		state.firstLastItems = items;
+	}
+	if (positive) {
+		items.push({ token, value: cloneCheckpointState(value) });
+		return;
+	}
+	const index = items.findIndex((item) => item.token === token);
+	if (index < 0)
+		throw new TableQueryError(
+			`Cannot retract a missing ${fn.toUpperCase()} value`,
+		);
+	items.splice(index, 1);
+}
+
+function updateFirstLastAppendOnly(
+	state: AggregateValue,
+	fn: "first_value" | "last_value",
+	value: unknown,
+): void {
+	if (value == null) return;
+	if (fn === "first_value") {
+		if (state.firstValue === undefined)
+			state.firstValue = cloneCheckpointState(value);
+		return;
+	}
+	state.lastValue = cloneCheckpointState(value);
+}
+
+function updatePercentileAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	row: Record<string, unknown>,
+	value: unknown,
+	positive: boolean,
+): void {
+	const percentageInput = aggregate.percentageExpression
+		? aggregate.percentageExpression.evaluate(row)
+		: aggregate.percentageColumn !== undefined
+			? readSqlColumn(row, aggregate.percentageColumn)
+			: aggregate.percentage;
+	if (state.percentilePercentages === undefined && positive) {
+		const percentage = normalizePercentilePercentage(percentageInput);
+		state.percentilePercentages = percentage.values;
+		state.percentileKind = percentage.kind;
+	}
+	const hasFrequency =
+		aggregate.frequency !== undefined ||
+		aggregate.frequencyExpression !== undefined ||
+		aggregate.frequencyColumn !== undefined;
+	const frequencyInput = aggregate.frequencyExpression
+		? aggregate.frequencyExpression.evaluate(row)
+		: aggregate.frequencyColumn !== undefined
+			? readSqlColumn(row, aggregate.frequencyColumn)
+			: aggregate.frequency;
+	const frequency = hasFrequency ? percentileFrequency(frequencyInput) : 1n;
+	if (frequency === null || value == null) return;
+	const numeric = percentileNumericValue(value);
+	const token = percentileValueToken(numeric);
+	let items = state.percentileItems;
+	if (items === undefined) {
+		items = new Map();
+		state.percentileItems = items;
+	}
+	const previous = items.get(token);
+	const nextCount =
+		(previous?.count ?? 0n) + (positive ? frequency : -frequency);
+	if (nextCount < 0n)
+		throw new TableQueryError("Cannot retract a missing PERCENTILE value");
+	if (nextCount === 0n) items.delete(token);
+	else items.set(token, { value: numeric, count: nextCount });
+}
+
+function normalizePercentilePercentage(value: unknown): {
+	readonly kind: "scalar" | "array";
+	readonly values: number[];
+} {
+	const isArray = Array.isArray(value);
+	const inputs = isArray ? value : [value];
+	const values = inputs.map((item) => {
+		if (typeof item !== "number" && typeof item !== "bigint")
+			throw new TableQueryError("PERCENTILE percentages must be numeric");
+		const percentage = Number(item);
+		if (!Number.isFinite(percentage) || percentage < 0 || percentage > 1)
+			throw new TableQueryError(
+				"PERCENTILE percentages must be between 0 and 1",
+			);
+		return percentage;
+	});
+	return { kind: isArray ? "array" : "scalar", values };
+}
+
+function percentileFrequency(value: unknown): bigint | null {
+	if (value == null) return null;
+	if (typeof value === "bigint") {
+		if (value < -(1n << 63n) || value > (1n << 63n) - 1n)
+			throw new TableQueryError("PERCENTILE frequency is out of range");
+		if (value <= 0n) return null;
+		return value;
+	}
+	if (typeof value !== "number" || !Number.isSafeInteger(value))
+		throw new TableQueryError("PERCENTILE frequency must be an integer");
+	if (value <= 0) return null;
+	return BigInt(value);
+}
+
+function percentileNumericValue(value: unknown): number {
+	if (typeof value === "number") return value;
+	if (typeof value === "bigint") return Number(value);
+	throw new TableQueryError("PERCENTILE values must be numeric");
+}
+
+function percentileValueToken(value: number): string {
+	if (Number.isNaN(value)) return "number:NaN";
+	if (Object.is(value, -0)) return "number:-0";
+	return `number:${value}`;
+}
+
+function comparePercentileValues(first: number, second: number): number {
+	if (first < second) return -1;
+	if (first > second) return 1;
+	if (Number.isNaN(first)) return Number.isNaN(second) ? 0 : 1;
+	if (Number.isNaN(second)) return -1;
+	if (Object.is(first, -0)) return Object.is(second, -0) ? 0 : -1;
+	if (Object.is(second, -0)) return 1;
+	return 0;
+}
+
+function percentileResult(state: AggregateValue): number | number[] | null {
+	const percentages = state.percentilePercentages;
+	const values = state.percentileItems;
+	if (percentages === undefined || percentages.length === 0 || !values?.size)
+		return null;
+	const ordered = [...values.values()].sort((first, second) =>
+		comparePercentileValues(first.value, second.value),
+	);
+	const total = ordered.reduce((count, item) => count + item.count, 0n);
+	if (total <= 0n) return null;
+	const numericTotal = Number(total);
+	if (!Number.isFinite(numericTotal))
+		throw new TableQueryError("PERCENTILE frequency total is out of range");
+	const positions = percentages
+		.map((percentage, index) => ({
+			position: Math.min(numericTotal, percentage * Number(total - 1n) + 1),
+			index,
+		}))
+		.sort((first, second) => first.position - second.position);
+	const result = new Array<number>(percentages.length);
+	let valueIndex = 0;
+	let through = ordered[0]!.count;
+	for (const { position, index } of positions) {
+		const lower = BigInt(Math.max(1, Math.floor(position)));
+		const higher = BigInt(Math.max(1, Math.ceil(position)));
+		while (through < lower && valueIndex + 1 < ordered.length) {
+			valueIndex += 1;
+			through += ordered[valueIndex]!.count;
+		}
+		const lowValue = ordered[valueIndex]!.value;
+		if (through >= higher || valueIndex + 1 === ordered.length) {
+			result[index] = lowValue;
+			continue;
+		}
+		const highValue = ordered[valueIndex + 1]!.value;
+		result[index] =
+			(Math.ceil(position) - position) * lowValue +
+			(position - Math.floor(position)) * highValue;
+	}
+	return state.percentileKind === "array" ? result : result[0]!;
+}
+
+function updateArrayAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	value: unknown,
+	positive: boolean,
+): void {
+	if (value == null && aggregate.ignoreNulls) return;
+	const normalized = value == null ? null : value;
+	const token = arrayAggregateValueToken(normalized);
+	let items = state.arrayAggItems;
+	if (items === undefined) {
+		items = [];
+		state.arrayAggItems = items;
+	}
+	if (aggregate.distinct) {
+		const distinctToken = arrayAggregateValueToken(normalized, true);
+		let counts = state.arrayAggDistinctCounts;
+		if (counts === undefined) {
+			counts = new Map();
+			state.arrayAggDistinctCounts = counts;
+		}
+		const count = counts.get(distinctToken);
+		if (positive && count !== undefined) {
+			counts.set(distinctToken, count + 1);
+			return;
+		}
+		if (!positive) {
+			if (count === undefined)
+				throw new TableQueryError(
+					"Cannot retract a missing distinct ARRAY_AGG value",
+				);
+			if (count > 1) {
+				counts.set(distinctToken, count - 1);
+				return;
+			}
+		}
+		if (positive) {
+			const stored = cloneCheckpointState(normalized);
+			counts.set(distinctToken, 1);
+			items.push({ token, distinctToken, value: stored });
+			return;
+		}
+		const itemIndex = items.findIndex(
+			(item) => item.distinctToken === distinctToken,
+		);
+		if (itemIndex < 0)
+			throw new TableQueryError("Cannot retract a missing ARRAY_AGG value");
+		counts.delete(distinctToken);
+		items.splice(itemIndex, 1);
+		return;
+	}
+	if (positive) {
+		items.push({ token, value: cloneCheckpointState(normalized) });
+		return;
+	}
+	const itemIndex = items.findIndex((item) => item.token === token);
+	if (itemIndex < 0)
+		throw new TableQueryError("Cannot retract a missing ARRAY_AGG value");
+	items.splice(itemIndex, 1);
+}
+
+function arrayAggregateValueToken(
+	value: unknown,
+	distinct = false,
+	ancestors = new Set<object>(),
+	aggregateName = "ARRAY_AGG",
+): string {
+	if (value === null || typeof value !== "object") {
+		if (typeof value === "number") {
+			if (distinct) return keyedValueToken(normalizeNumeric(value));
+			if (Number.isNaN(value)) return "number:NaN";
+			if (Object.is(value, -0)) return "number:-0";
+			return `number:${value}`;
+		}
+		return keyedValueToken(value);
+	}
+	if (value instanceof Date) return keyedValueToken(value);
+	if (value instanceof ArrayBuffer) {
+		return `binary:[${[...new Uint8Array(value)].join(",")}]`;
+	}
+	if (ArrayBuffer.isView(value)) {
+		if (value instanceof DataView || value instanceof Uint8Array) {
+			const bytes = new Uint8Array(
+				value.buffer,
+				value.byteOffset,
+				value.byteLength,
+			);
+			return `binary:[${[...bytes].join(",")}]`;
+		}
+		const name =
+			Object.getPrototypeOf(value)?.constructor?.name ?? "TypedArray";
+		return `typed:${name}:[${Array.from(
+			value as unknown as ArrayLike<unknown>,
+			(item) =>
+				arrayAggregateValueToken(item, distinct, ancestors, aggregateName),
+		).join(",")}]`;
+	}
+	if (ancestors.has(value))
+		throw new TableQueryError(
+			`${aggregateName} values must not contain cycles`,
+		);
+	ancestors.add(value);
+	try {
+		if (Array.isArray(value))
+			return `array:[${value
+				.map((item) =>
+					arrayAggregateValueToken(item, distinct, ancestors, aggregateName),
+				)
+				.join(",")}]`;
+		if (value instanceof Map) {
+			const entries = [...value]
+				.map(
+					([key, item]) =>
+						`${arrayAggregateValueToken(key, distinct, ancestors, aggregateName)}=>${arrayAggregateValueToken(item, distinct, ancestors, aggregateName)}`,
+				)
+				.sort();
+			return `map:{${entries.join(",")}}`;
+		}
+		if (value instanceof Set) {
+			return `set:{${[...value]
+				.map((item) =>
+					arrayAggregateValueToken(item, distinct, ancestors, aggregateName),
+				)
+				.sort()
+				.join(",")}}`;
+		}
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null)
+			return keyedValueToken(value);
+		const record = value as Record<string, unknown>;
+		const keys = Object.keys(record).sort();
+		return `object:{${keys
+			.map(
+				(key) =>
+					`${JSON.stringify(key)}:${arrayAggregateValueToken(record[key], distinct, ancestors, aggregateName)}`,
+			)
+			.join(",")}}`;
+	} finally {
+		ancestors.delete(value);
+	}
+}
+
+function updateJsonArrayAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	value: unknown,
+	jsonVariant: boolean,
+	positive: boolean,
+): void {
+	if (value == null && aggregate.onNull !== "NULL") return;
+	const serialized =
+		value == null ? "null" : serializeAggregateJsonValue(value, jsonVariant);
+	let items = state.jsonArrayItems;
+	if (items === undefined) {
+		items = [];
+		state.jsonArrayItems = items;
+	}
+	if (positive) {
+		const ordinal = state.jsonArrayNextOrdinal ?? 0;
+		if (!Number.isSafeInteger(ordinal + 1))
+			throw new TableQueryError("JSON_ARRAYAGG sequence exhausted");
+		items.push({ ordinal, value: serialized });
+		state.jsonArrayNextOrdinal = ordinal + 1;
+		state.count += 1;
+		return;
+	}
+	const index = items.findIndex((item) => item.value === serialized);
+	if (index < 0)
+		throw new TableQueryError("Cannot retract a missing JSON_ARRAYAGG value");
+	items.splice(index, 1);
+	state.count -= 1;
+	if (state.count < 0)
+		throw new TableQueryError("Cannot retract a missing JSON_ARRAYAGG value");
+}
+
+function updateJsonObjectAggregate(
+	state: AggregateValue,
+	aggregate: TableAggregate,
+	row: Record<string, unknown>,
+	value: unknown,
+	jsonVariant: boolean,
+	positive: boolean,
+): void {
+	const key = aggregate.keyExpression
+		? aggregate.keyExpression.evaluate(row)
+		: aggregate.keyColumn === undefined
+			? undefined
+			: readSqlColumn(row, aggregate.keyColumn);
+	if (typeof key !== "string")
+		throw new TableQueryError("JSON_OBJECTAGG keys must be non-null strings");
+	let entries = state.jsonObjectEntries;
+	if (entries === undefined) {
+		entries = [];
+		state.jsonObjectEntries = entries;
+	}
+	const entry = entries.findIndex((candidate) => candidate.key === key);
+	if (!positive) {
+		if (entry >= 0) {
+			entries.splice(entry, 1);
+			state.count -= 1;
+		}
+		return;
+	}
+	if (entry >= 0)
+		throw new TableQueryError(
+			`Key '${key}' is already present. Duplicate keys are not allowed in JSON_OBJECTAGG.`,
+		);
+	if (value == null && aggregate.onNull === "ABSENT") return;
+	entries.push({
+		key,
+		value:
+			value == null ? "null" : serializeAggregateJsonValue(value, jsonVariant),
+	});
+	state.count += 1;
+}
+
 function updateAggregate(
 	state: AggregateValue,
-	fn: SqlAggregateFunction,
+	fn: Exclude<
+		TableAggregateKind,
+		| "listagg"
+		| "collect"
+		| "first_value"
+		| "last_value"
+		| "percentile"
+		| "array_agg"
+		| "json_arrayagg"
+		| "json_objectagg"
+	>,
 	value: unknown,
 	positive: boolean,
 	extrema: ExtremumStore,
@@ -516,14 +1625,23 @@ function updateAggregate(
 	const delta = positive ? 1 : -1;
 	if (fn === "count") {
 		state.count += delta;
-	} else if (fn === "sum" || fn === "avg") {
+	} else if (fn === "sum" || fn === "sum0" || fn === "avg") {
+		const aggregateName = fn === "sum0" ? "SUM0" : undefined;
 		if (
 			(typeof value !== "number" && typeof value !== "bigint") ||
 			(typeof value === "number" && !Number.isFinite(value))
 		) {
+			if (aggregateName)
+				throw new TableQueryError(
+					`${aggregateName} requires finite numeric values`,
+				);
 			throw new TableQueryError("SUM and AVG require finite numeric values");
 		}
 		if (state.sum !== undefined && typeof state.sum !== typeof value) {
+			if (aggregateName)
+				throw new TableQueryError(
+					`${aggregateName} requires one numeric type per group`,
+				);
 			throw new TableQueryError(
 				"SUM and AVG require one numeric type per group",
 			);
@@ -534,12 +1652,63 @@ function updateAggregate(
 		else state.sum = ((state.sum as number | undefined) ?? 0) + delta * value;
 		state.count += delta;
 		if (state.count === 0) delete state.sum;
+	} else if (isVarianceAggregate(fn)) {
+		updateVariance(state, value, positive);
 	} else {
 		updateExtremum(state, fn, value, positive, extrema, index);
 		state.count += delta;
 	}
 	if (state.count < 0)
 		throw new TableQueryError("Cannot retract a missing aggregate value");
+}
+
+type VarianceAggregateFunction =
+	| "stddev_pop"
+	| "stddev_samp"
+	| "var_pop"
+	| "var_samp";
+
+function isVarianceAggregate(
+	fn: TableAggregateKind,
+): fn is VarianceAggregateFunction {
+	return ["stddev_pop", "stddev_samp", "var_pop", "var_samp"].includes(fn);
+}
+
+function updateVariance(
+	state: AggregateValue,
+	value: unknown,
+	positive: boolean,
+): void {
+	if (value == null) return;
+	if (typeof value !== "number" && typeof value !== "bigint")
+		throw new TableQueryError("Variance aggregates require numeric values");
+	const numeric = Number(value);
+	if (positive) {
+		const nextCount = state.count + 1;
+		const mean = state.mean ?? 0;
+		const delta = numeric - mean;
+		const nextMean = mean + delta / nextCount;
+		state.count = nextCount;
+		state.mean = nextMean;
+		state.m2 = (state.m2 ?? 0) + delta * (numeric - nextMean);
+		return;
+	}
+	if (state.count <= 0)
+		throw new TableQueryError("Cannot retract a missing variance value");
+	const nextCount = state.count - 1;
+	if (nextCount === 0) {
+		state.count = 0;
+		state.mean = 0;
+		state.m2 = 0;
+		return;
+	}
+	const mean = state.mean ?? 0;
+	const delta2 = numeric - mean;
+	const nextMean = mean - delta2 / nextCount;
+	const delta = numeric - nextMean;
+	state.count = nextCount;
+	state.mean = nextMean;
+	state.m2 = (state.m2 ?? 0) - delta * delta2;
 }
 
 function updateExtremum(
@@ -551,14 +1720,19 @@ function updateExtremum(
 	index: number,
 ): void {
 	if (
-		!["string", "number", "bigint", "boolean"].includes(typeof value) ||
+		(!["string", "number", "bigint", "boolean"].includes(typeof value) &&
+			!(value instanceof Date && Number.isFinite(value.getTime()))) ||
 		(typeof value === "number" && Number.isNaN(value))
 	) {
 		throw new TableQueryError("MIN and MAX require ordered scalar values");
 	}
 	const scalar = value as SqlScalar;
 	const scalarType = (item: unknown) =>
-		typeof item === "bigint" ? "number" : typeof item;
+		item instanceof Date
+			? "date"
+			: typeof item === "bigint"
+				? "number"
+				: typeof item;
 	if (
 		state.extreme !== undefined &&
 		scalarType(state.extreme) !== scalarType(scalar)
@@ -614,9 +1788,10 @@ function isMoreExtreme(
 	value: SqlScalar,
 	current: SqlScalar,
 ): boolean {
-	return fn === "min"
-		? (value as number) < (current as number)
-		: (value as number) > (current as number);
+	const first = value instanceof Date ? value.getTime() : (value as number);
+	const second =
+		current instanceof Date ? current.getTime() : (current as number);
+	return fn === "min" ? first < second : first > second;
 }
 
 function resultRow(
@@ -645,15 +1820,106 @@ function resultRow(
 			case "sum":
 				result = value.sum ?? null;
 				break;
+			case "sum0":
+				result = value.sum ?? 0;
+				break;
 			case "avg":
 				result = value.count ? Number(value.sum) / value.count : null;
+				break;
+			case "collect": {
+				const values = new Map<unknown, number>();
+				for (const item of value.collectItems?.values() ?? [])
+					values.set(
+						cloneCheckpointState(item.value),
+						aggregate.distinct ? 1 : item.count,
+					);
+				result = values;
+				break;
+			}
+			case "first_value":
+				result = cloneCheckpointState(
+					value.firstLastItems?.[0]?.value ?? value.firstValue ?? null,
+				);
+				break;
+			case "last_value": {
+				const last = value.firstLastItems?.at(-1)?.value ?? value.lastValue;
+				result = cloneCheckpointState(last ?? null);
+				break;
+			}
+			case "percentile":
+				result = percentileResult(value);
+				break;
+			case "stddev_pop":
+			case "stddev_samp":
+			case "var_pop":
+			case "var_samp":
+				result = varianceResult(aggregate.function, value);
 				break;
 			case "min":
 			case "max":
 				result = value.extreme ?? null;
 				break;
+			case "listagg":
+				if (value.listAggItems?.length) {
+					let list: string | null = value.listAggItems[0]!.value;
+					for (let index = 1; index < value.listAggItems.length; index++) {
+						const item = value.listAggItems[index]!;
+						if (list === null) list = item.value;
+						else if (item.separator === null) list = null;
+						else list += item.separator + item.value;
+					}
+					result = list;
+				}
+				break;
+			case "array_agg":
+				if (value.arrayAggItems?.length) {
+					const seen = new Set<string>();
+					const values: unknown[] = [];
+					for (const item of value.arrayAggItems) {
+						const token = item.distinctToken ?? item.token;
+						if (aggregate.distinct && seen.has(token)) continue;
+						seen.add(token);
+						values.push(cloneCheckpointState(item.value));
+					}
+					result = values.length ? values : null;
+				}
+				break;
+			case "json_arrayagg":
+				result = `[${(value.jsonArrayItems ?? [])
+					.slice()
+					.sort((left, right) => left.ordinal - right.ordinal)
+					.map((item) => item.value)
+					.join(",")}]`;
+				break;
+			case "json_objectagg":
+				result = `{${(value.jsonObjectEntries ?? [])
+					.slice()
+					.sort((left, right) =>
+						left.key < right.key ? -1 : left.key > right.key ? 1 : 0,
+					)
+					.map(({ key, value: field }) => `${JSON.stringify(key)}:${field}`)
+					.join(",")}}`;
+				break;
 		}
 		put(aggregate.as, result);
 	});
 	return row;
+}
+
+function varianceResult(
+	fn: VarianceAggregateFunction,
+	value: AggregateValue,
+): number | null {
+	const sample = fn === "stddev_samp" || fn === "var_samp";
+	if (
+		value.count <= 0 ||
+		value.m2 === undefined ||
+		value.m2 < 0 ||
+		(sample && value.count < 2)
+	)
+		return null;
+	const variance = value.m2 / (sample ? value.count - 1 : value.count);
+	return fn === "stddev_pop" || fn === "stddev_samp"
+		? Math.sqrt(variance)
+		: variance;
 }

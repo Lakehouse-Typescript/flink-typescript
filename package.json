@@ -75,10 +75,10 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
-    "@types/node": "^24.19.4",
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^26.6.12",
     "iceberg-typescript": "0.8.0",
     "kafkajs": "2.2.4",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   }
 }

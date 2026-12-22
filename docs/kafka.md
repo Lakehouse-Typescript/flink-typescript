@@ -1,5 +1,7 @@
 # Kafka connector
 
+For a complete event-time pipeline, see [Kafka orders to Iceberg](kafka-to-iceberg.md).
+
 Read Kafka topics with checkpointed offsets or write stream records with
 KafkaJS. Install the published package and KafkaJS 2 in your application
 directory:
@@ -86,7 +88,9 @@ The admin client resolves starting offsets before readers open. This includes
 partitions that have yet to emit a record, so their positions are saved in
 checkpoints. The client needs permission to read topic offsets and the group's
 committed offsets. Newly discovered partitions start at the earliest retained
-offset.
+offset. During a fresh start, the source retries temporary group coordinator
+errors up to six times with increasing delays. Cancelling the job stops the
+retry wait.
 
 Source state records the next offset for each topic partition. The source uses
 bounded buffering, controlled with `maxBufferedRecords`.
@@ -123,10 +127,10 @@ explicit position for:
 On a fresh start, reuse of an existing `groupId` therefore resumes from the
 group's committed offsets. On recovery, the source seeks every partition that
 has a saved position in the checkpoint to that position, so committed offsets
-do not matter for those partitions. Partitions without a saved position follow
-the rules above, with `fromBeginning` forced to `true`: they resume from the
-group's committed offset when one exists, and otherwise read from the earliest
-retained offset.
+do not matter for those partitions. With `kafkaSource()`, partitions without a
+saved position follow the rules above, with `fromBeginning` forced to `true`.
+With `kafkaParallelSource()`, partitions without a saved position start at the
+earliest retained offset.
 
 These rules decide only where a partition starts. Once the source has read
 from a partition, it keeps its own position there: after a rebalance or a
@@ -212,7 +216,7 @@ const orderSink = kafkaSink<Order>({
   }),
 });
 
-orders.sinkTo(orderSink);
+orders.sinkTo(orderSink, { deliveryGuarantee: 'at-least-once' });
 ```
 
 The connector provides at-least-once delivery. If execution resumes from an

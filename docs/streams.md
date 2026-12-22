@@ -243,7 +243,7 @@ import {
 
 type EnrichedEvent = { customerId: string; customerName: string };
 const env = new StreamExecutionEnvironment();
-const customers = new Map([['a', 'Ada'], ['b', 'Ben']]);
+const customers = new Map([['a', 'customer-1'], ['b', 'customer-2']]);
 const events = env.fromElements({ customerId: 'a' }, { customerId: 'b' });
 
 events.asyncWait<EnrichedEvent>(() => ({
@@ -270,11 +270,11 @@ events.asyncWait<EnrichedEvent>(() => ({
 await env.execute('customer-lookup');
 ```
 
-Ben's lookup finishes first, but the results come out in input order:
+The second lookup finishes first, but the results come out in input order:
 
 ```text
-Ada
-Ben
+customer-1
+customer-2
 ```
 
 - Complete each `ResultFuture` once with `complete(values)` or
@@ -284,6 +284,8 @@ Ben
 - Retry on matching results, exceptions, or both. `maxAttempts` counts
   retries after the first request. Use
   `exponentialBackoffAsyncRetryStrategy()` for a growing retry delay.
+- When bounded input ends, an already scheduled retry runs immediately.
+  Requests still in flight finish without starting further retries.
 - Choose replay-safe calls for requests with side effects. Checkpoints
   capture in-flight input and managed async function state, and recovery
   reissues pending requests before reading new input.

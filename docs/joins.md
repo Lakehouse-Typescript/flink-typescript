@@ -140,6 +140,12 @@ that edge inclusive again. The join context provides both input
 timestamps, and an output takes the later timestamp by default.
 Checkpoints save join buffers and cleanup timers with their keys.
 
+Use `sideOutputLeftLateData()` and `sideOutputRightLateData()` to route
+late records from each input to typed `OutputTag`s. Read them from the joined
+stream with `getSideOutput(tag)`. Each record keeps its original timestamp.
+Records behind the current watermark are late. Records at the watermark can
+still match records in the remaining buffers.
+
 ## Join by window
 
 Use a window join to match records that share a key and fall in the

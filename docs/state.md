@@ -56,13 +56,20 @@ async I/O, timestamp assignment, union, side outputs, and sinks. Use
 
 ## Keep keyed state and use timers
 
+State handles return and store copies. For a growing collection, use
+`ListState.add()` to append individual values or `MapState` to keep entries
+separate. Repeatedly reading and replacing a large `ValueState` copies the
+whole value each time. Reading a list with `get()` also copies the list.
+
 Give the state a name and type with a descriptor. In `open()`, use
 the descriptor to get a state handle. Read or update that handle
 inside the callbacks for the current key.
 
 This example adds each payment to its account total. Each payment also
 registers a timer one minute after its event timestamp. An event-time
-timer fires when the watermark reaches the timer's timestamp.
+timer fires when the watermark reaches the timer's timestamp. If the
+timestamp is already at or behind the current watermark, the timer fires
+when the next advancing watermark arrives.
 
 ```ts
 import {
@@ -285,7 +292,13 @@ the JavaScript heap between state calls. Each handle operation reads the value
 it needs from disk, and updates are written atomically. Map state reads and
 writes single entries. Adding to list state, or to a list in map state as
 window and join buffers do, writes only the new items, so it costs the same
-however long the list is. What stays in memory:
+however long the list is.
+
+Each keyed value or map entry uses a file. For workloads with many small
+keys, compare disk I/O and restore time with the heap backend when choosing
+a state backend.
+
+Memory use varies with checkpoint activity.
 
 - **Between checkpoints:** an index of the keys that have state and the names
   of their states, but no state values. After a checkpoint is stored, the

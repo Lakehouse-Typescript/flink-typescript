@@ -140,6 +140,10 @@ find a task in the [guides](README.md#guides).
 
 - [x] Keyed and non-keyed pattern stages with event filters, strict and relaxed contiguity, and alternative matches
 - [x] Event-time sequence bounds with checkpointed partial-match state and timer cleanup
+- [x] Exact, ranged, optional, and looping stages with greedy and stop conditions
+- [x] Immediate and interval-based exclusions with checkpointed deadlines
+- [x] Send timed-out partial matches and late records to typed side outputs
+- [x] After-match skip strategies with checkpointed match ordering and Flink reference cases
 
 ## Runtime
 

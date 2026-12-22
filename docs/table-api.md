@@ -61,8 +61,8 @@ import { collectSink, StreamExecutionEnvironment, TableEnvironment } from 'flink
 const env = new StreamExecutionEnvironment();
 const tables = TableEnvironment.create(env);
 const scores = tables.fromDataStream(env.fromElements(
-  { player: 'Ada', score: 9 },
-  { player: 'Lin', score: 12 },
+  { player: 'player-1', score: 9 },
+  { player: 'player-2', score: 12 },
 ));
 const leaders = scores.orderBy({
   by: [{ column: 'score', direction: 'desc', nulls: 'last' }, { column: 'player' }],
@@ -196,6 +196,23 @@ scalar comparisons,
 `[NOT] SIMILAR TO`, `IN`, `NOT`, `AND`, `OR`, and parentheses.
 Predicates can also appear in projections.
 
+### Numeric column types
+
+Declare numeric types when a column can contain whole-number floating-point
+values. The declaration carries through arithmetic, aggregates, and derived
+tables. Without a declaration, numeric types are inferred from the values.
+
+```ts
+tables.createTemporaryView('Measurements', measurements, {
+  columns: ['sensor', 'value'],
+  columnTypes: { value: 'DOUBLE' },
+});
+```
+
+Supported types are `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, and `DOUBLE`.
+Integer division follows SQL integer semantics. A `DOUBLE` column keeps
+floating-point division even when its current value is a whole number.
+
 ### JSON validation
 
 Use IS JSON to check whether a string contains a JSON value. VALUE accepts any
@@ -273,9 +290,10 @@ WHERE (price + fee) / 2 > 10
 ```
 
 Integer-valued JavaScript numbers and `bigint` values use integer arithmetic.
-Fractional numbers, decimal literals, and literals written with an exponent
-use floating-point arithmetic. Exponent literals must be within the finite
-JavaScript number range.
+SQL decimal literals such as `1.25` use exact decimal arithmetic and return
+`SqlDecimal` values. JavaScript fractional numbers and SQL literals written
+with an exponent use floating-point arithmetic. Exponent literals must be
+within the finite JavaScript number range.
 
 ### Scalar functions
 
@@ -352,8 +370,11 @@ last value used when a key appears more than once.
 array contains a SQL `NULL` entry. Repeated SQL-equal keys keep the first key
 position and use the last value.
 Regex functions accept common Java pattern syntax, including grouping,
-alternation, character classes, quantifiers, lookarounds, Unicode categories,
+alternation, character classes, quantifiers, Unicode categories,
 quoted literals with `\Q...\E`, and leading `(?i)`, `(?m)`, and `(?s)` flags.
+Simple literal lookarounds and word boundaries are also supported. General
+lookarounds and backreferences are outside the supported pattern syntax.
+Repeated searches that exceed the work limit raise a `TableQueryError`.
 `REGEXP(str, regex)` checks for a match; an empty or invalid dynamic pattern
 returns false. `REGEXP_COUNT` counts nonoverlapping matches. `REGEXP_EXTRACT`
 returns group 0 by default, while `REGEXP_EXTRACT_ALL` returns group 1 by default.
@@ -579,9 +600,12 @@ timestamps use millisecond precision.
 `yyyy-MM-dd HH:mm:ss` by default and Java `SimpleDateFormat` patterns when
 provided. `UNIX_TIMESTAMP()` returns the current epoch time in seconds for each
 row. `UNIX_TIMESTAMP(text[, pattern])` parses a UTC timestamp with Java
-`DateTimeFormatter` patterns and returns its epoch seconds; an unparseable
-value returns `Long.MIN_VALUE`. Null arguments return SQL `NULL`.
-`DATE_FORMAT(value, pattern)` uses Java `SimpleDateFormat` patterns.
+`SimpleDateFormat` patterns and returns its epoch seconds. Fractional seconds
+are truncated toward zero, and an unparseable value returns `Long.MIN_VALUE`.
+Null arguments return SQL `NULL`.
+`DATE_FORMAT(timestamp, pattern)` uses Java `DateTimeFormatter` patterns.
+The string overload parses `yyyy-MM-dd HH:mm:ss` and formats the result with
+Java `SimpleDateFormat` patterns.
 `TO_DATE(text[, pattern])` recognizes year, year-month, and full date values,
 as well as timestamp text, using `yyyy-MM-dd` as its default format.
 `TO_TIMESTAMP(text[, pattern])` uses `yyyy-MM-dd HH:mm:ss` by default and
@@ -590,6 +614,11 @@ first, with Flink's standard timestamp parser also accepting its standard
 date and timestamp forms. Date parsing uses UTC, and unrecognized input
 produces SQL `NULL`. `TO_DATE` patterns use Java `SimpleDateFormat` syntax,
 while `TO_TIMESTAMP` patterns use Java `DateTimeFormatter` syntax.
+Timestamp patterns support calendar quarters with `Q` and `q` and
+day-of-year fields with `D`. Localized quarter names use the host locale
+and Java 21 locale data. Use `g` for a modified Julian day, `A` for
+milliseconds of day, `N` for nanoseconds of day, and `n` for nanoseconds
+of second. Parsed timestamps retain millisecond precision.
 `TIMESTAMPADD(unit, amount, value)` adds an integer number of `YEAR`,
 `QUARTER`, `MONTH`, `WEEK`, `DAY`, `HOUR`, `MINUTE`, or `SECOND` units.
 `TIMESTAMPDIFF(unit, start, end)` returns the signed number of whole units
@@ -664,6 +693,12 @@ defaults to `ALL` and `RESPECT NULLS`; use `DISTINCT` for one copy of each
 value, or `IGNORE NULLS` to skip SQL `NULL` values. The input stream controls
 array order. It supports `FILTER (WHERE ...)` and grouped, windowed, and `OVER`
 aggregation.
+
+Retractions remove the earliest matching occurrence. With `DISTINCT`, each
+value appears at the position of its earliest remaining occurrence.
+Append-only inputs retain one occurrence per distinct value. Updating inputs
+retain occurrences for retractions. Keep the input change mode stable when
+restoring an `ARRAY_AGG(DISTINCT ...)` savepoint.
 
 `LISTAGG(expression [, separator])` joins non-null string values with the
 separator and returns `NULL` when no values remain. The separator defaults to
@@ -820,11 +855,27 @@ These expressions also work in filters, aggregate inputs, and ordering keys.
 
 Supported types include `BOOLEAN`, `STRING`, `CHAR(n)`, `VARCHAR(n)`,
 integer types, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `DATE`, and
-`TIMESTAMP(p)`. Decimal precision supports up to 15 digits and timestamps
+`TIMESTAMP(p)`. Decimal precision supports up to 38 digits and timestamps
 support millisecond precision. Dates and timestamps use JavaScript `Date`
 values in UTC. Integer casts return numbers through `INT` and bigints for
 `BIGINT`.
 Dates can also be used as grouping keys and with `MIN` and `MAX`.
+
+Decimal casts and decimal arithmetic return `SqlDecimal` values. Each value
+contains an integer `unscaled` coefficient, a `scale`, and a `precision`.
+Use `formatSqlDecimal` to display the value without losing precision.
+
+```ts
+import { formatSqlDecimal, sqlDecimal } from "flink-typescript";
+
+const amount = sqlDecimal("12345678901234567890.12", 22, 2);
+formatSqlDecimal(amount); // "12345678901234567890.12"
+```
+
+`sqlDecimal` accepts strings, numbers, bigints, and decimal values. Pass a
+string for values that need more precision than a JavaScript number can hold.
+Decimal values can be grouped, compared, aggregated, and checkpointed.
+For JSON responses, format decimal values as strings before serialization.
 
 ## SQL subquery predicates
 
@@ -1280,6 +1331,12 @@ Regular joins materialize their time columns, so a later temporal join needs
 a new probe view with an explicitly declared event-time column. A versioned
 side's time column is materialized in the join result. A null probe time produces
 no match and is retained by a left join.
+
+Versioned views can use deterministic SQL filters on primary-key columns.
+Place conditions on versioned values in the join's `ON` clause so they apply
+to the selected version. In the Table API, use the `matches` callback for
+these conditions. A Table API `where()` callback on a versioned input is
+treated as a filter whose key stability is unknown.
 Simple projections and filters preserve the key and event-time attributes,
 including when a view is named in a `WITH` clause. Column aliases rename those
 attributes along with the projected columns.

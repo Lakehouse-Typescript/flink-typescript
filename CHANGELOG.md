@@ -2,6 +2,15 @@
 
 ## 0.4.0 — 2026-12-16
 
+- Add sink delivery guarantee declarations and preflight requests on `sinkTo()`.
+- Add a replay-safe Elasticsearch bulk sink with bounded requests and stable document IDs.
+- Add CEP repetition, exclusions, after-match skip strategies, and typed side
+  outputs for late records and timed-out partial matches.
+- Fire overdue event-time timers on the next advancing watermark, following Flink.
+- Support exact SQL decimals up to 38 digits. Decimal results now use
+  `SqlDecimal` values, including decimal literals, with `formatSqlDecimal` for
+  display.
+- Align interval join cleanup with watermarks and route late inputs to typed side outputs.
 - Add event-time temporal joins for versioned tables and SQL `FOR SYSTEM_TIME AS OF`.
 - Add query-scoped SQL `WITH` expressions with column aliases and shared streams.
 - Add SQL `UNNEST` for arrays, multisets, maps, and ROW values, with ordinality

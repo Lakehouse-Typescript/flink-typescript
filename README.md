@@ -5,6 +5,9 @@ Flink's DataStream model. Group events by key, summarize them over time
 windows, and send the results to a sink. Start in one process and use
 worker processes when you need to distribute the job.
 
+[Quick start](#quickstart) · [Guides](#guides) · [Development](#development) · [License](#license)
+
+
 Use the [Iceberg connector](docs/iceberg.md) to scan tables, follow new
 appends, or publish rows at checkpoints.
 Use the [Kafka connector](docs/kafka.md) to read topics with checkpointed
@@ -84,6 +87,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Resume a job or restore state after a graph change | [Checkpoints and savepoints](docs/checkpoints.md) |
 | Write a checkpointable source, split source, or two-phase commit sink | [Write sources and sinks](docs/extending.md) |
 | Read or write an Iceberg table | [Iceberg connector](docs/iceberg.md) |
+| Write stream records to Elasticsearch | [Elasticsearch bulk sink](docs/elasticsearch.md) |
 | Read or write Kafka records | [Kafka connector](docs/kafka.md) |
 | Detect a sequence of events | [Complex event processing](docs/cep.md) |
 | Project, filter, and aggregate rows with tables or SQL | [Table API and SQL](docs/table-api.md) |
@@ -125,8 +129,7 @@ npm run build
 
 - `npm test` builds the package and runs the Node.js test suite.
 - `npm run typecheck` checks the TypeScript source and public API contracts.
-- `npm run format` formats source, tests, type tests, benchmarks, and
-  scripts with Biome.
+- `npm run format` formats source, tests, type tests, and scripts with Biome.
 - `npm run format:check` verifies formatting in CI.
 - `npm run lint` lints the same files with Biome.
 - `npm run check:docs` typechecks the examples in README.md and docs/

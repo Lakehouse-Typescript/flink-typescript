@@ -22,7 +22,9 @@ On this page
   work, such as I/O in `asyncWait()` or a sink, but adds no CPU: a
   CPU-bound keyed job at parallelism 4 in one process runs slower than at
   parallelism 1, because records also cross exchanges. To use more cores,
-  run a [worker group](workers.md), one process per worker.
+  run a [worker group](workers.md), one process per worker. Cross-process
+  serialization and coordination add overhead, so benchmark keyed jobs with
+  representative records before choosing a worker count.
 - **Records flow through async iterators.** Operators pull records rather
   than having them pushed. Chains of stateless operators at parallelism 1
   are fused and read synchronously where they can, but each operator

@@ -8,7 +8,7 @@ types and calls.
 
 | Import | Main exports |
 | --- | --- |
-| `flink-typescript` | Execution environment, streams, Table API, SQL, Kafka, CEP, windows, state, watermarks, sinks, checkpoints, and metrics |
+| `flink-typescript` | Execution environment, streams, Table API, SQL, Kafka, Elasticsearch, CEP, windows, state, watermarks, sinks, checkpoints, and metrics |
 | `flink-typescript/iceberg` | Iceberg table and REST catalog sources and sinks |
 | `flink-typescript/worker` | Local worker groups, job modules, scheduling, and remote worker relays |
 
@@ -20,6 +20,7 @@ types and calls.
 | `DataStream<T>` | `map()`, `flatMap()`, `filter()`, `filterSync()`, `union()`, `keyBy()`, `connect()`, `join()`, `coGroup()`, `sinkTo()`, `forEach()` |
 | `KeyedStream<K, T>` | `filterSync()`, `reduce()`, `reduceSync()`, `sum()`, `min()`, `max()`, `minBy()`, `maxBy()`, `countWindow()`, time-window methods, keyed `process()` |
 | `DataStreamSink<T>` | `setParallelism()` before execution. Read its return value from `result.sinks` after execution. Name a sink with `sinkTo(sink, name)` |
+| `elasticsearchSink(options)` | Buffered Elasticsearch bulk indexing with stable document IDs and replay-safe upserts |
 
 `mapSync()`, `filterSync()`, `keyBySync()`, keyed `reduceSync()`, and
 time-window `reduceSync()` accept callbacks that return values directly and
@@ -32,6 +33,7 @@ also accept promise-returning callbacks. See [Build a stream](streams.md).
 | --- | --- |
 | `TableEnvironment` | `create()`, `fromDataStream()`, `fromChangelogStream()`, `createTemporaryView()`, `from()`, `sqlQuery()`, `dropTemporaryView()` |
 | `Table<T>` | `where()`, `filter()`, `select()`, `selectColumns()`, `aggregate()`, `join()`, `leftJoin()`, `rightJoin()`, `fullJoin()`, `toDataStream()`, `toChangelogStream()` |
+| `SqlDecimal` | `sqlDecimal()`, `isSqlDecimal()`, `formatSqlDecimal()` |
 
 Tables bridge DataStreams to typed projections, filters, and aggregations.
 SQL supports `SELECT`, `WHERE`, equi-joins, `GROUP BY`, and `HAVING`. See
@@ -83,9 +85,13 @@ parallel subtasks. `collectSink()` gathers records from bounded jobs, while
 `forEachSink()` delivers records to a callback.
 `kafkaSink()` adapts a KafkaJS producer factory with batched writes and
 checkpoint barrier flushing. See the [Kafka connector guide](kafka.md).
-`Pattern.begin()` builds keyed event sequences. Use `next()`, `followedBy()`,
-`followedByAny()`, and `within()`, then `DataStream.match()` or
-`KeyedStream.match()` followed by `select()` to emit matches. See
+`Pattern.begin()` builds keyed event sequences and accepts an optional
+`AfterMatchSkipStrategy`. Use `next()`, `followedBy()`, `followedByAny()`,
+`notNext()`, `notFollowedBy()`, stage conditions and quantifiers,
+`inEventTime()`, and `within()`. Call `DataStream.match()` or
+`KeyedStream.match()` followed by `select()` to emit matches. Configure
+`sideOutputLateData()` and `sideOutputTimedOut()` before selecting, then read
+their typed tags with `getSideOutput()`. See
 [Complex event processing](cep.md).
 
 `WatermarkStrategy` builds bounded-out-of-orderness, monotonous, custom, and

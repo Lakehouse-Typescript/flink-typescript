@@ -285,14 +285,19 @@ fail with the copy or with an error of their own that wraps it, and
 either may report first. The group reports the error where the failure
 began, the first one that an exchange carried between workers.
 
-`cancel(reason)` asks every worker to stop. A worker that has not
+`await cancel(reason)` asks every worker to stop and waits for the local
+processes to exit. A worker that has not
 stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
 further `killTimeoutMs`. `completion` then rejects with the reason and
 says that the group did not stop in time. `close(reason)` skips the
 grace period and kills the worker processes at once. Worker processes
-are also killed when the submitting process exits, and a worker whose
-parent disappears without exiting cleanly, for example after SIGKILL,
-exits on its own after the cancel and kill timeouts.
+are also killed when the submitting process exits. A separate watchdog
+stops a local worker whose parent disappears, including when the job blocks
+its event loop. Its deadline is the sum of the cancel and kill timeouts.
+
+Local groups send heartbeats every 5 seconds and fail a silent worker after
+30 seconds. Set `heartbeatIntervalMs` and `heartbeatTimeoutMs` in the
+`submitWorkerGroup()` options to adjust these limits.
 
 Request/reply calls between workers, such as sink commits and source
 split requests, fail after `requestTimeoutMs`. Calls that wait for

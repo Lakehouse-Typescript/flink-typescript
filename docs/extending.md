@@ -306,6 +306,9 @@ function tableSink(): StreamSink<string, number> {
   let transaction: string[] = [];
   return {
     name: 'Table sink',
+    open() {
+      transaction = [];
+    },
     async write(records) {
       let count = 0;
       for await (const { value } of records) {
@@ -388,4 +391,6 @@ The sink skips empty transactions in its output, because a checkpoint
 can also complete before the first order arrives. To give each sink
 subtask its own writer, pass a `StreamSinkFactory` to `sinkTo()`; a
 checkpoint completes once every writer has prepared it.
+The runtime may reopen the same sink on a retry. Clear any uncommitted
+in-memory records in `open()` so replay starts with an empty buffer.
 [One writer per sink subtask](workers.md#run-one-writer-per-sink-subtask)

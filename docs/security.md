@@ -106,6 +106,11 @@ send and how long it can wait.
 | Waiting connections per address | Half of the waiting connections, rounded up |
 | Open connections | Worker count plus `maxUnauthenticatedConnections`, set as the server's `maxConnections` |
 | Group registration | Every worker within `registrationTimeoutMs`, 60 seconds by default, or the group fails |
+| Failed registrations | 20 per address and 200 across the relay in each 60-second window |
+
+Once a failed-registration limit is reached, new registrations in that scope
+can proceed in the next window. Use long, randomly generated tokens and TLS
+when connecting across hosts.
 
 A connection counts as waiting from the moment the relay accepts it,
 including during its TLS handshake. The relay never turns a new
@@ -159,8 +164,9 @@ directories as trusted input.
   truncated files, not deliberate changes: anyone who can write the
   directory can write a new chunk and a manifest that names it.
   Manifests name chunks only by hex digest, so a manifest cannot point
-  outside the chunk directory. Savepoint files carry no digest; the
-  store checks only their structure.
+  outside the chunk directory. Current manifests and savepoints also carry
+  a SHA-256 digest of the serialized payload. Older files are checked for
+  structure and any available chunk digests.
 - **File permissions.** Checkpoint manifests and chunks, savepoint files,
   and lock files are created with mode `0600`, readable and writable by
   the owner only. The stores write them to a temporary file with a
@@ -220,6 +226,10 @@ constructor calls.
   `TableQueryError`. Chains of `AND` and `OR` are evaluated in a loop,
   so their length is bounded only by memory; bound the length of
   queries you accept from others.
+- **Regular expressions.** SQL regex functions use RE2 for general patterns,
+  which keeps matching time linear in the input length for a fixed pattern.
+  Repeated searches also have a work limit. Simple literal lookarounds,
+  boundaries, and single-character patterns use a separate fast path.
 
 `Table.selectColumns()` also defines columns as own properties and
 reads only a row's own properties, so a `__proto__` column is copied as

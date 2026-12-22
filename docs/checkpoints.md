@@ -69,6 +69,22 @@ object, fails with an error instead of finishing without records.
 - Use transactional or idempotent sink commits for exactly-once output.
   A logging sink can print a record again if recovery replays it.
 
+Sinks can declare a delivery capability with `deliveryGuarantee`. Request the
+capability on `sinkTo()` to have the runtime check it before opening sources.
+An exactly-once request also requires checkpointing. Put the declaration on a
+sink factory when it creates parallel writers. The declaration is the sink's
+contract for replay and commit behavior.
+
+```js
+stream.sinkTo(checkpointedSink, {
+  deliveryGuarantee: 'exactly-once',
+});
+```
+
+The [Iceberg checkpointed sink](iceberg.md#choose-a-sink) declares
+exactly-once delivery. `executionPlan()` includes both the declared capability
+and any requested guarantee for each sink.
+
 ### What a checkpoint captures
 
 1. The runtime gives the checkpoint an ID. Each source reader marks a
@@ -149,11 +165,10 @@ env.enableCheckpointing({
 ```
 
 With a tolerance, an expired checkpoint is skipped and the next interval
-triggers a new one. A completed checkpoint resets the count. When a sink
-stages output for commits, the runtime cannot drop an expired checkpoint
-without losing that output, so the checkpoint stays pending and later
-checkpoints wait for it; if it never completes, the following expirations
-fail the job.
+triggers a new one. A completed checkpoint resets the count. If a sink has
+already staged output for an expired checkpoint, the runtime carries that
+output into the next completed checkpoint and commits it in checkpoint order.
+Recovery replays pending commits, so sink commit methods must be idempotent.
 
 Once an attempt fails, it starts no new checkpoint save and no sink
 commit. A save it already started can still land, so the restart waits
@@ -172,6 +187,10 @@ before publishing the manifest.
 The store keeps the manifests of the two newest checkpoints, and a copy of
 the newest at `<job>.checkpoint`. Between saves it keeps only content
 digests in memory, no state values.
+
+Current manifests and savepoints include a SHA-256 integrity digest.
+The reader also accepts older files that lack this digest. Use this release
+to restore files written in the current format.
 
 When a checkpoint commits sink output, the file store reuses the verified
 encodings of unchanged state between the prepared and completed phases.
@@ -369,6 +388,13 @@ contains separate negative-zero keys, restore reports them before opening
 the job. To rebuild that state, replay the source into a job using a fresh
 checkpoint directory. Coordinate the replay with downstream sinks so earlier
 output is accounted for.
+
+### Upgrade jobs that used sparse array keys
+
+A single-hole array now has its own key, distinct from an empty array. When an
+older checkpoint contains this key, restore identifies it before opening the
+job. Replay into a fresh checkpoint directory to rebuild the keyed state, and
+coordinate the replay with downstream sinks.
 
 ## Checkpoint a worker group
 

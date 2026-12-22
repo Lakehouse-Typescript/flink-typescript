@@ -1,5 +1,7 @@
 # Iceberg connector
 
+For a complete streaming example, see [Kafka orders to Iceberg](kafka-to-iceberg.md).
+
 Read an Iceberg table once, follow new appends as snapshots arrive,
 or write to a table from a stream. Use `iceberg-typescript` to open
 the table or connect to a REST catalog. Use `flink-typescript/iceberg`
@@ -56,7 +58,7 @@ try {
   ).sinkTo(icebergCheckpointedAppendSink(table, {
     jobId: 'purchases',
     sinkId: 'purchase-table',
-  }));
+  }), { deliveryGuarantee: 'exactly-once' });
   await write.execute('purchases');
 
   const read = new StreamExecutionEnvironment();
@@ -181,9 +183,8 @@ completed snapshot range saved in the checkpoint.
 
 Given an open `LocalTable` named `table`, this job prints rows from
 future appends until you press Ctrl+C. The adapter passes the job's
-cancellation signal through to `LocalTable.refresh({ signal })`, which
-needs iceberg-typescript 0.4.0 or later. With an earlier version, call
-`table.refresh()` without the signal.
+cancellation signal through to `LocalTable.refresh({ signal })`.
+Iceberg TypeScript 0.4.0 and later support cancellation during refresh.
 
 ```ts
 import type { LocalTable } from 'iceberg-typescript/table';
@@ -193,12 +194,7 @@ import { icebergTableContinuousAppendSource } from 'flink-typescript/iceberg';
 declare const table: LocalTable;
 const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
 const stop = new AbortController();
-const sourceTable = {
-  metadata: table.metadata,
-  refresh: (signal?: AbortSignal) => table.refresh({ signal }),
-};
-
-env.fromSource(icebergTableContinuousAppendSource(sourceTable, {
+env.fromSource(icebergTableContinuousAppendSource(table, {
   branch: 'main',
   startingStrategy: 'latest-exclusive',
   pollIntervalMs: 1_000,
@@ -276,3 +272,17 @@ on, to stay in the table until the first checkpoint completes. If
 they expire first, recovery fails with
 `IncompleteIcebergSinkCheckpointHistoryError` instead of risking a
 second publication.
+
+## Check process recovery
+
+The local Iceberg recovery check stops a writer before and after publication,
+then verifies every ID after a separate process resumes from the checkpoint.
+Build first and set the row count to scale the workload.
+
+```sh
+npm run build
+FLINK_ICEBERG_RECOVERY_ROWS=100000 \
+  node --test test/iceberg-process-recovery.test.mjs
+```
+
+The default is 12 rows per scenario, and the check supports up to 2,000,000.

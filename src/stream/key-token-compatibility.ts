@@ -1,4 +1,5 @@
 import { EventLoopSlicer } from "./event-loop-slicer.js";
+import { keyedValueToken } from "./managed-state.js";
 import {
 	checkpointStateHeader,
 	deferredCheckpointEntries,
@@ -81,6 +82,18 @@ function* checkKeyMap(
 			if (normalized !== token) {
 				throw new Error(
 					"Checkpoint contains legacy negative-zero keys. Migrate the keyed state before restoring it.",
+				);
+			}
+		}
+		if (
+			typeof token === "string" &&
+			token.includes("array:[]") &&
+			"key" in keyed
+		) {
+			const current = keyedValueToken(keyed.key);
+			if (current !== token && current.includes("array:[hole]")) {
+				throw new Error(
+					"Checkpoint contains legacy single-hole array keys. Migrate the keyed state before restoring it.",
 				);
 			}
 		}

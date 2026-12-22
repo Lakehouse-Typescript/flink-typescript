@@ -631,11 +631,13 @@ export function jsonPathSliceIndexes(
 function selectFilterPath(
 	root: unknown,
 	selectors: readonly JsonPathFilterSelector[],
+	readJsonNumber: JsonNumberText,
 ): unknown {
 	let values: unknown[] = [root];
 	for (const selector of selectors) {
 		const next: unknown[] = [];
 		for (const value of values) {
+			if (readJsonNumber(value) !== undefined) continue;
 			if (selector.kind === "property") {
 				if (
 					value !== null &&
@@ -678,9 +680,9 @@ function selectFilterPath(
 				))
 					next.push(value[index]);
 			} else if (selector.kind === "recursiveWildcard") {
-				collectFilterDescendants(value, undefined, next, 0);
+				collectFilterDescendants(value, undefined, next, 0, readJsonNumber);
 			} else {
-				collectFilterDescendants(value, selector.name, next, 0);
+				collectFilterDescendants(value, selector.name, next, 0, readJsonNumber);
 			}
 		}
 		values = next;
@@ -694,17 +696,32 @@ function collectFilterDescendants(
 	property: string | undefined,
 	output: unknown[],
 	depth: number,
+	readJsonNumber: JsonNumberText,
 ): void {
-	if (depth > 512) return;
+	if (depth > 512 || readJsonNumber(value) !== undefined) return;
 	if (Array.isArray(value)) {
+		if (property === undefined) output.push(...value);
 		for (const child of value) {
-			if (property === undefined) output.push(child);
-			collectFilterDescendants(child, property, output, depth + 1);
+			collectFilterDescendants(
+				child,
+				property,
+				output,
+				depth + 1,
+				readJsonNumber,
+			);
 		}
 	} else if (value !== null && typeof value === "object") {
-		for (const [name, child] of Object.entries(value)) {
-			if (property === undefined || name === property) output.push(child);
-			collectFilterDescendants(child, property, output, depth + 1);
+		if (property === undefined) output.push(...Object.values(value));
+		else if (Object.hasOwn(value, property))
+			output.push((value as Record<string, unknown>)[property]);
+		for (const child of Object.values(value)) {
+			collectFilterDescendants(
+				child,
+				property,
+				output,
+				depth + 1,
+				readJsonNumber,
+			);
 		}
 	}
 }
@@ -730,6 +747,7 @@ function evaluateFilterValue(
 			return selectFilterPath(
 				value.root === "CURRENT" ? current : root,
 				value.selectors,
+				readJsonNumber,
 			);
 	}
 }
@@ -739,7 +757,12 @@ function compareFilterValues(
 	left: unknown,
 	right: unknown,
 	readJsonNumber: JsonNumberText,
+	mode: "STRICT" | "LAX",
 ): boolean {
+	if (mode === "LAX") {
+		if (left === undefined) left = null;
+		if (right === undefined) right = null;
+	}
 	if (operator === "==" || operator === "=" || operator === "===")
 		return equalJsonValues(left, right, readJsonNumber);
 	if (operator === "!=" || operator === "!==" || operator === "<>")
@@ -764,6 +787,12 @@ function compareFilterValues(
 		);
 	}
 	if (operator === "empty") {
+		if (
+			left == null ||
+			numberText(left, readJsonNumber) !== undefined ||
+			(typeof left !== "string" && typeof left !== "object")
+		)
+			return false;
 		const isEmpty =
 			typeof left === "string"
 				? left.length === 0
@@ -829,6 +858,7 @@ function evaluateFilterExpression(
 	current: unknown,
 	root: unknown,
 	readJsonNumber: JsonNumberText,
+	mode: "STRICT" | "LAX",
 ): boolean {
 	switch (expression.kind) {
 		case "value": {
@@ -848,6 +878,7 @@ function evaluateFilterExpression(
 				current,
 				root,
 				readJsonNumber,
+				mode,
 			);
 		case "and":
 			return (
@@ -856,12 +887,14 @@ function evaluateFilterExpression(
 					current,
 					root,
 					readJsonNumber,
+					mode,
 				) &&
 				evaluateFilterExpression(
 					expression.right,
 					current,
 					root,
 					readJsonNumber,
+					mode,
 				)
 			);
 		case "or":
@@ -871,12 +904,14 @@ function evaluateFilterExpression(
 					current,
 					root,
 					readJsonNumber,
+					mode,
 				) ||
 				evaluateFilterExpression(
 					expression.right,
 					current,
 					root,
 					readJsonNumber,
+					mode,
 				)
 			);
 		case "compare":
@@ -885,6 +920,7 @@ function evaluateFilterExpression(
 				evaluateFilterValue(expression.left, current, root, readJsonNumber),
 				evaluateFilterValue(expression.right, current, root, readJsonNumber),
 				readJsonNumber,
+				mode,
 			);
 	}
 }
@@ -894,6 +930,13 @@ export function evaluateJsonPathFilter(
 	current: unknown,
 	root: unknown,
 	readJsonNumber: JsonNumberText,
+	mode: "STRICT" | "LAX",
 ): boolean {
-	return evaluateFilterExpression(expression, current, root, readJsonNumber);
+	return evaluateFilterExpression(
+		expression,
+		current,
+		root,
+		readJsonNumber,
+		mode,
+	);
 }

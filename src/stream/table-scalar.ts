@@ -1,8 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+	decimalArithmetic,
+	decimalFromNumeric,
+	formatSqlDecimal,
+	isSqlDecimal,
+	roundSqlDecimal,
+	signSqlDecimal,
+} from "./sql-decimal.js";
+import {
 	formatSqlDateTime,
+	formatSqlDateString,
 	parseSqlDate,
 	parseSqlTimestamp,
+	parseSqlUnixTimestamp,
 } from "./table-date-format.js";
 import { extractSqlDatePart } from "./table-date-time.js";
 import { serializeSqlJson } from "./table-json.js";
@@ -240,6 +250,7 @@ function ascii(value: string): number {
 }
 
 function numeric(value: unknown): number | bigint {
+	if (isSqlDecimal(value)) return Number(formatSqlDecimal(value));
 	if (typeof value !== "number" && typeof value !== "bigint")
 		throw new TableQueryError("Expected a number");
 	return value;
@@ -532,8 +543,12 @@ function evaluateSqlDateTimeScalar(
 	args: readonly unknown[],
 ): unknown {
 	if (datePartFunctions.has(name)) return extractSqlDatePart(name, args[0]);
-	if (name === "DATE_FORMAT")
-		return formatSqlDateTime(args[0], string(args[1]));
+	if (name === "DATE_FORMAT") {
+		const pattern = string(args[1]);
+		return typeof args[0] === "string"
+			? formatSqlDateString(args[0], pattern)
+			: formatSqlDateTime(args[0], pattern);
+	}
 	if (name === "TO_DATE")
 		return parseSqlDate(
 			string(args[0]),
@@ -553,17 +568,15 @@ function evaluateSqlDateTimeScalar(
 		return formatSqlDateTime(
 			new Date(milliseconds),
 			args.length > 1 ? string(args[1]) : "yyyy-MM-dd HH:mm:ss",
+			"simple-date-format",
 		);
 	}
 	if (name === "UNIX_TIMESTAMP") {
 		if (!args.length) return Math.floor(Date.now() / 1000);
-		const timestamp = parseSqlTimestamp(
+		return parseSqlUnixTimestamp(
 			string(args[0]),
 			args.length > 1 ? string(args[1]) : undefined,
 		);
-		return timestamp
-			? Math.floor(timestamp.getTime() / 1000)
-			: -9223372036854775808n;
 	}
 	if (currentDateTimeFunctions.has(name)) return currentSqlDateTime(name);
 	return undefined;
@@ -1473,6 +1486,56 @@ function evaluateSqlCollectionFunction(
 }
 
 /** Evaluates a scalar function after the parser checks its argument count. */
+const noDecimalResult = Symbol("no decimal result");
+
+function evaluateDecimalScalar(
+	name: string,
+	args: readonly unknown[],
+): unknown {
+	const decimal = args[0];
+	if (isSqlDecimal(decimal)) {
+		switch (name) {
+			case "ABS":
+				return decimal.unscaled < 0n
+					? { ...decimal, unscaled: -decimal.unscaled }
+					: decimal;
+			case "SIGN":
+				return signSqlDecimal(decimal);
+			case "CEIL":
+			case "CEILING":
+				return roundSqlDecimal(decimal, 0, "ceil");
+			case "FLOOR":
+				return roundSqlDecimal(decimal, 0, "floor");
+			case "ROUND":
+			case "TRUNCATE":
+				return roundSqlDecimal(
+					decimal,
+					args.length > 1 ? integer(args[1]) : 0,
+					name === "ROUND" ? "round" : "truncate",
+				);
+			case "MOD": {
+				const other = args[1];
+				if (
+					!isSqlDecimal(other) &&
+					typeof other !== "number" &&
+					typeof other !== "bigint"
+				)
+					throw new TableQueryError("Expected a number");
+				const divisor = isSqlDecimal(other) ? other : decimalFromNumeric(other);
+				if (divisor.unscaled === 0n)
+					throw new TableQueryError("Division by zero");
+				return decimalArithmetic("%", decimal, divisor);
+			}
+		}
+	}
+	if (name === "MOD" && isSqlDecimal(args[1])) {
+		const first = numeric(args[0]);
+		if (args[1].unscaled === 0n) throw new TableQueryError("Division by zero");
+		return decimalArithmetic("%", decimalFromNumeric(first), args[1]);
+	}
+	return noDecimalResult;
+}
+
 export function evaluateSqlScalar(
 	name: string,
 	args: readonly unknown[],
@@ -1543,12 +1606,18 @@ export function evaluateSqlScalar(
 	const hashAlgorithm = hashAlgorithms[name];
 	if (hashAlgorithm) return hash(args[0], hashAlgorithm);
 	if (name in math) {
-		const a = Number(numeric(args[0]));
-		const b = args.length > 1 ? Number(numeric(args[1])) : 0;
+		const approximate = (value: unknown) =>
+			isSqlDecimal(value)
+				? Number(formatSqlDecimal(value))
+				: Number(numeric(value));
+		const a = approximate(args[0]);
+		const b = args.length > 1 ? approximate(args[1]) : 0;
 		return name === "LOG" && args.length === 1
 			? Math.log(a)
 			: math[name]!(a, b);
 	}
+	const decimalResult = evaluateDecimalScalar(name, args);
+	if (decimalResult !== noDecimalResult) return decimalResult;
 	if (
 		[
 			"ABS",

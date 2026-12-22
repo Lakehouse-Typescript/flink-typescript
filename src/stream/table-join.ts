@@ -1,4 +1,5 @@
 import type { DataStream } from "./data-stream.js";
+import { isSqlDecimal, type SqlDecimal } from "./sql-decimal.js";
 import {
 	keyedValueToken,
 	MapStateDescriptor,
@@ -14,14 +15,16 @@ import {
 import { readSqlColumn, TableQueryError } from "./table-sql.js";
 
 /** A scalar or tuple of scalars used for an equi-join. */
-export type TableJoinKey =
+type TableJoinScalar =
 	| string
 	| number
 	| bigint
+	| SqlDecimal
 	| boolean
 	| null
-	| undefined
-	| readonly (string | number | bigint | boolean | null | undefined)[];
+	| undefined;
+
+export type TableJoinKey = TableJoinScalar | readonly TableJoinScalar[];
 
 /** Keys and projection for a regular inner join. */
 export interface TableJoinOptions<
@@ -522,6 +525,7 @@ export function joinKey(
 	for (const part of parts) {
 		if (
 			part != null &&
+			!isSqlDecimal(part) &&
 			!["string", "number", "bigint", "boolean"].includes(typeof part)
 		) {
 			throw new TableQueryError("Join keys must contain scalar values");

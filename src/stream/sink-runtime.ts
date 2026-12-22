@@ -8,6 +8,7 @@ import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamSinkRegistration } from "./graph.js";
 import type {
 	SinkContext,
+	SinkDeliveryGuarantee,
 	SinkWriterContext,
 	StreamCheckpointBarrier,
 	StreamElement,
@@ -72,6 +73,7 @@ export function createSinkRegistration<T, TResult>(
 	sinkOrFactory: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
 	name: string,
 	inputPartitioner?: StreamSinkRegistration["inputPartitioner"],
+	requestedDeliveryGuarantee?: SinkDeliveryGuarantee,
 ): StreamSinkRegistration {
 	const factory = isStreamSinkFactory(sinkOrFactory)
 		? sinkOrFactory
@@ -83,6 +85,9 @@ export function createSinkRegistration<T, TResult>(
 		id,
 		sinkName: name,
 		stateKey: sinkOrFactory.stateKey ?? name,
+		...(sinkOrFactory.deliveryGuarantee && {
+			deliveryGuarantee: sinkOrFactory.deliveryGuarantee,
+		}),
 		parallelism: { value: 1 },
 		writerGroups: new Map(),
 	};
@@ -91,6 +96,10 @@ export function createSinkRegistration<T, TResult>(
 		nodeId,
 		name: sink.sinkName,
 		stateKey: sink.stateKey,
+		...(sink.deliveryGuarantee && {
+			deliveryGuarantee: sink.deliveryGuarantee,
+		}),
+		...(requestedDeliveryGuarantee && { requestedDeliveryGuarantee }),
 		get parallelism() {
 			return sink.parallelism.value;
 		},
@@ -119,6 +128,7 @@ interface SinkRegistrationRuntime<T, TResult> {
 	readonly id: number;
 	readonly sinkName: string;
 	readonly stateKey: string;
+	readonly deliveryGuarantee?: SinkDeliveryGuarantee;
 	readonly parallelism: { value: number };
 	/** Writer groups of the running executions, by execution ID. */
 	readonly writerGroups: Map<string, WriterGroup<T, TResult>>;

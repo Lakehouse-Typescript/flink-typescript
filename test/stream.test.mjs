@@ -83,12 +83,14 @@ test("executes transforms, timestamps, unions, keyed reduction, and two sinks", 
 			name: "records",
 			input: collectRegistration.nodeId,
 			parallelism: 1,
+			deliveryGuarantee: "at-least-once",
 		},
 		{
 			id: eachRegistration.id,
 			name: "observe",
 			input: eachRegistration.nodeId,
 			parallelism: 1,
+			deliveryGuarantee: "at-least-once",
 		},
 	]);
 

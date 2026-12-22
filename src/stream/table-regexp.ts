@@ -1,9 +1,22 @@
 import { TableQueryError } from "./table-query-error.js";
+import { createRequire } from "node:module";
+import type { RE2 } from "re2-wasm";
 
-type CompiledPattern = RegExp | null;
+type CompiledPattern = RE2 | RegExp | null;
+
+const require = createRequire(import.meta.url);
+let re2Constructor: typeof import("re2-wasm").RE2 | undefined;
+
+/** Load the WASM engine only when a query needs a general pattern. */
+function compileRe2(pattern: string, flags: string): RE2 {
+	re2Constructor ??= (require("re2-wasm") as typeof import("re2-wasm")).RE2;
+	return new re2Constructor(pattern, flags);
+}
 
 const patternCache = new Map<string, CompiledPattern>();
 const patternCacheLimit = 512;
+// Each RE2 search crosses the WASM boundary with the full input string.
+const maxRepeatedSearchWork = 8_000_000;
 const javaWord = String.raw`[\p{L}\p{Nd}_]`;
 const javaWordBoundary = `(?:(?<!${javaWord})(?=${javaWord})|(?<=${javaWord})(?!${javaWord}))`;
 const horizontalWhitespace = String.raw`\t\x20\u00A0\u1680\u180E\u2000-\u200A\u202F\u205F\u3000`;
@@ -103,8 +116,8 @@ function preparePattern(
 				index = end < 0 ? pattern.length : end + 1;
 				continue;
 			}
-			if (escapeCode === "A") translated += "(?<![\\s\\S])";
-			else if (escapeCode === "z") translated += "(?![\\s\\S])";
+			if (escapeCode === "A") translated += "\\A";
+			else if (escapeCode === "z") translated += "\\z";
 			else if (escapeCode === "Z")
 				translated +=
 					"(?=(?:\\r\\n|[\\n\\r\\u0085\\u2028\\u2029])?(?![\\s\\S]))";
@@ -139,6 +152,7 @@ function preparePattern(
 						: property;
 					translated += `\\${escapeCode}{${alias}}`;
 					index = end;
+					continue;
 				}
 			} else if (escapeCode === "x" && pattern[index + 2] === "{") {
 				const end = pattern.indexOf("}", index + 3);
@@ -147,6 +161,7 @@ function preparePattern(
 					const codePoint = pattern.slice(index + 3, end);
 					translated += `\\u{${codePoint}}`;
 					index = end;
+					continue;
 				}
 			} else if (!classDepth && escapeCode === "b")
 				translated += javaWordBoundary;
@@ -168,12 +183,35 @@ function preparePattern(
 }
 
 function compilePattern(pattern: string, global = false): CompiledPattern {
+	if (pattern.length > 65_536) return null;
 	const key = `${global ? "g" : ""}\0${pattern}`;
 	if (patternCache.has(key)) return patternCache.get(key)!;
 	let compiled: CompiledPattern = null;
 	try {
 		const prepared = preparePattern(pattern, global);
-		compiled = new RegExp(prepared.pattern, prepared.flags);
+		// These literal-only forms have bounded native matching work. RE2 handles
+		// general patterns and rejects unsupported backtracking features.
+		const literalLookaround =
+			/^\(\?(?:<[=!]|[=!])[A-Za-z0-9_ ]{1,32}\)[A-Za-z0-9_ ]{1,32}$/u.test(
+				pattern,
+			);
+		const literalBoundaries =
+			pattern.length <= 256 && /^(?:\\[bB]|[A-Za-z0-9_ ])+$/u.test(pattern);
+		// A single character or character class has no ambiguous repetitions.
+		const atom =
+			pattern.startsWith("(?:") && pattern.endsWith(")")
+				? pattern.slice(3, -1)
+				: pattern.startsWith("(") && pattern.endsWith(")")
+					? pattern.slice(1, -1)
+					: pattern;
+		const singleAtom =
+			/^(?:\.|\\[dDsSwW]|\[(?:[A-Za-z0-9 _-]|\\[dDsSwW]){1,64}\])[+*?]?$/u.test(
+				atom,
+			);
+		compiled =
+			literalLookaround || literalBoundaries || singleAtom
+				? new RegExp(prepared.pattern, prepared.flags)
+				: compileRe2(prepared.pattern, prepared.flags);
 	} catch {
 		compiled = null;
 	}
@@ -181,6 +219,68 @@ function compilePattern(pattern: string, global = false): CompiledPattern {
 	if (patternCache.size > patternCacheLimit)
 		patternCache.delete(patternCache.keys().next().value!);
 	return compiled;
+}
+
+function codePointOffsets(source: string): number[] {
+	const offsets = [0];
+	let offset = 0;
+	for (const character of source) {
+		offset += character.length;
+		offsets.push(offset);
+	}
+	return offsets;
+}
+
+// RE2 reports code-point offsets while SQL positions use UTF-16 offsets.
+function matchIndex(
+	regex: RE2 | RegExp,
+	source: string,
+	index: number,
+): number {
+	return regex instanceof RegExp
+		? index
+		: (codePointOffsets(source)[index] ?? source.length);
+}
+
+function* allMatches(
+	regex: RE2 | RegExp,
+	source: string,
+): Generator<{ values: readonly (string | undefined)[]; index: number }> {
+	const offsets =
+		regex instanceof RegExp ? undefined : codePointOffsets(source);
+	const searchLimit = offsets
+		? Math.max(
+				2,
+				Math.floor(maxRepeatedSearchWork / Math.max(1, source.length)),
+			)
+		: Number.POSITIVE_INFINITY;
+	let searches = 0;
+	let cursor = 0;
+	for (;;) {
+		if (++searches > searchLimit)
+			throw new TableQueryError(
+				"Regular expression matching exceeded the work limit",
+			);
+		regex.lastIndex = cursor;
+		const match = regex.exec(source);
+		if (!match) return;
+		const index = offsets
+			? (offsets[match.index] ?? source.length)
+			: match.index;
+		yield { values: match, index };
+		const text = match[0] ?? "";
+		if (offsets) {
+			cursor = match.index + Array.from(text).length;
+			if (!text) cursor++;
+			if (cursor >= offsets.length) return;
+		} else {
+			cursor = index + text.length;
+			if (!text) {
+				if (cursor >= source.length) return;
+				cursor += (source.codePointAt(cursor) ?? 0) > 0xffff ? 2 : 1;
+			}
+		}
+	}
 }
 
 function string(value: unknown): string {
@@ -248,7 +348,7 @@ export function evaluateSqlRegex(
 	if (name === "REGEXP") return regex.test(source);
 	if (name === "REGEXP_INSTR") {
 		const match = regex.exec(source);
-		return match ? match.index + 1 : 0;
+		return match ? matchIndex(regex, source, match.index) + 1 : 0;
 	}
 	if (name === "REGEXP_SUBSTR") return regex.exec(source)?.[0] ?? null;
 	if (name === "REGEXP_EXTRACT") {
@@ -269,14 +369,14 @@ export function evaluateSqlRegex(
 			return null;
 		regex.lastIndex = 0;
 		return Array.from(
-			source.matchAll(regex),
-			(match) => match[Number(index)] ?? null,
+			allMatches(regex, source),
+			(match) => match.values[Number(index)] ?? null,
 		);
 	}
 	if (name === "REGEXP_COUNT") {
 		regex.lastIndex = 0;
 		let count = 0;
-		for (const _match of source.matchAll(regex)) count++;
+		for (const _match of allMatches(regex, source)) count++;
 		return count;
 	}
 	if (name === "REGEXP_REPLACE") {
@@ -284,10 +384,10 @@ export function evaluateSqlRegex(
 		regex.lastIndex = 0;
 		let result = "";
 		let end = 0;
-		for (const match of source.matchAll(regex)) {
-			const start = match.index!;
+		for (const match of allMatches(regex, source)) {
+			const start = match.index;
 			result += source.slice(end, start) + replacement;
-			end = start + match[0].length;
+			end = start + (match.values[0]?.length ?? 0);
 		}
 		return result + source.slice(end);
 	}

@@ -324,7 +324,11 @@ test("co-process restores event timers and fires processing timers before input 
 	);
 });
 
-test("co-process fires a timer behind the current watermark after a late record", async () => {
+test("co-process fires an overdue timer on the next watermark", async () => {
+	let releaseRecord;
+	let releaseWatermark;
+	const afterWatermark = new Promise((resolve) => (releaseRecord = resolve));
+	const afterRecord = new Promise((resolve) => (releaseWatermark = resolve));
 	const transform = coProcessTransform(
 		() => ({
 			processElement1(value, callback, output) {
@@ -339,24 +343,31 @@ test("co-process fires a timer behind the current watermark after a late record"
 		() => 18,
 		"late-co-process-timer",
 	);
-	const output = await collect(
-		transform(
-			[
-				from([
-					{ kind: "watermark", timestamp: 5 },
-					{ value: "late", timestamp: 1 },
-				]),
-				from([{ kind: "watermark", timestamp: 5 }]),
-			],
-			context(),
-		),
-	);
-	assert.ok(
-		output.some(
-			(element) =>
-				element.value?.timestamp === 3 && element.value.watermark === 5,
-		),
-	);
+	async function* first() {
+		yield { kind: "watermark", timestamp: 5 };
+		await afterWatermark;
+		yield { value: "late", timestamp: 1 };
+		await afterRecord;
+		yield { kind: "watermark", timestamp: 6 };
+	}
+	async function* second() {
+		yield { kind: "watermark", timestamp: 5 };
+		await afterRecord;
+		yield { kind: "watermark", timestamp: 6 };
+	}
+	const output = [];
+	for await (const element of transform([first(), second()], context())) {
+		output.push(element);
+		if (element.kind === "watermark" && element.timestamp === 5)
+			releaseRecord();
+		if (element.value === "late") releaseWatermark();
+	}
+	assert.deepEqual(output.slice(0, 4), [
+		{ kind: "watermark", timestamp: 5 },
+		{ value: "late", timestamp: 1 },
+		{ value: { timestamp: 3, watermark: 6 }, timestamp: 3 },
+		{ kind: "watermark", timestamp: 6 },
+	]);
 });
 
 test("co-process forwards input side outputs and calls an absent timer callback safely", async () => {

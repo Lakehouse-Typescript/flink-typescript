@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	collectSink,
+	sqlDecimal,
 	StreamExecutionEnvironment,
 	TableEnvironment,
 	TableQueryError,
@@ -35,9 +36,12 @@ test("SQL arithmetic follows precedence, nulls and numeric precision", async () 
 	const cases = [
 		[
 			"SELECT 1+2*3 AS n, (1+2)*3 AS m, -7/2 AS q, 7/2.0 AS f",
-			[{ n: 7, m: 9, q: -3, f: 3.5 }],
+			[{ n: 7, m: 9, q: -3, f: sqlDecimal("3.5", 17, 6) }],
 		],
-		["SELECT 10-3-2 AS a, 20/2/2 AS b, +.5 * 2 AS c", [{ a: 5, b: 5, c: 1 }]],
+		[
+			"SELECT 10-3-2 AS a, 20/2/2 AS b, +.5 * 2 AS c",
+			[{ a: 5, b: 5, c: sqlDecimal(1, 13, 1) }],
+		],
 		[
 			"SELECT 9007199254740993 + 1 AS n, 9007199254740993 / 2 AS q",
 			[{ n: 9007199254740994n, q: 4503599627370496n }],

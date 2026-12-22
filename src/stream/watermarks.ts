@@ -6,7 +6,8 @@
 export interface WatermarkOutput {
 	/**
 	 * Advances the watermark to `timestamp`, and marks an idle input active.
-	 * A timestamp at or below the current watermark is ignored.
+	 * Timestamps at or below the current watermark leave its value unchanged.
+	 * Changes from one callback are forwarded in the order they occur.
 	 *
 	 * @throws RangeError when `timestamp` is neither a safe integer nor `Infinity`.
 	 */

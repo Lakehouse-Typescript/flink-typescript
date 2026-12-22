@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { isSqlDecimal } from "./sql-decimal.js";
+import type { SqlNumericType } from "./table-sql-number.js";
 import type { DataStream } from "./data-stream.js";
 import type { StreamExecutionEnvironment } from "./execution-environment.js";
 import type { MaybePromise } from "./types.js";
@@ -109,6 +111,47 @@ const windowBounds = new WeakMap<object, WindowBounds>();
 const eventTimeColumns = new WeakMap<object, string>();
 const orderedColumns = new WeakMap<object, string>();
 const sqlMultisetColumns = new WeakMap<object, ReadonlySet<string>>();
+const unsafeTemporalFilters = new WeakSet<object>();
+
+function withUnsafeTemporalFilter<Row extends object>(
+	table: Table<Row>,
+): Table<Row> {
+	unsafeTemporalFilters.add(table);
+	return table;
+}
+
+function inheritUnsafeTemporalFilter<Row extends object>(
+	table: Table<Row>,
+	source: object,
+): Table<Row> {
+	return unsafeTemporalFilters.has(source)
+		? withUnsafeTemporalFilter(table)
+		: table;
+}
+
+function validateTemporalVersionFilter(table: object): void {
+	if (unsafeTemporalFilters.has(table))
+		throw new TableQueryError(
+			"Temporal join versioned views require deterministic filters on primary-key columns",
+		);
+}
+
+function hasUnsafeSqlTemporalFilter(
+	query: ParsedSelectQuery,
+	view: TemporaryView,
+): boolean {
+	if (unsafeTemporalFilters.has(view.table as object)) return true;
+	if (!query.predicate) return false;
+	const keys = view.primaryKey;
+	return (
+		!keys ||
+		Boolean(query.subqueries || query.volatilePredicate) ||
+		!query.predicateColumns ||
+		query.predicateColumns.some(
+			(column) => !keys.includes(singleTableColumn(column, query.viewAlias)),
+		)
+	);
+}
 
 function withOrderedColumn<Row extends object>(
 	table: Table<Row>,
@@ -322,26 +365,30 @@ export class Table<Row extends object> {
 					}),
 					name,
 				);
-			return withOrderedColumn(
+			return withUnsafeTemporalFilter(
+				withOrderedColumn(
+					withEventTimeColumn(
+						withWindowBounds(
+							Table.fromChangelogStream(this.environment, changes),
+							windowBounds.get(this),
+						),
+						eventTimeColumns.get(this),
+					),
+					orderedColumns.get(this),
+				),
+			);
+		}
+		return withUnsafeTemporalFilter(
+			withOrderedColumn(
 				withEventTimeColumn(
 					withWindowBounds(
-						Table.fromChangelogStream(this.environment, changes),
+						new Table(this.environment, this.stream.filter(predicate, name)),
 						windowBounds.get(this),
 					),
 					eventTimeColumns.get(this),
 				),
 				orderedColumns.get(this),
-			);
-		}
-		return withOrderedColumn(
-			withEventTimeColumn(
-				withWindowBounds(
-					new Table(this.environment, this.stream.filter(predicate, name)),
-					windowBounds.get(this),
-				),
-				eventTimeColumns.get(this),
 			),
-			orderedColumns.get(this),
 		);
 	}
 
@@ -369,9 +416,15 @@ export class Table<Row extends object> {
 				}),
 				name,
 			);
-			return Table.fromChangelogStream(this.environment, changes);
+			return inheritUnsafeTemporalFilter(
+				Table.fromChangelogStream(this.environment, changes),
+				this,
+			);
 		}
-		return new Table(this.environment, this.stream.map(project, name));
+		return inheritUnsafeTemporalFilter(
+			new Table(this.environment, this.stream.map(project, name)),
+			this,
+		);
 	}
 
 	/**
@@ -417,36 +470,42 @@ export class Table<Row extends object> {
 		const ordered = orderedColumns.get(this);
 		const orderedColumn =
 			ordered && columns.includes(ordered as Column) ? ordered : undefined;
+		const inheritFilter = (table: Table<Pick<Row, Column>>) =>
+			inheritUnsafeTemporalFilter(table, this);
 		if (this.changes) {
-			return withOrderedColumn(
+			return inheritFilter(
+				withOrderedColumn(
+					withEventTimeColumn(
+						withWindowBounds(
+							Table.fromChangelogStream(
+								this.environment,
+								this.changes.mapSync(
+									(change) => ({ kind: change.kind, row: select(change.row) }),
+									"Table Select",
+								),
+							),
+							bounds,
+						),
+						timeColumn,
+					),
+					orderedColumn,
+				),
+			);
+		}
+		return inheritFilter(
+			withOrderedColumn(
 				withEventTimeColumn(
 					withWindowBounds(
-						Table.fromChangelogStream(
+						new Table(
 							this.environment,
-							this.changes.mapSync(
-								(change) => ({ kind: change.kind, row: select(change.row) }),
-								"Table Select",
-							),
+							this.stream.mapSync(select, "Table Select"),
 						),
 						bounds,
 					),
 					timeColumn,
 				),
 				orderedColumn,
-			);
-		}
-		return withOrderedColumn(
-			withEventTimeColumn(
-				withWindowBounds(
-					new Table(
-						this.environment,
-						this.stream.mapSync(select, "Table Select"),
-					),
-					bounds,
-				),
-				timeColumn,
 			),
-			orderedColumn,
 		);
 	}
 
@@ -483,7 +542,7 @@ export class Table<Row extends object> {
 						ordered.stream as unknown as DataStream<TableChange<Row>>,
 					);
 		if (time) eventTimeColumns.set(table, time);
-		return table;
+		return inheritUnsafeTemporalFilter(table, this);
 	}
 
 	/** Keep one row for each distinct value, tracking retractions when needed. */
@@ -495,7 +554,10 @@ export class Table<Row extends object> {
 					this.environment,
 					changes.mapSync((change) => change.row, "Distinct Rows"),
 				);
-		return withWindowBounds(result, windowBounds.get(this));
+		return inheritUnsafeTemporalFilter(
+			withWindowBounds(result, windowBounds.get(this)),
+			this,
+		);
 	}
 
 	/** Combine distinct rows from both tables. */
@@ -545,12 +607,15 @@ export class Table<Row extends object> {
 			all,
 			options,
 		);
-		return !this.isUpdating && !other.isUpdating && operation !== "except"
-			? new Table(
-					this.environment,
-					changes.mapSync((change) => change.row),
-				)
-			: Table.fromChangelogStream(this.environment, changes);
+		const result =
+			!this.isUpdating && !other.isUpdating && operation !== "except"
+				? new Table(
+						this.environment,
+						changes.mapSync((change) => change.row),
+					)
+				: Table.fromChangelogStream(this.environment, changes);
+		inheritUnsafeTemporalFilter(result, this);
+		return inheritUnsafeTemporalFilter(result, other);
 	}
 
 	/**
@@ -565,6 +630,8 @@ export class Table<Row extends object> {
 				TableChange<Record<string, unknown>>
 			>,
 			options,
+			undefined,
+			this.isUpdating,
 		);
 		const result = Table.fromChangelogStream(
 			this.environment,
@@ -572,14 +639,17 @@ export class Table<Row extends object> {
 		) as unknown as Table<TableAggregationResult<Row, Options>>;
 		const bounds = windowBounds.get(this);
 		const groups = new Set<string>(options.groupBy);
-		return withWindowBounds(
-			result,
-			bounds &&
-				!bounds.nullable &&
-				groups.has(bounds.start) &&
-				groups.has(bounds.end)
-				? bounds
-				: undefined,
+		return inheritUnsafeTemporalFilter(
+			withWindowBounds(
+				result,
+				bounds &&
+					!bounds.nullable &&
+					groups.has(bounds.start) &&
+					groups.has(bounds.end)
+					? bounds
+					: undefined,
+			),
+			this,
 		);
 	}
 
@@ -642,6 +712,7 @@ export class Table<Row extends object> {
 			throw new Error(
 				"Joined tables must belong to the same execution environment",
 			);
+		validateTemporalVersionFilter(other);
 		return temporalResult(
 			this,
 			temporalJoinTables(
@@ -678,7 +749,9 @@ export class Table<Row extends object> {
 			{ ...options, select },
 			kind,
 		);
-		return Table.fromChangelogStream(this.environment, changes);
+		const result = Table.fromChangelogStream(this.environment, changes);
+		inheritUnsafeTemporalFilter(result, this);
+		return inheritUnsafeTemporalFilter(result, other);
 	}
 
 	/** The stream of this table's rows, to attach sinks or operators to. */
@@ -708,6 +781,8 @@ export interface TemporaryViewOptions {
 	 * row reads as SQL NULL either way.
 	 */
 	readonly columns?: readonly string[];
+	/** SQL numeric types for columns whose JavaScript values can be ambiguous. */
+	readonly columnTypes?: Readonly<Record<string, SqlNumericType>>;
 	/** A virtual column containing the processing time in epoch milliseconds. */
 	readonly processingTimeColumn?: string;
 	/** A timestamp column whose stream supplies matching event-time watermarks. */
@@ -745,6 +820,7 @@ export interface SqlQueryOptions {
 interface TemporaryView {
 	readonly table: unknown;
 	readonly columns: ReadonlySet<string> | undefined;
+	readonly columnTypes?: ReadonlyMap<string, SqlNumericType>;
 	readonly multisetColumns?: ReadonlySet<string>;
 	readonly processingTimeColumn?: string;
 	readonly processingTimeSource?: unknown;
@@ -756,7 +832,59 @@ interface TemporaryView {
 interface PlannedSqlTable {
 	readonly table: Table<Record<string, unknown>>;
 	readonly columns: readonly string[] | undefined;
+	readonly columnTypes?: ReadonlyMap<string, SqlNumericType>;
 	readonly primaryKey?: readonly string[];
+}
+
+function sqlAggregateNumericType(
+	projection: SqlAggregateProjection,
+	types: ReadonlyMap<string, SqlNumericType> | undefined,
+): SqlNumericType | undefined {
+	if (projection.aggregate === "count") return "BIGINT";
+	if (
+		["stddev_pop", "stddev_samp", "var_pop", "var_samp"].includes(
+			projection.aggregate,
+		)
+	)
+		return "DOUBLE";
+	if (
+		!["sum", "avg", "min", "max", "first_value", "last_value"].includes(
+			projection.aggregate,
+		)
+	)
+		return undefined;
+	return (
+		projection.expression?.numericType?.() ??
+		(projection.column ? types?.get(projection.column) : undefined)
+	);
+}
+
+function sqlOutputColumnTypes(
+	query: ParsedSelectQuery,
+	view: TemporaryView,
+): ReadonlyMap<string, SqlNumericType> {
+	const result = new Map<string, SqlNumericType>();
+	if (query.projections === "*") {
+		for (const [column, type] of view.columnTypes ?? [])
+			result.set(query.join ? `${query.viewAlias}.${column}` : column, type);
+		return result;
+	}
+	for (const projection of query.projections) {
+		if ("star" in projection && projection.star) {
+			for (const [column, type] of view.columnTypes ?? [])
+				result.set(column, type);
+			continue;
+		}
+		const type =
+			"aggregate" in projection
+				? sqlAggregateNumericType(projection, query.numericTypes)
+				: (projection.expression?.numericType?.() ??
+					(!projection.coalesce
+						? query.numericTypes?.get(projection.column)
+						: undefined));
+		if (type) result.set(projection.alias, type);
+	}
+	return result;
 }
 
 function validateSqlOperatorOptions(
@@ -897,6 +1025,7 @@ function applySqlTemporalJoin(
 	const temporal = join.temporal!;
 	const rightTime = rightView.eventTimeColumn;
 	const primaryKey = rightView.primaryKey;
+	validateTemporalVersionFilter(rightView.table as object);
 	if (!rightTime || !primaryKey?.length)
 		throw new TableQueryError(
 			"Temporal join requires a versioned view with an event-time column and primary key",
@@ -938,6 +1067,7 @@ function applySqlTemporalJoin(
 				primaryKey.map((key) => {
 					const value = readSqlColumn(row, key);
 					if (
+						!isSqlDecimal(value) &&
 						typeof value !== "string" &&
 						typeof value !== "number" &&
 						typeof value !== "bigint" &&
@@ -982,12 +1112,13 @@ function temporalResult<Row extends object, Result extends object>(
 	left: Table<Row>,
 	changes: DataStream<TableChange<Result>>,
 ): Table<Result> {
-	return left.isUpdating
+	const table = left.isUpdating
 		? Table.fromChangelogStream(left.environment, changes)
 		: new Table(
 				left.environment,
 				changes.mapSync((change) => change.row, "Temporal Join Rows"),
 			);
+	return inheritUnsafeTemporalFilter(table, left);
 }
 
 function applySqlJoin(
@@ -1820,6 +1951,7 @@ export class TableEnvironment {
 			throw new Error(`Temporary view ${name} is already registered`);
 		}
 		let columns = viewColumns(options);
+		const columnTypes = viewColumnTypes(options?.columnTypes, columns);
 		const processingTimeColumn = options?.processingTimeColumn;
 		const eventTimeColumn = options?.eventTimeColumn;
 		const orderedColumn = options?.orderedColumn;
@@ -1892,6 +2024,7 @@ export class TableEnvironment {
 			this.views.set(normalizedName, {
 				table,
 				columns,
+				...(columnTypes.size && { columnTypes }),
 				...(primaryKey && { primaryKey: [...primaryKey] }),
 				...(inheritedMultisets && { multisetColumns: inheritedMultisets }),
 				...(timeColumn && { eventTimeColumn: timeColumn }),
@@ -1921,9 +2054,11 @@ export class TableEnvironment {
 					),
 				);
 		withSqlMultisetColumns(exposed, inheritedMultisets);
+		inheritUnsafeTemporalFilter(exposed, table);
 		this.views.set(normalizedName, {
 			table: exposed,
 			columns,
+			...(columnTypes.size && { columnTypes }),
 			...(primaryKey && { primaryKey: [...primaryKey] }),
 			...(inheritedMultisets && { multisetColumns: inheritedMultisets }),
 			processingTimeColumn,
@@ -2087,15 +2222,21 @@ export class TableEnvironment {
 			);
 		const table = this.planSqlQuery(query, options);
 		const primaryKey = this.sqlPrimaryKey(query);
-		return {
-			table: this.carrySqlOrder(
+		const result = this.carrySqlOrder(
+			query,
+			this.carrySqlEventTime(
 				query,
-				this.carrySqlEventTime(
-					query,
-					query.distinct ? table.distinct(options.distinct) : table,
-				),
+				query.distinct ? table.distinct(options.distinct) : table,
 			),
+		);
+		if (hasUnsafeSqlTemporalFilter(query, this.queryView(query)))
+			withUnsafeTemporalFilter(result);
+		else if (query.predicate && primaryKey)
+			unsafeTemporalFilters.delete(result);
+		return {
+			table: result,
 			columns: this.queryOutputColumns(query),
+			columnTypes: sqlOutputColumnTypes(query, this.queryView(query)),
 			...(primaryKey && { primaryKey }),
 		};
 	}
@@ -2523,6 +2664,7 @@ export class TableEnvironment {
 		const timeColumn = eventTimeColumns.get(planned.table);
 		if (timeColumn && (!columns || columns.includes(timeColumn)))
 			eventTimeColumns.set(table, timeColumn);
+		inheritUnsafeTemporalFilter(table, planned.table);
 		const primaryKey =
 			spec.fetch === undefined && spec.offset === 0
 				? input.kind === "select"
@@ -2626,6 +2768,13 @@ export class TableEnvironment {
 		drainWindowOnEnd = false,
 	): Table<Record<string, unknown>> {
 		const view = viewOverride ?? this.queryView(query);
+		if (query.numericTypes && view.columnTypes) {
+			for (const [column, type] of view.columnTypes) {
+				query.numericTypes.set(column, type);
+				query.numericTypes.set(`${query.viewAlias}.${column}`, type);
+				query.numericTypes.set(`${query.viewName}.${column}`, type);
+			}
+		}
 		if (query.rank) return this.planRankQuery(query, options, view);
 		if (query.rankings || query.qualify)
 			return this.planWindows(query, options, view);
@@ -2768,9 +2917,18 @@ export class TableEnvironment {
 			groupBy,
 			query.having?.aggregates ?? [],
 		);
-		const aggregates = parsed.map((projection) =>
-			tableAggregateProjection(projection, projection.alias),
-		);
+		const aggregates = parsed.map((projection) => {
+			const aggregate = tableAggregateProjection(projection, projection.alias);
+			const numericType = sqlAggregateNumericType(
+				projection,
+				query.numericTypes,
+			);
+			if (numericType) query.numericTypes?.set(projection.alias, numericType);
+			const inputType =
+				projection.expression?.numericType?.() ??
+				(projection.column && query.numericTypes?.get(projection.column));
+			return inputType ? { ...aggregate, numericType: inputType } : aggregate;
+		});
 		const { uid, parallelism } = options.aggregate ?? {};
 		const aggregation = {
 			groupBy,
@@ -2785,6 +2943,7 @@ export class TableEnvironment {
 						table.toChangelogStream(),
 						aggregation,
 						query.groupingSets,
+						table.isUpdating,
 					),
 				)
 			: table.aggregate(aggregation);
@@ -3711,6 +3870,7 @@ export class TableEnvironment {
 				),
 				multisets,
 			);
+			inheritUnsafeTemporalFilter(table, result.table);
 			const sourceTime = eventTimeColumns.get(result.table);
 			const timeColumn =
 				sourceTime &&
@@ -3735,6 +3895,16 @@ export class TableEnvironment {
 			const view = {
 				table,
 				columns: columns && new Set(columns),
+				...(result.columnTypes && {
+					columnTypes: projections
+						? new Map(
+								projections.flatMap(({ column, alias }) => {
+									const type = result.columnTypes?.get(column);
+									return type ? [[alias, type] as const] : [];
+								}),
+							)
+						: result.columnTypes,
+				}),
 				...(primaryKey && { primaryKey }),
 				...(multisets?.size && { multisetColumns: multisets }),
 				...(timeColumn && { eventTimeColumn: timeColumn }),
@@ -3836,6 +4006,31 @@ function viewColumns(
 		throw new TypeError("Temporary view columns must be non-empty strings");
 	}
 	return new Set(columns);
+}
+
+function viewColumnTypes(
+	types: TemporaryViewOptions["columnTypes"],
+	columns: ReadonlySet<string> | undefined,
+): ReadonlyMap<string, SqlNumericType> {
+	const result = new Map<string, SqlNumericType>();
+	if (types === undefined) return result;
+	if (!types || typeof types !== "object" || Array.isArray(types))
+		throw new TypeError("Temporary view column types must be an object");
+	for (const [column, type] of Object.entries(types)) {
+		if (
+			!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(column) ||
+			(columns && !columns.has(column))
+		)
+			throw new TypeError("Numeric type must name a declared SQL column");
+		if (
+			!["TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE"].includes(
+				type,
+			)
+		)
+			throw new TypeError(`Unsupported numeric type for ${column}`);
+		result.set(column, type);
+	}
+	return result;
 }
 
 function normalizeViewName(name: string): string {

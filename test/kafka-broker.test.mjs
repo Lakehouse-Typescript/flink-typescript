@@ -1,11 +1,38 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Kafka, logLevel } from "kafkajs";
 import {
 	kafkaParallelSource,
 	StreamExecutionEnvironment,
 } from "../dist/index.js";
+
+const NON_EMPTY_GROUP = 68;
+const GROUP_ID_NOT_FOUND = 69;
+
+async function deleteTestGroup(admin, groupId) {
+	const deadline = Date.now() + 15_000;
+	while (true) {
+		try {
+			await admin.deleteGroups([groupId]);
+			return;
+		} catch (error) {
+			if (error?.name !== "KafkaJSDeleteGroupsError" || !error.groups?.length)
+				throw error;
+			if (
+				error.groups.every(({ errorCode }) => errorCode === GROUP_ID_NOT_FOUND)
+			)
+				return;
+			if (
+				!error.groups.every(({ errorCode }) => errorCode === NON_EMPTY_GROUP) ||
+				Date.now() >= deadline
+			)
+				throw error;
+			await sleep(100);
+		}
+	}
+}
 
 test("Kafka broker restores a rescaled source behind committed offsets", {
 	skip: !process.env.KAFKA_BROKERS,
@@ -128,8 +155,11 @@ test("Kafka broker restores a rescaled source behind committed offsets", {
 		await Promise.allSettled(jobs.map(({ job }) => job.completion));
 		try {
 			if (created) {
-				await admin.deleteGroups([topic]);
-				await admin.deleteTopics({ topics: [topic] });
+				try {
+					await deleteTestGroup(admin, topic);
+				} finally {
+					await admin.deleteTopics({ topics: [topic] });
+				}
 			}
 		} finally {
 			await producer.disconnect();

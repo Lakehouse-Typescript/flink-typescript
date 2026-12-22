@@ -101,3 +101,115 @@ test("Kafka initial offset resolution closes the admin on invalid metadata", asy
 		assert.equal(client.calls.at(-1), "disconnect");
 	}
 });
+
+async function flushPromises() {
+	for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
+test("Kafka initial offsets retry coordinator changes before resolving", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const client = admin([{ partition: 0, low: "0", high: "10" }]);
+	const errors = [
+		"GROUP_LOAD_IN_PROGRESS",
+		"GROUP_COORDINATOR_NOT_AVAILABLE",
+		"NOT_COORDINATOR_FOR_GROUP",
+	];
+	let attempts = 0;
+	client.fetchOffsets = async () => {
+		const type = errors[attempts++];
+		if (type) throw Object.assign(new Error(type), { type });
+		return [{ topic: "orders", partitions: [{ partition: 0, offset: "4" }] }];
+	};
+	const result = initializeKafkaOffsets(
+		client,
+		"group",
+		["orders"],
+		false,
+		false,
+		() => true,
+	);
+	await flushPromises();
+	assert.equal(attempts, 1);
+	for (const [delay, expected] of [
+		[100, 2],
+		[200, 3],
+		[400, 4],
+	]) {
+		t.mock.timers.tick(delay - 1);
+		await flushPromises();
+		assert.equal(attempts, expected - 1);
+		t.mock.timers.tick(1);
+		await flushPromises();
+		assert.equal(attempts, expected);
+	}
+	assert.deepEqual(await result, [
+		{ topic: "orders", partition: 0, offset: "4" },
+	]);
+	assert.equal(client.calls.at(-1), "disconnect");
+});
+
+test("Kafka initial offsets stop retrying after the limit or a permanent error", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const type of [
+		"NOT_COORDINATOR_FOR_GROUP",
+		"GROUP_AUTHORIZATION_FAILED",
+	]) {
+		const client = admin([]);
+		const error = Object.assign(new Error(type), { type });
+		let attempts = 0;
+		client.fetchOffsets = async () => {
+			attempts++;
+			throw error;
+		};
+		const result = initializeKafkaOffsets(
+			client,
+			"group",
+			["orders"],
+			false,
+			false,
+			() => true,
+		);
+		const rejected = assert.rejects(result, (actual) => actual === error);
+		await flushPromises();
+		if (type === "NOT_COORDINATOR_FOR_GROUP") {
+			for (const delay of [100, 200, 400, 800, 1600, 3200]) {
+				t.mock.timers.tick(delay);
+				await flushPromises();
+			}
+		}
+		await rejected;
+		assert.equal(attempts, type === "NOT_COORDINATOR_FOR_GROUP" ? 7 : 1);
+		assert.equal(client.calls.at(-1), "disconnect");
+	}
+});
+
+test("Kafka initial offset retries stop on cancellation", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const client = admin([]);
+	const controller = new AbortController();
+	const reason = new Error("stop startup");
+	let attempts = 0;
+	client.fetchOffsets = async () => {
+		attempts++;
+		throw Object.assign(new Error("loading"), {
+			type: "GROUP_LOAD_IN_PROGRESS",
+		});
+	};
+	const result = initializeKafkaOffsets(
+		client,
+		"group",
+		["orders"],
+		false,
+		false,
+		() => true,
+		controller.signal,
+	);
+	const rejected = assert.rejects(result, (actual) => actual === reason);
+	await flushPromises();
+	controller.abort(reason);
+	await rejected;
+	t.mock.timers.tick(10_000);
+	await flushPromises();
+	assert.equal(attempts, 1);
+	assert.equal(client.calls.at(-1), "disconnect");
+});

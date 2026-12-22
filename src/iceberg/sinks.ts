@@ -54,6 +54,7 @@ export function icebergAppendSink<T extends object, TOptions, TResult>(
 ): StreamSink<T, TResult> {
 	return {
 		name: "Iceberg Append Sink",
+		deliveryGuarantee: "at-least-once",
 		async write(records, context) {
 			assertAppendSinkCheckpointingDisabled(context, "icebergAppendSink");
 			return table.append(valuesOnly(records, context.signal), options);
@@ -76,9 +77,21 @@ export interface RestIcebergAppendCatalog<
 	): Promise<TResult>;
 }
 
+/** A REST catalog that loads tables for {@link restIcebergAppendSink}. */
+export interface RestIcebergAppendTableLoader<
+	T extends object,
+	TIdentifier,
+	TOptions,
+	TResult,
+> {
+	loadTable(
+		identifier: TIdentifier,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<IcebergAppendTarget<T, TOptions, TResult>>;
+}
+
 /**
- * Append a bounded stream to a REST catalog table with a single
- * `catalog.append()` call that reads the rows as they arrive. Like
+ * Append a bounded stream to a REST catalog table as rows arrive. Like
  * {@link icebergAppendSink}, it fails when checkpointing is enabled; use
  * {@link restIcebergCheckpointedAppendSink} instead.
  */
@@ -88,19 +101,28 @@ export function restIcebergAppendSink<
 	TOptions,
 	TResult,
 >(
-	catalog: RestIcebergAppendCatalog<T, TIdentifier, TOptions, TResult>,
+	catalog:
+		| RestIcebergAppendCatalog<T, TIdentifier, TOptions, TResult>
+		| RestIcebergAppendTableLoader<T, TIdentifier, TOptions, TResult>,
 	identifier: TIdentifier,
 	options?: TOptions,
 ): StreamSink<T, TResult> {
 	return {
 		name: "REST Iceberg Append Sink",
+		deliveryGuarantee: "at-least-once",
 		async write(records, context) {
 			assertAppendSinkCheckpointingDisabled(context, "restIcebergAppendSink");
-			return catalog.append(
-				identifier,
-				valuesOnly(records, context.signal),
-				options,
-			);
+			if ("append" in catalog) {
+				return catalog.append(
+					identifier,
+					valuesOnly(records, context.signal),
+					options,
+				);
+			}
+			const table = await catalog.loadTable(identifier, {
+				signal: context.signal,
+			});
+			return table.append(valuesOnly(records, context.signal), options);
 		},
 	};
 }
@@ -745,6 +767,7 @@ function createCheckpointedSink<T extends object>(
 	return {
 		name: settings.name,
 		stateKey: settings.stateKey,
+		deliveryGuarantee: "exactly-once",
 		restoreState: (context) => restoreCheckpointedSinkState(settings, context),
 		async prepareCheckpoint(barrier, context) {
 			if (!context.checkpointingEnabled) {

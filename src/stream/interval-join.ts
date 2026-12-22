@@ -75,6 +75,8 @@ export class IntervalJoinedStreams<K, IN1, IN2> {
 export class IntervalJoinWindow<K, IN1, IN2> {
 	private lowerIsExclusive = false;
 	private upperIsExclusive = false;
+	private leftLateOutputTag: OutputTag<IN1> | undefined;
+	private rightLateOutputTag: OutputTag<IN2> | undefined;
 
 	/** @internal Created by the stream API, not by callers. */
 	constructor(
@@ -101,10 +103,23 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 		return this;
 	}
 
+	/** Send late left records to this side output on the joined stream. */
+	sideOutputLeftLateData(tag: OutputTag<IN1>): this {
+		this.leftLateOutputTag = tag;
+		return this;
+	}
+
+	/** Send late right records to this side output on the joined stream. */
+	sideOutputRightLateData(tag: OutputTag<IN2>): this {
+		this.rightLateOutputTag = tag;
+		return this;
+	}
+
 	/**
 	 * Calls `joinFunction` for each matching pair when the second record of
-	 * the pair arrives. Records wait in keyed state until the watermark passes the
-	 * last time they can match, and records behind the watermark are dropped.
+	 * the pair arrives. Records wait in keyed state until the watermark reaches the
+	 * last time they can match. Records behind the watermark go to their
+	 * configured side outputs, or are dropped when no output is configured.
 	 * Both inputs need timestamps; execution fails otherwise. The join runs at
 	 * parallelism 1 until `setParallelism()` is called on the returned stream.
 	 * Pass a factory to give each subtask its own function; a single one
@@ -153,6 +168,8 @@ export class IntervalJoinWindow<K, IN1, IN2> {
 			upperBound,
 			leftBufferDescriptor,
 			rightBufferDescriptor,
+			leftLateOutputTag: this.leftLateOutputTag,
+			rightLateOutputTag: this.rightLateOutputTag,
 		};
 		const createOperator = (): KeyedCoProcessFunction<K, IN1, IN2, OUT> =>
 			createIntervalJoinOperator(
@@ -175,6 +192,8 @@ interface IntervalJoinSettings<IN1, IN2> {
 	readonly upperBound: number;
 	readonly leftBufferDescriptor: MapStateDescriptor<number, IN1[]>;
 	readonly rightBufferDescriptor: MapStateDescriptor<number, IN2[]>;
+	readonly leftLateOutputTag: OutputTag<IN1> | undefined;
+	readonly rightLateOutputTag: OutputTag<IN2> | undefined;
 }
 
 function createIntervalJoinOperator<K, IN1, IN2, OUT>(
@@ -214,7 +233,11 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 		},
 		processElement1: async (left, context, output) => {
 			const record = openRecord(context);
-			if (!record) return;
+			if (!record) {
+				if (settings.leftLateOutputTag)
+					context.output(settings.leftLateOutputTag, left);
+				return;
+			}
 			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
 			appendBuffer(leftBuffer, timestamp, left);
 			indexes.left.add(timestamp);
@@ -236,7 +259,11 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 		},
 		processElement2: async (right, context, output) => {
 			const record = openRecord(context);
-			if (!record) return;
+			if (!record) {
+				if (settings.rightLateOutputTag)
+					context.output(settings.rightLateOutputTag, right);
+				return;
+			}
 			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
 			appendBuffer(rightBuffer, timestamp, right);
 			indexes.right.add(timestamp);
@@ -263,18 +290,11 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 			if (!leftBuffer || !rightBuffer) {
 				throw new Error("Interval join state is not open");
 			}
-			const deadline = addTimestamp(timestamp, -1);
-			const leftTimestamp =
-				upperBound > 0 ? addTimestamp(deadline, -upperBound) : deadline;
-			const rightTimestamp =
-				lowerBound < 0 ? addTimestamp(deadline, lowerBound) : deadline;
-			leftBuffer.remove(leftTimestamp);
-			rightBuffer.remove(rightTimestamp);
 			const indexes = timestampIndexes.get(
 				keyedValueToken(context.getCurrentKey()),
 			);
-			indexes?.left.remove(leftTimestamp);
-			indexes?.right.remove(rightTimestamp);
+			removeJoinBuckets(leftBuffer, indexes?.left, timestamp, upperBound);
+			removeJoinBuckets(rightBuffer, indexes?.right, timestamp, -lowerBound);
 		},
 		close: () => joinFunction.close?.(),
 	};
@@ -418,11 +438,24 @@ function cleanupDeadline(
 	timestamp: number,
 	relativeUpperBound: number,
 ): number {
-	const deadline =
-		relativeUpperBound > 0
-			? addTimestamp(timestamp, relativeUpperBound)
-			: timestamp;
-	return addTimestamp(deadline, 1);
+	return addTimestamp(timestamp, Math.max(0, relativeUpperBound));
+}
+
+function removeJoinBuckets<T>(
+	buffer: MapState<number, T[]>,
+	index: SortedTimestampIndex | undefined,
+	timer: number,
+	relativeUpperBound: number,
+): void {
+	const timestamp = timer - Math.max(0, relativeUpperBound);
+	// Older checkpoints scheduled cleanup one millisecond after the deadline.
+	// Records at the current watermark also wait for the next one.
+	for (const candidate of [timestamp, timestamp - 1]) {
+		if (!Number.isSafeInteger(candidate)) continue;
+		const normalized = candidate === 0 ? 0 : candidate;
+		buffer.remove(normalized);
+		index?.remove(normalized);
+	}
 }
 
 function effectiveBound(bound: number, adjustment: -1 | 0 | 1): number {

@@ -2,8 +2,18 @@ import type {
 	KeyedProcessFunction,
 	KeyedTimerService,
 } from "./keyed-process-function.js";
-import { ValueStateDescriptor, type ValueState } from "./managed-state.js";
+import {
+	ownedValueState,
+	ValueStateDescriptor,
+	type ValueState,
+} from "./managed-state.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { DataStream } from "./data-stream.js";
+import {
+	compareDecimalDifference,
+	isSqlDecimal,
+	type SqlDecimal,
+} from "./sql-decimal.js";
 import {
 	createOverAccumulator,
 	assertTableChange,
@@ -180,7 +190,7 @@ function createOverProcessor(
 	}
 	return {
 		open(context) {
-			state = context.getState(descriptor);
+			state = ownedValueState(context, descriptor);
 		},
 		processElement(change, context, output) {
 			validateOverInput(change, projections);
@@ -202,9 +212,8 @@ function createOverProcessor(
 						);
 				}
 				current.lastOrderRow = {
-					[window.orderBy.column]: readSqlColumn(
-						change.row,
-						window.orderBy.column,
+					[window.orderBy.column]: cloneCheckpointState(
+						readSqlColumn(change.row, window.orderBy.column),
 					),
 				};
 				timers.registerEventTimeTimer(endTimer);
@@ -231,7 +240,7 @@ function createOverProcessor(
 			if (!Number.isSafeInteger(current.nextOrdinal))
 				throw new TableQueryError("OVER sequence exhausted");
 			current.pending.push({
-				row: change.row,
+				row: cloneCheckpointState(change.row),
 				timestamp: context.timestamp,
 				ordinal: current.nextOrdinal++,
 			});
@@ -340,7 +349,7 @@ function createOverFlusher(
 		}
 		function emitEntry(entry: Entry): void {
 			const values = overAccumulatorResult(current.accumulator, aggregates);
-			const row = { ...entry.row, ...values };
+			const row = { ...cloneCheckpointState(entry.row), ...values };
 			const timestamp =
 				mode === "event" ? orderTime(entry.row, window) : entry.timestamp;
 			emit(row, timestamp);
@@ -437,6 +446,19 @@ function inRange(previous: Row, current: Row, window: SqlOverWindow): boolean {
 		!(typeof a === "number" && typeof b === "number")
 	)
 		throw new TableQueryError("Interval RANGE requires time values");
+	if (isSqlDecimal(a) || isSqlDecimal(b)) {
+		const numeric = (value: unknown): value is number | bigint | SqlDecimal =>
+			isSqlDecimal(value) ||
+			typeof value === "bigint" ||
+			(typeof value === "number" && Number.isFinite(value));
+		if (!numeric(a) || !numeric(b))
+			throw new TableQueryError(
+				"Bounded RANGE requires numeric or time values",
+			);
+		return window.orderBy.descending
+			? compareDecimalDifference(a, b, offset) <= 0
+			: compareDecimalDifference(b, a, offset) <= 0;
+	}
 	if (
 		(typeof a !== "number" && typeof a !== "bigint") ||
 		(typeof b !== "number" && typeof b !== "bigint")

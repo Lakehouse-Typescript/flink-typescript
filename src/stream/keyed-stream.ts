@@ -6,7 +6,7 @@ import {
 } from "./async-io.js";
 import type { AsyncFunction, AsyncWaitOptions } from "./async-io.js";
 import { PatternStream, createPatternProcessFunction } from "./cep.js";
-import type { Pattern } from "./cep.js";
+import type { Pattern, PatternSideOutputs } from "./cep.js";
 import {
 	BroadcastConnectedStreams,
 	type ConnectedStreams,
@@ -66,6 +66,7 @@ import type {
 	MaybePromise,
 	OutputTag,
 	SinkContext,
+	SinkToOptions,
 	SourceContext,
 	StreamElement,
 	StreamFlatMap,
@@ -376,20 +377,26 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	 */
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, TResult>;
 	sinkTo<TResult>(
 		sink: StreamSinkFactory<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
-		name = sink.name ?? "Keyed Sink",
+		nameOrOptions: string | SinkToOptions = sink.name ?? "Keyed Sink",
 	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>> {
+		const options =
+			typeof nameOrOptions === "string" ? undefined : nameOrOptions;
+		const name =
+			typeof nameOrOptions === "string"
+				? nameOrOptions
+				: (nameOrOptions.name ?? sink.name ?? "Keyed Sink");
 		return this.input.environment
 			.registerSink<T, TResult | SinkFactoryValue<TResult>>(
 				this.input.nodeId,
@@ -407,6 +414,7 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					selectKeySync: this.selectorIsSync,
 					maxParallelism: defaultMaxParallelism(this.parallelism),
 				},
+				options?.deliveryGuarantee,
 			)
 			.setParallelism(this.parallelism);
 	}
@@ -537,7 +545,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			name,
 			(context, nodeId) =>
 				keyedReduceSubtask(context, nodeId, selector, reducer),
-			{ rescaleState: rescaleKeyedReduceState<K, T>, keyedStateful: true },
+			{
+				rescaleState: rescaleKeyedReduceState<K, T>,
+				keyedStateful: true,
+				selectKeyInSubtask: true,
+				recordInputInline: true,
+			},
 		);
 	}
 
@@ -558,7 +571,12 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					true,
 					this.selectorIsSync,
 				),
-			{ rescaleState: rescaleKeyedReduceState<K, T>, keyedStateful: true },
+			{
+				rescaleState: rescaleKeyedReduceState<K, T>,
+				keyedStateful: true,
+				selectKeyInSubtask: true,
+				recordInputInline: true,
+			},
 		);
 	}
 
@@ -740,10 +758,14 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 			rescaleState,
 			keyedStateful,
 			sideOutputMode,
+			selectKeyInSubtask,
+			recordInputInline,
 		}: {
 			readonly rescaleState: StateRescaler | undefined;
 			readonly keyedStateful: boolean;
 			readonly sideOutputMode?: "emit";
+			readonly selectKeyInSubtask?: boolean;
+			readonly recordInputInline?: boolean;
 		},
 	): DataStream<U> {
 		const selector = this.selector;
@@ -761,8 +783,9 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 					selector,
 					createSubtask(context, nodeId),
 					false,
-					false,
+					recordInputInline ?? false,
 					this.selectorIsSync,
+					selectKeyInSubtask ?? false,
 				),
 			{
 				parallelism,
@@ -834,20 +857,25 @@ export class KeyedStream<K, T, PARALLELISM extends number = 1> {
 	/**
 	 * Detects `pattern` separately for each key and returns its matches for
 	 * `select()`. Partial matches are keyed state, saved with checkpoints.
-	 * Without `within()`, records match in arrival order. With it, each record
-	 * needs a timestamp, waits until the watermark passes it, and then matches
-	 * in timestamp order; records at or behind the watermark are dropped. The
-	 * default
-	 * operator name lists the stage names, as in `"CEP Pattern start → end"`.
+	 * Records match in arrival order by default. `inEventTime()` and `within()`
+	 * select timestamp order, with records released by watermarks. Configure
+	 * `sideOutputLateData()` to retain records at or behind the watermark.
+	 * The default operator name lists the stage names.
 	 */
 	match(pattern: Pattern<T>, name?: string): PatternStream<T> {
 		const definition = pattern.compile();
+		const options: PatternSideOutputs<T> = {};
 		const matches = this.process(
-			() => createPatternProcessFunction<K, T>(definition),
+			() =>
+				createPatternProcessFunction<K, T>(
+					definition,
+					options.lateDataTag,
+					options.timedOutTag,
+				),
 			name ??
 				`CEP Pattern ${definition.stages.map((stage) => stage.name).join(" → ")}`,
 		);
-		return new PatternStream(matches);
+		return new PatternStream(matches, options);
 	}
 
 	/**

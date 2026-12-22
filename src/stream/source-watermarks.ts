@@ -32,6 +32,7 @@ const DEFAULT_SPLIT_KEY = "0";
 const TIMER_TICK = Symbol("watermark-timer-tick");
 
 type SplitStatus = "active" | "idle";
+type WatermarkChange = StreamWatermark | StreamWatermarkStatus;
 
 interface WatermarkSplitSnapshot {
 	readonly splitId?: string;
@@ -178,6 +179,16 @@ class SplitStateTable {
 		return this.minimumWatermark;
 	}
 
+	maximumWatermark(): number | undefined {
+		let maximum: number | undefined;
+		for (const state of this.states.values()) {
+			if (maximum === undefined || state.currentWatermark > maximum) {
+				maximum = state.currentWatermark;
+			}
+		}
+		return maximum;
+	}
+
 	private enterActive(watermark: number): void {
 		this.activeCount += 1;
 		if (this.minimumStale) return;
@@ -275,30 +286,28 @@ class SplitAwareWatermarkGenerator<T> {
 	private explicitSplitMode = false;
 	private terminalCheckpoint: StreamCheckpointBarrier | undefined;
 	private callbackState: WatermarkSplitState | undefined;
-	private callbackEmissions = 0;
+	private callbackChanges: WatermarkChange[] | undefined;
 	private cachedSplitId: string | undefined;
 	private cachedOperatorId: number | undefined;
 	private cachedSubtaskIndex: number | undefined;
 	private cachedState: WatermarkSplitState | undefined;
 	private readonly watermarkOutput: WatermarkOutput = {
 		emitWatermark: (timestamp) => {
-			this.callbackEmissions += this.applySplitWatermark(
-				this.requireCallbackState(),
-				timestamp,
-			);
+			this.applySplitWatermark(this.requireCallbackState(), timestamp);
+			this.captureCallbackChanges();
 		},
 		markActive: () => {
 			const state = this.requireCallbackState();
 			if (state.status !== "idle") return;
 			this.setSplitStatus(state, "active");
 			state.lastActivityAt = Date.now();
-			this.callbackEmissions += 1;
+			this.captureCallbackChanges();
 		},
 		markIdle: () => {
 			const state = this.requireCallbackState();
 			if (state.status !== "active") return;
 			this.setSplitStatus(state, "idle");
-			this.callbackEmissions += 1;
+			this.captureCallbackChanges();
 		},
 	};
 
@@ -327,6 +336,9 @@ class SplitAwareWatermarkGenerator<T> {
 				const element = event.value;
 				if ("kind" in element) yield* this.onControlElement(element);
 				else yield* this.onRecord(element);
+				// A ready input can keep winning the race and starve timer ticks.
+				// Check deadlines after each event so periodic watermarks still move.
+				yield* this.onTimer(Date.now());
 				nextInput = new ObservedInput(Promise.resolve(iterator.next()));
 			}
 		} finally {
@@ -528,7 +540,8 @@ class SplitAwareWatermarkGenerator<T> {
 				tickAt - state.lastActivityAt >= idleTimeoutMs
 			) {
 				this.setSplitStatus(state, "idle");
-				yield* this.publishEmissions(1);
+				if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+				await this.updateSplitPauseState();
 			}
 		}
 		this.idleCheckStale = true;
@@ -682,52 +695,80 @@ class SplitAwareWatermarkGenerator<T> {
 	}
 
 	private async *reconcileOutput(): AsyncGenerator<StreamElement<T>> {
-		yield* this.reconcileOutputStatus();
-		yield* this.reconcileOutputWatermark();
+		yield* this.publishOutputChanges(this.takeOutputChanges());
 	}
 
-	private async *reconcileOutputStatus(): AsyncGenerator<StreamElement<T>> {
+	/** Advances the combined output, retaining each transition in order. */
+	private takeOutputChanges(): WatermarkChange[] {
+		const changes: WatermarkChange[] = [];
 		const nextStatus = this.splits.hasActive ? "active" : "idle";
-		if (nextStatus === this.outputStatus) return;
-		this.outputStatus = nextStatus;
-		if (this.alignment) await this.alignment.reportStatus(nextStatus);
-		yield watermarkStatusElement(nextStatus);
-		await this.updateSplitPauseState();
-	}
-
-	private async *reconcileOutputWatermark(): AsyncGenerator<StreamElement<T>> {
-		const nextWatermark = this.splits.minimumActiveWatermark();
-		if (nextWatermark === undefined || nextWatermark <= this.currentWatermark) {
-			return;
+		if (nextStatus === "active" && this.outputStatus !== nextStatus) {
+			this.outputStatus = nextStatus;
+			changes.push(watermarkStatusElement(nextStatus));
 		}
-		this.currentWatermark = nextWatermark;
-		if (this.alignment) await this.alignment.reportWatermark(nextWatermark);
-		yield watermarkElement(nextWatermark);
-		if (this.alignment) await this.waitForAlignmentProgress();
+		// When every split is idle, flush the highest watermark so the result
+		// does not depend on the order in which the splits became idle.
+		const nextWatermark = this.splits.hasActive
+			? this.splits.minimumActiveWatermark()
+			: this.outputStatus !== "idle"
+				? this.splits.maximumWatermark()
+				: undefined;
+		if (nextWatermark !== undefined && nextWatermark > this.currentWatermark) {
+			this.currentWatermark = nextWatermark;
+			changes.push(watermarkElement(nextWatermark));
+		}
+		if (nextStatus === "idle" && this.outputStatus !== nextStatus) {
+			this.outputStatus = nextStatus;
+			changes.push(watermarkStatusElement(nextStatus));
+		}
+		return changes;
 	}
 
-	/** Advance one split watermark; returns the number of emitted changes. */
+	private async *publishOutputChanges(
+		changes: readonly WatermarkChange[],
+	): AsyncGenerator<StreamElement<T>> {
+		let advanced = false;
+		for (const change of changes) {
+			if (change.kind === "watermark-status") {
+				if (this.alignment) await this.alignment.reportStatus(change.status);
+				yield change;
+			} else {
+				if (this.alignment)
+					await this.alignment.reportWatermark(change.timestamp);
+				yield change;
+				advanced = true;
+			}
+		}
+		// A callback can become idle after advancing. Report all transitions
+		// before waiting for alignment so that idleness can release other inputs.
+		if (changes.length > 0) await this.updateSplitPauseState();
+		if (advanced && this.alignment && this.outputStatus === "active") {
+			await this.waitForAlignmentProgress();
+		}
+	}
+
+	/** Emitting even a stale watermark marks an idle split active. */
 	private applySplitWatermark(
 		state: WatermarkSplitState,
 		timestamp: number,
-	): number {
+	): void {
 		assertWatermarkTimestamp(timestamp);
-		if (timestamp <= state.currentWatermark) return 0;
-		let emissions = 1;
 		if (state.status === "idle") {
 			this.setSplitStatus(state, "active");
-			emissions += 1;
+			state.lastActivityAt = Date.now();
 		}
+		if (timestamp <= state.currentWatermark) return;
 		this.splits.setWatermark(state, timestamp);
 		state.lastActivityAt = Date.now();
-		return emissions;
 	}
 
 	private async *emitSplitWatermark(
 		state: WatermarkSplitState,
 		timestamp: number,
 	): AsyncGenerator<StreamElement<T>> {
-		yield* this.publishEmissions(this.applySplitWatermark(state, timestamp));
+		this.applySplitWatermark(state, timestamp);
+		if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
+		await this.updateSplitPauseState();
 	}
 
 	private async *invokeGenerator(
@@ -738,9 +779,9 @@ class SplitAwareWatermarkGenerator<T> {
 	): AsyncGenerator<StreamElement<T>> {
 		let callbackError: unknown;
 		let callbackFailed = false;
-		let emissions = 0;
+		const changes: WatermarkChange[] = [];
 		this.callbackState = state;
-		this.callbackEmissions = 0;
+		this.callbackChanges = changes;
 		try {
 			if (periodic) state.generator!.onPeriodicEmit(this.watermarkOutput);
 			else state.generator!.onEvent(value, timestamp, this.watermarkOutput);
@@ -748,20 +789,18 @@ class SplitAwareWatermarkGenerator<T> {
 			callbackFailed = true;
 			callbackError = error;
 		} finally {
-			emissions = this.callbackEmissions;
 			this.callbackState = undefined;
+			this.callbackChanges = undefined;
 		}
 		if (callbackFailed) throw callbackError;
-		yield* this.publishEmissions(emissions);
+		yield* this.publishOutputChanges(changes);
+		await this.updateSplitPauseState();
 	}
 
-	/** Publish each split watermark or status change a split emitted. */
-	private async *publishEmissions(
-		emissions: number,
-	): AsyncGenerator<StreamElement<T>> {
-		for (let index = 0; index < emissions; index += 1) {
-			if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
-			await this.updateSplitPauseState();
+	/** Capture each synchronous callback transition before the next one. */
+	private captureCallbackChanges(): void {
+		for (const change of this.takeOutputChanges()) {
+			this.callbackChanges!.push(change);
 		}
 	}
 
@@ -1128,13 +1167,13 @@ function withoutSourceSplitId<T>(record: StreamRecord<T>): StreamRecord<T> {
 	return { value: record.value, timestamp: record.timestamp };
 }
 
-function watermarkElement(timestamp: number): StreamElement<never> {
+function watermarkElement(timestamp: number): StreamWatermark {
 	return { kind: "watermark", timestamp };
 }
 
 function watermarkStatusElement(
 	status: "active" | "idle",
-): StreamElement<never> {
+): StreamWatermarkStatus {
 	return { kind: "watermark-status", status };
 }
 

@@ -1,4 +1,11 @@
 import { castSqlValue, sqlCastType, type SqlCastType } from "./table-cast.js";
+import {
+	decimalArithmetic,
+	formatSqlDecimal,
+	isSqlDecimal,
+	sqlDecimal,
+	type SqlDecimal,
+} from "./sql-decimal.js";
 import { compareValues, isSqlNotDistinctFrom } from "./table-sql-comparison.js";
 import {
 	addSqlTimestamp,
@@ -32,6 +39,12 @@ import {
 	sqlScalarArity,
 } from "./table-scalar.js";
 import { isSqlRegexPatternValid } from "./table-regexp.js";
+import {
+	isSqlTypedNumber,
+	sqlIntegerBits,
+	widerSqlNumericType,
+	type SqlNumericType,
+} from "./table-sql-number.js";
 
 export { TableQueryError } from "./table-query-error.js";
 
@@ -42,6 +55,7 @@ export interface SqlColumnProjection {
 	readonly coalesce?: readonly SqlCoalesceOperand[];
 	readonly expression?: {
 		readonly evaluate: SqlExpression;
+		readonly numericType?: () => SqlNumericType | undefined;
 		readonly columns: readonly string[];
 		readonly aggregates?: readonly SqlExpressionAggregate[];
 		readonly grouping?: true;
@@ -134,10 +148,13 @@ export type SqlAggregateFunction =
 	| "json_objectagg";
 
 export interface SqlAggregateInput {
+	readonly numericType?: () => SqlNumericType | undefined;
 	readonly evaluate: SqlExpression;
 	readonly evaluateValue?: (row: Readonly<Record<string, unknown>>) => {
 		readonly value: unknown;
 		readonly jsonVariant?: true;
+		readonly integer?: boolean;
+		readonly integerBits?: 8 | 16 | 32 | 64;
 	};
 	readonly columns: readonly string[];
 	readonly definition: string;
@@ -150,6 +167,8 @@ export interface SqlAggregateFilter {
 }
 
 export interface SqlAggregateProjection {
+	/** An internal aggregate used inside an arithmetic expression. */
+	readonly arithmetic?: true;
 	readonly aggregate: SqlAggregateFunction;
 	readonly column?: string;
 	readonly columns?: readonly string[];
@@ -431,6 +450,8 @@ interface PendingSqlRank {
 }
 
 export interface ParsedSelectQuery {
+	/** Bound by the planner before evaluating expressions. */
+	readonly numericTypes?: Map<string, SqlNumericType>;
 	readonly projectionSubqueries?: readonly ParsedSqlSubquery[];
 	readonly sourceLess?: true;
 	/** UNNEST supplies the first relation, using a singleton input. */
@@ -462,6 +483,8 @@ export interface ParsedSelectQuery {
 		readonly subqueries?: readonly ParsedSqlSubquery[];
 	};
 	readonly predicate?: (row: Readonly<Record<string, unknown>>) => boolean;
+	readonly predicateColumns?: readonly string[];
+	readonly volatilePredicate?: string;
 	readonly subqueries?: readonly ParsedSqlSubquery[];
 	/** Every column named in the projection or `WHERE` clause. */
 	readonly columnReferences: readonly SqlColumnReference[];
@@ -652,24 +675,9 @@ export function parseSelectQuery(
 		derived,
 	} = source;
 	const outerAliases = sqlSourceAliases(source);
-	let predicate: ParsedSelectQuery["predicate"];
-	let parsedSubqueries: ParsedSqlSubquery[] | undefined;
-	if (consumeKeyword("WHERE")) {
-		const subqueries: ParsedSqlSubquery[] = [];
-		const expression = parseCondition(
-			cursor,
-			(token) => {
-				const column = finishColumnName(cursor, token.value);
-				columnReferences.push({ column, position: token.position });
-				return (row) => readSqlColumn(row, column);
-			},
-			subqueryMarkParser(cursor, subqueries, [
-				{ aliases: outerAliases, references: columnReferences },
-			]),
-		);
-		predicate = (row) => expression(row) === true;
-		if (subqueries.length) parsedSubqueries = subqueries;
-	}
+	const where = consumeKeyword("WHERE")
+		? parseSqlWhere(cursor, outerAliases, columnReferences)
+		: {};
 	const grouping = parseGrouping(cursor);
 	const groupBy = grouping?.columns;
 	const havingSubqueries: ParsedSqlSubquery[] = [];
@@ -723,6 +731,7 @@ export function parseSelectQuery(
 	if (cursor.current()) fail("Unexpected token");
 
 	return {
+		numericTypes: cursor.numericTypes,
 		...(projectionSubqueries.length && { projectionSubqueries }),
 		...(distinct && { distinct }),
 		viewName,
@@ -746,9 +755,40 @@ export function parseSelectQuery(
 				...(havingSubqueries.length && { subqueries: havingSubqueries }),
 			},
 		}),
-		...(predicate && { predicate }),
-		...(parsedSubqueries && { subqueries: parsedSubqueries }),
+		...where,
 		columnReferences,
+	};
+}
+
+function parseSqlWhere(
+	cursor: SqlCursor,
+	aliases: readonly string[],
+	columnReferences: SqlColumnReference[],
+): Pick<
+	ParsedSelectQuery,
+	"predicate" | "predicateColumns" | "volatilePredicate" | "subqueries"
+> {
+	const start = cursor.mark();
+	const predicateColumns: string[] = [];
+	const subqueries: ParsedSqlSubquery[] = [];
+	const expression = parseCondition(
+		cursor,
+		(token) => {
+			const column = finishColumnName(cursor, token.value);
+			predicateColumns.push(column);
+			columnReferences.push({ column, position: token.position });
+			return (row) => readSqlColumn(row, column);
+		},
+		subqueryMarkParser(cursor, subqueries, [
+			{ aliases, references: columnReferences },
+		]),
+	);
+	const volatilePredicate = volatileSqlFunction(cursor.tokensSince(start));
+	return {
+		predicate: (row) => expression(row) === true,
+		predicateColumns,
+		...(volatilePredicate && { volatilePredicate }),
+		...(subqueries.length && { subqueries }),
 	};
 }
 
@@ -925,6 +965,7 @@ function createSqlCursor(
 	ranks: SqlCursor["ranks"],
 	over: PendingSqlOverAggregate[],
 	groupingResolver?: SqlGroupingSourceResolver,
+	numericTypes = new Map<string, SqlNumericType>(),
 ): SqlCursor {
 	let index = 0;
 	const current = (): SqlToken | undefined => tokens[index];
@@ -956,6 +997,7 @@ function createSqlCursor(
 
 	return {
 		current,
+		numericTypes,
 		grouping: createGroupingContext(),
 		...(groupingResolver && { groupingResolver }),
 		fork: (start = index) =>
@@ -966,6 +1008,7 @@ function createSqlCursor(
 				[],
 				[],
 				groupingResolver,
+				numericTypes,
 			),
 		peek: (offset) => tokens[index + offset],
 		take: () => tokens[index++],
@@ -1006,13 +1049,23 @@ interface ArithmeticValue {
 	readonly value: unknown;
 	readonly integer: boolean;
 	readonly integerBits?: 8 | 16 | 32 | 64;
+	readonly dateOnly?: true;
 	readonly json?: true;
 	readonly jsonVariant?: true;
 }
 
-type ArithmeticReader = (
+type ArithmeticReader = ((
 	row: Readonly<Record<string, unknown>>,
-) => ArithmeticValue;
+) => ArithmeticValue) & {
+	readonly numericType?: () => SqlNumericType | undefined;
+};
+
+function withNumericType(
+	reader: ArithmeticReader,
+	numericType: () => SqlNumericType | undefined,
+): ArithmeticReader {
+	return Object.assign(reader, { numericType });
+}
 type ArithmeticOperator = "+" | "-" | "*" | "/" | "%";
 const expressionNesting = new WeakMap<SqlCursor, number>();
 
@@ -1038,6 +1091,8 @@ function arithmeticValue(
 	integer?: boolean,
 	integerBits?: 8 | 16 | 32 | 64,
 ): ArithmeticValue {
+	if (isSqlTypedNumber(value))
+		return arithmeticValue(value.value, value.integer, value.integerBits);
 	const isInteger =
 		typeof value === "bigint" ||
 		(typeof value === "number" && (integer ?? Number.isSafeInteger(value)));
@@ -1102,6 +1157,24 @@ function isMinimumInteger(value: ArithmeticValue): boolean {
 	);
 }
 
+function decimalOperand(value: ArithmeticValue): SqlDecimal | undefined {
+	if (isSqlDecimal(value.value)) return value.value;
+	if (
+		value.integer &&
+		(typeof value.value === "number" || typeof value.value === "bigint")
+	) {
+		const width = value.integerBits ?? 64;
+		const precision =
+			width === 8 ? 3 : width === 16 ? 5 : width === 32 ? 10 : 19;
+		return sqlDecimal(value.value, precision);
+	}
+	return undefined;
+}
+
+function approximateNumber(value: unknown): number {
+	return isSqlDecimal(value) ? Number(formatSqlDecimal(value)) : Number(value);
+}
+
 function applyArithmetic(
 	operator: ArithmeticOperator,
 	left: ArithmeticValue,
@@ -1109,9 +1182,24 @@ function applyArithmetic(
 ): ArithmeticValue {
 	if (left.value == null || right.value == null)
 		return arithmeticValue(null, false, widerIntegerBits(left, right));
+	if (isSqlDecimal(left.value) || isSqlDecimal(right.value)) {
+		const a = decimalOperand(left);
+		const b = decimalOperand(right);
+		if (a && b) {
+			if ((operator === "/" || operator === "%") && b.unscaled === 0n)
+				throw new TableQueryError(
+					operator === "/" ? "Division by zero" : "Modulo by zero",
+				);
+			return arithmeticValue(decimalArithmetic(operator, a, b), false);
+		}
+	}
 	if (
-		(typeof left.value !== "number" && typeof left.value !== "bigint") ||
-		(typeof right.value !== "number" && typeof right.value !== "bigint")
+		(typeof left.value !== "number" &&
+			typeof left.value !== "bigint" &&
+			!isSqlDecimal(left.value)) ||
+		(typeof right.value !== "number" &&
+			typeof right.value !== "bigint" &&
+			!isSqlDecimal(right.value))
 	)
 		throw new TableQueryError("Arithmetic requires numeric operands");
 	if (
@@ -1121,7 +1209,12 @@ function applyArithmetic(
 		throw new TableQueryError(
 			operator === "/" ? "Division by zero" : "Modulo by zero",
 		);
-	if (left.integer && right.integer) {
+	if (
+		left.integer &&
+		right.integer &&
+		!isSqlDecimal(left.value) &&
+		!isSqlDecimal(right.value)
+	) {
 		const a = BigInt(left.value);
 		const b = BigInt(right.value);
 		const result =
@@ -1145,8 +1238,8 @@ function applyArithmetic(
 			widerIntegerBits(left, right),
 		);
 	}
-	const a = Number(left.value);
-	const b = Number(right.value);
+	const a = approximateNumber(left.value);
+	const b = approximateNumber(right.value);
 	return arithmeticValue(
 		operator === "+"
 			? a + b
@@ -1166,12 +1259,21 @@ function combineArithmetic(
 	operators: readonly ArithmeticOperator[],
 ): ArithmeticReader {
 	if (!operators.length) return operands[0]!;
-	return (row) => {
-		let value = operands[0]!(row);
-		for (const [index, operator] of operators.entries())
-			value = applyArithmetic(operator, value, operands[index + 1]!(row));
-		return value;
-	};
+	return withNumericType(
+		(row) => {
+			let value = operands[0]!(row);
+			for (const [index, operator] of operators.entries())
+				value = applyArithmetic(operator, value, operands[index + 1]!(row));
+			return value;
+		},
+		() =>
+			operands
+				.slice(1)
+				.reduce<SqlNumericType | undefined>(
+					(type, operand) => widerSqlNumericType(type, operand.numericType?.()),
+					operands[0]!.numericType?.(),
+				),
+	);
 }
 
 function parseArithmeticExpression(
@@ -1364,13 +1466,39 @@ function parseSqlPrimaryValue(
 			literal.literal,
 			token?.kind === "number" && /^\d+$/u.test(token.value),
 		);
-		return () => value;
+		const read = () => value;
+		return typeof value.value === "number" || typeof value.value === "bigint"
+			? withNumericType(read, () =>
+					value.integer
+						? value.integerBits === 64
+							? "BIGINT"
+							: "INT"
+						: "DOUBLE",
+				)
+			: read;
 	}
 	if (token?.kind !== "identifier" && token?.kind !== "quoted-identifier")
 		return cursor.fail("Expected a column or literal");
 	cursor.take();
 	const read = resolveColumn(token);
-	return (row) => arithmeticValue(read(row));
+	const reference = cursor.columnReferences.at(-1);
+	const column =
+		reference?.position === token.position
+			? reference.column
+			: ((read as SqlExpression & { readonly sqlColumn?: string }).sqlColumn ??
+				token.value);
+	return withNumericType(
+		(row) => {
+			const type = cursor.numericTypes.get(column);
+			const bits = type === undefined ? undefined : sqlIntegerBits(type);
+			return arithmeticValue(
+				read(row),
+				type === undefined ? undefined : bits !== undefined,
+				bits,
+			);
+		},
+		() => cursor.numericTypes.get(column),
+	);
 }
 
 function groupingNode(
@@ -1396,11 +1524,14 @@ function groupedSqlReader(
 ): ArithmeticReader {
 	const node = groupingNode(cursor, start);
 	if (!node) return reader;
-	return (row) => {
+	const result = (row: Readonly<Record<string, unknown>>) => {
 		return node.column
 			? arithmeticValue(readSqlColumn(row, node.column))
 			: reader(row);
 	};
+	return reader.numericType
+		? withNumericType(result, reader.numericType)
+		: result;
 }
 
 function parseUnarySql(
@@ -1417,8 +1548,20 @@ function parseUnarySql(
 	}
 	cursor.take();
 	const value = operand();
-	return (row) =>
-		applyArithmetic(operator, arithmeticValue(0, true), value(row));
+	return withNumericType(
+		(row) => {
+			const input = value(row);
+			if (isSqlDecimal(input.value))
+				return arithmeticValue(
+					operator === "-"
+						? { ...input.value, unscaled: -input.value.unscaled }
+						: input.value,
+					false,
+				);
+			return applyArithmetic(operator, arithmeticValue(0, true), input);
+		},
+		() => value.numericType?.(),
+	);
 }
 
 function parseParenthesizedSql(
@@ -2144,11 +2287,13 @@ function parseScalarCall(
 			);
 		};
 	}
-	return (row) =>
-		evaluateScalarCall(
+	return (row) => {
+		const result = evaluateScalarCall(
 			name,
 			args.map((arg) => arg(row)),
 		);
+		return name === "TO_DATE" ? { ...result, dateOnly: true } : result;
+	};
 }
 
 function parseScalarArguments(
@@ -2307,6 +2452,29 @@ function isInt32Argument(argument: ArithmeticValue): boolean {
 	);
 }
 
+function commonDecimalResult(
+	best: ArithmeticValue,
+	args: readonly ArithmeticValue[],
+): ArithmeticValue | undefined {
+	if (!args.some((arg) => isSqlDecimal(arg.value))) return undefined;
+	const decimals = args.map(decimalOperand);
+	if (!decimals.every((value): value is SqlDecimal => value !== undefined))
+		return undefined;
+	const scale = Math.max(...decimals.map((value) => value.scale));
+	const whole = Math.max(
+		...decimals.map((value) => value.precision - value.scale),
+	);
+	const resultScale = Math.min(scale, 38 - whole);
+	return arithmeticValue(
+		sqlDecimal(
+			best.value as SqlDecimal | number | bigint,
+			whole + resultScale,
+			resultScale,
+		),
+		false,
+	);
+}
+
 function evaluateScalarCall(
 	name: string,
 	args: readonly ArithmeticValue[],
@@ -2389,6 +2557,8 @@ function evaluateScalarCall(
 						: best,
 				args[0]!,
 			);
+		const decimal = commonDecimalResult(best, args);
+		if (decimal) return decimal;
 		return arithmeticValue(
 			best.value,
 			args.every((arg) => arg.integer),
@@ -2518,7 +2688,7 @@ function parseCastExpression(
 ): ArithmeticReader {
 	const safe = cursor.take()!.value.toUpperCase() === "TRY_CAST";
 	if (!cursor.consumeSymbol("(")) return cursor.fail("Expected (");
-	const value = parseArithmeticExpression(cursor, resolveColumn);
+	const value = parseArithmeticReader(cursor, resolveColumn);
 	if (!cursor.consumeKeyword("AS")) return cursor.fail("Expected AS in CAST");
 	let name = cursor.parseIdentifier().toUpperCase();
 	if (name === "DOUBLE") cursor.consumeKeyword("PRECISION");
@@ -2542,25 +2712,66 @@ function parseCastExpression(
 	const type = sqlCastType(name, parameters);
 	if (!type) return cursor.fail(`Unsupported CAST type ${name}`);
 	if (!cursor.consumeSymbol(")")) return cursor.fail("Expected ) after CAST");
-	return (row) => {
-		const input = value(row);
-		try {
-			const result = castSqlValue(input, type);
-			return arithmeticValue(
-				result,
-				type.kind === "integer"
-					? true
-					: type.kind === "decimal" || type.kind === "float"
-						? false
-						: undefined,
-				type.kind === "integer" ? type.bits : undefined,
-			);
-		} catch (error) {
-			if (!(error instanceof TypeError)) throw error;
-			if (safe) return arithmeticValue(null);
-			throw new TableQueryError(`CAST to ${name} failed`);
-		}
-	};
+	return withNumericType(
+		(row) => {
+			const input = value(row);
+			try {
+				let source = input.value;
+				if (
+					type.kind === "string" &&
+					input.dateOnly &&
+					source instanceof Date &&
+					Number.isFinite(source.getTime())
+				)
+					source = source.toISOString().slice(0, 10);
+				else if (
+					type.kind === "string" &&
+					!input.integer &&
+					typeof source === "number" &&
+					Number.isFinite(source)
+				)
+					source = sqlFloatingText(source);
+				const result = castSqlValue(source, type);
+				const converted = arithmeticValue(
+					result,
+					type.kind === "integer"
+						? true
+						: type.kind === "decimal" || type.kind === "float"
+							? false
+							: undefined,
+					type.kind === "integer" ? type.bits : undefined,
+				);
+				return type.kind === "date"
+					? { ...converted, dateOnly: true }
+					: converted;
+			} catch (error) {
+				if (!(error instanceof TypeError)) throw error;
+				if (safe) return arithmeticValue(null);
+				throw new TableQueryError(`CAST to ${name} failed`);
+			}
+		},
+		() =>
+			type.kind === "integer"
+				? ({ 8: "TINYINT", 16: "SMALLINT", 32: "INT", 64: "BIGINT" } as const)[
+						type.bits
+					]
+				: type.kind === "float"
+					? type.single
+						? "FLOAT"
+						: "DOUBLE"
+					: undefined,
+	);
+}
+
+function sqlFloatingText(value: number): string {
+	if (Object.is(value, -0)) return "-0.0";
+	const magnitude = Math.abs(value);
+	if (magnitude >= 10_000_000 || (magnitude > 0 && magnitude < 0.001)) {
+		const [mantissa, exponent] = value.toExponential().split("e");
+		return `${mantissa!.includes(".") ? mantissa : `${mantissa}.0`}E${Number(exponent)}`;
+	}
+	const text = String(value);
+	return text.includes(".") ? text : `${text}.0`;
 }
 
 function valueFollowsParentheses(cursor: SqlCursor): boolean {
@@ -2995,6 +3206,7 @@ export function evaluateSubqueryPredicate(
 }
 
 interface SqlCursor {
+	readonly numericTypes: Map<string, SqlNumericType>;
 	readonly fork: (start?: number) => SqlCursor;
 	scalarSubquery?: () => SqlExpression;
 	aggregateScalarSubquery?: () => SqlExpression;
@@ -3602,6 +3814,7 @@ function parseSqlSubquery(
 	leftDefinition?: string,
 	depth = 0,
 ): ParsedSqlSubquery {
+	const referenceStarts = outerScopes.map((scope) => scope.references.length);
 	function expression(minimum: number, level: number): ParsedSqlSubquery {
 		if (depth + level >= MAX_SQL_NESTING) return cursor.fail(SQL_NESTING_ERROR);
 		const start = cursor.mark();
@@ -3687,7 +3900,11 @@ function parseSqlSubquery(
 			}
 		}
 	}
-	return expression(0, 0);
+	const subquery = expression(0, 0);
+	const outerReferences = outerScopes.flatMap((scope, index) =>
+		scope.references.slice(referenceStarts[index]),
+	);
+	return outerReferences.length ? { ...subquery, outerReferences } : subquery;
 }
 
 function resolveSubqueryColumn(
@@ -4530,7 +4747,7 @@ function parseHaving(
 					let alias = `__having_${aggregates.length}`;
 					while (used.has(alias)) alias += "_";
 					used.add(alias);
-					projection = { ...call, alias };
+					projection = { ...call, alias, arithmetic: true };
 					aggregates.push(projection);
 				}
 				const { alias } = projection;
@@ -4584,7 +4801,11 @@ export function sqlAggregationColumns(
 			for (const slot of projection.expression?.aggregates ?? []) {
 				while (used.has(slot.alias)) slot.alias += "_";
 				used.add(slot.alias);
-				aggregates.push({ ...slot.projection, alias: slot.alias });
+				aggregates.push({
+					...slot.projection,
+					alias: slot.alias,
+					arithmetic: true,
+				});
 			}
 			return projection;
 		}
@@ -4755,11 +4976,16 @@ function parseAggregateExpression(cursor: SqlCursor): SqlAggregateInput {
 	};
 	const reader = parseArithmeticReader(cursor, resolveColumn);
 	return {
+		...(reader.numericType && { numericType: reader.numericType }),
 		evaluate: (row) => reader(row).value,
 		evaluateValue: (row) => {
 			const result = reader(row);
 			return {
 				value: result.value,
+				integer: result.integer,
+				...(result.integerBits !== undefined && {
+					integerBits: result.integerBits,
+				}),
 				...(result.jsonVariant && { jsonVariant: true as const }),
 			};
 		},
@@ -5475,7 +5701,11 @@ function parseArithmeticProjection(
 				alias: `__sql_expression_${index}_${aggregates.length}`,
 			};
 			aggregates.push(aggregate);
-			return (row) => readSqlColumn(row, aggregate.alias);
+			return Object.assign(
+				(row: Readonly<Record<string, unknown>>) =>
+					readSqlColumn(row, aggregate.alias),
+				{ sqlColumn: aggregate.alias },
+			);
 		}
 		const column = finishColumnName(cursor, token.value);
 		columns.push(column);
@@ -5483,9 +5713,10 @@ function parseArithmeticProjection(
 		cursor.columnReferences.push({ column, position: token.position });
 		return (row) => readSqlColumn(row, groupedColumn(cursor.grouping, column));
 	};
-	const evaluate = predicate
-		? parseCondition(cursor, resolve, cursor.aggregateSubquery)
-		: parseArithmeticExpression(cursor, resolve);
+	const reader = predicate ? undefined : parseArithmeticReader(cursor, resolve);
+	const evaluate = reader
+		? (row: Readonly<Record<string, unknown>>) => reader(row).value
+		: parseCondition(cursor, resolve, cursor.aggregateSubquery);
 	const alias = cursor.consumeKeyword("AS")
 		? cursor.parseIdentifier()
 		: `EXPR$${index}`;
@@ -5494,6 +5725,7 @@ function parseArithmeticProjection(
 		alias,
 		expression: {
 			evaluate,
+			...(reader?.numericType && { numericType: reader.numericType }),
 			columns,
 			...(aggregates.length && { aggregates }),
 			...(cursor.grouping.calls.length > groupingCalls && { grouping: true }),
@@ -5692,7 +5924,16 @@ function parseCoalesceOperands(
 	return operands;
 }
 
-function projectionNumber(value: string): number | bigint {
+function projectionNumber(value: string): number | bigint | SqlDecimal {
+	const decimal = /^[-+]?(\d*)\.(\d+)$/u.exec(value);
+	if (decimal) {
+		const scale = decimal[2]!.length;
+		const precision =
+			Math.max(1, decimal[1]!.replace(/^0+/u, "").length) + scale;
+		if (precision > 38)
+			throw new TableQueryError("Decimal literal precision exceeds 38 digits");
+		return sqlDecimal(value, precision, scale);
+	}
 	const number = Number(value);
 	if (!Number.isFinite(number) && !/^[-+]?\d+$/u.test(value))
 		throw new TableQueryError(
@@ -5905,9 +6146,7 @@ function groupingDefinition(
 	return JSON.stringify(parts);
 }
 
-function volatileGroupingFunction(
-	tokens: readonly SqlToken[],
-): string | undefined {
+function volatileSqlFunction(tokens: readonly SqlToken[]): string | undefined {
 	for (const [index, token] of tokens.entries()) {
 		if (token.kind !== "identifier" || tokens[index - 1]?.value === ".")
 			continue;
@@ -6098,7 +6337,7 @@ function parseGrouping(cursor: SqlCursor): ParsedGrouping | undefined {
 			);
 			let expression = cursor.grouping.expressions.get(definition);
 			if (!expression) {
-				const volatile = volatileGroupingFunction(tokens);
+				const volatile = volatileSqlFunction(tokens);
 				expression = {
 					column: `\0sql_group_expression_${cursor.grouping.expressions.size}`,
 					definition,

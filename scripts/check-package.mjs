@@ -103,8 +103,13 @@ try {
 	} else if (!readFileSync(installedReadmePath).equals(sourceReadme)) {
 		failures.push("packed README.md does not match the source README.md");
 	}
-	// The optional peer dependencies and Node's types, as a user installs them.
-	for (const name of ["kafkajs", "iceberg-typescript", "@types/node"]) {
+	// Link runtime dependencies and peers into the isolated consumer.
+	for (const name of [
+		...Object.keys(manifest.dependencies ?? {}),
+		"kafkajs",
+		"iceberg-typescript",
+		"@types/node",
+	]) {
 		const target = join(consumer, "node_modules", name);
 		mkdirSync(join(target, ".."), { recursive: true });
 		symlinkSync(join(root, "node_modules", name), target, "junction");
@@ -116,7 +121,7 @@ try {
 
 	writeFileSync(
 		join(consumer, "run.mjs"),
-		`import { collectSink, StreamExecutionEnvironment } from "flink-typescript";
+		`import { collectSink, StreamExecutionEnvironment, TableEnvironment } from "flink-typescript";
 import * as iceberg from "flink-typescript/iceberg";
 import * as worker from "flink-typescript/worker";
 
@@ -130,6 +135,12 @@ const sink = environment
 const result = await environment.execute("package-check");
 const values = sink.valueFrom(result).map((record) => record.value);
 if (values.join(",") !== "2,4,6") throw new Error(\`job produced \${values}\`);
+const sqlEnvironment = new StreamExecutionEnvironment();
+const tables = TableEnvironment.create(sqlEnvironment);
+const matches = tables.sqlQuery("SELECT REGEXP('ab12', '[a-z]+[0-9]+') AS matched");
+const regexSink = matches.toDataStream().sinkTo(collectSink());
+const regexResult = await sqlEnvironment.execute("package-regex-check");
+if (regexSink.valueFrom(regexResult)[0]?.value.matched !== true) throw new Error("regex engine");
 `,
 	);
 	try {

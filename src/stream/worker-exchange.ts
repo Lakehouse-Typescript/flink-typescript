@@ -1,4 +1,5 @@
 import { mergeStreamElements } from "./async-iterable.js";
+import { hasRoutedKey, routedKeyOf, withRoutedKey } from "./routed-key.js";
 import { isStreamCheckpointBarrier, type StreamElement } from "./types.js";
 import type { StreamTaskSchedule } from "./worker-scheduler.js";
 import type { WorkerCheckpointRuntime } from "./worker-checkpoint.js";
@@ -28,10 +29,18 @@ export interface WorkerExchangeProducer {
 }
 
 type ExchangePayload =
-	| { readonly kind: "element"; readonly element: StreamElement<unknown> }
+	| {
+			readonly kind: "element";
+			readonly element: StreamElement<unknown>;
+			readonly routedKey?: { readonly value: unknown };
+	  }
 	| {
 			readonly kind: "batch";
 			readonly elements: readonly StreamElement<unknown>[];
+			readonly routedKeys?: readonly {
+				readonly index: number;
+				readonly value: unknown;
+			}[];
 	  }
 	| { readonly kind: "end" }
 	| {
@@ -40,6 +49,37 @@ type ExchangePayload =
 			/** The producer's error, with its name, cause, and properties. */
 			readonly error?: WorkerError;
 	  };
+
+/** Private routing fields need a separate value when a record crosses processes. */
+function transferableElement(
+	element: StreamElement<unknown>,
+): Extract<ExchangePayload, { kind: "element" }> {
+	return {
+		kind: "element",
+		element,
+		...(hasRoutedKey(element) && {
+			routedKey: { value: routedKeyOf(element) },
+		}),
+	};
+}
+
+function routedKeysFor(
+	elements: readonly StreamElement<unknown>[],
+): Pick<Extract<ExchangePayload, { kind: "batch" }>, "routedKeys"> {
+	const routedKeys: { index: number; value: unknown }[] = [];
+	for (const [index, element] of elements.entries()) {
+		if (hasRoutedKey(element))
+			routedKeys.push({ index, value: routedKeyOf(element) });
+	}
+	return routedKeys.length ? { routedKeys } : {};
+}
+
+function restoreRoutedElement(
+	element: StreamElement<unknown>,
+	key: { readonly value: unknown } | undefined,
+): StreamElement<unknown> {
+	return key ? withRoutedKey(element, key.value, false) : element;
+}
 
 /**
  * A message between a worker's exchange client and the group coordinator:
@@ -1019,10 +1059,9 @@ export class WorkerExchangeClient {
 			sourceSubtask,
 			targetWorker,
 			targetSubtask,
-			{
-				kind: "element",
-				element: element as StreamElement<unknown>,
-			},
+			targetWorker === this.workerIndex
+				? { kind: "element", element: element as StreamElement<unknown> }
+				: transferableElement(element as StreamElement<unknown>),
 		);
 		return targetWorker === this.workerIndex
 			? published
@@ -1509,6 +1548,7 @@ export class WorkerExchangeClient {
 		const batch: ExchangePayload = {
 			kind: "batch",
 			elements: elements as readonly StreamElement<unknown>[],
+			...(targetWorker !== this.workerIndex && routedKeysFor(elements)),
 		};
 		if (targetWorker === this.workerIndex) {
 			await this.publish(
@@ -1596,6 +1636,7 @@ export class WorkerExchangeClient {
 			return;
 		}
 		const element = elements[0]! as StreamElement<unknown>;
+		const payload = transferableElement(element);
 		const { maxFrameBytes, measure } = this.transport;
 		if (maxFrameBytes !== undefined && measure !== undefined) {
 			const bytes = measure({
@@ -1606,7 +1647,7 @@ export class WorkerExchangeClient {
 				targetWorker,
 				exchangeId,
 				targetSubtask,
-				payload: { kind: "element", element },
+				payload,
 			});
 			if (bytes > maxFrameBytes) {
 				throw this.explainOversizedElement(
@@ -1622,7 +1663,7 @@ export class WorkerExchangeClient {
 				sourceSubtask,
 				targetWorker,
 				targetSubtask,
-				{ kind: "element", element },
+				payload,
 			);
 		} catch (error) {
 			throw this.explainOversizedElement(error, element, targetWorker);
@@ -1679,14 +1720,22 @@ export class WorkerExchangeClient {
 			}
 			if (delivery.payload.kind === "element") {
 				try {
-					yield delivery.payload.element as StreamElement<T>;
+					const { element, routedKey } = delivery.payload;
+					yield restoreRoutedElement(element, routedKey) as StreamElement<T>;
 				} finally {
 					await this.acknowledge(delivery.deliveryId, sourceWorker);
 				}
 			} else {
 				try {
-					for (const element of delivery.payload.elements) {
-						yield element as StreamElement<T>;
+					const { elements, routedKeys } = delivery.payload;
+					let keyIndex = 0;
+					for (const [index, element] of elements.entries()) {
+						const key = routedKeys?.[keyIndex];
+						if (key?.index === index) keyIndex += 1;
+						yield restoreRoutedElement(
+							element,
+							key?.index === index ? key : undefined,
+						) as StreamElement<T>;
 					}
 				} finally {
 					await this.acknowledge(delivery.deliveryId, sourceWorker);

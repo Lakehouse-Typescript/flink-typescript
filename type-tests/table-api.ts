@@ -158,7 +158,7 @@ literals
 	});
 
 const customers = tableEnvironment.fromDataStream(
-	environment.fromElements({ id: "a", name: "Ada" }),
+	environment.fromElements({ id: "a", name: "User01" }),
 );
 purchases
 	.join(customers, {

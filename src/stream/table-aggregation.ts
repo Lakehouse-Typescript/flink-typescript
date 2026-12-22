@@ -1,13 +1,25 @@
 import type { DataStream } from "./data-stream.js";
 import {
 	keyedValueToken,
+	ownedValueState,
 	MapStateDescriptor,
 	ValueStateDescriptor,
 	type MapState,
 	type ValueState,
 } from "./managed-state.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	compareDecimalNumbers,
+	decimalArithmetic,
+	decimalDifference,
+	decimalSum,
+	formatSqlDecimal,
+	isSqlDecimal,
+	sqlDecimal,
+	type SqlDecimal,
+} from "./sql-decimal.js";
 import { serializeSqlJson } from "./table-json.js";
+import { sqlIntegerBits, type SqlNumericType } from "./table-sql-number.js";
 import { readSqlColumn, TableQueryError } from "./table-sql.js";
 import type {
 	SqlAggregateFilter,
@@ -35,6 +47,10 @@ export type TableAggregateKind = SqlAggregateFunction | "sum0";
 
 /** An aggregate column in a grouped table. COUNT without a column counts rows. */
 export interface TableAggregate<Column extends string = string> {
+	/** @internal Numeric type of the input to a SQL aggregate. */
+	readonly numericType?: SqlNumericType;
+	/** @internal Preserve the result type for an enclosing SQL expression. */
+	readonly arithmetic?: true;
 	readonly function: TableAggregateKind;
 	readonly column?: Column;
 	/** Separator for `listagg`; defaults to `,`. */
@@ -93,21 +109,28 @@ type ColumnValue<Row, Aggregate> = Aggregate extends {
 
 type NumericSum<Value> =
 	| (Extract<Value, number> extends never ? never : number)
-	| (Extract<Value, bigint> extends never ? never : bigint);
+	| (Extract<Value, bigint> extends never ? never : bigint)
+	| (Extract<Value, SqlDecimal> extends never ? never : SqlDecimal);
 
 type Sum0Result<Row, Aggregate> =
 	unknown extends ColumnValue<Row, Aggregate>
-		? number | bigint
-		: Extract<ColumnValue<Row, Aggregate>, bigint> extends never
-			? number
-			: number | bigint;
+		? number | bigint | SqlDecimal
+		: Extract<ColumnValue<Row, Aggregate>, SqlDecimal> extends never
+			? Extract<ColumnValue<Row, Aggregate>, bigint> extends never
+				? number
+				: number | bigint
+			: number | bigint | SqlDecimal;
 
 type PercentileResult<Row, Aggregate> = Aggregate extends {
 	readonly percentage: readonly number[];
 }
 	? number[] | null
 	: Aggregate extends { readonly percentage: number }
-		? number | null
+		?
+				| (Extract<ColumnValue<Row, Aggregate>, SqlDecimal> extends never
+						? number
+						: SqlDecimal)
+				| null
 		: Aggregate extends { readonly percentageColumn: infer Column }
 			? Column extends keyof Row
 				? NonNullable<Row[Column]> extends readonly unknown[]
@@ -153,7 +176,7 @@ type AggregateResultValue<Row, Aggregate> = Aggregate extends {
 										: Aggregate extends { readonly function: "sum" }
 											?
 													| (unknown extends ColumnValue<Row, Aggregate>
-															? number | bigint
+															? number | bigint | SqlDecimal
 															: NumericSum<ColumnValue<Row, Aggregate>>)
 													| null
 											: Aggregate extends { readonly function: "min" | "max" }
@@ -178,7 +201,7 @@ export type TableAggregationResult<
 	>;
 };
 
-type SqlScalar = string | number | bigint | boolean | Date;
+type SqlScalar = string | number | bigint | boolean | Date | SqlDecimal;
 
 interface ExtremumEntry {
 	readonly index: number;
@@ -189,6 +212,13 @@ interface ExtremumEntry {
 interface ArrayAggregateItem {
 	readonly token: string;
 	readonly distinctToken?: string;
+	readonly value: unknown;
+	ordinal?: bigint;
+	count?: number;
+}
+
+interface DistinctArrayFirst {
+	readonly ordinal: bigint;
 	readonly value: unknown;
 }
 
@@ -219,10 +249,15 @@ type ExtremumStore = Pick<
 
 interface AggregateValue {
 	count: number;
-	sum?: number | bigint;
+	floatingCount?: number;
+	integerBits?: 8 | 16 | 32 | 64;
+	sum?: number | bigint | SqlDecimal;
 	extreme?: SqlScalar;
 	arrayAggItems?: ArrayAggregateItem[];
 	arrayAggDistinctCounts?: Map<string, number>;
+	arrayAggDistinctFirst?: Map<string, DistinctArrayFirst>;
+	arrayAggNextOrdinal?: bigint;
+	arrayAggAppendOnly?: boolean;
 	listAggItems?: ListAggregateItem[];
 	collectItems?: Map<string, CollectAggregateItem>;
 	firstLastItems?: FirstLastAggregateItem[];
@@ -231,6 +266,8 @@ interface AggregateValue {
 	percentilePercentages?: number[];
 	percentileKind?: "scalar" | "array";
 	percentileItems?: Map<string, PercentileAggregateItem>;
+	varianceOrigin?: number | bigint | SqlDecimal;
+	varianceNonFiniteCount?: number;
 	mean?: number;
 	m2?: number;
 	jsonArrayItems?: { readonly ordinal: number; readonly value: string }[];
@@ -317,7 +354,15 @@ export function updateOverAccumulator(
 				index,
 			);
 		} else
-			updateTableAggregate(value, aggregate, row, positive, retained, index);
+			updateTableAggregate(
+				value,
+				aggregate,
+				row,
+				positive,
+				retained,
+				index,
+				retractable,
+			);
 	}
 }
 
@@ -348,11 +393,13 @@ export function tableAggregateProjection(
 		ignoreNulls,
 		onNull,
 		filter,
+		arithmetic,
 	}: SqlAggregateProjection,
 	as: string,
 ): TableAggregate {
 	return {
 		function: aggregate,
+		...(arithmetic && { arithmetic }),
 		...(column !== undefined && { column }),
 		...(columns && { columns }),
 		...(distinct && { distinct }),
@@ -393,6 +440,7 @@ export function appendWindowRow(
 			true,
 			store,
 			index,
+			false,
 		);
 	}
 	return current;
@@ -508,6 +556,7 @@ export function aggregateTable(
 	input: DataStream<TableChange<Record<string, unknown>>>,
 	options: TableAggregation,
 	grouping?: SqlGroupingSets,
+	retractable = true,
 ): DataStream<TableChange<Record<string, unknown>>> {
 	validateAggregation(options, grouping);
 	const groupBy = [...options.groupBy];
@@ -568,7 +617,7 @@ export function aggregateTable(
 			let extrema: MapState<string, ExtremumEntry>;
 			return {
 				open(context) {
-					state = context.getState(descriptor);
+					state = ownedValueState(context, descriptor);
 					extrema = context.getMapState(extremaDescriptor);
 				},
 				processElement(change, _context, output) {
@@ -606,7 +655,7 @@ export function aggregateTable(
 						throw new TableQueryError("Cannot retract a missing group");
 					const current: GroupState = previous ?? {
 						signature,
-						key: key(change.row, change.groupingIndex),
+						key: cloneCheckpointState(key(change.row, change.groupingIndex)),
 						rows: 0,
 						values: aggregates.map(() => ({ count: 0 })),
 					};
@@ -625,6 +674,7 @@ export function aggregateTable(
 							positive,
 							extrema,
 							index,
+							retractable,
 						);
 					}
 					const keepEmpty =
@@ -1013,6 +1063,7 @@ function groupValue(
 	if (value == null) return null;
 	if (
 		!["string", "number", "bigint", "boolean"].includes(typeof value) &&
+		!isSqlDecimal(value) &&
 		!(value instanceof Date && Number.isFinite(value.getTime()))
 	) {
 		throw new TableQueryError("Grouping columns must contain scalar values");
@@ -1022,6 +1073,12 @@ function groupValue(
 
 /** SQL compares integral numbers and bigints by value. */
 export function normalizeNumeric(value: unknown): unknown {
+	if (isSqlDecimal(value)) {
+		const divisor = 10n ** BigInt(value.scale);
+		if (value.unscaled % divisor === 0n) return value.unscaled / divisor;
+		const number = Number(formatSqlDecimal(value));
+		return compareDecimalNumbers(value, number) === 0 ? number : value;
+	}
 	return typeof value === "number" && Number.isInteger(value)
 		? BigInt(value)
 		: value;
@@ -1040,11 +1097,36 @@ function aggregateInputValue(
 function aggregateInputWithMetadata(
 	aggregate: TableAggregate,
 	row: Record<string, unknown>,
-): { readonly value: unknown; readonly jsonVariant: boolean } {
+): {
+	readonly value: unknown;
+	readonly jsonVariant: boolean;
+	readonly integer?: boolean;
+	readonly integerBits?: 8 | 16 | 32 | 64;
+} {
 	const evaluated = aggregate.expression?.evaluateValue?.(row);
-	return evaluated
-		? { value: evaluated.value, jsonVariant: evaluated.jsonVariant === true }
-		: { value: aggregateInputValue(aggregate, row), jsonVariant: false };
+	const value = evaluated
+		? evaluated.value
+		: aggregateInputValue(aggregate, row);
+	const bits =
+		aggregate.numericType === undefined
+			? undefined
+			: sqlIntegerBits(aggregate.numericType);
+	const integer =
+		evaluated?.integer ??
+		(aggregate.numericType === undefined
+			? typeof value === "bigint" ||
+				(typeof value === "number" && Number.isSafeInteger(value))
+			: bits !== undefined);
+	return {
+		value,
+		jsonVariant: evaluated?.jsonVariant === true,
+		integer,
+		...(evaluated?.integerBits !== undefined
+			? { integerBits: evaluated.integerBits }
+			: bits !== undefined
+				? { integerBits: bits }
+				: {}),
+	};
 }
 
 function serializeAggregateJsonValue(
@@ -1063,6 +1145,7 @@ function updateTableAggregate(
 	positive: boolean,
 	extrema: ExtremumStore,
 	index: number,
+	retractable = true,
 ): void {
 	if (aggregate.filter && !aggregate.filter.evaluate(row)) return;
 	const input = aggregateInputWithMetadata(aggregate, row);
@@ -1072,7 +1155,7 @@ function updateTableAggregate(
 		return;
 	}
 	if (aggregate.function === "array_agg") {
-		updateArrayAggregate(state, aggregate, value, positive);
+		updateArrayAggregate(state, aggregate, value, positive, retractable);
 		return;
 	}
 	if (aggregate.function === "json_arrayagg") {
@@ -1132,6 +1215,18 @@ function updateTableAggregate(
 			}
 			extrema.remove(token);
 		} else extrema.put(token, { index, value: token, count: 1 });
+	}
+	if (
+		aggregate.arithmetic &&
+		(typeof value === "number" || typeof value === "bigint")
+	) {
+		if (input.integer === false) state.floatingCount = 1;
+		if (input.integerBits !== undefined)
+			state.integerBits = Math.max(state.integerBits ?? 0, input.integerBits) as
+				| 8
+				| 16
+				| 32
+				| 64;
 	}
 	updateAggregate(state, aggregate.function, value, positive, extrema, index);
 }
@@ -1297,9 +1392,15 @@ function normalizePercentilePercentage(value: unknown): {
 	const isArray = Array.isArray(value);
 	const inputs = isArray ? value : [value];
 	const values = inputs.map((item) => {
-		if (typeof item !== "number" && typeof item !== "bigint")
+		if (
+			typeof item !== "number" &&
+			typeof item !== "bigint" &&
+			!isSqlDecimal(item)
+		)
 			throw new TableQueryError("PERCENTILE percentages must be numeric");
-		const percentage = Number(item);
+		const percentage = isSqlDecimal(item)
+			? Number(formatSqlDecimal(item))
+			: Number(item);
 		if (!Number.isFinite(percentage) || percentage < 0 || percentage > 1)
 			throw new TableQueryError(
 				"PERCENTILE percentages must be between 0 and 1",
@@ -1324,6 +1425,7 @@ function percentileFrequency(value: unknown): bigint | null {
 }
 
 function percentileNumericValue(value: unknown): number {
+	if (isSqlDecimal(value)) return Number(formatSqlDecimal(value));
 	if (typeof value === "number") return value;
 	if (typeof value === "bigint") return Number(value);
 	throw new TableQueryError("PERCENTILE values must be numeric");
@@ -1345,6 +1447,42 @@ function comparePercentileValues(first: number, second: number): number {
 	return 0;
 }
 
+function percentilePosition(
+	percentage: number,
+	total: bigint,
+): {
+	readonly lower: bigint;
+	readonly higher: bigint;
+	readonly fraction: number;
+} {
+	if (total <= 1n << 32n) {
+		const position = Math.min(
+			Number(total),
+			percentage * Number(total - 1n) + 1,
+		);
+		return {
+			lower: BigInt(Math.floor(position)),
+			higher: BigInt(Math.ceil(position)),
+			fraction: position - Math.floor(position),
+		};
+	}
+	// Compute large weighted ranks from the exact binary fraction of the percentage.
+	const view = new DataView(new ArrayBuffer(8));
+	view.setFloat64(0, percentage);
+	const bits = view.getBigUint64(0);
+	const exponent = Number((bits >> 52n) & 0x7ffn);
+	const significand = (bits & ((1n << 52n) - 1n)) | (exponent ? 1n << 52n : 0n);
+	const shift = exponent ? 1075 - exponent : 1074;
+	const numerator = significand * (total - 1n);
+	const lowerOffset = numerator >> BigInt(shift);
+	const remainder = numerator - (lowerOffset << BigInt(shift));
+	return {
+		lower: lowerOffset + 1n,
+		higher: lowerOffset + (remainder ? 2n : 1n),
+		fraction: Number(remainder) * 2 ** -shift,
+	};
+}
+
 function percentileResult(state: AggregateValue): number | number[] | null {
 	const percentages = state.percentilePercentages;
 	const values = state.percentileItems;
@@ -1355,21 +1493,18 @@ function percentileResult(state: AggregateValue): number | number[] | null {
 	);
 	const total = ordered.reduce((count, item) => count + item.count, 0n);
 	if (total <= 0n) return null;
-	const numericTotal = Number(total);
-	if (!Number.isFinite(numericTotal))
-		throw new TableQueryError("PERCENTILE frequency total is out of range");
 	const positions = percentages
 		.map((percentage, index) => ({
-			position: Math.min(numericTotal, percentage * Number(total - 1n) + 1),
+			...percentilePosition(percentage, total),
 			index,
 		}))
-		.sort((first, second) => first.position - second.position);
+		.sort((first, second) =>
+			first.lower < second.lower ? -1 : first.lower > second.lower ? 1 : 0,
+		);
 	const result = new Array<number>(percentages.length);
 	let valueIndex = 0;
 	let through = ordered[0]!.count;
-	for (const { position, index } of positions) {
-		const lower = BigInt(Math.max(1, Math.floor(position)));
-		const higher = BigInt(Math.max(1, Math.ceil(position)));
+	for (const { lower, higher, fraction, index } of positions) {
 		while (through < lower && valueIndex + 1 < ordered.length) {
 			valueIndex += 1;
 			through += ordered[valueIndex]!.count;
@@ -1380,9 +1515,7 @@ function percentileResult(state: AggregateValue): number | number[] | null {
 			continue;
 		}
 		const highValue = ordered[valueIndex + 1]!.value;
-		result[index] =
-			(Math.ceil(position) - position) * lowValue +
-			(position - Math.floor(position)) * highValue;
+		result[index] = (1 - fraction) * lowValue + fraction * highValue;
 	}
 	return state.percentileKind === "array" ? result : result[0]!;
 }
@@ -1392,6 +1525,7 @@ function updateArrayAggregate(
 	aggregate: TableAggregate,
 	value: unknown,
 	positive: boolean,
+	retractable: boolean,
 ): void {
 	if (value == null && aggregate.ignoreNulls) return;
 	const normalized = value == null ? null : value;
@@ -1403,39 +1537,59 @@ function updateArrayAggregate(
 	}
 	if (aggregate.distinct) {
 		const distinctToken = arrayAggregateValueToken(normalized, true);
-		let counts = state.arrayAggDistinctCounts;
-		if (counts === undefined) {
-			counts = new Map();
-			state.arrayAggDistinctCounts = counts;
-		}
-		const count = counts.get(distinctToken);
-		if (positive && count !== undefined) {
-			counts.set(distinctToken, count + 1);
-			return;
-		}
-		if (!positive) {
-			if (count === undefined)
-				throw new TableQueryError(
-					"Cannot retract a missing distinct ARRAY_AGG value",
-				);
-			if (count > 1) {
-				counts.set(distinctToken, count - 1);
-				return;
-			}
+		const first = distinctArrayFirst(state);
+		if (!retractable && !positive)
+			throw new TableQueryError(
+				"Cannot retract an append-only ARRAY_AGG value",
+			);
+		if (retractable && state.arrayAggAppendOnly)
+			throw new TableQueryError(
+				"Cannot restore append-only ARRAY_AGG as a retractable aggregate",
+			);
+		if (!retractable) {
+			state.arrayAggAppendOnly = true;
+			if (positive && first.has(distinctToken)) return;
 		}
 		if (positive) {
+			const ordinal = state.arrayAggNextOrdinal ?? 0n;
+			state.arrayAggNextOrdinal = ordinal + 1n;
+			const last = items.at(-1);
+			if (
+				last?.token === token &&
+				last.distinctToken === distinctToken &&
+				last.ordinal !== undefined &&
+				last.ordinal + BigInt(last.count ?? 1) === ordinal
+			) {
+				last.count = (last.count ?? 1) + 1;
+				return;
+			}
 			const stored = cloneCheckpointState(normalized);
-			counts.set(distinctToken, 1);
-			items.push({ token, distinctToken, value: stored });
+			items.push({ token, distinctToken, value: stored, ordinal });
+			if (!first.has(distinctToken))
+				first.set(distinctToken, { ordinal, value: stored });
 			return;
 		}
 		const itemIndex = items.findIndex(
 			(item) => item.distinctToken === distinctToken,
 		);
 		if (itemIndex < 0)
-			throw new TableQueryError("Cannot retract a missing ARRAY_AGG value");
-		counts.delete(distinctToken);
-		items.splice(itemIndex, 1);
+			throw new TableQueryError(
+				"Cannot retract a missing distinct ARRAY_AGG value",
+			);
+		const item = items[itemIndex]!;
+		if (item.count !== undefined && item.count > 1) {
+			item.count -= 1;
+			item.ordinal = item.ordinal! + 1n;
+			first.set(distinctToken, { ordinal: item.ordinal, value: item.value });
+		} else {
+			items.splice(itemIndex, 1);
+			const next = items.find(
+				(candidate) => candidate.distinctToken === distinctToken,
+			);
+			if (next)
+				first.set(distinctToken, { ordinal: next.ordinal!, value: next.value });
+			else first.delete(distinctToken);
+		}
 		return;
 	}
 	if (positive) {
@@ -1448,12 +1602,34 @@ function updateArrayAggregate(
 	items.splice(itemIndex, 1);
 }
 
+function distinctArrayFirst(
+	state: AggregateValue,
+): Map<string, DistinctArrayFirst> {
+	if (state.arrayAggDistinctFirst) return state.arrayAggDistinctFirst;
+	const first = new Map<string, DistinctArrayFirst>();
+	let ordinal = 0n;
+	// Older checkpoints stored one item and a count for each distinct value.
+	for (const item of state.arrayAggItems ?? []) {
+		const token = item.distinctToken ?? item.token;
+		item.count ??= state.arrayAggDistinctCounts?.get(token) ?? 1;
+		item.ordinal = ordinal;
+		if (!first.has(token)) first.set(token, { ordinal, value: item.value });
+		ordinal += BigInt(item.count);
+	}
+	delete state.arrayAggDistinctCounts;
+	state.arrayAggNextOrdinal = ordinal;
+	state.arrayAggDistinctFirst = first;
+	return first;
+}
+
 function arrayAggregateValueToken(
 	value: unknown,
 	distinct = false,
 	ancestors = new Set<object>(),
 	aggregateName = "ARRAY_AGG",
 ): string {
+	if (isSqlDecimal(value))
+		return keyedValueToken(distinct ? normalizeNumeric(value) : value);
 	if (value === null || typeof value !== "object") {
 		if (typeof value === "number") {
 			if (distinct) return keyedValueToken(normalizeNumeric(value));
@@ -1627,6 +1803,23 @@ function updateAggregate(
 		state.count += delta;
 	} else if (fn === "sum" || fn === "sum0" || fn === "avg") {
 		const aggregateName = fn === "sum0" ? "SUM0" : undefined;
+		if (isSqlDecimal(value)) {
+			if (state.sum !== undefined && !isSqlDecimal(state.sum))
+				throw new TableQueryError(
+					"SUM and AVG require one numeric type per group",
+				);
+			try {
+				state.sum = decimalSum(state.sum, value, delta);
+			} catch (error) {
+				if (!(error instanceof TypeError)) throw error;
+				throw new TableQueryError("Decimal aggregate overflow");
+			}
+			state.count += delta;
+			if (state.count === 0) delete state.sum;
+			if (state.count < 0)
+				throw new TableQueryError("Cannot retract a missing aggregate value");
+			return;
+		}
 		if (
 			(typeof value !== "number" && typeof value !== "bigint") ||
 			(typeof value === "number" && !Number.isFinite(value))
@@ -1674,23 +1867,58 @@ function isVarianceAggregate(
 	return ["stddev_pop", "stddev_samp", "var_pop", "var_samp"].includes(fn);
 }
 
+function varianceOffset(
+	value: number | bigint | SqlDecimal,
+	origin: number | bigint | SqlDecimal,
+): number {
+	if (isSqlDecimal(value) || isSqlDecimal(origin))
+		return decimalDifference(value, origin);
+	if (typeof origin === "bigint") {
+		if (typeof value === "bigint") return Number(value - origin);
+		if (Number.isInteger(value)) return Number(BigInt(value) - origin);
+		return value - Number(origin);
+	}
+	if (typeof value === "bigint" && Number.isInteger(origin))
+		return Number(value - BigInt(origin));
+	return Number(value) - origin;
+}
+
 function updateVariance(
 	state: AggregateValue,
 	value: unknown,
 	positive: boolean,
 ): void {
 	if (value == null) return;
-	if (typeof value !== "number" && typeof value !== "bigint")
+	if (
+		typeof value !== "number" &&
+		typeof value !== "bigint" &&
+		!isSqlDecimal(value)
+	)
 		throw new TableQueryError("Variance aggregates require numeric values");
-	const numeric = Number(value);
+	if (typeof value === "number" && !Number.isFinite(value)) {
+		const count = (state.varianceNonFiniteCount ?? 0) + (positive ? 1 : -1);
+		if (count < 0)
+			throw new TableQueryError("Cannot retract a missing variance value");
+		state.varianceNonFiniteCount = count;
+		return;
+	}
+	if (positive && state.count === 0) {
+		state.count = 1;
+		state.varianceOrigin = value;
+		state.mean = 0;
+		state.m2 = 0;
+		return;
+	}
+	// Center values around the first input to retain small differences at large offsets.
+	const shifted = varianceOffset(value, state.varianceOrigin ?? 0);
 	if (positive) {
 		const nextCount = state.count + 1;
 		const mean = state.mean ?? 0;
-		const delta = numeric - mean;
+		const delta = shifted - mean;
 		const nextMean = mean + delta / nextCount;
 		state.count = nextCount;
 		state.mean = nextMean;
-		state.m2 = (state.m2 ?? 0) + delta * (numeric - nextMean);
+		state.m2 = (state.m2 ?? 0) + delta * (shifted - nextMean);
 		return;
 	}
 	if (state.count <= 0)
@@ -1698,17 +1926,19 @@ function updateVariance(
 	const nextCount = state.count - 1;
 	if (nextCount === 0) {
 		state.count = 0;
+		delete state.varianceOrigin;
 		state.mean = 0;
 		state.m2 = 0;
 		return;
 	}
 	const mean = state.mean ?? 0;
-	const delta2 = numeric - mean;
+	const delta2 = shifted - mean;
 	const nextMean = mean - delta2 / nextCount;
-	const delta = numeric - nextMean;
+	const delta = shifted - nextMean;
 	state.count = nextCount;
 	state.mean = nextMean;
-	state.m2 = (state.m2 ?? 0) - delta * delta2;
+	state.m2 =
+		nextCount === 1 ? 0 : Math.max(0, (state.m2 ?? 0) - delta * delta2);
 }
 
 function updateExtremum(
@@ -1721,6 +1951,7 @@ function updateExtremum(
 ): void {
 	if (
 		(!["string", "number", "bigint", "boolean"].includes(typeof value) &&
+			!isSqlDecimal(value) &&
 			!(value instanceof Date && Number.isFinite(value.getTime()))) ||
 		(typeof value === "number" && Number.isNaN(value))
 	) {
@@ -1728,11 +1959,13 @@ function updateExtremum(
 	}
 	const scalar = value as SqlScalar;
 	const scalarType = (item: unknown) =>
-		item instanceof Date
-			? "date"
-			: typeof item === "bigint"
-				? "number"
-				: typeof item;
+		isSqlDecimal(item)
+			? "number"
+			: item instanceof Date
+				? "date"
+				: typeof item === "bigint"
+					? "number"
+					: typeof item;
 	if (
 		state.extreme !== undefined &&
 		scalarType(state.extreme) !== scalarType(scalar)
@@ -1788,6 +2021,13 @@ function isMoreExtreme(
 	value: SqlScalar,
 	current: SqlScalar,
 ): boolean {
+	if (isSqlDecimal(value) || isSqlDecimal(current)) {
+		const comparison = compareDecimalNumbers(
+			value as number | bigint | SqlDecimal,
+			current as number | bigint | SqlDecimal,
+		);
+		return fn === "min" ? comparison < 0 : comparison > 0;
+	}
 	const first = value instanceof Date ? value.getTime() : (value as number);
 	const second =
 		current instanceof Date ? current.getTime() : (current as number);
@@ -1808,7 +2048,7 @@ function resultRow(
 			configurable: true,
 		});
 	groupBy.forEach((column, index) => {
-		put(column, state.key[index]);
+		put(column, cloneCheckpointState(state.key[index]));
 	});
 	aggregates.forEach((aggregate, index) => {
 		const value = state.values[index]!;
@@ -1824,7 +2064,11 @@ function resultRow(
 				result = value.sum ?? 0;
 				break;
 			case "avg":
-				result = value.count ? Number(value.sum) / value.count : null;
+				result = value.count
+					? isSqlDecimal(value.sum)
+						? decimalArithmetic("/", value.sum, sqlDecimal(value.count, 19))
+						: Number(value.sum) / value.count
+					: null;
 				break;
 			case "collect": {
 				const values = new Map<unknown, number>();
@@ -1857,7 +2101,7 @@ function resultRow(
 				break;
 			case "min":
 			case "max":
-				result = value.extreme ?? null;
+				result = cloneCheckpointState(value.extreme ?? null);
 				break;
 			case "listagg":
 				if (value.listAggItems?.length) {
@@ -1872,17 +2116,20 @@ function resultRow(
 				}
 				break;
 			case "array_agg":
-				if (value.arrayAggItems?.length) {
-					const seen = new Set<string>();
-					const values: unknown[] = [];
-					for (const item of value.arrayAggItems) {
-						const token = item.distinctToken ?? item.token;
-						if (aggregate.distinct && seen.has(token)) continue;
-						seen.add(token);
-						values.push(cloneCheckpointState(item.value));
-					}
-					result = values.length ? values : null;
-				}
+				if (value.arrayAggItems?.length)
+					result = aggregate.distinct
+						? [...distinctArrayFirst(value).values()]
+								.sort((left, right) =>
+									left.ordinal < right.ordinal
+										? -1
+										: left.ordinal > right.ordinal
+											? 1
+											: 0,
+								)
+								.map(({ value: item }) => cloneCheckpointState(item))
+						: value.arrayAggItems.map(({ value: item }) =>
+								cloneCheckpointState(item),
+							);
 				break;
 			case "json_arrayagg":
 				result = `[${(value.jsonArrayItems ?? [])
@@ -1901,7 +2148,24 @@ function resultRow(
 					.join(",")}}`;
 				break;
 		}
-		put(aggregate.as, result);
+		if (
+			aggregate.arithmetic &&
+			(typeof result === "number" || typeof result === "bigint") &&
+			["sum", "sum0", "avg", "min", "max"].includes(aggregate.function)
+		) {
+			const integer =
+				!(value.floatingCount ?? 0) &&
+				(typeof result === "bigint" || Number.isSafeInteger(result));
+			put(aggregate.as, {
+				kind: "sql-typed-number",
+				value: result,
+				integer,
+				...(integer &&
+					value.integerBits !== undefined && {
+						integerBits: value.integerBits,
+					}),
+			});
+		} else put(aggregate.as, result);
 	});
 	return row;
 }
@@ -1911,6 +2175,9 @@ function varianceResult(
 	value: AggregateValue,
 ): number | null {
 	const sample = fn === "stddev_samp" || fn === "var_samp";
+	const nonFinite = value.varianceNonFiniteCount ?? 0;
+	if (nonFinite)
+		return sample && value.count + nonFinite < 2 ? null : Number.NaN;
 	if (
 		value.count <= 0 ||
 		value.m2 === undefined ||

@@ -1151,6 +1151,7 @@ class StreamElementMerge<T> {
 		ended.add(index);
 		this.watermarks[index] = Number.POSITIVE_INFINITY;
 		const status = mergedWatermarkStatus(this.statuses, ended);
+		if (status === "idle") this.flushIdleWatermark();
 		if (status !== this.emittedStatus) {
 			this.emittedStatus = status;
 			this.pendingOutputs.push(watermarkStatusElement(status));
@@ -1246,6 +1247,12 @@ class StreamElementMerge<T> {
 			);
 		}
 		if (element.kind === "watermark-status") {
+			// Split status belongs to the source split. The downstream watermark
+			// generator needs it before that split's first record arrives.
+			if (element.sourceSplitId !== undefined) {
+				this.resumeIndex = index;
+				return yieldedResult(element);
+			}
 			return this.onInputStatus(index, element.status);
 		}
 		this.resumeIndex = index;
@@ -1267,16 +1274,7 @@ class StreamElementMerge<T> {
 			this.unalignedInputs.delete(index);
 		}
 		const status = mergedWatermarkStatus(this.statuses, this.ended);
-		if (status === "idle" && this.hasWatermarks) {
-			let maximum = Number.NEGATIVE_INFINITY;
-			for (const [input, watermark] of this.watermarks.entries()) {
-				if (!this.ended.has(input)) maximum = Math.max(maximum, watermark);
-			}
-			if (maximum > this.emittedWatermark) {
-				this.emittedWatermark = maximum;
-				this.pendingOutputs.push(watermarkElement(maximum));
-			}
-		}
+		if (status === "idle") this.flushIdleWatermark();
 		if (status !== this.emittedStatus) {
 			this.emittedStatus = status;
 			this.pendingOutputs.push(watermarkStatusElement(status));
@@ -1296,6 +1294,19 @@ class StreamElementMerge<T> {
 		if (this.pendingOutputs.length === 0) return undefined;
 		this.resumeIndex = index;
 		return yieldedResult(this.pendingOutputs.shift()!);
+	}
+
+	/** Flush the highest remaining watermark before all inputs become idle. */
+	private flushIdleWatermark(): void {
+		if (!this.hasWatermarks) return;
+		let maximum = Number.NEGATIVE_INFINITY;
+		for (const [input, watermark] of this.watermarks.entries()) {
+			if (!this.ended.has(input)) maximum = Math.max(maximum, watermark);
+		}
+		if (maximum > this.emittedWatermark) {
+			this.emittedWatermark = maximum;
+			this.pendingOutputs.push(watermarkElement(maximum));
+		}
 	}
 }
 

@@ -21,6 +21,20 @@ function _deferred() {
 	return { promise, resolve };
 }
 
+test("window processor factories report invalid results before reading records", async () => {
+	const environment = new StreamExecutionEnvironment();
+	environment
+		.fromElements(1)
+		.keyBy((value) => value)
+		.windowTumbling(10)
+		.process(() => ({ process: null }))
+		.sinkTo(collectSink());
+	await assert.rejects(
+		environment.execute(),
+		/Window processor must be an object with process\(\)/u,
+	);
+});
+
 test("rich map, flat map, and filter operators open, process, close, and retain state", async () => {
 	const environment = new StreamExecutionEnvironment();
 	const lifecycle = [];

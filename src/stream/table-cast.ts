@@ -1,3 +1,5 @@
+import { formatSqlDecimal, isSqlDecimal, sqlDecimal } from "./sql-decimal.js";
+
 export type SqlCastType =
 	| { readonly kind: "integer"; readonly bits: 8 | 16 | 32 | 64 }
 	| { readonly kind: "float"; readonly single: boolean }
@@ -22,7 +24,7 @@ export function sqlCastType(
 	if (["DECIMAL", "DEC", "NUMERIC"].includes(name)) {
 		const p = precision ?? 10;
 		const s = scale ?? 0;
-		if (parameters.length > 2 || p < 1 || p > 15 || s < 0 || s > p)
+		if (parameters.length > 2 || p < 1 || p > 38 || s < 0 || s > p)
 			return undefined;
 		return { kind: "decimal", precision: p, scale: s };
 	}
@@ -88,7 +90,9 @@ function integerValue(value: unknown, bits: 8 | 16 | 32 | 64): number | bigint {
 			return conversionError();
 		integer = BigInt(text);
 		if (BigInt.asIntN(bits, integer) !== integer) return conversionError();
-	} else if (typeof value === "bigint") integer = BigInt.asIntN(bits, value);
+	} else if (isSqlDecimal(value))
+		integer = BigInt.asIntN(bits, value.unscaled / 10n ** BigInt(value.scale));
+	else if (typeof value === "bigint") integer = BigInt.asIntN(bits, value);
 	else if (typeof value === "number" && Number.isFinite(value))
 		integer = BigInt.asIntN(bits, BigInt(Math.trunc(value)));
 	else return conversionError();
@@ -96,39 +100,12 @@ function integerValue(value: unknown, bits: 8 | 16 | 32 | 64): number | bigint {
 }
 
 function numericText(value: unknown): string {
+	if (isSqlDecimal(value)) return formatSqlDecimal(value);
 	if (typeof value === "bigint") return value.toString();
 	if (typeof value === "number" && Number.isFinite(value))
 		return value.toString();
 	if (typeof value === "string") return value.trim();
 	return conversionError();
-}
-
-function decimalValue(
-	value: unknown,
-	precision: number,
-	scale: number,
-): number {
-	const text = numericText(value).replace(
-		/^([+-]?)\./u,
-		(_, sign: string) => `${sign}0.`,
-	);
-	if (text.length > 4096) return conversionError();
-	const match = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/u.exec(text);
-	if (!match) return conversionError();
-	const exponent = Number(match[4] ?? 0);
-	if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 1000)
-		return conversionError();
-	const fraction = match[3] ?? "";
-	const digits = BigInt(match[2]! + fraction);
-	const shift = scale + exponent - fraction.length;
-	let scaled: bigint;
-	if (shift >= 0) scaled = digits * 10n ** BigInt(shift);
-	else {
-		const divisor = 10n ** BigInt(-shift);
-		scaled = (digits + divisor / 2n) / divisor;
-	}
-	if (scaled >= 10n ** BigInt(precision)) return conversionError();
-	return Number(match[1] === "-" ? -scaled : scaled) / 10 ** scale;
 }
 
 function dateValue(value: unknown, dateOnly: boolean): Date {
@@ -161,7 +138,11 @@ export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 		case "integer":
 			return integerValue(value, type.bits);
 		case "decimal":
-			return decimalValue(value, type.precision, type.scale);
+			return sqlDecimal(
+				isSqlDecimal(value) ? value : numericText(value),
+				type.precision,
+				type.scale,
+			);
 		case "float": {
 			const text = numericText(value);
 			if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(text))
@@ -171,6 +152,7 @@ export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 		}
 		case "boolean":
 			if (typeof value === "boolean") return value;
+			if (isSqlDecimal(value)) return value.unscaled !== 0n;
 			if (
 				(typeof value === "number" && Number.isFinite(value)) ||
 				typeof value === "bigint"
@@ -185,12 +167,17 @@ export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 					typeof value === "string" ||
 					typeof value === "boolean" ||
 					typeof value === "bigint" ||
+					isSqlDecimal(value) ||
 					(typeof value === "number" && Number.isFinite(value)) ||
 					(value instanceof Date && Number.isFinite(value.getTime()))
 				)
 			)
 				return conversionError();
-			let text = value instanceof Date ? value.toISOString() : String(value);
+			let text = isSqlDecimal(value)
+				? formatSqlDecimal(value)
+				: value instanceof Date
+					? value.toISOString()
+					: String(value);
 			if (type.length !== undefined) {
 				const chars = Array.from(text).slice(0, type.length);
 				if (type.fixed) while (chars.length < type.length) chars.push(" ");

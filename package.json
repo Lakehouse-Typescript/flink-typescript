@@ -28,6 +28,10 @@
     "LICENSE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
@@ -46,7 +50,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.type-tests.json",
     "format": "biome format --write",
     "format:check": "biome format",
-    "lint": "biome lint",
+    "lint": "biome lint && npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "check:types": "node scripts/check-published-types.mjs",
     "check:package": "node scripts/check-package.mjs",
@@ -61,7 +66,7 @@
   "peerDependencies": {
     "@types/node": ">=22",
     "iceberg-typescript": ">=0.1.2",
-    "kafkajs": ">=2.2.4 <3.0.0"
+    "kafkajs": ">=2.2.4"
   },
   "peerDependenciesMeta": {
     "@types/node": {
@@ -75,10 +80,14 @@
     }
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@biomejs/biome": "2.6.10",
     "@types/node": "^24.19.4",
-    "iceberg-typescript": "0.8.0",
+    "iceberg-typescript": ">=0.8.0",
     "kafkajs": "2.2.4",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "re2-wasm": "^1.0.2"
   }
 }

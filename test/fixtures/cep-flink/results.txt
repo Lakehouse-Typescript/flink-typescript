@@ -1,0 +1,1818 @@
+any/first|0|0,1
+any/first|1|2,3
+any/first|10|2,5
+any/first|100|2,3
+any/first|101|2,3
+any/first|102|1,5
+any/first|105|0,6
+any/first|106|4,5
+any/first|107|3,4
+any/first|108|2,7
+any/first|109|5,7
+any/first|11|3,4 5,6
+any/first|110|0,4
+any/first|112|1,3
+any/first|113|5,6
+any/first|114|1,3 5,6
+any/first|118|0,1 2,4
+any/first|119|3,5
+any/first|12|0,2
+any/first|120|2,7
+any/first|121|1,4
+any/first|122|0,4
+any/first|123|4,6
+any/first|124|2,4
+any/first|125|0,2
+any/first|126|2,3
+any/first|128|1,3
+any/first|129|0,1 2,7
+any/first|13|0,2
+any/first|130|0,1 6,7
+any/first|131|0,1 2,5
+any/first|132|3,5
+any/first|133|2,3
+any/first|135|0,1
+any/first|136|0,3 5,6
+any/first|137|0,7
+any/first|138|4,6
+any/first|139|1,4
+any/first|14|4,5
+any/first|140|0,1 3,4
+any/first|141|0,2
+any/first|142|0,3 5,6
+any/first|143|1,4
+any/first|144|2,6
+any/first|145|1,5
+any/first|146|0,6
+any/first|147|3,5
+any/first|15|5,6
+any/first|153|2,3
+any/first|154|0,3 5,6
+any/first|155|1,2
+any/first|156|1,5
+any/first|157|1,2
+any/first|158|1,6
+any/first|17|2,7
+any/first|18|1,4
+any/first|19|3,6
+any/first|2|1,4 5,6
+any/first|21|1,5
+any/first|22|5,7
+any/first|24|1,6
+any/first|25|2,7
+any/first|26|1,6
+any/first|27|5,7
+any/first|28|2,7
+any/first|29|2,4 6,7
+any/first|3|4,5
+any/first|30|2,5
+any/first|33|0,3 4,5
+any/first|34|1,4
+any/first|35|3,6
+any/first|37|0,3
+any/first|38|0,4
+any/first|39|1,3
+any/first|40|1,7
+any/first|41|1,5
+any/first|43|0,2
+any/first|44|0,1
+any/first|45|1,2 4,6
+any/first|46|1,4
+any/first|48|1,2
+any/first|49|5,6
+any/first|5|1,2 3,5
+any/first|50|0,4
+any/first|52|2,5 6,7
+any/first|53|1,5
+any/first|55|0,1
+any/first|57|6,7
+any/first|58|1,2
+any/first|6|0,1
+any/first|62|0,3
+any/first|64|1,4
+any/first|65|0,1
+any/first|67|0,2
+any/first|68|3,4
+any/first|7|1,5 6,7
+any/first|70|0,1 4,6
+any/first|72|0,4
+any/first|73|4,5
+any/first|74|2,4
+any/first|75|0,3
+any/first|76|0,6
+any/first|79|1,3
+any/first|80|0,1 2,5
+any/first|81|6,7
+any/first|83|4,5
+any/first|84|5,7
+any/first|85|0,3 4,7
+any/first|86|0,3
+any/first|88|2,6
+any/first|9|3,4
+any/first|92|0,2
+any/first|93|2,5
+any/first|94|0,6
+any/first|95|3,6
+any/first|96|1,4
+any/first|97|0,1
+any/first|98|2,4
+any/last|0|0,1
+any/last|1|2,3
+any/last|10|2,5
+any/last|100|2,3
+any/last|101|2,3
+any/last|102|1,5
+any/last|105|0,6
+any/last|106|4,5
+any/last|107|3,4
+any/last|108|2,7
+any/last|109|5,7
+any/last|11|3,4 5,6
+any/last|110|0,4
+any/last|112|1,3
+any/last|113|5,6
+any/last|114|1,3 5,6
+any/last|118|0,1 2,4
+any/last|119|3,5
+any/last|12|0,2
+any/last|120|2,7
+any/last|121|1,4
+any/last|122|0,4
+any/last|123|4,6
+any/last|124|2,4
+any/last|125|0,2
+any/last|126|2,3
+any/last|128|1,3
+any/last|129|0,1 2,7
+any/last|13|0,2
+any/last|130|0,1 6,7
+any/last|131|0,1 2,5
+any/last|132|3,5
+any/last|133|2,3
+any/last|135|0,1
+any/last|136|0,3 5,6
+any/last|137|0,7
+any/last|138|4,6
+any/last|139|1,4
+any/last|14|4,5
+any/last|140|0,1 3,4
+any/last|141|0,2
+any/last|142|0,3 5,6
+any/last|143|1,4
+any/last|144|2,6
+any/last|145|1,5
+any/last|146|0,6
+any/last|147|3,5
+any/last|15|5,6
+any/last|153|2,3
+any/last|154|0,3 5,6
+any/last|155|1,2
+any/last|156|1,5
+any/last|157|1,2
+any/last|158|1,6
+any/last|17|2,7
+any/last|18|1,4
+any/last|19|3,6
+any/last|2|1,4 5,6
+any/last|21|1,5
+any/last|22|5,7
+any/last|24|1,6
+any/last|25|2,7
+any/last|26|1,6
+any/last|27|5,7
+any/last|28|2,7
+any/last|29|2,4 6,7
+any/last|3|4,5
+any/last|30|2,5
+any/last|33|0,3 4,5
+any/last|34|1,4
+any/last|35|3,6
+any/last|37|0,3
+any/last|38|0,4
+any/last|39|1,3
+any/last|40|1,7
+any/last|41|1,5
+any/last|43|0,2
+any/last|44|0,1
+any/last|45|1,2 4,6
+any/last|46|1,4
+any/last|48|1,2
+any/last|49|5,6
+any/last|5|1,2 3,5
+any/last|50|0,4
+any/last|52|2,5 6,7
+any/last|53|1,5
+any/last|55|0,1
+any/last|57|6,7
+any/last|58|1,2
+any/last|6|0,1
+any/last|62|0,3
+any/last|64|1,4
+any/last|65|0,1
+any/last|67|0,2
+any/last|68|3,4
+any/last|7|1,5 6,7
+any/last|70|0,1 4,6
+any/last|72|0,4
+any/last|73|4,5
+any/last|74|2,4
+any/last|75|0,3
+any/last|76|0,6
+any/last|79|1,3
+any/last|80|0,1 2,5
+any/last|81|6,7
+any/last|83|4,5
+any/last|84|5,7
+any/last|85|0,3 4,7
+any/last|86|0,3
+any/last|88|2,6
+any/last|9|3,4
+any/last|92|0,2
+any/last|93|2,5
+any/last|94|0,6
+any/last|95|3,6
+any/last|96|1,4
+any/last|97|0,1
+any/last|98|2,4
+any/next|0|0,1
+any/next|1|2,3
+any/next|10|2,5
+any/next|100|2,3
+any/next|101|2,3
+any/next|102|1,5 2,5 4,5
+any/next|105|0,6 1,6 4,6
+any/next|106|4,5
+any/next|107|3,4
+any/next|108|2,7 6,7
+any/next|109|5,7
+any/next|11|3,4 5,6
+any/next|110|0,4 1,4 2,4 3,5
+any/next|112|1,3
+any/next|113|5,6
+any/next|114|1,3 2,6 5,6
+any/next|118|0,1 2,4
+any/next|119|3,5
+any/next|12|0,2
+any/next|120|2,7 4,7
+any/next|121|1,4
+any/next|122|0,4 2,6
+any/next|123|4,6
+any/next|124|2,4 3,4
+any/next|125|0,2 1,4
+any/next|126|2,3
+any/next|128|1,3
+any/next|129|0,1 2,7 3,5
+any/next|13|0,2 1,2
+any/next|130|0,1 6,7
+any/next|131|0,1 2,5
+any/next|132|3,5 4,5
+any/next|133|2,3
+any/next|135|0,1
+any/next|136|0,3 1,3 2,6 5,6
+any/next|137|0,7 4,5
+any/next|138|4,6 5,6
+any/next|139|1,4
+any/next|14|4,5
+any/next|140|0,1 3,4
+any/next|141|0,2
+any/next|142|0,3 2,6 5,6
+any/next|143|1,4 2,4 3,5
+any/next|144|2,6
+any/next|145|1,5 3,5
+any/next|146|0,6 4,6
+any/next|147|3,5
+any/next|15|5,6
+any/next|153|2,3
+any/next|154|0,3 5,6
+any/next|155|1,2
+any/next|156|1,5 2,5
+any/next|157|1,2
+any/next|158|1,6 4,6
+any/next|17|2,7 4,7 5,7 6,7
+any/next|18|1,4 2,4
+any/next|19|3,6 5,6
+any/next|2|1,4 5,6
+any/next|21|1,5 3,5 4,6
+any/next|22|5,7
+any/next|24|1,6 2,3
+any/next|25|2,7 5,7 6,7
+any/next|26|1,6 3,6
+any/next|27|5,7 6,7
+any/next|28|2,7 3,7
+any/next|29|2,4 6,7
+any/next|3|4,5
+any/next|30|2,5 4,5
+any/next|33|0,3 1,5 4,5
+any/next|34|1,4
+any/next|35|3,6 4,6 5,6
+any/next|37|0,3
+any/next|38|0,4
+any/next|39|1,3
+any/next|40|1,7
+any/next|41|1,5
+any/next|43|0,2
+any/next|44|0,1
+any/next|45|1,2 4,6
+any/next|46|1,4 2,4 3,4
+any/next|48|1,2
+any/next|49|5,6
+any/next|5|1,2 3,5
+any/next|50|0,4 1,4
+any/next|52|2,5 6,7
+any/next|53|1,5
+any/next|55|0,1
+any/next|57|6,7
+any/next|58|1,2
+any/next|6|0,1
+any/next|62|0,3
+any/next|64|1,4 2,4
+any/next|65|0,1
+any/next|67|0,2 1,2
+any/next|68|3,4
+any/next|7|1,5 6,7
+any/next|70|0,1 4,6 5,7
+any/next|72|0,4
+any/next|73|4,5
+any/next|74|2,4
+any/next|75|0,3
+any/next|76|0,6 3,7
+any/next|79|1,3
+any/next|80|0,1 2,5 3,4
+any/next|81|6,7
+any/next|83|4,5
+any/next|84|5,7
+any/next|85|0,3 4,7
+any/next|86|0,3
+any/next|88|2,6 4,6
+any/next|9|3,4
+any/next|92|0,2
+any/next|93|2,5 3,5
+any/next|94|0,6 1,3
+any/next|95|3,6
+any/next|96|1,4 3,4
+any/next|97|0,1
+any/next|98|2,4 3,4
+any/none|0|0,1 0,4
+any/none|1|2,3 2,7
+any/none|10|2,5
+any/none|100|2,3
+any/none|101|2,3
+any/none|102|1,5 2,5 4,5
+any/none|105|0,6 1,6 4,6
+any/none|106|4,5 4,6
+any/none|107|3,4
+any/none|108|2,7 6,7
+any/none|109|5,7
+any/none|11|3,4 3,7 5,6
+any/none|110|0,4 0,6 1,4 1,6 2,4 2,6 3,5
+any/none|112|1,3
+any/none|113|5,6 5,7
+any/none|114|1,3 2,6 5,6
+any/none|118|0,1 2,4
+any/none|119|3,5 3,6
+any/none|12|0,2 0,3
+any/none|120|2,7 4,7
+any/none|121|1,4 1,6
+any/none|122|0,4 2,6
+any/none|123|4,6 4,7
+any/none|124|2,4 2,6 2,7 3,4 3,6 3,7
+any/none|125|0,2 1,4
+any/none|126|2,3
+any/none|128|1,3
+any/none|129|0,1 0,7 2,7 3,5
+any/none|13|0,2 1,2
+any/none|130|0,1 0,4 6,7
+any/none|131|0,1 0,5 2,5
+any/none|132|3,5 4,5
+any/none|133|2,3 2,4
+any/none|135|0,1 0,3 0,6
+any/none|136|0,3 1,3 2,6 2,7 5,6 5,7
+any/none|137|0,7 4,5
+any/none|138|4,6 5,6
+any/none|139|1,4
+any/none|14|4,5 4,7
+any/none|140|0,1 0,4 0,5 3,4 3,5
+any/none|141|0,2
+any/none|142|0,3 2,6 5,6
+any/none|143|1,4 2,4 3,5
+any/none|144|2,6
+any/none|145|1,5 3,5
+any/none|146|0,6 4,6
+any/none|147|3,5
+any/none|15|5,6
+any/none|153|2,3
+any/none|154|0,3 0,6 5,6
+any/none|155|1,2 1,3 1,5 1,7
+any/none|156|1,5 1,7 2,5 2,7
+any/none|157|1,2 1,3
+any/none|158|1,6 4,6
+any/none|17|2,7 4,7 5,7 6,7
+any/none|18|1,4 2,4
+any/none|19|3,6 5,6
+any/none|2|1,4 1,6 5,6
+any/none|21|1,5 3,5 4,6 4,7
+any/none|22|5,7
+any/none|24|1,6 1,7 2,3 2,4
+any/none|25|2,7 5,7 6,7
+any/none|26|1,6 3,6
+any/none|27|5,7 6,7
+any/none|28|2,7 3,7
+any/none|29|2,4 6,7
+any/none|3|4,5
+any/none|30|2,5 4,5
+any/none|33|0,3 0,6 1,5 4,5
+any/none|34|1,4
+any/none|35|3,6 3,7 4,6 4,7 5,6 5,7
+any/none|37|0,3
+any/none|38|0,4 0,7
+any/none|39|1,3
+any/none|40|1,7
+any/none|41|1,5
+any/none|43|0,2 0,3
+any/none|44|0,1 0,2 0,3 0,4 0,5 0,7
+any/none|45|1,2 1,6 4,6
+any/none|46|1,4 2,4 3,4
+any/none|48|1,2 1,4
+any/none|49|5,6
+any/none|5|1,2 1,4 3,5
+any/none|50|0,4 1,4
+any/none|52|2,5 6,7
+any/none|53|1,5
+any/none|55|0,1
+any/none|57|6,7
+any/none|58|1,2
+any/none|6|0,1
+any/none|62|0,3
+any/none|64|1,4 1,7 2,4 2,7
+any/none|65|0,1 0,5
+any/none|67|0,2 1,2
+any/none|68|3,4
+any/none|7|1,5 1,7 6,7
+any/none|70|0,1 0,7 4,6 5,7
+any/none|72|0,4
+any/none|73|4,5 4,6
+any/none|74|2,4
+any/none|75|0,3
+any/none|76|0,6 3,7
+any/none|79|1,3
+any/none|80|0,1 0,4 2,5 3,4
+any/none|81|6,7
+any/none|83|4,5
+any/none|84|5,7
+any/none|85|0,3 4,7
+any/none|86|0,3
+any/none|88|2,6 4,6
+any/none|9|3,4 3,6
+any/none|92|0,2
+any/none|93|2,5 3,5
+any/none|94|0,6 1,3
+any/none|95|3,6
+any/none|96|1,4 3,4
+any/none|97|0,1 0,2 0,3 0,6
+any/none|98|2,4 2,5 3,4 3,5
+any/past|0|0,1
+any/past|1|2,3
+any/past|10|2,5
+any/past|100|2,3
+any/past|101|2,3
+any/past|102|1,5
+any/past|105|0,6
+any/past|106|4,5
+any/past|107|3,4
+any/past|108|2,7
+any/past|109|5,7
+any/past|11|3,4 5,6
+any/past|110|0,4
+any/past|112|1,3
+any/past|113|5,6
+any/past|114|1,3 5,6
+any/past|118|0,1 2,4
+any/past|119|3,5
+any/past|12|0,2
+any/past|120|2,7
+any/past|121|1,4
+any/past|122|0,4
+any/past|123|4,6
+any/past|124|2,4
+any/past|125|0,2
+any/past|126|2,3
+any/past|128|1,3
+any/past|129|0,1 2,7
+any/past|13|0,2
+any/past|130|0,1 6,7
+any/past|131|0,1 2,5
+any/past|132|3,5
+any/past|133|2,3
+any/past|135|0,1
+any/past|136|0,3 5,6
+any/past|137|0,7
+any/past|138|4,6
+any/past|139|1,4
+any/past|14|4,5
+any/past|140|0,1 3,4
+any/past|141|0,2
+any/past|142|0,3 5,6
+any/past|143|1,4
+any/past|144|2,6
+any/past|145|1,5
+any/past|146|0,6
+any/past|147|3,5
+any/past|15|5,6
+any/past|153|2,3
+any/past|154|0,3 5,6
+any/past|155|1,2
+any/past|156|1,5
+any/past|157|1,2
+any/past|158|1,6
+any/past|17|2,7
+any/past|18|1,4
+any/past|19|3,6
+any/past|2|1,4 5,6
+any/past|21|1,5
+any/past|22|5,7
+any/past|24|1,6
+any/past|25|2,7
+any/past|26|1,6
+any/past|27|5,7
+any/past|28|2,7
+any/past|29|2,4 6,7
+any/past|3|4,5
+any/past|30|2,5
+any/past|33|0,3 4,5
+any/past|34|1,4
+any/past|35|3,6
+any/past|37|0,3
+any/past|38|0,4
+any/past|39|1,3
+any/past|40|1,7
+any/past|41|1,5
+any/past|43|0,2
+any/past|44|0,1
+any/past|45|1,2 4,6
+any/past|46|1,4
+any/past|48|1,2
+any/past|49|5,6
+any/past|5|1,2 3,5
+any/past|50|0,4
+any/past|52|2,5 6,7
+any/past|53|1,5
+any/past|55|0,1
+any/past|57|6,7
+any/past|58|1,2
+any/past|6|0,1
+any/past|62|0,3
+any/past|64|1,4
+any/past|65|0,1
+any/past|67|0,2
+any/past|68|3,4
+any/past|7|1,5 6,7
+any/past|70|0,1 4,6
+any/past|72|0,4
+any/past|73|4,5
+any/past|74|2,4
+any/past|75|0,3
+any/past|76|0,6
+any/past|79|1,3
+any/past|80|0,1 2,5
+any/past|81|6,7
+any/past|83|4,5
+any/past|84|5,7
+any/past|85|0,3 4,7
+any/past|86|0,3
+any/past|88|2,6
+any/past|9|3,4
+any/past|92|0,2
+any/past|93|2,5
+any/past|94|0,6
+any/past|95|3,6
+any/past|96|1,4
+any/past|97|0,1
+any/past|98|2,4
+any/start|0|0,1 0,4
+any/start|1|2,3 2,7
+any/start|10|2,5
+any/start|100|2,3
+any/start|101|2,3
+any/start|102|1,5 2,5 4,5
+any/start|105|0,6 1,6 4,6
+any/start|106|4,5 4,6
+any/start|107|3,4
+any/start|108|2,7 6,7
+any/start|109|5,7
+any/start|11|3,4 3,7 5,6
+any/start|110|0,4 0,6 1,4 1,6 2,4 2,6 3,5
+any/start|112|1,3
+any/start|113|5,6 5,7
+any/start|114|1,3 2,6 5,6
+any/start|118|0,1 2,4
+any/start|119|3,5 3,6
+any/start|12|0,2 0,3
+any/start|120|2,7 4,7
+any/start|121|1,4 1,6
+any/start|122|0,4 2,6
+any/start|123|4,6 4,7
+any/start|124|2,4 2,6 2,7 3,4 3,6 3,7
+any/start|125|0,2 1,4
+any/start|126|2,3
+any/start|128|1,3
+any/start|129|0,1 0,7 2,7 3,5
+any/start|13|0,2 1,2
+any/start|130|0,1 0,4 6,7
+any/start|131|0,1 0,5 2,5
+any/start|132|3,5 4,5
+any/start|133|2,3 2,4
+any/start|135|0,1 0,3 0,6
+any/start|136|0,3 1,3 2,6 2,7 5,6 5,7
+any/start|137|0,7 4,5
+any/start|138|4,6 5,6
+any/start|139|1,4
+any/start|14|4,5 4,7
+any/start|140|0,1 0,4 0,5 3,4 3,5
+any/start|141|0,2
+any/start|142|0,3 2,6 5,6
+any/start|143|1,4 2,4 3,5
+any/start|144|2,6
+any/start|145|1,5 3,5
+any/start|146|0,6 4,6
+any/start|147|3,5
+any/start|15|5,6
+any/start|153|2,3
+any/start|154|0,3 0,6 5,6
+any/start|155|1,2 1,3 1,5 1,7
+any/start|156|1,5 1,7 2,5 2,7
+any/start|157|1,2 1,3
+any/start|158|1,6 4,6
+any/start|17|2,7 4,7 5,7 6,7
+any/start|18|1,4 2,4
+any/start|19|3,6 5,6
+any/start|2|1,4 1,6 5,6
+any/start|21|1,5 3,5 4,6 4,7
+any/start|22|5,7
+any/start|24|1,6 1,7 2,3 2,4
+any/start|25|2,7 5,7 6,7
+any/start|26|1,6 3,6
+any/start|27|5,7 6,7
+any/start|28|2,7 3,7
+any/start|29|2,4 6,7
+any/start|3|4,5
+any/start|30|2,5 4,5
+any/start|33|0,3 0,6 1,5 4,5
+any/start|34|1,4
+any/start|35|3,6 3,7 4,6 4,7 5,6 5,7
+any/start|37|0,3
+any/start|38|0,4 0,7
+any/start|39|1,3
+any/start|40|1,7
+any/start|41|1,5
+any/start|43|0,2 0,3
+any/start|44|0,1 0,2 0,3 0,4 0,5 0,7
+any/start|45|1,2 1,6 4,6
+any/start|46|1,4 2,4 3,4
+any/start|48|1,2 1,4
+any/start|49|5,6
+any/start|5|1,2 1,4 3,5
+any/start|50|0,4 1,4
+any/start|52|2,5 6,7
+any/start|53|1,5
+any/start|55|0,1
+any/start|57|6,7
+any/start|58|1,2
+any/start|6|0,1
+any/start|62|0,3
+any/start|64|1,4 1,7 2,4 2,7
+any/start|65|0,1 0,5
+any/start|67|0,2 1,2
+any/start|68|3,4
+any/start|7|1,5 1,7 6,7
+any/start|70|0,1 0,7 4,6 5,7
+any/start|72|0,4
+any/start|73|4,5 4,6
+any/start|74|2,4
+any/start|75|0,3
+any/start|76|0,6 3,7
+any/start|79|1,3
+any/start|80|0,1 0,4 2,5 3,4
+any/start|81|6,7
+any/start|83|4,5
+any/start|84|5,7
+any/start|85|0,3 4,7
+any/start|86|0,3
+any/start|88|2,6 4,6
+any/start|9|3,4 3,6
+any/start|92|0,2
+any/start|93|2,5 3,5
+any/start|94|0,6 1,3
+any/start|95|3,6
+any/start|96|1,4 3,4
+any/start|97|0,1 0,2 0,3 0,6
+any/start|98|2,4 2,5 3,4 3,5
+followed/first|0|0,1
+followed/first|1|2,3
+followed/first|10|2,5
+followed/first|100|2,3
+followed/first|101|2,3
+followed/first|102|1,5
+followed/first|105|0,6
+followed/first|106|4,5
+followed/first|107|3,4
+followed/first|108|2,7
+followed/first|109|5,7
+followed/first|11|3,4 5,6
+followed/first|110|0,4
+followed/first|112|1,3
+followed/first|113|5,6
+followed/first|114|1,3 5,6
+followed/first|118|0,1 2,4
+followed/first|119|3,5
+followed/first|12|0,2
+followed/first|120|2,7
+followed/first|121|1,4
+followed/first|122|0,4
+followed/first|123|4,6
+followed/first|124|2,4
+followed/first|125|0,2
+followed/first|126|2,3
+followed/first|128|1,3
+followed/first|129|0,1 2,7
+followed/first|13|0,2
+followed/first|130|0,1 6,7
+followed/first|131|0,1 2,5
+followed/first|132|3,5
+followed/first|133|2,3
+followed/first|135|0,1
+followed/first|136|0,3 5,6
+followed/first|137|0,7
+followed/first|138|4,6
+followed/first|139|1,4
+followed/first|14|4,5
+followed/first|140|0,1 3,4
+followed/first|141|0,2
+followed/first|142|0,3 5,6
+followed/first|143|1,4
+followed/first|144|2,6
+followed/first|145|1,5
+followed/first|146|0,6
+followed/first|147|3,5
+followed/first|15|5,6
+followed/first|153|2,3
+followed/first|154|0,3 5,6
+followed/first|155|1,2
+followed/first|156|1,5
+followed/first|157|1,2
+followed/first|158|1,6
+followed/first|17|2,7
+followed/first|18|1,4
+followed/first|19|3,6
+followed/first|2|1,4 5,6
+followed/first|21|1,5
+followed/first|22|5,7
+followed/first|24|1,6
+followed/first|25|2,7
+followed/first|26|1,6
+followed/first|27|5,7
+followed/first|28|2,7
+followed/first|29|2,4 6,7
+followed/first|3|4,5
+followed/first|30|2,5
+followed/first|33|0,3 4,5
+followed/first|34|1,4
+followed/first|35|3,6
+followed/first|37|0,3
+followed/first|38|0,4
+followed/first|39|1,3
+followed/first|40|1,7
+followed/first|41|1,5
+followed/first|43|0,2
+followed/first|44|0,1
+followed/first|45|1,2 4,6
+followed/first|46|1,4
+followed/first|48|1,2
+followed/first|49|5,6
+followed/first|5|1,2 3,5
+followed/first|50|0,4
+followed/first|52|2,5 6,7
+followed/first|53|1,5
+followed/first|55|0,1
+followed/first|57|6,7
+followed/first|58|1,2
+followed/first|6|0,1
+followed/first|62|0,3
+followed/first|64|1,4
+followed/first|65|0,1
+followed/first|67|0,2
+followed/first|68|3,4
+followed/first|7|1,5 6,7
+followed/first|70|0,1 4,6
+followed/first|72|0,4
+followed/first|73|4,5
+followed/first|74|2,4
+followed/first|75|0,3
+followed/first|76|0,6
+followed/first|79|1,3
+followed/first|80|0,1 2,5
+followed/first|81|6,7
+followed/first|83|4,5
+followed/first|84|5,7
+followed/first|85|0,3 4,7
+followed/first|86|0,3
+followed/first|88|2,6
+followed/first|9|3,4
+followed/first|92|0,2
+followed/first|93|2,5
+followed/first|94|0,6
+followed/first|95|3,6
+followed/first|96|1,4
+followed/first|97|0,1
+followed/first|98|2,4
+followed/last|0|0,1
+followed/last|1|2,3
+followed/last|10|2,5
+followed/last|100|2,3
+followed/last|101|2,3
+followed/last|102|1,5
+followed/last|105|0,6
+followed/last|106|4,5
+followed/last|107|3,4
+followed/last|108|2,7
+followed/last|109|5,7
+followed/last|11|3,4 5,6
+followed/last|110|0,4
+followed/last|112|1,3
+followed/last|113|5,6
+followed/last|114|1,3 5,6
+followed/last|118|0,1 2,4
+followed/last|119|3,5
+followed/last|12|0,2
+followed/last|120|2,7
+followed/last|121|1,4
+followed/last|122|0,4
+followed/last|123|4,6
+followed/last|124|2,4
+followed/last|125|0,2
+followed/last|126|2,3
+followed/last|128|1,3
+followed/last|129|0,1 2,7
+followed/last|13|0,2
+followed/last|130|0,1 6,7
+followed/last|131|0,1 2,5
+followed/last|132|3,5
+followed/last|133|2,3
+followed/last|135|0,1
+followed/last|136|0,3 5,6
+followed/last|137|0,7
+followed/last|138|4,6
+followed/last|139|1,4
+followed/last|14|4,5
+followed/last|140|0,1 3,4
+followed/last|141|0,2
+followed/last|142|0,3 5,6
+followed/last|143|1,4
+followed/last|144|2,6
+followed/last|145|1,5
+followed/last|146|0,6
+followed/last|147|3,5
+followed/last|15|5,6
+followed/last|153|2,3
+followed/last|154|0,3 5,6
+followed/last|155|1,2
+followed/last|156|1,5
+followed/last|157|1,2
+followed/last|158|1,6
+followed/last|17|2,7
+followed/last|18|1,4
+followed/last|19|3,6
+followed/last|2|1,4 5,6
+followed/last|21|1,5
+followed/last|22|5,7
+followed/last|24|1,6
+followed/last|25|2,7
+followed/last|26|1,6
+followed/last|27|5,7
+followed/last|28|2,7
+followed/last|29|2,4 6,7
+followed/last|3|4,5
+followed/last|30|2,5
+followed/last|33|0,3 4,5
+followed/last|34|1,4
+followed/last|35|3,6
+followed/last|37|0,3
+followed/last|38|0,4
+followed/last|39|1,3
+followed/last|40|1,7
+followed/last|41|1,5
+followed/last|43|0,2
+followed/last|44|0,1
+followed/last|45|1,2 4,6
+followed/last|46|1,4
+followed/last|48|1,2
+followed/last|49|5,6
+followed/last|5|1,2 3,5
+followed/last|50|0,4
+followed/last|52|2,5 6,7
+followed/last|53|1,5
+followed/last|55|0,1
+followed/last|57|6,7
+followed/last|58|1,2
+followed/last|6|0,1
+followed/last|62|0,3
+followed/last|64|1,4
+followed/last|65|0,1
+followed/last|67|0,2
+followed/last|68|3,4
+followed/last|7|1,5 6,7
+followed/last|70|0,1 4,6
+followed/last|72|0,4
+followed/last|73|4,5
+followed/last|74|2,4
+followed/last|75|0,3
+followed/last|76|0,6
+followed/last|79|1,3
+followed/last|80|0,1 2,5
+followed/last|81|6,7
+followed/last|83|4,5
+followed/last|84|5,7
+followed/last|85|0,3 4,7
+followed/last|86|0,3
+followed/last|88|2,6
+followed/last|9|3,4
+followed/last|92|0,2
+followed/last|93|2,5
+followed/last|94|0,6
+followed/last|95|3,6
+followed/last|96|1,4
+followed/last|97|0,1
+followed/last|98|2,4
+followed/next|0|0,1
+followed/next|1|2,3
+followed/next|10|2,5
+followed/next|100|2,3
+followed/next|101|2,3
+followed/next|102|1,5 2,5 4,5
+followed/next|105|0,6 1,6 4,6
+followed/next|106|4,5
+followed/next|107|3,4
+followed/next|108|2,7 6,7
+followed/next|109|5,7
+followed/next|11|3,4 5,6
+followed/next|110|0,4 1,4 2,4 3,5
+followed/next|112|1,3
+followed/next|113|5,6
+followed/next|114|1,3 2,6 5,6
+followed/next|118|0,1 2,4
+followed/next|119|3,5
+followed/next|12|0,2
+followed/next|120|2,7 4,7
+followed/next|121|1,4
+followed/next|122|0,4 2,6
+followed/next|123|4,6
+followed/next|124|2,4 3,4
+followed/next|125|0,2 1,4
+followed/next|126|2,3
+followed/next|128|1,3
+followed/next|129|0,1 2,7 3,5
+followed/next|13|0,2 1,2
+followed/next|130|0,1 6,7
+followed/next|131|0,1 2,5
+followed/next|132|3,5 4,5
+followed/next|133|2,3
+followed/next|135|0,1
+followed/next|136|0,3 1,3 2,6 5,6
+followed/next|137|0,7 4,5
+followed/next|138|4,6 5,6
+followed/next|139|1,4
+followed/next|14|4,5
+followed/next|140|0,1 3,4
+followed/next|141|0,2
+followed/next|142|0,3 2,6 5,6
+followed/next|143|1,4 2,4 3,5
+followed/next|144|2,6
+followed/next|145|1,5 3,5
+followed/next|146|0,6 4,6
+followed/next|147|3,5
+followed/next|15|5,6
+followed/next|153|2,3
+followed/next|154|0,3 5,6
+followed/next|155|1,2
+followed/next|156|1,5 2,5
+followed/next|157|1,2
+followed/next|158|1,6 4,6
+followed/next|17|2,7 4,7 5,7 6,7
+followed/next|18|1,4 2,4
+followed/next|19|3,6 5,6
+followed/next|2|1,4 5,6
+followed/next|21|1,5 3,5 4,6
+followed/next|22|5,7
+followed/next|24|1,6 2,3
+followed/next|25|2,7 5,7 6,7
+followed/next|26|1,6 3,6
+followed/next|27|5,7 6,7
+followed/next|28|2,7 3,7
+followed/next|29|2,4 6,7
+followed/next|3|4,5
+followed/next|30|2,5 4,5
+followed/next|33|0,3 1,5 4,5
+followed/next|34|1,4
+followed/next|35|3,6 4,6 5,6
+followed/next|37|0,3
+followed/next|38|0,4
+followed/next|39|1,3
+followed/next|40|1,7
+followed/next|41|1,5
+followed/next|43|0,2
+followed/next|44|0,1
+followed/next|45|1,2 4,6
+followed/next|46|1,4 2,4 3,4
+followed/next|48|1,2
+followed/next|49|5,6
+followed/next|5|1,2 3,5
+followed/next|50|0,4 1,4
+followed/next|52|2,5 6,7
+followed/next|53|1,5
+followed/next|55|0,1
+followed/next|57|6,7
+followed/next|58|1,2
+followed/next|6|0,1
+followed/next|62|0,3
+followed/next|64|1,4 2,4
+followed/next|65|0,1
+followed/next|67|0,2 1,2
+followed/next|68|3,4
+followed/next|7|1,5 6,7
+followed/next|70|0,1 4,6 5,7
+followed/next|72|0,4
+followed/next|73|4,5
+followed/next|74|2,4
+followed/next|75|0,3
+followed/next|76|0,6 3,7
+followed/next|79|1,3
+followed/next|80|0,1 2,5 3,4
+followed/next|81|6,7
+followed/next|83|4,5
+followed/next|84|5,7
+followed/next|85|0,3 4,7
+followed/next|86|0,3
+followed/next|88|2,6 4,6
+followed/next|9|3,4
+followed/next|92|0,2
+followed/next|93|2,5 3,5
+followed/next|94|0,6 1,3
+followed/next|95|3,6
+followed/next|96|1,4 3,4
+followed/next|97|0,1
+followed/next|98|2,4 3,4
+followed/none|0|0,1
+followed/none|1|2,3
+followed/none|10|2,5
+followed/none|100|2,3
+followed/none|101|2,3
+followed/none|102|1,5 2,5 4,5
+followed/none|105|0,6 1,6 4,6
+followed/none|106|4,5
+followed/none|107|3,4
+followed/none|108|2,7 6,7
+followed/none|109|5,7
+followed/none|11|3,4 5,6
+followed/none|110|0,4 1,4 2,4 3,5
+followed/none|112|1,3
+followed/none|113|5,6
+followed/none|114|1,3 2,6 5,6
+followed/none|118|0,1 2,4
+followed/none|119|3,5
+followed/none|12|0,2
+followed/none|120|2,7 4,7
+followed/none|121|1,4
+followed/none|122|0,4 2,6
+followed/none|123|4,6
+followed/none|124|2,4 3,4
+followed/none|125|0,2 1,4
+followed/none|126|2,3
+followed/none|128|1,3
+followed/none|129|0,1 2,7 3,5
+followed/none|13|0,2 1,2
+followed/none|130|0,1 6,7
+followed/none|131|0,1 2,5
+followed/none|132|3,5 4,5
+followed/none|133|2,3
+followed/none|135|0,1
+followed/none|136|0,3 1,3 2,6 5,6
+followed/none|137|0,7 4,5
+followed/none|138|4,6 5,6
+followed/none|139|1,4
+followed/none|14|4,5
+followed/none|140|0,1 3,4
+followed/none|141|0,2
+followed/none|142|0,3 2,6 5,6
+followed/none|143|1,4 2,4 3,5
+followed/none|144|2,6
+followed/none|145|1,5 3,5
+followed/none|146|0,6 4,6
+followed/none|147|3,5
+followed/none|15|5,6
+followed/none|153|2,3
+followed/none|154|0,3 5,6
+followed/none|155|1,2
+followed/none|156|1,5 2,5
+followed/none|157|1,2
+followed/none|158|1,6 4,6
+followed/none|17|2,7 4,7 5,7 6,7
+followed/none|18|1,4 2,4
+followed/none|19|3,6 5,6
+followed/none|2|1,4 5,6
+followed/none|21|1,5 3,5 4,6
+followed/none|22|5,7
+followed/none|24|1,6 2,3
+followed/none|25|2,7 5,7 6,7
+followed/none|26|1,6 3,6
+followed/none|27|5,7 6,7
+followed/none|28|2,7 3,7
+followed/none|29|2,4 6,7
+followed/none|3|4,5
+followed/none|30|2,5 4,5
+followed/none|33|0,3 1,5 4,5
+followed/none|34|1,4
+followed/none|35|3,6 4,6 5,6
+followed/none|37|0,3
+followed/none|38|0,4
+followed/none|39|1,3
+followed/none|40|1,7
+followed/none|41|1,5
+followed/none|43|0,2
+followed/none|44|0,1
+followed/none|45|1,2 4,6
+followed/none|46|1,4 2,4 3,4
+followed/none|48|1,2
+followed/none|49|5,6
+followed/none|5|1,2 3,5
+followed/none|50|0,4 1,4
+followed/none|52|2,5 6,7
+followed/none|53|1,5
+followed/none|55|0,1
+followed/none|57|6,7
+followed/none|58|1,2
+followed/none|6|0,1
+followed/none|62|0,3
+followed/none|64|1,4 2,4
+followed/none|65|0,1
+followed/none|67|0,2 1,2
+followed/none|68|3,4
+followed/none|7|1,5 6,7
+followed/none|70|0,1 4,6 5,7
+followed/none|72|0,4
+followed/none|73|4,5
+followed/none|74|2,4
+followed/none|75|0,3
+followed/none|76|0,6 3,7
+followed/none|79|1,3
+followed/none|80|0,1 2,5 3,4
+followed/none|81|6,7
+followed/none|83|4,5
+followed/none|84|5,7
+followed/none|85|0,3 4,7
+followed/none|86|0,3
+followed/none|88|2,6 4,6
+followed/none|9|3,4
+followed/none|92|0,2
+followed/none|93|2,5 3,5
+followed/none|94|0,6 1,3
+followed/none|95|3,6
+followed/none|96|1,4 3,4
+followed/none|97|0,1
+followed/none|98|2,4 3,4
+followed/past|0|0,1
+followed/past|1|2,3
+followed/past|10|2,5
+followed/past|100|2,3
+followed/past|101|2,3
+followed/past|102|1,5
+followed/past|105|0,6
+followed/past|106|4,5
+followed/past|107|3,4
+followed/past|108|2,7
+followed/past|109|5,7
+followed/past|11|3,4 5,6
+followed/past|110|0,4
+followed/past|112|1,3
+followed/past|113|5,6
+followed/past|114|1,3 5,6
+followed/past|118|0,1 2,4
+followed/past|119|3,5
+followed/past|12|0,2
+followed/past|120|2,7
+followed/past|121|1,4
+followed/past|122|0,4
+followed/past|123|4,6
+followed/past|124|2,4
+followed/past|125|0,2
+followed/past|126|2,3
+followed/past|128|1,3
+followed/past|129|0,1 2,7
+followed/past|13|0,2
+followed/past|130|0,1 6,7
+followed/past|131|0,1 2,5
+followed/past|132|3,5
+followed/past|133|2,3
+followed/past|135|0,1
+followed/past|136|0,3 5,6
+followed/past|137|0,7
+followed/past|138|4,6
+followed/past|139|1,4
+followed/past|14|4,5
+followed/past|140|0,1 3,4
+followed/past|141|0,2
+followed/past|142|0,3 5,6
+followed/past|143|1,4
+followed/past|144|2,6
+followed/past|145|1,5
+followed/past|146|0,6
+followed/past|147|3,5
+followed/past|15|5,6
+followed/past|153|2,3
+followed/past|154|0,3 5,6
+followed/past|155|1,2
+followed/past|156|1,5
+followed/past|157|1,2
+followed/past|158|1,6
+followed/past|17|2,7
+followed/past|18|1,4
+followed/past|19|3,6
+followed/past|2|1,4 5,6
+followed/past|21|1,5
+followed/past|22|5,7
+followed/past|24|1,6
+followed/past|25|2,7
+followed/past|26|1,6
+followed/past|27|5,7
+followed/past|28|2,7
+followed/past|29|2,4 6,7
+followed/past|3|4,5
+followed/past|30|2,5
+followed/past|33|0,3 4,5
+followed/past|34|1,4
+followed/past|35|3,6
+followed/past|37|0,3
+followed/past|38|0,4
+followed/past|39|1,3
+followed/past|40|1,7
+followed/past|41|1,5
+followed/past|43|0,2
+followed/past|44|0,1
+followed/past|45|1,2 4,6
+followed/past|46|1,4
+followed/past|48|1,2
+followed/past|49|5,6
+followed/past|5|1,2 3,5
+followed/past|50|0,4
+followed/past|52|2,5 6,7
+followed/past|53|1,5
+followed/past|55|0,1
+followed/past|57|6,7
+followed/past|58|1,2
+followed/past|6|0,1
+followed/past|62|0,3
+followed/past|64|1,4
+followed/past|65|0,1
+followed/past|67|0,2
+followed/past|68|3,4
+followed/past|7|1,5 6,7
+followed/past|70|0,1 4,6
+followed/past|72|0,4
+followed/past|73|4,5
+followed/past|74|2,4
+followed/past|75|0,3
+followed/past|76|0,6
+followed/past|79|1,3
+followed/past|80|0,1 2,5
+followed/past|81|6,7
+followed/past|83|4,5
+followed/past|84|5,7
+followed/past|85|0,3 4,7
+followed/past|86|0,3
+followed/past|88|2,6
+followed/past|9|3,4
+followed/past|92|0,2
+followed/past|93|2,5
+followed/past|94|0,6
+followed/past|95|3,6
+followed/past|96|1,4
+followed/past|97|0,1
+followed/past|98|2,4
+followed/start|0|0,1
+followed/start|1|2,3
+followed/start|10|2,5
+followed/start|100|2,3
+followed/start|101|2,3
+followed/start|102|1,5 2,5 4,5
+followed/start|105|0,6 1,6 4,6
+followed/start|106|4,5
+followed/start|107|3,4
+followed/start|108|2,7 6,7
+followed/start|109|5,7
+followed/start|11|3,4 5,6
+followed/start|110|0,4 1,4 2,4 3,5
+followed/start|112|1,3
+followed/start|113|5,6
+followed/start|114|1,3 2,6 5,6
+followed/start|118|0,1 2,4
+followed/start|119|3,5
+followed/start|12|0,2
+followed/start|120|2,7 4,7
+followed/start|121|1,4
+followed/start|122|0,4 2,6
+followed/start|123|4,6
+followed/start|124|2,4 3,4
+followed/start|125|0,2 1,4
+followed/start|126|2,3
+followed/start|128|1,3
+followed/start|129|0,1 2,7 3,5
+followed/start|13|0,2 1,2
+followed/start|130|0,1 6,7
+followed/start|131|0,1 2,5
+followed/start|132|3,5 4,5
+followed/start|133|2,3
+followed/start|135|0,1
+followed/start|136|0,3 1,3 2,6 5,6
+followed/start|137|0,7 4,5
+followed/start|138|4,6 5,6
+followed/start|139|1,4
+followed/start|14|4,5
+followed/start|140|0,1 3,4
+followed/start|141|0,2
+followed/start|142|0,3 2,6 5,6
+followed/start|143|1,4 2,4 3,5
+followed/start|144|2,6
+followed/start|145|1,5 3,5
+followed/start|146|0,6 4,6
+followed/start|147|3,5
+followed/start|15|5,6
+followed/start|153|2,3
+followed/start|154|0,3 5,6
+followed/start|155|1,2
+followed/start|156|1,5 2,5
+followed/start|157|1,2
+followed/start|158|1,6 4,6
+followed/start|17|2,7 4,7 5,7 6,7
+followed/start|18|1,4 2,4
+followed/start|19|3,6 5,6
+followed/start|2|1,4 5,6
+followed/start|21|1,5 3,5 4,6
+followed/start|22|5,7
+followed/start|24|1,6 2,3
+followed/start|25|2,7 5,7 6,7
+followed/start|26|1,6 3,6
+followed/start|27|5,7 6,7
+followed/start|28|2,7 3,7
+followed/start|29|2,4 6,7
+followed/start|3|4,5
+followed/start|30|2,5 4,5
+followed/start|33|0,3 1,5 4,5
+followed/start|34|1,4
+followed/start|35|3,6 4,6 5,6
+followed/start|37|0,3
+followed/start|38|0,4
+followed/start|39|1,3
+followed/start|40|1,7
+followed/start|41|1,5
+followed/start|43|0,2
+followed/start|44|0,1
+followed/start|45|1,2 4,6
+followed/start|46|1,4 2,4 3,4
+followed/start|48|1,2
+followed/start|49|5,6
+followed/start|5|1,2 3,5
+followed/start|50|0,4 1,4
+followed/start|52|2,5 6,7
+followed/start|53|1,5
+followed/start|55|0,1
+followed/start|57|6,7
+followed/start|58|1,2
+followed/start|6|0,1
+followed/start|62|0,3
+followed/start|64|1,4 2,4
+followed/start|65|0,1
+followed/start|67|0,2 1,2
+followed/start|68|3,4
+followed/start|7|1,5 6,7
+followed/start|70|0,1 4,6 5,7
+followed/start|72|0,4
+followed/start|73|4,5
+followed/start|74|2,4
+followed/start|75|0,3
+followed/start|76|0,6 3,7
+followed/start|79|1,3
+followed/start|80|0,1 2,5 3,4
+followed/start|81|6,7
+followed/start|83|4,5
+followed/start|84|5,7
+followed/start|85|0,3 4,7
+followed/start|86|0,3
+followed/start|88|2,6 4,6
+followed/start|9|3,4
+followed/start|92|0,2
+followed/start|93|2,5 3,5
+followed/start|94|0,6 1,3
+followed/start|95|3,6
+followed/start|96|1,4 3,4
+followed/start|97|0,1
+followed/start|98|2,4 3,4
+next/first|0|0,1
+next/first|1|2,3
+next/first|100|2,3
+next/first|101|2,3
+next/first|102|4,5
+next/first|106|4,5
+next/first|107|3,4
+next/first|108|6,7
+next/first|11|3,4 5,6
+next/first|113|5,6
+next/first|114|5,6
+next/first|118|0,1
+next/first|124|3,4
+next/first|126|2,3
+next/first|129|0,1
+next/first|13|1,2
+next/first|130|0,1 6,7
+next/first|131|0,1
+next/first|132|4,5
+next/first|133|2,3
+next/first|135|0,1
+next/first|136|5,6
+next/first|137|4,5
+next/first|138|5,6
+next/first|14|4,5
+next/first|140|0,1 3,4
+next/first|142|5,6
+next/first|15|5,6
+next/first|153|2,3
+next/first|154|5,6
+next/first|155|1,2
+next/first|157|1,2
+next/first|17|6,7
+next/first|19|5,6
+next/first|2|5,6
+next/first|24|2,3
+next/first|25|6,7
+next/first|27|6,7
+next/first|29|6,7
+next/first|3|4,5
+next/first|30|4,5
+next/first|33|4,5
+next/first|35|5,6
+next/first|44|0,1
+next/first|45|1,2
+next/first|46|3,4
+next/first|48|1,2
+next/first|49|5,6
+next/first|5|1,2
+next/first|52|6,7
+next/first|55|0,1
+next/first|57|6,7
+next/first|58|1,2
+next/first|6|0,1
+next/first|65|0,1
+next/first|67|1,2
+next/first|68|3,4
+next/first|7|6,7
+next/first|70|0,1
+next/first|73|4,5
+next/first|80|0,1 3,4
+next/first|81|6,7
+next/first|83|4,5
+next/first|9|3,4
+next/first|96|3,4
+next/first|97|0,1
+next/first|98|3,4
+next/last|0|0,1
+next/last|1|2,3
+next/last|100|2,3
+next/last|101|2,3
+next/last|102|4,5
+next/last|106|4,5
+next/last|107|3,4
+next/last|108|6,7
+next/last|11|3,4 5,6
+next/last|113|5,6
+next/last|114|5,6
+next/last|118|0,1
+next/last|124|3,4
+next/last|126|2,3
+next/last|129|0,1
+next/last|13|1,2
+next/last|130|0,1 6,7
+next/last|131|0,1
+next/last|132|4,5
+next/last|133|2,3
+next/last|135|0,1
+next/last|136|5,6
+next/last|137|4,5
+next/last|138|5,6
+next/last|14|4,5
+next/last|140|0,1 3,4
+next/last|142|5,6
+next/last|15|5,6
+next/last|153|2,3
+next/last|154|5,6
+next/last|155|1,2
+next/last|157|1,2
+next/last|17|6,7
+next/last|19|5,6
+next/last|2|5,6
+next/last|24|2,3
+next/last|25|6,7
+next/last|27|6,7
+next/last|29|6,7
+next/last|3|4,5
+next/last|30|4,5
+next/last|33|4,5
+next/last|35|5,6
+next/last|44|0,1
+next/last|45|1,2
+next/last|46|3,4
+next/last|48|1,2
+next/last|49|5,6
+next/last|5|1,2
+next/last|52|6,7
+next/last|55|0,1
+next/last|57|6,7
+next/last|58|1,2
+next/last|6|0,1
+next/last|65|0,1
+next/last|67|1,2
+next/last|68|3,4
+next/last|7|6,7
+next/last|70|0,1
+next/last|73|4,5
+next/last|80|0,1 3,4
+next/last|81|6,7
+next/last|83|4,5
+next/last|9|3,4
+next/last|96|3,4
+next/last|97|0,1
+next/last|98|3,4
+next/next|0|0,1
+next/next|1|2,3
+next/next|100|2,3
+next/next|101|2,3
+next/next|102|4,5
+next/next|106|4,5
+next/next|107|3,4
+next/next|108|6,7
+next/next|11|3,4 5,6
+next/next|113|5,6
+next/next|114|5,6
+next/next|118|0,1
+next/next|124|3,4
+next/next|126|2,3
+next/next|129|0,1
+next/next|13|1,2
+next/next|130|0,1 6,7
+next/next|131|0,1
+next/next|132|4,5
+next/next|133|2,3
+next/next|135|0,1
+next/next|136|5,6
+next/next|137|4,5
+next/next|138|5,6
+next/next|14|4,5
+next/next|140|0,1 3,4
+next/next|142|5,6
+next/next|15|5,6
+next/next|153|2,3
+next/next|154|5,6
+next/next|155|1,2
+next/next|157|1,2
+next/next|17|6,7
+next/next|19|5,6
+next/next|2|5,6
+next/next|24|2,3
+next/next|25|6,7
+next/next|27|6,7
+next/next|29|6,7
+next/next|3|4,5
+next/next|30|4,5
+next/next|33|4,5
+next/next|35|5,6
+next/next|44|0,1
+next/next|45|1,2
+next/next|46|3,4
+next/next|48|1,2
+next/next|49|5,6
+next/next|5|1,2
+next/next|52|6,7
+next/next|55|0,1
+next/next|57|6,7
+next/next|58|1,2
+next/next|6|0,1
+next/next|65|0,1
+next/next|67|1,2
+next/next|68|3,4
+next/next|7|6,7
+next/next|70|0,1
+next/next|73|4,5
+next/next|80|0,1 3,4
+next/next|81|6,7
+next/next|83|4,5
+next/next|9|3,4
+next/next|96|3,4
+next/next|97|0,1
+next/next|98|3,4
+next/none|0|0,1
+next/none|1|2,3
+next/none|100|2,3
+next/none|101|2,3
+next/none|102|4,5
+next/none|106|4,5
+next/none|107|3,4
+next/none|108|6,7
+next/none|11|3,4 5,6
+next/none|113|5,6
+next/none|114|5,6
+next/none|118|0,1
+next/none|124|3,4
+next/none|126|2,3
+next/none|129|0,1
+next/none|13|1,2
+next/none|130|0,1 6,7
+next/none|131|0,1
+next/none|132|4,5
+next/none|133|2,3
+next/none|135|0,1
+next/none|136|5,6
+next/none|137|4,5
+next/none|138|5,6
+next/none|14|4,5
+next/none|140|0,1 3,4
+next/none|142|5,6
+next/none|15|5,6
+next/none|153|2,3
+next/none|154|5,6
+next/none|155|1,2
+next/none|157|1,2
+next/none|17|6,7
+next/none|19|5,6
+next/none|2|5,6
+next/none|24|2,3
+next/none|25|6,7
+next/none|27|6,7
+next/none|29|6,7
+next/none|3|4,5
+next/none|30|4,5
+next/none|33|4,5
+next/none|35|5,6
+next/none|44|0,1
+next/none|45|1,2
+next/none|46|3,4
+next/none|48|1,2
+next/none|49|5,6
+next/none|5|1,2
+next/none|52|6,7
+next/none|55|0,1
+next/none|57|6,7
+next/none|58|1,2
+next/none|6|0,1
+next/none|65|0,1
+next/none|67|1,2
+next/none|68|3,4
+next/none|7|6,7
+next/none|70|0,1
+next/none|73|4,5
+next/none|80|0,1 3,4
+next/none|81|6,7
+next/none|83|4,5
+next/none|9|3,4
+next/none|96|3,4
+next/none|97|0,1
+next/none|98|3,4
+next/past|0|0,1
+next/past|1|2,3
+next/past|100|2,3
+next/past|101|2,3
+next/past|102|4,5
+next/past|106|4,5
+next/past|107|3,4
+next/past|108|6,7
+next/past|11|3,4 5,6
+next/past|113|5,6
+next/past|114|5,6
+next/past|118|0,1
+next/past|124|3,4
+next/past|126|2,3
+next/past|129|0,1
+next/past|13|1,2
+next/past|130|0,1 6,7
+next/past|131|0,1
+next/past|132|4,5
+next/past|133|2,3
+next/past|135|0,1
+next/past|136|5,6
+next/past|137|4,5
+next/past|138|5,6
+next/past|14|4,5
+next/past|140|0,1 3,4
+next/past|142|5,6
+next/past|15|5,6
+next/past|153|2,3
+next/past|154|5,6
+next/past|155|1,2
+next/past|157|1,2
+next/past|17|6,7
+next/past|19|5,6
+next/past|2|5,6
+next/past|24|2,3
+next/past|25|6,7
+next/past|27|6,7
+next/past|29|6,7
+next/past|3|4,5
+next/past|30|4,5
+next/past|33|4,5
+next/past|35|5,6
+next/past|44|0,1
+next/past|45|1,2
+next/past|46|3,4
+next/past|48|1,2
+next/past|49|5,6
+next/past|5|1,2
+next/past|52|6,7
+next/past|55|0,1
+next/past|57|6,7
+next/past|58|1,2
+next/past|6|0,1
+next/past|65|0,1
+next/past|67|1,2
+next/past|68|3,4
+next/past|7|6,7
+next/past|70|0,1
+next/past|73|4,5
+next/past|80|0,1 3,4
+next/past|81|6,7
+next/past|83|4,5
+next/past|9|3,4
+next/past|96|3,4
+next/past|97|0,1
+next/past|98|3,4
+next/start|0|0,1
+next/start|1|2,3
+next/start|100|2,3
+next/start|101|2,3
+next/start|102|4,5
+next/start|106|4,5
+next/start|107|3,4
+next/start|108|6,7
+next/start|11|3,4 5,6
+next/start|113|5,6
+next/start|114|5,6
+next/start|118|0,1
+next/start|124|3,4
+next/start|126|2,3
+next/start|129|0,1
+next/start|13|1,2
+next/start|130|0,1 6,7
+next/start|131|0,1
+next/start|132|4,5
+next/start|133|2,3
+next/start|135|0,1
+next/start|136|5,6
+next/start|137|4,5
+next/start|138|5,6
+next/start|14|4,5
+next/start|140|0,1 3,4
+next/start|142|5,6
+next/start|15|5,6
+next/start|153|2,3
+next/start|154|5,6
+next/start|155|1,2
+next/start|157|1,2
+next/start|17|6,7
+next/start|19|5,6
+next/start|2|5,6
+next/start|24|2,3
+next/start|25|6,7
+next/start|27|6,7
+next/start|29|6,7
+next/start|3|4,5
+next/start|30|4,5
+next/start|33|4,5
+next/start|35|5,6
+next/start|44|0,1
+next/start|45|1,2
+next/start|46|3,4
+next/start|48|1,2
+next/start|49|5,6
+next/start|5|1,2
+next/start|52|6,7
+next/start|55|0,1
+next/start|57|6,7
+next/start|58|1,2
+next/start|6|0,1
+next/start|65|0,1
+next/start|67|1,2
+next/start|68|3,4
+next/start|7|6,7
+next/start|70|0,1
+next/start|73|4,5
+next/start|80|0,1 3,4
+next/start|81|6,7
+next/start|83|4,5
+next/start|9|3,4
+next/start|96|3,4
+next/start|97|0,1
+next/start|98|3,4

@@ -1,3 +1,4 @@
+import { IncompleteIcebergSinkCheckpointHistoryError } from "../error-definitions.js";
 /** Snapshot summary keys in which the checkpointed sinks record their progress. */
 export const FLINK_CHECKPOINT_SUMMARY = {
 	/** The sink's job ID. */
@@ -73,23 +74,7 @@ export interface IcebergSinkWapAncestryOptions {
 	readonly allowIncompleteHistory?: boolean;
 }
 
-/**
- * Thrown when a branch's retained ancestry ends at an expired snapshot
- * before it shows any progress of a sink, so the sink cannot tell what it
- * published before. Restore the matching job checkpoint, or set
- * `allowFreshStartWithIncompleteHistory` to start a new sink identity.
- */
-export class IncompleteIcebergSinkCheckpointHistoryError extends Error {
-	/** Create the error for the sink with these job and sink IDs. */
-	constructor(jobId: string, sinkId: string) {
-		super(
-			`Iceberg checkpoint history for job ${jobId} and sink ${sinkId} ` +
-				"is incomplete; restore a matching graph checkpoint or mark a new " +
-				"sink identity as a fresh start",
-		);
-		this.name = "IncompleteIcebergSinkCheckpointHistoryError";
-	}
-}
+export { IncompleteIcebergSinkCheckpointHistoryError } from "../error-definitions.js";
 
 interface ParsedIcebergWapId extends IcebergSinkCheckpoint {
 	readonly branch: string;

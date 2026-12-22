@@ -73,7 +73,8 @@ test("segmented checkpoints reuse unchanged data and restore across storage inst
 		]);
 		await storage.save(checkpoint(1, first));
 		const initial = deserialize(await readFile(path));
-		assert.equal(initial.formatVersion, 4);
+		assert.equal(initial.formatVersion, 6);
+		assert.equal(initial.manifestVersion, 4);
 		const firstParts = initial.snapshot.segments.get(
 			initial.snapshot.stateChunks.get("operator:1"),
 		);
@@ -94,7 +95,7 @@ test("segmented checkpoints reuse unchanged data and restore across storage inst
 		await new FileCheckpointStorage(directory).save(
 			checkpoint(3, Buffer.from("small")),
 		);
-		assert.equal(deserialize(await readFile(path)).formatVersion, 3);
+		assert.equal(deserialize(await readFile(path)).manifestVersion, 3);
 		assert.deepEqual(
 			await storage.load("segments"),
 			checkpoint(3, Buffer.from("small")),
@@ -164,7 +165,7 @@ test("segmentation is opt-in and options are captured at construction", async ()
 		await storage.save(checkpoint(1, data(2 * 1024 * 1024)));
 		assert.equal(
 			deserialize(await readFile(join(directory, "segments.checkpoint")))
-				.formatVersion,
+				.manifestVersion,
 			3,
 		);
 	});
@@ -264,7 +265,8 @@ for (const backend of ["heap", "spill"]) {
 			const envelope = deserialize(
 				await readFile(join(directory, "segmented-restart.checkpoint")),
 			);
-			assert.equal(envelope.formatVersion, 4);
+			assert.equal(envelope.formatVersion, 6);
+			assert.equal(envelope.manifestVersion, 4);
 		});
 	});
 }

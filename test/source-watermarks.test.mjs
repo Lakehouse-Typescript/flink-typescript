@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { StreamExecutionEnvironment } from "../dist/index.js";
 import {
 	generateSplitAwareWatermarks,
 	rescaleWatermarkGeneratorState,
@@ -108,6 +109,7 @@ test("split-aware watermarks combine split progress and checkpoint split state",
 			{ kind: "watermark", timestamp: 9 },
 			{ kind: "watermark", timestamp: 10 },
 			{ kind: "watermark", timestamp: 12 },
+			{ kind: "watermark", timestamp: 15 },
 			{ kind: "watermark", timestamp: Number.POSITIVE_INFINITY },
 		],
 	);
@@ -128,6 +130,30 @@ test("split-aware watermarks combine split progress and checkpoint split state",
 			.get("operator:7")
 			.splits.map(({ splitId }) => splitId),
 		["split-a", "split-b", undefined],
+	);
+});
+
+test("periodic watermarks advance when a ready source keeps winning the timer race", async () => {
+	async function* fastRecords() {
+		for (const timestamp of [10, 20, 30, 40, 50]) {
+			const deadline = Date.now() + 3;
+			while (Date.now() < deadline) {}
+			yield { value: timestamp, timestamp };
+		}
+	}
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			fastRecords(),
+			context({ autoWatermarkIntervalMs: 1 }),
+			WatermarkStrategy.forBoundedOutOfOrderness(0),
+			19,
+		),
+	);
+	assert.deepEqual(
+		output
+			.filter((element) => element.kind === "watermark")
+			.map(({ timestamp }) => timestamp),
+		[19, 29, 39, 49, Number.POSITIVE_INFINITY],
 	);
 });
 
@@ -186,6 +212,230 @@ test("split watermarks recompute after the slowest split becomes idle", async ()
 			.map((element) => element.timestamp),
 		[5, 10, Number.POSITIVE_INFINITY],
 	);
+});
+
+test("all idle splits flush their highest watermark before becoming idle", async () => {
+	const watermark = (sourceSplitId, timestamp) => ({
+		kind: "watermark",
+		sourceSplitId,
+		timestamp,
+	});
+	const idle = (sourceSplitId) => ({
+		kind: "watermark-status",
+		status: "idle",
+		sourceSplitId,
+	});
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			from([
+				watermark("slow", 5),
+				watermark("fast", 10),
+				idle("fast"),
+				idle("slow"),
+			]),
+			context(),
+			WatermarkStrategy.forBoundedOutOfOrderness(0),
+			17,
+		),
+	);
+	assert.deepEqual(output, [
+		{ kind: "watermark", timestamp: 5 },
+		{ kind: "watermark", timestamp: 10 },
+		{ kind: "watermark-status", status: "idle" },
+		{ kind: "watermark-status", status: "active" },
+		{ kind: "watermark", timestamp: Number.POSITIVE_INFINITY },
+	]);
+});
+
+test("custom generator changes are emitted in order, including stale reactivation", async () => {
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(_value, _timestamp, output) {
+			output.emitWatermark(5);
+			output.emitWatermark(10);
+			output.markIdle();
+			output.emitWatermark(9);
+			output.emitWatermark(15);
+		},
+		onPeriodicEmit() {},
+	}));
+	const output = await collect(
+		generateSplitAwareWatermarks(
+			from([{ value: "event", timestamp: 1 }]),
+			context({ autoWatermarkIntervalMs: 0 }),
+			strategy,
+			18,
+		),
+	);
+	assert.deepEqual(output, [
+		{ value: "event", timestamp: 1 },
+		{ kind: "watermark", timestamp: 5 },
+		{ kind: "watermark", timestamp: 10 },
+		{ kind: "watermark-status", status: "idle" },
+		{ kind: "watermark-status", status: "active" },
+		{ kind: "watermark", timestamp: 15 },
+		{ kind: "watermark", timestamp: Number.POSITIVE_INFINITY },
+	]);
+});
+
+test("window functions observe each watermark emitted by a custom callback", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const fired = [];
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(_value, timestamp, output) {
+			if (timestamp === 11) {
+				output.emitWatermark(9);
+				output.emitWatermark(19);
+			}
+		},
+		onPeriodicEmit() {},
+	}));
+	environment
+		.fromElements({ at: 1 }, { at: 11 })
+		.assignTimestampsAndWatermarks((event) => event.at, strategy)
+		.keyBy(() => "key")
+		.windowTumbling(10)
+		.process({
+			process(_key, context, _values, output) {
+				output.collect([context.window().end, context.currentWatermark()]);
+			},
+		})
+		.forEach((value) => {
+			fired.push(value);
+		});
+	await environment.execute("ordered-watermarks");
+	assert.deepEqual(fired, [
+		[10, 9],
+		[20, 19],
+	]);
+});
+
+test("split watermark transitions match a reference model across callback sequences", async () => {
+	for (let seed = 1; seed <= 12; seed += 1) {
+		let randomState = seed;
+		const random = (limit) => {
+			randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+			return (randomState >>> 8) % limit;
+		};
+		const splitIds = ["a", "b", "c", "d"];
+		const splits = splitIds.map(() => ({ active: true, watermark: -Infinity }));
+		const expected = [];
+		let active = true;
+		let watermark = -Infinity;
+		const publish = () => {
+			const nextActive = splits.some((split) => split.active);
+			if (nextActive && !active) {
+				active = true;
+				expected.push({ kind: "watermark-status", status: "active" });
+			}
+			const candidates = splits
+				.filter((split) => !nextActive || split.active)
+				.map((split) => split.watermark);
+			const next = nextActive
+				? Math.min(...candidates)
+				: Math.max(...candidates);
+			if (next > watermark) {
+				watermark = next;
+				expected.push({ kind: "watermark", timestamp: next });
+			}
+			if (!nextActive && active) {
+				active = false;
+				expected.push({ kind: "watermark-status", status: "idle" });
+			}
+		};
+		const input = splitIds.map((sourceSplitId) => ({
+			kind: "watermark-status",
+			status: "active",
+			sourceSplitId,
+		}));
+		for (let index = 0; index < 50; index += 1) {
+			const splitIndex = random(splits.length);
+			const split = splits[splitIndex];
+			split.active = true;
+			publish();
+			const operations = [];
+			for (let count = random(5) + 1; count > 0; count -= 1) {
+				const operation = random(3);
+				if (operation === 0) {
+					const timestamp = random(80) - 20;
+					operations.push(timestamp);
+					split.active = true;
+					split.watermark = Math.max(split.watermark, timestamp);
+				} else {
+					operations.push(operation === 1 ? "idle" : "active");
+					split.active = operation === 2;
+				}
+				publish();
+			}
+			input.push({
+				value: operations,
+				timestamp: index,
+				sourceSplitId: splitIds[splitIndex],
+			});
+		}
+		if (!active) expected.push({ kind: "watermark-status", status: "active" });
+		expected.push({ kind: "watermark", timestamp: Infinity });
+		const strategy = WatermarkStrategy.forGenerator(() => ({
+			onEvent(operations, _timestamp, output) {
+				for (const operation of operations) {
+					if (operation === "idle") output.markIdle();
+					else if (operation === "active") output.markActive();
+					else output.emitWatermark(operation);
+				}
+			},
+			onPeriodicEmit() {},
+		}));
+		const output = await collect(
+			generateSplitAwareWatermarks(
+				from(input),
+				context({ autoWatermarkIntervalMs: 0 }),
+				strategy,
+				19,
+			),
+		);
+		assert.deepEqual(
+			output.filter((element) => "kind" in element),
+			expected,
+			`seed ${seed}`,
+		);
+	}
+});
+
+test("alignment receives idle after all callback watermarks before waiting", async () => {
+	const reports = [];
+	let status = "active";
+	const alignment = {
+		reportWatermark(_id, timestamp) {
+			reports.push(timestamp);
+		},
+		reportStatus(_id, next) {
+			status = next;
+			reports.push(next);
+		},
+		async waitUntilAllowed() {
+			assert.equal(status, "idle");
+		},
+		async getAlignmentState() {
+			return { alignedWatermark: 0, maxAllowedDriftMs: 0 };
+		},
+		finish() {},
+	};
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(_value, _timestamp, output) {
+			output.emitWatermark(5);
+			output.emitWatermark(10);
+			output.markIdle();
+		},
+		onPeriodicEmit() {},
+	})).withWatermarkAlignment("group", 0);
+	await collect(
+		generateSplitAwareWatermarks(
+			from([{ value: "event", timestamp: 1 }]),
+			context({ autoWatermarkIntervalMs: 0, watermarkAlignment: alignment }),
+			strategy,
+			20,
+		),
+	);
+	assert.deepEqual(reports, [5, 10, "idle", "active"]);
 });
 
 test("active splits at the same watermark keep their shared minimum count", async () => {

@@ -161,7 +161,8 @@ test("parallel sinks keep local spill checkpoints streamed to disk", async () =>
 				join(directory, "checkpoints", "parallel-stream.checkpoint"),
 			),
 		);
-		assert.equal(manifest.formatVersion, 5);
+		assert.equal(manifest.formatVersion, 6);
+		assert.equal(manifest.manifestVersion, 5);
 		const saved = await checkpoints.load("parallel-stream");
 		assert.deepEqual(
 			[...saved.states.get("output").writers.values()],

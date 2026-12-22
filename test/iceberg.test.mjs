@@ -116,6 +116,36 @@ test("appends REST rows and forwards the table identifier and options", async ()
 	]);
 });
 
+test("loads a REST table before appending rows", async () => {
+	const calls = [];
+	const sink = restIcebergAppendSink(
+		{
+			async loadTable(identifier, options) {
+				calls.push({ identifier, signal: options.signal });
+				return {
+					async append(rows, writeOptions) {
+						calls.push({ rows: await collect(rows), options: writeOptions });
+						return "snapshot-2";
+					},
+				};
+			},
+		},
+		"db.events",
+		{ branch: "main" },
+	);
+	const result = await sink.write(
+		(async function* () {
+			yield { value: { id: 1 }, timestamp: undefined };
+		})(),
+		context,
+	);
+	assert.equal(result, "snapshot-2");
+	assert.deepEqual(calls, [
+		{ identifier: "db.events", signal: context.signal },
+		{ rows: [{ id: 1 }], options: { branch: "main" } },
+	]);
+});
+
 test("append sinks propagate aborts before yielding the next row", async () => {
 	const controller = new AbortController();
 	controller.abort(new Error("append cancelled"));

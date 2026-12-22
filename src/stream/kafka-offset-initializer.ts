@@ -1,3 +1,10 @@
+const coordinatorErrors = new Set([
+	"GROUP_LOAD_IN_PROGRESS",
+	"GROUP_COORDINATOR_NOT_AVAILABLE",
+	"NOT_COORDINATOR_FOR_GROUP",
+]);
+const coordinatorRetries = 6;
+
 /** KafkaJS admin operations used to resolve a parallel source's starting offsets. */
 export interface KafkaOffsetAdmin {
 	connect(): void | Promise<void>;
@@ -25,12 +32,15 @@ export async function initializeKafkaOffsets(
 	fromBeginning: boolean | undefined,
 	restoring: boolean,
 	owns: (topic: string, partition: number) => boolean,
+	signal?: AbortSignal,
 ): Promise<Array<{ topic: string; partition: number; offset: string }>> {
+	signal?.throwIfAborted();
 	await admin.connect();
 	try {
+		signal?.throwIfAborted();
 		const committed = restoring
 			? []
-			: await admin.fetchOffsets({ groupId, topics: [...topics] });
+			: await fetchCommittedOffsets(admin, groupId, topics, signal);
 		const positions = new Map(
 			committed.map(({ topic, partitions }) => [
 				topic,
@@ -39,6 +49,7 @@ export async function initializeKafkaOffsets(
 		);
 		const offsets = [];
 		for (const topic of topics) {
+			signal?.throwIfAborted();
 			const partitions = await admin.fetchTopicOffsets(topic);
 			for (const { partition, low, high } of partitions) {
 				if (!Number.isSafeInteger(partition) || partition < 0)
@@ -63,6 +74,52 @@ export async function initializeKafkaOffsets(
 	} finally {
 		await admin.disconnect();
 	}
+}
+
+async function fetchCommittedOffsets(
+	admin: KafkaOffsetAdmin,
+	groupId: string,
+	topics: readonly string[],
+	signal?: AbortSignal,
+): ReturnType<KafkaOffsetAdmin["fetchOffsets"]> {
+	for (let retry = 0; ; retry++) {
+		signal?.throwIfAborted();
+		try {
+			return await admin.fetchOffsets({ groupId, topics: [...topics] });
+		} catch (error) {
+			signal?.throwIfAborted();
+			if (
+				retry >= coordinatorRetries ||
+				typeof error !== "object" ||
+				error === null ||
+				!("type" in error) ||
+				typeof error.type !== "string" ||
+				!coordinatorErrors.has(error.type)
+			)
+				throw error;
+			await waitForCoordinator(100 * 2 ** retry, signal);
+		}
+	}
+}
+
+function waitForCoordinator(
+	delayMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", abort);
+			resolve();
+		}, delayMs);
+		const abort = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			reject(signal?.reason);
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+		if (signal?.aborted) abort();
+	});
 }
 
 function parseOffset(offset: string): bigint {

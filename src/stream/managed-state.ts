@@ -1,4 +1,5 @@
 import type { CheckpointStreamPlan } from "./checkpoint-pending.js";
+import { decimalKey, isSqlDecimal } from "./sql-decimal.js";
 import { EventLoopSlicer } from "./event-loop-slicer.js";
 import {
 	checkpointStateHeader,
@@ -562,6 +563,34 @@ export interface KeyedStateContext<K> extends ManagedStateContext {
 	getMetricGroup(): MetricGroup;
 }
 
+const ownedStateContexts = new WeakMap<
+	object,
+	<T>(descriptor: ValueStateDescriptor<T>) => ValueState<T>
+>();
+
+/** @internal Connects a runtime context to its private, owned state handles. */
+export function registerOwnedStateContext<K>(
+	context: KeyedStateContext<K>,
+	backend: KeyedStateBackend<K>,
+): void {
+	ownedStateContexts.set(context, (descriptor) =>
+		backend.getOwnedValueState(descriptor),
+	);
+}
+
+/** @internal For built-in operators that never expose or retain mutable input references. */
+export function ownedValueState<T>(
+	context: ManagedStateContext,
+	descriptor: ValueStateDescriptor<T>,
+): ValueState<T> {
+	if (context instanceof KeyedStateBackend)
+		return context.getOwnedValueState(descriptor);
+	return (
+		ownedStateContexts.get(context)?.(descriptor) ??
+		context.getState(descriptor)
+	);
+}
+
 /**
  * State access for a function on a non-keyed stream: one set of states per
  * operator subtask. When a savepoint is restored at another parallelism,
@@ -893,6 +922,45 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 			);
 		}
 		return this.rawValueState(descriptor);
+	}
+
+	/** @internal Mutable state for built-in operators, with snapshot copy-on-write. */
+	getOwnedValueState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T> {
+		if (descriptor.ttl) throw new Error("Owned state does not support TTL");
+		this.configureStateTtl(descriptor);
+		return {
+			value: () => {
+				let value = this.currentStateValue(descriptor.name);
+				if (value === undefined)
+					return cloneCheckpointState(descriptor.defaultValue);
+				if (
+					value !== null &&
+					typeof value === "object" &&
+					(this.stateValueStorage ||
+						(this.snapshotCopies && !this.snapshotWritableValues.has(value)))
+				) {
+					value = cloneCheckpointState(value);
+					if (!this.stateValueStorage) {
+						this.snapshotWritableValues.add(value as object);
+						this.setCurrentStateValue(descriptor.name, value);
+					}
+				}
+				return value as T;
+			},
+			update: (value) => {
+				if (value === undefined) this.clearValue(descriptor.name);
+				else {
+					if (
+						this.snapshotCopies &&
+						value !== null &&
+						typeof value === "object"
+					)
+						this.snapshotWritableValues.add(value);
+					this.setCurrentStateValue(descriptor.name, value);
+				}
+			},
+			clear: () => this.clearValue(descriptor.name),
+		};
 	}
 
 	private rawValueState<T>(descriptor: ValueStateDescriptor<T>): ValueState<T> {
@@ -2463,11 +2531,10 @@ function numberKeyToken(value: number): string {
  * the general encoder. Returns `undefined` when an item is not a primitive.
  */
 function primitiveArrayKeyToken(value: readonly unknown[]): string | undefined {
+	if (value.length === 1 && !(0 in value)) return "array:[hole]";
 	let token = "array:[";
 	for (let index = 0; index < value.length; index += 1) {
 		const item = value[index];
-		// The general encoder maps the array, which skips holes and leaves
-		// them empty in the joined token.
 		const itemToken =
 			item === undefined && !(index in value) ? "" : primitiveKeyToken(item);
 		if (itemToken === undefined) return undefined;
@@ -2596,6 +2663,7 @@ function encodeObjectKey(
 	value: object,
 	ancestors: Set<object> | undefined,
 ): string {
+	if (isSqlDecimal(value)) return `decimal:${decimalKey(value)}`;
 	if (ancestors?.has(value)) {
 		throw new TypeError("Stream keys must not contain cycles");
 	}
@@ -2616,7 +2684,11 @@ function encodeObjectKey(
 	};
 	try {
 		if (Array.isArray(value)) {
-			return `array:[${value.map(encodeItem).join(",")}]`;
+			if (value.length === 1 && !(0 in value)) return "array:[hole]";
+			const items = Array.from({ length: value.length }, (_, index) =>
+				index in value ? encodeItem(value[index]) : "",
+			);
+			return `array:[${items.join(",")}]`;
 		}
 		if (value instanceof Map) {
 			const entries = [...value]

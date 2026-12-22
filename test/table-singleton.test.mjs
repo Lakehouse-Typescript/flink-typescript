@@ -5,15 +5,22 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	collectSink,
+	sqlDecimal,
 	StreamExecutionEnvironment,
 	TableEnvironment,
 	TableQueryError,
 } from "../dist/index.js";
 
+function stringify(value) {
+	return JSON.stringify(value, (_key, item) =>
+		typeof item === "bigint" ? `bigint:${item}` : item,
+	);
+}
+
 function materialize(changes) {
 	const counts = new Map();
 	for (const { kind, row } of changes) {
-		const key = JSON.stringify(row);
+		const key = stringify(row);
 		const count = counts.get(key) ?? 0;
 		if (kind === "insert" || kind === "update-after")
 			counts.set(key, count + 1);
@@ -27,7 +34,7 @@ function materialize(changes) {
 }
 
 function sorted(rows) {
-	return rows.map((row) => JSON.stringify(row)).sort();
+	return rows.map(stringify).sort();
 }
 
 test("SELECT without FROM produces one row and composes with set operations", async () => {
@@ -39,7 +46,15 @@ test("SELECT without FROM produces one row and composes with set operations", as
 	const cases = [
 		[
 			"SELECT 'Hello World' AS greeting, 1 AS n, NULL AS empty, TRUE AS flag, -2.5 AS value;",
-			[{ greeting: "Hello World", n: 1, empty: null, flag: true, value: -2.5 }],
+			[
+				{
+					greeting: "Hello World",
+					n: 1,
+					empty: null,
+					flag: true,
+					value: sqlDecimal("-2.5", 2, 1),
+				},
+			],
 		],
 		[
 			"SELECT COALESCE(NULL, 'fallback') AS value WHERE TRUE",

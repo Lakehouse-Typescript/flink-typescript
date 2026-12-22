@@ -56,3 +56,22 @@ export interface ProcessWindowFunction<IN, OUT, KEY> {
 	/** Called when the operator closes, if `open()` was called. */
 	close?(): MaybePromise<void>;
 }
+
+/** Checks processors at the graph boundary and values returned by factories. */
+export function validateProcessWindowFunction(value: unknown): void {
+	if (
+		typeof value !== "object" ||
+		value === null ||
+		typeof (value as { process?: unknown }).process !== "function"
+	) {
+		throw new TypeError(
+			"Window processor must be an object with process() or a factory returning one",
+		);
+	}
+	for (const method of ["open", "clear", "close"] as const) {
+		const callback = (value as Record<string, unknown>)[method];
+		if (callback !== undefined && typeof callback !== "function") {
+			throw new TypeError(`Window processor ${method} must be a function`);
+		}
+	}
+}

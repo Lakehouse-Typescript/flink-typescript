@@ -251,6 +251,8 @@ export class WorkerGroupCoordinator {
 			return;
 		}
 		switch (message.type) {
+			case "heartbeat":
+				return;
 			case "ready":
 				state.ready = true;
 				for (const queued of state.queuedControls.splice(0)) {
@@ -1195,6 +1197,7 @@ function isWorkerMessage(value: unknown): value is WorkerMessage {
 	if (!value || typeof value !== "object" || !("type" in value)) return false;
 	switch (value.type) {
 		case "ready":
+		case "heartbeat":
 		case "plan":
 		case "completed":
 		case "failed":

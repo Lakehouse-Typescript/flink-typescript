@@ -217,6 +217,43 @@ test("mergeStreamElements updates idle status and carries terminal checkpoints",
 	assert.deepEqual(checkpoints.filter(isStreamCheckpointBarrier), [terminal]);
 });
 
+test("mergeStreamElements flushes idle watermarks when the last active input ends", async () => {
+	let markIdleRead;
+	let resumeIdle;
+	const idleRead = new Promise((resolve) => {
+		markIdleRead = resolve;
+	});
+	const resume = new Promise((resolve) => {
+		resumeIdle = resolve;
+	});
+	async function* idleInput() {
+		yield { kind: "watermark", timestamp: 10 };
+		yield { kind: "watermark-status", status: "idle" };
+		markIdleRead();
+		await resume;
+	}
+	async function* activeInput() {
+		yield { kind: "watermark", timestamp: 5 };
+		await idleRead;
+	}
+	const output = [];
+	for await (const element of mergeStreamElements([
+		idleInput(),
+		activeInput(),
+	])) {
+		output.push(element);
+		if (element.kind === "watermark-status" && element.status === "idle")
+			resumeIdle();
+	}
+	assert.deepEqual(output, [
+		{ kind: "watermark", timestamp: 5 },
+		{ kind: "watermark", timestamp: 10 },
+		{ kind: "watermark-status", status: "idle" },
+		{ kind: "watermark-status", status: "active" },
+		{ kind: "watermark", timestamp: Infinity },
+	]);
+});
+
 test("mergeStreamElements aligns checkpoints and carries the latest per-input state", async () => {
 	const output = await collect(
 		mergeStreamElements([

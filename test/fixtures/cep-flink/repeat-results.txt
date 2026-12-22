@@ -1,0 +1,1782 @@
+first/any/first|1|2,4;7 2,6;7
+first/any/first|102|1,2;5 1,4;5 2,4;5
+first/any/first|105|0,1;6 0,3;6 0,4;6 0,5;6 1,3;6 1,4;6 1,5;6 4,5;6
+first/any/first|108|2,5;7 2,6;7
+first/any/first|109|5,6;7
+first/any/first|11|3,5;7
+first/any/first|110|0,1;4 0,1;6 0,2;4 0,2;6 0,3;4 0,3;6 1,2;4 1,2;6 1,3;4 1,3;6 2,3;4 2,3;6
+first/any/first|112|1,2;3
+first/any/first|114|1,2;3 2,5;6
+first/any/first|119|3,4;5 3,4;6
+first/any/first|12|0,1;2 0,1;3
+first/any/first|120|2,4;7 2,6;7 4,6;7
+first/any/first|122|0,2;4
+first/any/first|124|2,3;4 2,3;6 2,3;7 2,5;6 2,5;7 3,5;6 3,5;7
+first/any/first|125|0,1;2 1,3;4
+first/any/first|128|1,2;3
+first/any/first|129|0,2;7 0,3;7 2,3;7
+first/any/first|13|0,1;2
+first/any/first|131|0,2;5 0,4;5 2,4;5
+first/any/first|132|3,4;5
+first/any/first|136|0,1;3 0,2;3 1,2;3 2,5;6 2,5;7
+first/any/first|137|0,4;7
+first/any/first|138|4,5;6
+first/any/first|140|0,2;4 0,2;5 0,3;4 0,3;5
+first/any/first|142|0,2;3 2,5;6
+first/any/first|143|1,2;4 1,3;4 2,3;4
+first/any/first|145|1,3;5
+first/any/first|146|0,3;6 0,4;6 0,5;6 4,5;6
+first/any/first|154|0,1;3 0,1;6 0,2;3 0,2;6 0,5;6
+first/any/first|156|1,2;5 1,2;7 1,3;5 1,3;7 1,6;7 2,3;5 2,3;7 2,6;7
+first/any/first|158|1,2;6 1,4;6
+first/any/first|17|2,4;7 2,5;7 2,6;7 4,5;7 4,6;7 5,6;7
+first/any/first|18|1,2;4
+first/any/first|19|3,5;6
+first/any/first|2|1,3;4 1,3;6 1,5;6
+first/any/first|21|1,3;5 1,4;5 3,4;5
+first/any/first|24|1,2;6 1,2;7 1,5;6 1,5;7
+first/any/first|25|2,3;7 2,5;7 2,6;7 5,6;7
+first/any/first|26|1,3;6
+first/any/first|27|5,6;7
+first/any/first|28|2,3;7
+first/any/first|30|2,4;5
+first/any/first|33|0,1;3 0,1;6 0,4;6 1,4;5
+first/any/first|35|3,4;6 3,4;7 3,5;6 3,5;7 4,5;6 4,5;7
+first/any/first|38|0,3;4 0,3;7
+first/any/first|40|1,6;7
+first/any/first|41|1,2;5
+first/any/first|45|1,4;6
+first/any/first|46|1,2;4 1,3;4 2,3;4
+first/any/first|5|1,3;4
+first/any/first|50|0,1;4
+first/any/first|53|1,4;5
+first/any/first|64|1,2;4 1,2;7 1,5;7 2,5;7
+first/any/first|67|0,1;2
+first/any/first|7|1,2;5 1,2;7 1,6;7
+first/any/first|70|0,4;7 0,5;7 4,5;6
+first/any/first|72|0,2;4 0,3;4
+first/any/first|74|2,3;4
+first/any/first|76|0,3;6
+first/any/first|80|0,2;4 0,3;4 2,3;5
+first/any/first|84|5,6;7
+first/any/first|85|4,5;7
+first/any/first|88|2,4;6
+first/any/first|93|2,3;5
+first/any/first|94|0,1;6 0,5;6
+first/any/first|96|1,3;4
+first/any/first|98|2,3;4 2,3;5
+first/any/last|1|2,4;7
+first/any/last|102|1,2;5 2,4;5
+first/any/last|105|0,1;6 1,3;6 4,5;6
+first/any/last|108|2,5;7
+first/any/last|109|5,6;7
+first/any/last|11|3,5;7
+first/any/last|110|0,1;4 1,2;4 2,3;4
+first/any/last|112|1,2;3
+first/any/last|114|1,2;3 2,5;6
+first/any/last|119|3,4;5
+first/any/last|12|0,1;2
+first/any/last|120|2,4;7 4,6;7
+first/any/last|122|0,2;4
+first/any/last|124|2,3;4 3,5;6
+first/any/last|125|0,1;2 1,3;4
+first/any/last|128|1,2;3
+first/any/last|129|0,2;7 2,3;7
+first/any/last|13|0,1;2
+first/any/last|131|0,2;5 2,4;5
+first/any/last|132|3,4;5
+first/any/last|136|0,1;3 1,2;3 2,5;6
+first/any/last|137|0,4;7
+first/any/last|138|4,5;6
+first/any/last|140|0,2;4
+first/any/last|142|0,2;3 2,5;6
+first/any/last|143|1,2;4 2,3;4
+first/any/last|145|1,3;5
+first/any/last|146|0,3;6 4,5;6
+first/any/last|154|0,1;3
+first/any/last|156|1,2;5 2,3;5
+first/any/last|158|1,2;6
+first/any/last|17|2,4;7 4,5;7 5,6;7
+first/any/last|18|1,2;4
+first/any/last|19|3,5;6
+first/any/last|2|1,3;4
+first/any/last|21|1,3;5 3,4;5
+first/any/last|24|1,2;6
+first/any/last|25|2,3;7 5,6;7
+first/any/last|26|1,3;6
+first/any/last|27|5,6;7
+first/any/last|28|2,3;7
+first/any/last|30|2,4;5
+first/any/last|33|0,1;3 1,4;5
+first/any/last|35|3,4;6 4,5;6
+first/any/last|38|0,3;4
+first/any/last|40|1,6;7
+first/any/last|41|1,2;5
+first/any/last|45|1,4;6
+first/any/last|46|1,2;4 2,3;4
+first/any/last|5|1,3;4
+first/any/last|50|0,1;4
+first/any/last|53|1,4;5
+first/any/last|64|1,2;4 2,5;7
+first/any/last|67|0,1;2
+first/any/last|7|1,2;5
+first/any/last|70|0,4;7 4,5;6
+first/any/last|72|0,2;4
+first/any/last|74|2,3;4
+first/any/last|76|0,3;6
+first/any/last|80|0,2;4 2,3;5
+first/any/last|84|5,6;7
+first/any/last|85|4,5;7
+first/any/last|88|2,4;6
+first/any/last|93|2,3;5
+first/any/last|94|0,1;6
+first/any/last|96|1,3;4
+first/any/last|98|2,3;4
+first/any/next|1|2,4;7
+first/any/next|102|1,2;5 2,4;5
+first/any/next|105|0,1;6 1,3;6 4,5;6
+first/any/next|108|2,5;7
+first/any/next|109|5,6;7
+first/any/next|11|3,5;7
+first/any/next|110|0,1;4 1,2;4 2,3;4
+first/any/next|112|1,2;3
+first/any/next|114|1,2;3 2,5;6
+first/any/next|119|3,4;5
+first/any/next|12|0,1;2
+first/any/next|120|2,4;7 4,6;7
+first/any/next|122|0,2;4
+first/any/next|124|2,3;4 3,5;6
+first/any/next|125|0,1;2 1,3;4
+first/any/next|128|1,2;3
+first/any/next|129|0,2;7 2,3;7
+first/any/next|13|0,1;2
+first/any/next|131|0,2;5 2,4;5
+first/any/next|132|3,4;5
+first/any/next|136|0,1;3 1,2;3 2,5;6
+first/any/next|137|0,4;7
+first/any/next|138|4,5;6
+first/any/next|140|0,2;4
+first/any/next|142|0,2;3 2,5;6
+first/any/next|143|1,2;4 2,3;4
+first/any/next|145|1,3;5
+first/any/next|146|0,3;6 4,5;6
+first/any/next|154|0,1;3
+first/any/next|156|1,2;5 2,3;5
+first/any/next|158|1,2;6
+first/any/next|17|2,4;7 4,5;7 5,6;7
+first/any/next|18|1,2;4
+first/any/next|19|3,5;6
+first/any/next|2|1,3;4
+first/any/next|21|1,3;5 3,4;5
+first/any/next|24|1,2;6
+first/any/next|25|2,3;7 5,6;7
+first/any/next|26|1,3;6
+first/any/next|27|5,6;7
+first/any/next|28|2,3;7
+first/any/next|30|2,4;5
+first/any/next|33|0,1;3 1,4;5
+first/any/next|35|3,4;6 4,5;6
+first/any/next|38|0,3;4
+first/any/next|40|1,6;7
+first/any/next|41|1,2;5
+first/any/next|45|1,4;6
+first/any/next|46|1,2;4 2,3;4
+first/any/next|5|1,3;4
+first/any/next|50|0,1;4
+first/any/next|53|1,4;5
+first/any/next|64|1,2;4 2,5;7
+first/any/next|67|0,1;2
+first/any/next|7|1,2;5
+first/any/next|70|0,4;7 4,5;6
+first/any/next|72|0,2;4
+first/any/next|74|2,3;4
+first/any/next|76|0,3;6
+first/any/next|80|0,2;4 2,3;5
+first/any/next|84|5,6;7
+first/any/next|85|4,5;7
+first/any/next|88|2,4;6
+first/any/next|93|2,3;5
+first/any/next|94|0,1;6
+first/any/next|96|1,3;4
+first/any/next|98|2,3;4
+first/any/none|1|2,4;7 2,6;7
+first/any/none|102|1,2;5 1,4;5 2,4;5
+first/any/none|105|0,1;6 0,3;6 0,4;6 0,5;6 1,3;6 1,4;6 1,5;6 4,5;6
+first/any/none|108|2,5;7 2,6;7
+first/any/none|109|5,6;7
+first/any/none|11|3,5;7
+first/any/none|110|0,1;4 0,1;6 0,2;4 0,2;6 0,3;4 0,3;6 1,2;4 1,2;6 1,3;4 1,3;6 2,3;4 2,3;6
+first/any/none|112|1,2;3
+first/any/none|114|1,2;3 2,5;6
+first/any/none|119|3,4;5 3,4;6
+first/any/none|12|0,1;2 0,1;3
+first/any/none|120|2,4;7 2,6;7 4,6;7
+first/any/none|122|0,2;4
+first/any/none|124|2,3;4 2,3;6 2,3;7 2,5;6 2,5;7 3,5;6 3,5;7
+first/any/none|125|0,1;2 1,3;4
+first/any/none|128|1,2;3
+first/any/none|129|0,2;7 0,3;7 2,3;7
+first/any/none|13|0,1;2
+first/any/none|131|0,2;5 0,4;5 2,4;5
+first/any/none|132|3,4;5
+first/any/none|136|0,1;3 0,2;3 1,2;3 2,5;6 2,5;7
+first/any/none|137|0,4;7
+first/any/none|138|4,5;6
+first/any/none|140|0,2;4 0,2;5 0,3;4 0,3;5
+first/any/none|142|0,2;3 2,5;6
+first/any/none|143|1,2;4 1,3;4 2,3;4
+first/any/none|145|1,3;5
+first/any/none|146|0,3;6 0,4;6 0,5;6 4,5;6
+first/any/none|154|0,1;3 0,1;6 0,2;3 0,2;6 0,5;6
+first/any/none|156|1,2;5 1,2;7 1,3;5 1,3;7 1,6;7 2,3;5 2,3;7 2,6;7
+first/any/none|158|1,2;6 1,4;6
+first/any/none|17|2,4;7 2,5;7 2,6;7 4,5;7 4,6;7 5,6;7
+first/any/none|18|1,2;4
+first/any/none|19|3,5;6
+first/any/none|2|1,3;4 1,3;6 1,5;6
+first/any/none|21|1,3;5 1,4;5 3,4;5
+first/any/none|24|1,2;6 1,2;7 1,5;6 1,5;7
+first/any/none|25|2,3;7 2,5;7 2,6;7 5,6;7
+first/any/none|26|1,3;6
+first/any/none|27|5,6;7
+first/any/none|28|2,3;7
+first/any/none|30|2,4;5
+first/any/none|33|0,1;3 0,1;6 0,4;6 1,4;5
+first/any/none|35|3,4;6 3,4;7 3,5;6 3,5;7 4,5;6 4,5;7
+first/any/none|38|0,3;4 0,3;7
+first/any/none|40|1,6;7
+first/any/none|41|1,2;5
+first/any/none|45|1,4;6
+first/any/none|46|1,2;4 1,3;4 2,3;4
+first/any/none|5|1,3;4
+first/any/none|50|0,1;4
+first/any/none|53|1,4;5
+first/any/none|64|1,2;4 1,2;7 1,5;7 2,5;7
+first/any/none|67|0,1;2
+first/any/none|7|1,2;5 1,2;7 1,6;7
+first/any/none|70|0,4;7 0,5;7 4,5;6
+first/any/none|72|0,2;4 0,3;4
+first/any/none|74|2,3;4
+first/any/none|76|0,3;6
+first/any/none|80|0,2;4 0,3;4 2,3;5
+first/any/none|84|5,6;7
+first/any/none|85|4,5;7
+first/any/none|88|2,4;6
+first/any/none|93|2,3;5
+first/any/none|94|0,1;6 0,5;6
+first/any/none|96|1,3;4
+first/any/none|98|2,3;4 2,3;5
+first/any/past|1|2,4;7
+first/any/past|102|1,2;5
+first/any/past|105|0,1;6
+first/any/past|108|2,5;7
+first/any/past|109|5,6;7
+first/any/past|11|3,5;7
+first/any/past|110|0,1;4
+first/any/past|112|1,2;3
+first/any/past|114|1,2;3
+first/any/past|119|3,4;5
+first/any/past|12|0,1;2
+first/any/past|120|2,4;7
+first/any/past|122|0,2;4
+first/any/past|124|2,3;4
+first/any/past|125|0,1;2
+first/any/past|128|1,2;3
+first/any/past|129|0,2;7
+first/any/past|13|0,1;2
+first/any/past|131|0,2;5
+first/any/past|132|3,4;5
+first/any/past|136|0,1;3
+first/any/past|137|0,4;7
+first/any/past|138|4,5;6
+first/any/past|140|0,2;4
+first/any/past|142|0,2;3
+first/any/past|143|1,2;4
+first/any/past|145|1,3;5
+first/any/past|146|0,3;6
+first/any/past|154|0,1;3
+first/any/past|156|1,2;5
+first/any/past|158|1,2;6
+first/any/past|17|2,4;7
+first/any/past|18|1,2;4
+first/any/past|19|3,5;6
+first/any/past|2|1,3;4
+first/any/past|21|1,3;5
+first/any/past|24|1,2;6
+first/any/past|25|2,3;7
+first/any/past|26|1,3;6
+first/any/past|27|5,6;7
+first/any/past|28|2,3;7
+first/any/past|30|2,4;5
+first/any/past|33|0,1;3
+first/any/past|35|3,4;6
+first/any/past|38|0,3;4
+first/any/past|40|1,6;7
+first/any/past|41|1,2;5
+first/any/past|45|1,4;6
+first/any/past|46|1,2;4
+first/any/past|5|1,3;4
+first/any/past|50|0,1;4
+first/any/past|53|1,4;5
+first/any/past|64|1,2;4
+first/any/past|67|0,1;2
+first/any/past|7|1,2;5
+first/any/past|70|0,4;7
+first/any/past|72|0,2;4
+first/any/past|74|2,3;4
+first/any/past|76|0,3;6
+first/any/past|80|0,2;4
+first/any/past|84|5,6;7
+first/any/past|85|4,5;7
+first/any/past|88|2,4;6
+first/any/past|93|2,3;5
+first/any/past|94|0,1;6
+first/any/past|96|1,3;4
+first/any/past|98|2,3;4
+first/any/start|1|2,4;7 2,6;7
+first/any/start|102|1,2;5 1,4;5 2,4;5
+first/any/start|105|0,1;6 0,3;6 0,4;6 0,5;6 1,3;6 1,4;6 1,5;6 4,5;6
+first/any/start|108|2,5;7 2,6;7
+first/any/start|109|5,6;7
+first/any/start|11|3,5;7
+first/any/start|110|0,1;4 0,1;6 0,2;4 0,2;6 0,3;4 0,3;6 1,2;4 1,2;6 1,3;4 1,3;6 2,3;4 2,3;6
+first/any/start|112|1,2;3
+first/any/start|114|1,2;3 2,5;6
+first/any/start|119|3,4;5 3,4;6
+first/any/start|12|0,1;2 0,1;3
+first/any/start|120|2,4;7 2,6;7 4,6;7
+first/any/start|122|0,2;4
+first/any/start|124|2,3;4 2,3;6 2,3;7 2,5;6 2,5;7 3,5;6 3,5;7
+first/any/start|125|0,1;2 1,3;4
+first/any/start|128|1,2;3
+first/any/start|129|0,2;7 0,3;7 2,3;7
+first/any/start|13|0,1;2
+first/any/start|131|0,2;5 0,4;5 2,4;5
+first/any/start|132|3,4;5
+first/any/start|136|0,1;3 0,2;3 1,2;3 2,5;6 2,5;7
+first/any/start|137|0,4;7
+first/any/start|138|4,5;6
+first/any/start|140|0,2;4 0,2;5 0,3;4 0,3;5
+first/any/start|142|0,2;3 2,5;6
+first/any/start|143|1,2;4 1,3;4 2,3;4
+first/any/start|145|1,3;5
+first/any/start|146|0,3;6 0,4;6 0,5;6 4,5;6
+first/any/start|154|0,1;3 0,1;6 0,2;3 0,2;6 0,5;6
+first/any/start|156|1,2;5 1,2;7 1,3;5 1,3;7 1,6;7 2,3;5 2,3;7 2,6;7
+first/any/start|158|1,2;6 1,4;6
+first/any/start|17|2,4;7 2,5;7 2,6;7 4,5;7 4,6;7 5,6;7
+first/any/start|18|1,2;4
+first/any/start|19|3,5;6
+first/any/start|2|1,3;4 1,3;6 1,5;6
+first/any/start|21|1,3;5 1,4;5 3,4;5
+first/any/start|24|1,2;6 1,2;7 1,5;6 1,5;7
+first/any/start|25|2,3;7 2,5;7 2,6;7 5,6;7
+first/any/start|26|1,3;6
+first/any/start|27|5,6;7
+first/any/start|28|2,3;7
+first/any/start|30|2,4;5
+first/any/start|33|0,1;3 0,1;6 0,4;6 1,4;5
+first/any/start|35|3,4;6 3,4;7 3,5;6 3,5;7 4,5;6 4,5;7
+first/any/start|38|0,3;4 0,3;7
+first/any/start|40|1,6;7
+first/any/start|41|1,2;5
+first/any/start|45|1,4;6
+first/any/start|46|1,2;4 1,3;4 2,3;4
+first/any/start|5|1,3;4
+first/any/start|50|0,1;4
+first/any/start|53|1,4;5
+first/any/start|64|1,2;4 1,2;7 1,5;7 2,5;7
+first/any/start|67|0,1;2
+first/any/start|7|1,2;5 1,2;7 1,6;7
+first/any/start|70|0,4;7 0,5;7 4,5;6
+first/any/start|72|0,2;4 0,3;4
+first/any/start|74|2,3;4
+first/any/start|76|0,3;6
+first/any/start|80|0,2;4 0,3;4 2,3;5
+first/any/start|84|5,6;7
+first/any/start|85|4,5;7
+first/any/start|88|2,4;6
+first/any/start|93|2,3;5
+first/any/start|94|0,1;6 0,5;6
+first/any/start|96|1,3;4
+first/any/start|98|2,3;4 2,3;5
+first/default/first|1|2,4;7
+first/default/first|102|1,2;5 2,4;5
+first/default/first|105|0,1;6 1,3;6 4,5;6
+first/default/first|108|2,5;7
+first/default/first|109|5,6;7
+first/default/first|11|3,5;7
+first/default/first|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/default/first|112|1,2;3
+first/default/first|114|1,2;3 2,5;6
+first/default/first|119|3,4;5 3,4;6
+first/default/first|12|0,1;2 0,1;3
+first/default/first|120|2,4;7 4,6;7
+first/default/first|122|0,2;4
+first/default/first|124|2,3;4 2,3;6 2,3;7 3,5;6 3,5;7
+first/default/first|125|0,1;2 1,3;4
+first/default/first|128|1,2;3
+first/default/first|129|0,2;7 2,3;7
+first/default/first|13|0,1;2
+first/default/first|131|0,2;5 2,4;5
+first/default/first|132|3,4;5
+first/default/first|136|0,1;3 1,2;3 2,5;6 2,5;7
+first/default/first|137|0,4;7
+first/default/first|138|4,5;6
+first/default/first|140|0,2;4 0,2;5
+first/default/first|142|0,2;3 2,5;6
+first/default/first|143|1,2;4 2,3;4
+first/default/first|145|1,3;5
+first/default/first|146|0,3;6 4,5;6
+first/default/first|154|0,1;3 0,1;6
+first/default/first|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/default/first|158|1,2;6
+first/default/first|17|2,4;7 4,5;7 5,6;7
+first/default/first|18|1,2;4
+first/default/first|19|3,5;6
+first/default/first|2|1,3;4 1,3;6
+first/default/first|21|1,3;5 3,4;5
+first/default/first|24|1,2;6 1,2;7
+first/default/first|25|2,3;7 5,6;7
+first/default/first|26|1,3;6
+first/default/first|27|5,6;7
+first/default/first|28|2,3;7
+first/default/first|30|2,4;5
+first/default/first|33|0,1;3 0,1;6 1,4;5
+first/default/first|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/default/first|38|0,3;4 0,3;7
+first/default/first|40|1,6;7
+first/default/first|41|1,2;5
+first/default/first|45|1,4;6
+first/default/first|46|1,2;4 2,3;4
+first/default/first|5|1,3;4
+first/default/first|50|0,1;4
+first/default/first|53|1,4;5
+first/default/first|64|1,2;4 1,2;7 2,5;7
+first/default/first|67|0,1;2
+first/default/first|7|1,2;5 1,2;7
+first/default/first|70|0,4;7 4,5;6
+first/default/first|72|0,2;4
+first/default/first|74|2,3;4
+first/default/first|76|0,3;6
+first/default/first|80|0,2;4 2,3;5
+first/default/first|84|5,6;7
+first/default/first|85|4,5;7
+first/default/first|88|2,4;6
+first/default/first|93|2,3;5
+first/default/first|94|0,1;6
+first/default/first|96|1,3;4
+first/default/first|98|2,3;4 2,3;5
+first/default/last|1|2,4;7
+first/default/last|102|1,2;5 2,4;5
+first/default/last|105|0,1;6 1,3;6 4,5;6
+first/default/last|108|2,5;7
+first/default/last|109|5,6;7
+first/default/last|11|3,5;7
+first/default/last|110|0,1;4 1,2;4 2,3;4
+first/default/last|112|1,2;3
+first/default/last|114|1,2;3 2,5;6
+first/default/last|119|3,4;5
+first/default/last|12|0,1;2
+first/default/last|120|2,4;7 4,6;7
+first/default/last|122|0,2;4
+first/default/last|124|2,3;4 3,5;6
+first/default/last|125|0,1;2 1,3;4
+first/default/last|128|1,2;3
+first/default/last|129|0,2;7 2,3;7
+first/default/last|13|0,1;2
+first/default/last|131|0,2;5 2,4;5
+first/default/last|132|3,4;5
+first/default/last|136|0,1;3 1,2;3 2,5;6
+first/default/last|137|0,4;7
+first/default/last|138|4,5;6
+first/default/last|140|0,2;4
+first/default/last|142|0,2;3 2,5;6
+first/default/last|143|1,2;4 2,3;4
+first/default/last|145|1,3;5
+first/default/last|146|0,3;6 4,5;6
+first/default/last|154|0,1;3
+first/default/last|156|1,2;5 2,3;5
+first/default/last|158|1,2;6
+first/default/last|17|2,4;7 4,5;7 5,6;7
+first/default/last|18|1,2;4
+first/default/last|19|3,5;6
+first/default/last|2|1,3;4
+first/default/last|21|1,3;5 3,4;5
+first/default/last|24|1,2;6
+first/default/last|25|2,3;7 5,6;7
+first/default/last|26|1,3;6
+first/default/last|27|5,6;7
+first/default/last|28|2,3;7
+first/default/last|30|2,4;5
+first/default/last|33|0,1;3 1,4;5
+first/default/last|35|3,4;6 4,5;6
+first/default/last|38|0,3;4
+first/default/last|40|1,6;7
+first/default/last|41|1,2;5
+first/default/last|45|1,4;6
+first/default/last|46|1,2;4 2,3;4
+first/default/last|5|1,3;4
+first/default/last|50|0,1;4
+first/default/last|53|1,4;5
+first/default/last|64|1,2;4 2,5;7
+first/default/last|67|0,1;2
+first/default/last|7|1,2;5
+first/default/last|70|0,4;7 4,5;6
+first/default/last|72|0,2;4
+first/default/last|74|2,3;4
+first/default/last|76|0,3;6
+first/default/last|80|0,2;4 2,3;5
+first/default/last|84|5,6;7
+first/default/last|85|4,5;7
+first/default/last|88|2,4;6
+first/default/last|93|2,3;5
+first/default/last|94|0,1;6
+first/default/last|96|1,3;4
+first/default/last|98|2,3;4
+first/default/next|1|2,4;7
+first/default/next|102|1,2;5 2,4;5
+first/default/next|105|0,1;6 1,3;6 4,5;6
+first/default/next|108|2,5;7
+first/default/next|109|5,6;7
+first/default/next|11|3,5;7
+first/default/next|110|0,1;4 1,2;4 2,3;4
+first/default/next|112|1,2;3
+first/default/next|114|1,2;3 2,5;6
+first/default/next|119|3,4;5
+first/default/next|12|0,1;2
+first/default/next|120|2,4;7 4,6;7
+first/default/next|122|0,2;4
+first/default/next|124|2,3;4 3,5;6
+first/default/next|125|0,1;2 1,3;4
+first/default/next|128|1,2;3
+first/default/next|129|0,2;7 2,3;7
+first/default/next|13|0,1;2
+first/default/next|131|0,2;5 2,4;5
+first/default/next|132|3,4;5
+first/default/next|136|0,1;3 1,2;3 2,5;6
+first/default/next|137|0,4;7
+first/default/next|138|4,5;6
+first/default/next|140|0,2;4
+first/default/next|142|0,2;3 2,5;6
+first/default/next|143|1,2;4 2,3;4
+first/default/next|145|1,3;5
+first/default/next|146|0,3;6 4,5;6
+first/default/next|154|0,1;3
+first/default/next|156|1,2;5 2,3;5
+first/default/next|158|1,2;6
+first/default/next|17|2,4;7 4,5;7 5,6;7
+first/default/next|18|1,2;4
+first/default/next|19|3,5;6
+first/default/next|2|1,3;4
+first/default/next|21|1,3;5 3,4;5
+first/default/next|24|1,2;6
+first/default/next|25|2,3;7 5,6;7
+first/default/next|26|1,3;6
+first/default/next|27|5,6;7
+first/default/next|28|2,3;7
+first/default/next|30|2,4;5
+first/default/next|33|0,1;3 1,4;5
+first/default/next|35|3,4;6 4,5;6
+first/default/next|38|0,3;4
+first/default/next|40|1,6;7
+first/default/next|41|1,2;5
+first/default/next|45|1,4;6
+first/default/next|46|1,2;4 2,3;4
+first/default/next|5|1,3;4
+first/default/next|50|0,1;4
+first/default/next|53|1,4;5
+first/default/next|64|1,2;4 2,5;7
+first/default/next|67|0,1;2
+first/default/next|7|1,2;5
+first/default/next|70|0,4;7 4,5;6
+first/default/next|72|0,2;4
+first/default/next|74|2,3;4
+first/default/next|76|0,3;6
+first/default/next|80|0,2;4 2,3;5
+first/default/next|84|5,6;7
+first/default/next|85|4,5;7
+first/default/next|88|2,4;6
+first/default/next|93|2,3;5
+first/default/next|94|0,1;6
+first/default/next|96|1,3;4
+first/default/next|98|2,3;4
+first/default/none|1|2,4;7
+first/default/none|102|1,2;5 2,4;5
+first/default/none|105|0,1;6 1,3;6 4,5;6
+first/default/none|108|2,5;7
+first/default/none|109|5,6;7
+first/default/none|11|3,5;7
+first/default/none|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/default/none|112|1,2;3
+first/default/none|114|1,2;3 2,5;6
+first/default/none|119|3,4;5 3,4;6
+first/default/none|12|0,1;2 0,1;3
+first/default/none|120|2,4;7 4,6;7
+first/default/none|122|0,2;4
+first/default/none|124|2,3;4 2,3;6 2,3;7 3,5;6 3,5;7
+first/default/none|125|0,1;2 1,3;4
+first/default/none|128|1,2;3
+first/default/none|129|0,2;7 2,3;7
+first/default/none|13|0,1;2
+first/default/none|131|0,2;5 2,4;5
+first/default/none|132|3,4;5
+first/default/none|136|0,1;3 1,2;3 2,5;6 2,5;7
+first/default/none|137|0,4;7
+first/default/none|138|4,5;6
+first/default/none|140|0,2;4 0,2;5
+first/default/none|142|0,2;3 2,5;6
+first/default/none|143|1,2;4 2,3;4
+first/default/none|145|1,3;5
+first/default/none|146|0,3;6 4,5;6
+first/default/none|154|0,1;3 0,1;6
+first/default/none|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/default/none|158|1,2;6
+first/default/none|17|2,4;7 4,5;7 5,6;7
+first/default/none|18|1,2;4
+first/default/none|19|3,5;6
+first/default/none|2|1,3;4 1,3;6
+first/default/none|21|1,3;5 3,4;5
+first/default/none|24|1,2;6 1,2;7
+first/default/none|25|2,3;7 5,6;7
+first/default/none|26|1,3;6
+first/default/none|27|5,6;7
+first/default/none|28|2,3;7
+first/default/none|30|2,4;5
+first/default/none|33|0,1;3 0,1;6 1,4;5
+first/default/none|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/default/none|38|0,3;4 0,3;7
+first/default/none|40|1,6;7
+first/default/none|41|1,2;5
+first/default/none|45|1,4;6
+first/default/none|46|1,2;4 2,3;4
+first/default/none|5|1,3;4
+first/default/none|50|0,1;4
+first/default/none|53|1,4;5
+first/default/none|64|1,2;4 1,2;7 2,5;7
+first/default/none|67|0,1;2
+first/default/none|7|1,2;5 1,2;7
+first/default/none|70|0,4;7 4,5;6
+first/default/none|72|0,2;4
+first/default/none|74|2,3;4
+first/default/none|76|0,3;6
+first/default/none|80|0,2;4 2,3;5
+first/default/none|84|5,6;7
+first/default/none|85|4,5;7
+first/default/none|88|2,4;6
+first/default/none|93|2,3;5
+first/default/none|94|0,1;6
+first/default/none|96|1,3;4
+first/default/none|98|2,3;4 2,3;5
+first/default/past|1|2,4;7
+first/default/past|102|1,2;5
+first/default/past|105|0,1;6
+first/default/past|108|2,5;7
+first/default/past|109|5,6;7
+first/default/past|11|3,5;7
+first/default/past|110|0,1;4
+first/default/past|112|1,2;3
+first/default/past|114|1,2;3
+first/default/past|119|3,4;5
+first/default/past|12|0,1;2
+first/default/past|120|2,4;7
+first/default/past|122|0,2;4
+first/default/past|124|2,3;4
+first/default/past|125|0,1;2
+first/default/past|128|1,2;3
+first/default/past|129|0,2;7
+first/default/past|13|0,1;2
+first/default/past|131|0,2;5
+first/default/past|132|3,4;5
+first/default/past|136|0,1;3
+first/default/past|137|0,4;7
+first/default/past|138|4,5;6
+first/default/past|140|0,2;4
+first/default/past|142|0,2;3
+first/default/past|143|1,2;4
+first/default/past|145|1,3;5
+first/default/past|146|0,3;6
+first/default/past|154|0,1;3
+first/default/past|156|1,2;5
+first/default/past|158|1,2;6
+first/default/past|17|2,4;7
+first/default/past|18|1,2;4
+first/default/past|19|3,5;6
+first/default/past|2|1,3;4
+first/default/past|21|1,3;5
+first/default/past|24|1,2;6
+first/default/past|25|2,3;7
+first/default/past|26|1,3;6
+first/default/past|27|5,6;7
+first/default/past|28|2,3;7
+first/default/past|30|2,4;5
+first/default/past|33|0,1;3
+first/default/past|35|3,4;6
+first/default/past|38|0,3;4
+first/default/past|40|1,6;7
+first/default/past|41|1,2;5
+first/default/past|45|1,4;6
+first/default/past|46|1,2;4
+first/default/past|5|1,3;4
+first/default/past|50|0,1;4
+first/default/past|53|1,4;5
+first/default/past|64|1,2;4
+first/default/past|67|0,1;2
+first/default/past|7|1,2;5
+first/default/past|70|0,4;7
+first/default/past|72|0,2;4
+first/default/past|74|2,3;4
+first/default/past|76|0,3;6
+first/default/past|80|0,2;4
+first/default/past|84|5,6;7
+first/default/past|85|4,5;7
+first/default/past|88|2,4;6
+first/default/past|93|2,3;5
+first/default/past|94|0,1;6
+first/default/past|96|1,3;4
+first/default/past|98|2,3;4
+first/default/start|1|2,4;7
+first/default/start|102|1,2;5 2,4;5
+first/default/start|105|0,1;6 1,3;6 4,5;6
+first/default/start|108|2,5;7
+first/default/start|109|5,6;7
+first/default/start|11|3,5;7
+first/default/start|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/default/start|112|1,2;3
+first/default/start|114|1,2;3 2,5;6
+first/default/start|119|3,4;5 3,4;6
+first/default/start|12|0,1;2 0,1;3
+first/default/start|120|2,4;7 4,6;7
+first/default/start|122|0,2;4
+first/default/start|124|2,3;4 2,3;6 2,3;7 3,5;6 3,5;7
+first/default/start|125|0,1;2 1,3;4
+first/default/start|128|1,2;3
+first/default/start|129|0,2;7 2,3;7
+first/default/start|13|0,1;2
+first/default/start|131|0,2;5 2,4;5
+first/default/start|132|3,4;5
+first/default/start|136|0,1;3 1,2;3 2,5;6 2,5;7
+first/default/start|137|0,4;7
+first/default/start|138|4,5;6
+first/default/start|140|0,2;4 0,2;5
+first/default/start|142|0,2;3 2,5;6
+first/default/start|143|1,2;4 2,3;4
+first/default/start|145|1,3;5
+first/default/start|146|0,3;6 4,5;6
+first/default/start|154|0,1;3 0,1;6
+first/default/start|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/default/start|158|1,2;6
+first/default/start|17|2,4;7 4,5;7 5,6;7
+first/default/start|18|1,2;4
+first/default/start|19|3,5;6
+first/default/start|2|1,3;4 1,3;6
+first/default/start|21|1,3;5 3,4;5
+first/default/start|24|1,2;6 1,2;7
+first/default/start|25|2,3;7 5,6;7
+first/default/start|26|1,3;6
+first/default/start|27|5,6;7
+first/default/start|28|2,3;7
+first/default/start|30|2,4;5
+first/default/start|33|0,1;3 0,1;6 1,4;5
+first/default/start|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/default/start|38|0,3;4 0,3;7
+first/default/start|40|1,6;7
+first/default/start|41|1,2;5
+first/default/start|45|1,4;6
+first/default/start|46|1,2;4 2,3;4
+first/default/start|5|1,3;4
+first/default/start|50|0,1;4
+first/default/start|53|1,4;5
+first/default/start|64|1,2;4 1,2;7 2,5;7
+first/default/start|67|0,1;2
+first/default/start|7|1,2;5 1,2;7
+first/default/start|70|0,4;7 4,5;6
+first/default/start|72|0,2;4
+first/default/start|74|2,3;4
+first/default/start|76|0,3;6
+first/default/start|80|0,2;4 2,3;5
+first/default/start|84|5,6;7
+first/default/start|85|4,5;7
+first/default/start|88|2,4;6
+first/default/start|93|2,3;5
+first/default/start|94|0,1;6
+first/default/start|96|1,3;4
+first/default/start|98|2,3;4 2,3;5
+first/strict/first|102|1,2;5
+first/strict/first|105|0,1;6 4,5;6
+first/strict/first|109|5,6;7
+first/strict/first|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/strict/first|112|1,2;3
+first/strict/first|114|1,2;3
+first/strict/first|119|3,4;5 3,4;6
+first/strict/first|12|0,1;2 0,1;3
+first/strict/first|124|2,3;4 2,3;6 2,3;7
+first/strict/first|125|0,1;2
+first/strict/first|128|1,2;3
+first/strict/first|129|2,3;7
+first/strict/first|13|0,1;2
+first/strict/first|132|3,4;5
+first/strict/first|136|0,1;3 1,2;3
+first/strict/first|138|4,5;6
+first/strict/first|143|1,2;4 2,3;4
+first/strict/first|146|4,5;6
+first/strict/first|154|0,1;3 0,1;6
+first/strict/first|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/strict/first|158|1,2;6
+first/strict/first|17|4,5;7 5,6;7
+first/strict/first|18|1,2;4
+first/strict/first|21|3,4;5
+first/strict/first|24|1,2;6 1,2;7
+first/strict/first|25|2,3;7 5,6;7
+first/strict/first|27|5,6;7
+first/strict/first|28|2,3;7
+first/strict/first|33|0,1;3 0,1;6
+first/strict/first|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/strict/first|41|1,2;5
+first/strict/first|46|1,2;4 2,3;4
+first/strict/first|50|0,1;4
+first/strict/first|64|1,2;4 1,2;7
+first/strict/first|67|0,1;2
+first/strict/first|7|1,2;5 1,2;7
+first/strict/first|70|4,5;6
+first/strict/first|74|2,3;4
+first/strict/first|80|2,3;5
+first/strict/first|84|5,6;7
+first/strict/first|85|4,5;7
+first/strict/first|93|2,3;5
+first/strict/first|94|0,1;6
+first/strict/first|98|2,3;4 2,3;5
+first/strict/last|102|1,2;5
+first/strict/last|105|0,1;6 4,5;6
+first/strict/last|109|5,6;7
+first/strict/last|110|0,1;4 1,2;4 2,3;4
+first/strict/last|112|1,2;3
+first/strict/last|114|1,2;3
+first/strict/last|119|3,4;5
+first/strict/last|12|0,1;2
+first/strict/last|124|2,3;4
+first/strict/last|125|0,1;2
+first/strict/last|128|1,2;3
+first/strict/last|129|2,3;7
+first/strict/last|13|0,1;2
+first/strict/last|132|3,4;5
+first/strict/last|136|0,1;3 1,2;3
+first/strict/last|138|4,5;6
+first/strict/last|143|1,2;4 2,3;4
+first/strict/last|146|4,5;6
+first/strict/last|154|0,1;3
+first/strict/last|156|1,2;5 2,3;5
+first/strict/last|158|1,2;6
+first/strict/last|17|4,5;7 5,6;7
+first/strict/last|18|1,2;4
+first/strict/last|21|3,4;5
+first/strict/last|24|1,2;6
+first/strict/last|25|2,3;7 5,6;7
+first/strict/last|27|5,6;7
+first/strict/last|28|2,3;7
+first/strict/last|33|0,1;3
+first/strict/last|35|3,4;6 4,5;6
+first/strict/last|41|1,2;5
+first/strict/last|46|1,2;4 2,3;4
+first/strict/last|50|0,1;4
+first/strict/last|64|1,2;4
+first/strict/last|67|0,1;2
+first/strict/last|7|1,2;5
+first/strict/last|70|4,5;6
+first/strict/last|74|2,3;4
+first/strict/last|80|2,3;5
+first/strict/last|84|5,6;7
+first/strict/last|85|4,5;7
+first/strict/last|93|2,3;5
+first/strict/last|94|0,1;6
+first/strict/last|98|2,3;4
+first/strict/next|102|1,2;5
+first/strict/next|105|0,1;6 4,5;6
+first/strict/next|109|5,6;7
+first/strict/next|110|0,1;4 1,2;4 2,3;4
+first/strict/next|112|1,2;3
+first/strict/next|114|1,2;3
+first/strict/next|119|3,4;5
+first/strict/next|12|0,1;2
+first/strict/next|124|2,3;4
+first/strict/next|125|0,1;2
+first/strict/next|128|1,2;3
+first/strict/next|129|2,3;7
+first/strict/next|13|0,1;2
+first/strict/next|132|3,4;5
+first/strict/next|136|0,1;3 1,2;3
+first/strict/next|138|4,5;6
+first/strict/next|143|1,2;4 2,3;4
+first/strict/next|146|4,5;6
+first/strict/next|154|0,1;3
+first/strict/next|156|1,2;5 2,3;5
+first/strict/next|158|1,2;6
+first/strict/next|17|4,5;7 5,6;7
+first/strict/next|18|1,2;4
+first/strict/next|21|3,4;5
+first/strict/next|24|1,2;6
+first/strict/next|25|2,3;7 5,6;7
+first/strict/next|27|5,6;7
+first/strict/next|28|2,3;7
+first/strict/next|33|0,1;3
+first/strict/next|35|3,4;6 4,5;6
+first/strict/next|41|1,2;5
+first/strict/next|46|1,2;4 2,3;4
+first/strict/next|50|0,1;4
+first/strict/next|64|1,2;4
+first/strict/next|67|0,1;2
+first/strict/next|7|1,2;5
+first/strict/next|70|4,5;6
+first/strict/next|74|2,3;4
+first/strict/next|80|2,3;5
+first/strict/next|84|5,6;7
+first/strict/next|85|4,5;7
+first/strict/next|93|2,3;5
+first/strict/next|94|0,1;6
+first/strict/next|98|2,3;4
+first/strict/none|102|1,2;5
+first/strict/none|105|0,1;6 4,5;6
+first/strict/none|109|5,6;7
+first/strict/none|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/strict/none|112|1,2;3
+first/strict/none|114|1,2;3
+first/strict/none|119|3,4;5 3,4;6
+first/strict/none|12|0,1;2 0,1;3
+first/strict/none|124|2,3;4 2,3;6 2,3;7
+first/strict/none|125|0,1;2
+first/strict/none|128|1,2;3
+first/strict/none|129|2,3;7
+first/strict/none|13|0,1;2
+first/strict/none|132|3,4;5
+first/strict/none|136|0,1;3 1,2;3
+first/strict/none|138|4,5;6
+first/strict/none|143|1,2;4 2,3;4
+first/strict/none|146|4,5;6
+first/strict/none|154|0,1;3 0,1;6
+first/strict/none|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/strict/none|158|1,2;6
+first/strict/none|17|4,5;7 5,6;7
+first/strict/none|18|1,2;4
+first/strict/none|21|3,4;5
+first/strict/none|24|1,2;6 1,2;7
+first/strict/none|25|2,3;7 5,6;7
+first/strict/none|27|5,6;7
+first/strict/none|28|2,3;7
+first/strict/none|33|0,1;3 0,1;6
+first/strict/none|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/strict/none|41|1,2;5
+first/strict/none|46|1,2;4 2,3;4
+first/strict/none|50|0,1;4
+first/strict/none|64|1,2;4 1,2;7
+first/strict/none|67|0,1;2
+first/strict/none|7|1,2;5 1,2;7
+first/strict/none|70|4,5;6
+first/strict/none|74|2,3;4
+first/strict/none|80|2,3;5
+first/strict/none|84|5,6;7
+first/strict/none|85|4,5;7
+first/strict/none|93|2,3;5
+first/strict/none|94|0,1;6
+first/strict/none|98|2,3;4 2,3;5
+first/strict/past|102|1,2;5
+first/strict/past|105|0,1;6
+first/strict/past|109|5,6;7
+first/strict/past|110|0,1;4
+first/strict/past|112|1,2;3
+first/strict/past|114|1,2;3
+first/strict/past|119|3,4;5
+first/strict/past|12|0,1;2
+first/strict/past|124|2,3;4
+first/strict/past|125|0,1;2
+first/strict/past|128|1,2;3
+first/strict/past|129|2,3;7
+first/strict/past|13|0,1;2
+first/strict/past|132|3,4;5
+first/strict/past|136|0,1;3
+first/strict/past|138|4,5;6
+first/strict/past|143|1,2;4
+first/strict/past|146|4,5;6
+first/strict/past|154|0,1;3
+first/strict/past|156|1,2;5
+first/strict/past|158|1,2;6
+first/strict/past|17|4,5;7
+first/strict/past|18|1,2;4
+first/strict/past|21|3,4;5
+first/strict/past|24|1,2;6
+first/strict/past|25|2,3;7
+first/strict/past|27|5,6;7
+first/strict/past|28|2,3;7
+first/strict/past|33|0,1;3
+first/strict/past|35|3,4;6
+first/strict/past|41|1,2;5
+first/strict/past|46|1,2;4
+first/strict/past|50|0,1;4
+first/strict/past|64|1,2;4
+first/strict/past|67|0,1;2
+first/strict/past|7|1,2;5
+first/strict/past|70|4,5;6
+first/strict/past|74|2,3;4
+first/strict/past|80|2,3;5
+first/strict/past|84|5,6;7
+first/strict/past|85|4,5;7
+first/strict/past|93|2,3;5
+first/strict/past|94|0,1;6
+first/strict/past|98|2,3;4
+first/strict/start|102|1,2;5
+first/strict/start|105|0,1;6 4,5;6
+first/strict/start|109|5,6;7
+first/strict/start|110|0,1;4 0,1;6 1,2;4 1,2;6 2,3;4 2,3;6
+first/strict/start|112|1,2;3
+first/strict/start|114|1,2;3
+first/strict/start|119|3,4;5 3,4;6
+first/strict/start|12|0,1;2 0,1;3
+first/strict/start|124|2,3;4 2,3;6 2,3;7
+first/strict/start|125|0,1;2
+first/strict/start|128|1,2;3
+first/strict/start|129|2,3;7
+first/strict/start|13|0,1;2
+first/strict/start|132|3,4;5
+first/strict/start|136|0,1;3 1,2;3
+first/strict/start|138|4,5;6
+first/strict/start|143|1,2;4 2,3;4
+first/strict/start|146|4,5;6
+first/strict/start|154|0,1;3 0,1;6
+first/strict/start|156|1,2;5 1,2;7 2,3;5 2,3;7
+first/strict/start|158|1,2;6
+first/strict/start|17|4,5;7 5,6;7
+first/strict/start|18|1,2;4
+first/strict/start|21|3,4;5
+first/strict/start|24|1,2;6 1,2;7
+first/strict/start|25|2,3;7 5,6;7
+first/strict/start|27|5,6;7
+first/strict/start|28|2,3;7
+first/strict/start|33|0,1;3 0,1;6
+first/strict/start|35|3,4;6 3,4;7 4,5;6 4,5;7
+first/strict/start|41|1,2;5
+first/strict/start|46|1,2;4 2,3;4
+first/strict/start|50|0,1;4
+first/strict/start|64|1,2;4 1,2;7
+first/strict/start|67|0,1;2
+first/strict/start|7|1,2;5 1,2;7
+first/strict/start|70|4,5;6
+first/strict/start|74|2,3;4
+first/strict/start|80|2,3;5
+first/strict/start|84|5,6;7
+first/strict/start|85|4,5;7
+first/strict/start|93|2,3;5
+first/strict/start|94|0,1;6
+first/strict/start|98|2,3;4 2,3;5
+last/any/first|0|0;1,4
+last/any/first|1|2;3,7
+last/any/first|106|4;5,6
+last/any/first|11|3;4,7
+last/any/first|110|0;4,6
+last/any/first|113|5;6,7
+last/any/first|119|3;5,6
+last/any/first|12|0;2,3
+last/any/first|121|1;4,6
+last/any/first|123|4;6,7
+last/any/first|124|2;4,6
+last/any/first|129|0;1,7
+last/any/first|130|0;1,4
+last/any/first|131|0;1,5
+last/any/first|133|2;3,4
+last/any/first|135|0;1,3
+last/any/first|136|2;6,7
+last/any/first|14|4;5,7
+last/any/first|140|0;1,4 3;4,5
+last/any/first|154|0;3,6
+last/any/first|155|1;2,3
+last/any/first|156|1;5,7
+last/any/first|157|1;2,3
+last/any/first|2|1;4,6
+last/any/first|21|4;6,7
+last/any/first|24|1;6,7
+last/any/first|33|0;3,6
+last/any/first|35|3;6,7
+last/any/first|38|0;4,7
+last/any/first|43|0;2,3
+last/any/first|44|0;1,2
+last/any/first|45|1;2,6
+last/any/first|48|1;2,4
+last/any/first|5|1;2,4
+last/any/first|64|1;4,7
+last/any/first|65|0;1,5
+last/any/first|7|1;5,7
+last/any/first|70|0;1,7
+last/any/first|73|4;5,6
+last/any/first|80|0;1,4
+last/any/first|9|3;4,6
+last/any/first|97|0;1,2
+last/any/first|98|2;4,5
+last/any/last|0|0;1,4
+last/any/last|1|2;3,7
+last/any/last|106|4;5,6
+last/any/last|11|3;4,7
+last/any/last|110|0;4,6
+last/any/last|113|5;6,7
+last/any/last|119|3;5,6
+last/any/last|12|0;2,3
+last/any/last|121|1;4,6
+last/any/last|123|4;6,7
+last/any/last|124|2;4,6
+last/any/last|129|0;1,7
+last/any/last|130|0;1,4
+last/any/last|131|0;1,5
+last/any/last|133|2;3,4
+last/any/last|135|0;1,3
+last/any/last|136|2;6,7
+last/any/last|14|4;5,7
+last/any/last|140|0;1,4
+last/any/last|154|0;3,6
+last/any/last|155|1;2,3
+last/any/last|156|1;5,7
+last/any/last|157|1;2,3
+last/any/last|2|1;4,6
+last/any/last|21|4;6,7
+last/any/last|24|1;6,7
+last/any/last|33|0;3,6
+last/any/last|35|3;6,7
+last/any/last|38|0;4,7
+last/any/last|43|0;2,3
+last/any/last|44|0;1,2
+last/any/last|45|1;2,6
+last/any/last|48|1;2,4
+last/any/last|5|1;2,4
+last/any/last|64|1;4,7
+last/any/last|65|0;1,5
+last/any/last|7|1;5,7
+last/any/last|70|0;1,7
+last/any/last|73|4;5,6
+last/any/last|80|0;1,4
+last/any/last|9|3;4,6
+last/any/last|97|0;1,2
+last/any/last|98|2;4,5
+last/any/next|0|0;1,4
+last/any/next|1|2;3,7
+last/any/next|106|4;5,6
+last/any/next|11|3;4,7
+last/any/next|110|0;4,6 1;4,6 2;4,6
+last/any/next|113|5;6,7
+last/any/next|119|3;5,6
+last/any/next|12|0;2,3
+last/any/next|121|1;4,6
+last/any/next|123|4;6,7
+last/any/next|124|2;4,6 3;4,6
+last/any/next|129|0;1,7
+last/any/next|130|0;1,4
+last/any/next|131|0;1,5
+last/any/next|133|2;3,4
+last/any/next|135|0;1,3
+last/any/next|136|2;6,7 5;6,7
+last/any/next|14|4;5,7
+last/any/next|140|0;1,4 3;4,5
+last/any/next|154|0;3,6
+last/any/next|155|1;2,3
+last/any/next|156|1;5,7 2;5,7
+last/any/next|157|1;2,3
+last/any/next|2|1;4,6
+last/any/next|21|4;6,7
+last/any/next|24|1;6,7 2;3,4
+last/any/next|33|0;3,6
+last/any/next|35|3;6,7 4;6,7 5;6,7
+last/any/next|38|0;4,7
+last/any/next|43|0;2,3
+last/any/next|44|0;1,2
+last/any/next|45|1;2,6
+last/any/next|48|1;2,4
+last/any/next|5|1;2,4
+last/any/next|64|1;4,7 2;4,7
+last/any/next|65|0;1,5
+last/any/next|7|1;5,7
+last/any/next|70|0;1,7
+last/any/next|73|4;5,6
+last/any/next|80|0;1,4
+last/any/next|9|3;4,6
+last/any/next|97|0;1,2
+last/any/next|98|2;4,5 3;4,5
+last/any/none|0|0;1,4
+last/any/none|1|2;3,7
+last/any/none|106|4;5,6
+last/any/none|11|3;4,7
+last/any/none|110|0;4,6 1;4,6 2;4,6
+last/any/none|113|5;6,7
+last/any/none|119|3;5,6
+last/any/none|12|0;2,3
+last/any/none|121|1;4,6
+last/any/none|123|4;6,7
+last/any/none|124|2;4,6 2;4,7 3;4,6 3;4,7
+last/any/none|129|0;1,7
+last/any/none|130|0;1,4
+last/any/none|131|0;1,5
+last/any/none|133|2;3,4
+last/any/none|135|0;1,3 0;1,6
+last/any/none|136|2;6,7 5;6,7
+last/any/none|14|4;5,7
+last/any/none|140|0;1,4 0;1,5 3;4,5
+last/any/none|154|0;3,6
+last/any/none|155|1;2,3 1;2,5 1;2,7
+last/any/none|156|1;5,7 2;5,7
+last/any/none|157|1;2,3
+last/any/none|2|1;4,6
+last/any/none|21|4;6,7
+last/any/none|24|1;6,7 2;3,4
+last/any/none|33|0;3,6
+last/any/none|35|3;6,7 4;6,7 5;6,7
+last/any/none|38|0;4,7
+last/any/none|43|0;2,3
+last/any/none|44|0;1,2 0;1,3 0;1,4 0;1,5 0;1,7
+last/any/none|45|1;2,6
+last/any/none|48|1;2,4
+last/any/none|5|1;2,4
+last/any/none|64|1;4,7 2;4,7
+last/any/none|65|0;1,5
+last/any/none|7|1;5,7
+last/any/none|70|0;1,7
+last/any/none|73|4;5,6
+last/any/none|80|0;1,4
+last/any/none|9|3;4,6
+last/any/none|97|0;1,2 0;1,3 0;1,6
+last/any/none|98|2;4,5 3;4,5
+last/any/past|0|0;1,4
+last/any/past|1|2;3,7
+last/any/past|106|4;5,6
+last/any/past|11|3;4,7
+last/any/past|110|0;4,6
+last/any/past|113|5;6,7
+last/any/past|119|3;5,6
+last/any/past|12|0;2,3
+last/any/past|121|1;4,6
+last/any/past|123|4;6,7
+last/any/past|124|2;4,6
+last/any/past|129|0;1,7
+last/any/past|130|0;1,4
+last/any/past|131|0;1,5
+last/any/past|133|2;3,4
+last/any/past|135|0;1,3
+last/any/past|136|2;6,7
+last/any/past|14|4;5,7
+last/any/past|140|0;1,4
+last/any/past|154|0;3,6
+last/any/past|155|1;2,3
+last/any/past|156|1;5,7
+last/any/past|157|1;2,3
+last/any/past|2|1;4,6
+last/any/past|21|4;6,7
+last/any/past|24|1;6,7
+last/any/past|33|0;3,6
+last/any/past|35|3;6,7
+last/any/past|38|0;4,7
+last/any/past|43|0;2,3
+last/any/past|44|0;1,2
+last/any/past|45|1;2,6
+last/any/past|48|1;2,4
+last/any/past|5|1;2,4
+last/any/past|64|1;4,7
+last/any/past|65|0;1,5
+last/any/past|7|1;5,7
+last/any/past|70|0;1,7
+last/any/past|73|4;5,6
+last/any/past|80|0;1,4
+last/any/past|9|3;4,6
+last/any/past|97|0;1,2
+last/any/past|98|2;4,5
+last/any/start|0|0;1,4
+last/any/start|1|2;3,7
+last/any/start|106|4;5,6
+last/any/start|11|3;4,7
+last/any/start|110|0;4,6 1;4,6 2;4,6
+last/any/start|113|5;6,7
+last/any/start|119|3;5,6
+last/any/start|12|0;2,3
+last/any/start|121|1;4,6
+last/any/start|123|4;6,7
+last/any/start|124|2;4,6 2;4,7 3;4,6 3;4,7
+last/any/start|129|0;1,7
+last/any/start|130|0;1,4
+last/any/start|131|0;1,5
+last/any/start|133|2;3,4
+last/any/start|135|0;1,3 0;1,6
+last/any/start|136|2;6,7 5;6,7
+last/any/start|14|4;5,7
+last/any/start|140|0;1,4 0;1,5 3;4,5
+last/any/start|154|0;3,6
+last/any/start|155|1;2,3 1;2,5 1;2,7
+last/any/start|156|1;5,7 2;5,7
+last/any/start|157|1;2,3
+last/any/start|2|1;4,6
+last/any/start|21|4;6,7
+last/any/start|24|1;6,7 2;3,4
+last/any/start|33|0;3,6
+last/any/start|35|3;6,7 4;6,7 5;6,7
+last/any/start|38|0;4,7
+last/any/start|43|0;2,3
+last/any/start|44|0;1,2 0;1,3 0;1,4 0;1,5 0;1,7
+last/any/start|45|1;2,6
+last/any/start|48|1;2,4
+last/any/start|5|1;2,4
+last/any/start|64|1;4,7 2;4,7
+last/any/start|65|0;1,5
+last/any/start|7|1;5,7
+last/any/start|70|0;1,7
+last/any/start|73|4;5,6
+last/any/start|80|0;1,4
+last/any/start|9|3;4,6
+last/any/start|97|0;1,2 0;1,3 0;1,6
+last/any/start|98|2;4,5 3;4,5
+last/default/first|0|0;1,4
+last/default/first|1|2;3,7
+last/default/first|106|4;5,6
+last/default/first|11|3;4,7
+last/default/first|110|0;4,6
+last/default/first|113|5;6,7
+last/default/first|119|3;5,6
+last/default/first|12|0;2,3
+last/default/first|121|1;4,6
+last/default/first|123|4;6,7
+last/default/first|124|2;4,6
+last/default/first|129|0;1,7
+last/default/first|130|0;1,4
+last/default/first|131|0;1,5
+last/default/first|133|2;3,4
+last/default/first|135|0;1,3
+last/default/first|136|2;6,7
+last/default/first|14|4;5,7
+last/default/first|140|0;1,4 3;4,5
+last/default/first|154|0;3,6
+last/default/first|155|1;2,3
+last/default/first|156|1;5,7
+last/default/first|157|1;2,3
+last/default/first|2|1;4,6
+last/default/first|21|4;6,7
+last/default/first|24|1;6,7
+last/default/first|33|0;3,6
+last/default/first|35|3;6,7
+last/default/first|38|0;4,7
+last/default/first|43|0;2,3
+last/default/first|44|0;1,2
+last/default/first|45|1;2,6
+last/default/first|48|1;2,4
+last/default/first|5|1;2,4
+last/default/first|64|1;4,7
+last/default/first|65|0;1,5
+last/default/first|7|1;5,7
+last/default/first|70|0;1,7
+last/default/first|73|4;5,6
+last/default/first|80|0;1,4
+last/default/first|9|3;4,6
+last/default/first|97|0;1,2
+last/default/first|98|2;4,5
+last/default/last|0|0;1,4
+last/default/last|1|2;3,7
+last/default/last|106|4;5,6
+last/default/last|11|3;4,7
+last/default/last|110|0;4,6
+last/default/last|113|5;6,7
+last/default/last|119|3;5,6
+last/default/last|12|0;2,3
+last/default/last|121|1;4,6
+last/default/last|123|4;6,7
+last/default/last|124|2;4,6
+last/default/last|129|0;1,7
+last/default/last|130|0;1,4
+last/default/last|131|0;1,5
+last/default/last|133|2;3,4
+last/default/last|135|0;1,3
+last/default/last|136|2;6,7
+last/default/last|14|4;5,7
+last/default/last|140|0;1,4
+last/default/last|154|0;3,6
+last/default/last|155|1;2,3
+last/default/last|156|1;5,7
+last/default/last|157|1;2,3
+last/default/last|2|1;4,6
+last/default/last|21|4;6,7
+last/default/last|24|1;6,7
+last/default/last|33|0;3,6
+last/default/last|35|3;6,7
+last/default/last|38|0;4,7
+last/default/last|43|0;2,3
+last/default/last|44|0;1,2
+last/default/last|45|1;2,6
+last/default/last|48|1;2,4
+last/default/last|5|1;2,4
+last/default/last|64|1;4,7
+last/default/last|65|0;1,5
+last/default/last|7|1;5,7
+last/default/last|70|0;1,7
+last/default/last|73|4;5,6
+last/default/last|80|0;1,4
+last/default/last|9|3;4,6
+last/default/last|97|0;1,2
+last/default/last|98|2;4,5
+last/default/next|0|0;1,4
+last/default/next|1|2;3,7
+last/default/next|106|4;5,6
+last/default/next|11|3;4,7
+last/default/next|110|0;4,6 1;4,6 2;4,6
+last/default/next|113|5;6,7
+last/default/next|119|3;5,6
+last/default/next|12|0;2,3
+last/default/next|121|1;4,6
+last/default/next|123|4;6,7
+last/default/next|124|2;4,6 3;4,6
+last/default/next|129|0;1,7
+last/default/next|130|0;1,4
+last/default/next|131|0;1,5
+last/default/next|133|2;3,4
+last/default/next|135|0;1,3
+last/default/next|136|2;6,7 5;6,7
+last/default/next|14|4;5,7
+last/default/next|140|0;1,4 3;4,5
+last/default/next|154|0;3,6
+last/default/next|155|1;2,3
+last/default/next|156|1;5,7 2;5,7
+last/default/next|157|1;2,3
+last/default/next|2|1;4,6
+last/default/next|21|4;6,7
+last/default/next|24|1;6,7 2;3,4
+last/default/next|33|0;3,6
+last/default/next|35|3;6,7 4;6,7 5;6,7
+last/default/next|38|0;4,7
+last/default/next|43|0;2,3
+last/default/next|44|0;1,2
+last/default/next|45|1;2,6
+last/default/next|48|1;2,4
+last/default/next|5|1;2,4
+last/default/next|64|1;4,7 2;4,7
+last/default/next|65|0;1,5
+last/default/next|7|1;5,7
+last/default/next|70|0;1,7
+last/default/next|73|4;5,6
+last/default/next|80|0;1,4
+last/default/next|9|3;4,6
+last/default/next|97|0;1,2
+last/default/next|98|2;4,5 3;4,5
+last/default/none|0|0;1,4
+last/default/none|1|2;3,7
+last/default/none|106|4;5,6
+last/default/none|11|3;4,7
+last/default/none|110|0;4,6 1;4,6 2;4,6
+last/default/none|113|5;6,7
+last/default/none|119|3;5,6
+last/default/none|12|0;2,3
+last/default/none|121|1;4,6
+last/default/none|123|4;6,7
+last/default/none|124|2;4,6 3;4,6
+last/default/none|129|0;1,7
+last/default/none|130|0;1,4
+last/default/none|131|0;1,5
+last/default/none|133|2;3,4
+last/default/none|135|0;1,3
+last/default/none|136|2;6,7 5;6,7
+last/default/none|14|4;5,7
+last/default/none|140|0;1,4 3;4,5
+last/default/none|154|0;3,6
+last/default/none|155|1;2,3
+last/default/none|156|1;5,7 2;5,7
+last/default/none|157|1;2,3
+last/default/none|2|1;4,6
+last/default/none|21|4;6,7
+last/default/none|24|1;6,7 2;3,4
+last/default/none|33|0;3,6
+last/default/none|35|3;6,7 4;6,7 5;6,7
+last/default/none|38|0;4,7
+last/default/none|43|0;2,3
+last/default/none|44|0;1,2
+last/default/none|45|1;2,6
+last/default/none|48|1;2,4
+last/default/none|5|1;2,4
+last/default/none|64|1;4,7 2;4,7
+last/default/none|65|0;1,5
+last/default/none|7|1;5,7
+last/default/none|70|0;1,7
+last/default/none|73|4;5,6
+last/default/none|80|0;1,4
+last/default/none|9|3;4,6
+last/default/none|97|0;1,2
+last/default/none|98|2;4,5 3;4,5
+last/default/past|0|0;1,4
+last/default/past|1|2;3,7
+last/default/past|106|4;5,6
+last/default/past|11|3;4,7
+last/default/past|110|0;4,6
+last/default/past|113|5;6,7
+last/default/past|119|3;5,6
+last/default/past|12|0;2,3
+last/default/past|121|1;4,6
+last/default/past|123|4;6,7
+last/default/past|124|2;4,6
+last/default/past|129|0;1,7
+last/default/past|130|0;1,4
+last/default/past|131|0;1,5
+last/default/past|133|2;3,4
+last/default/past|135|0;1,3
+last/default/past|136|2;6,7
+last/default/past|14|4;5,7
+last/default/past|140|0;1,4
+last/default/past|154|0;3,6
+last/default/past|155|1;2,3
+last/default/past|156|1;5,7
+last/default/past|157|1;2,3
+last/default/past|2|1;4,6
+last/default/past|21|4;6,7
+last/default/past|24|1;6,7
+last/default/past|33|0;3,6
+last/default/past|35|3;6,7
+last/default/past|38|0;4,7
+last/default/past|43|0;2,3
+last/default/past|44|0;1,2
+last/default/past|45|1;2,6
+last/default/past|48|1;2,4
+last/default/past|5|1;2,4
+last/default/past|64|1;4,7
+last/default/past|65|0;1,5
+last/default/past|7|1;5,7
+last/default/past|70|0;1,7
+last/default/past|73|4;5,6
+last/default/past|80|0;1,4
+last/default/past|9|3;4,6
+last/default/past|97|0;1,2
+last/default/past|98|2;4,5
+last/default/start|0|0;1,4
+last/default/start|1|2;3,7
+last/default/start|106|4;5,6
+last/default/start|11|3;4,7
+last/default/start|110|0;4,6 1;4,6 2;4,6
+last/default/start|113|5;6,7
+last/default/start|119|3;5,6
+last/default/start|12|0;2,3
+last/default/start|121|1;4,6
+last/default/start|123|4;6,7
+last/default/start|124|2;4,6 3;4,6
+last/default/start|129|0;1,7
+last/default/start|130|0;1,4
+last/default/start|131|0;1,5
+last/default/start|133|2;3,4
+last/default/start|135|0;1,3
+last/default/start|136|2;6,7 5;6,7
+last/default/start|14|4;5,7
+last/default/start|140|0;1,4 3;4,5
+last/default/start|154|0;3,6
+last/default/start|155|1;2,3
+last/default/start|156|1;5,7 2;5,7
+last/default/start|157|1;2,3
+last/default/start|2|1;4,6
+last/default/start|21|4;6,7
+last/default/start|24|1;6,7 2;3,4
+last/default/start|33|0;3,6
+last/default/start|35|3;6,7 4;6,7 5;6,7
+last/default/start|38|0;4,7
+last/default/start|43|0;2,3
+last/default/start|44|0;1,2
+last/default/start|45|1;2,6
+last/default/start|48|1;2,4
+last/default/start|5|1;2,4
+last/default/start|64|1;4,7 2;4,7
+last/default/start|65|0;1,5
+last/default/start|7|1;5,7
+last/default/start|70|0;1,7
+last/default/start|73|4;5,6
+last/default/start|80|0;1,4
+last/default/start|9|3;4,6
+last/default/start|97|0;1,2
+last/default/start|98|2;4,5 3;4,5
+last/strict/first|106|4;5,6
+last/strict/first|113|5;6,7
+last/strict/first|119|3;5,6
+last/strict/first|12|0;2,3
+last/strict/first|123|4;6,7
+last/strict/first|133|2;3,4
+last/strict/first|136|2;6,7
+last/strict/first|140|3;4,5
+last/strict/first|155|1;2,3
+last/strict/first|157|1;2,3
+last/strict/first|21|4;6,7
+last/strict/first|24|1;6,7
+last/strict/first|35|3;6,7
+last/strict/first|43|0;2,3
+last/strict/first|44|0;1,2
+last/strict/first|73|4;5,6
+last/strict/first|97|0;1,2
+last/strict/first|98|2;4,5
+last/strict/last|106|4;5,6
+last/strict/last|113|5;6,7
+last/strict/last|119|3;5,6
+last/strict/last|12|0;2,3
+last/strict/last|123|4;6,7
+last/strict/last|133|2;3,4
+last/strict/last|136|2;6,7
+last/strict/last|140|3;4,5
+last/strict/last|155|1;2,3
+last/strict/last|157|1;2,3
+last/strict/last|21|4;6,7
+last/strict/last|24|1;6,7
+last/strict/last|35|3;6,7
+last/strict/last|43|0;2,3
+last/strict/last|44|0;1,2
+last/strict/last|73|4;5,6
+last/strict/last|97|0;1,2
+last/strict/last|98|2;4,5
+last/strict/next|106|4;5,6
+last/strict/next|113|5;6,7
+last/strict/next|119|3;5,6
+last/strict/next|12|0;2,3
+last/strict/next|123|4;6,7
+last/strict/next|133|2;3,4
+last/strict/next|136|2;6,7 5;6,7
+last/strict/next|140|3;4,5
+last/strict/next|155|1;2,3
+last/strict/next|157|1;2,3
+last/strict/next|21|4;6,7
+last/strict/next|24|1;6,7 2;3,4
+last/strict/next|35|3;6,7 4;6,7 5;6,7
+last/strict/next|43|0;2,3
+last/strict/next|44|0;1,2
+last/strict/next|73|4;5,6
+last/strict/next|97|0;1,2
+last/strict/next|98|2;4,5 3;4,5
+last/strict/none|106|4;5,6
+last/strict/none|113|5;6,7
+last/strict/none|119|3;5,6
+last/strict/none|12|0;2,3
+last/strict/none|123|4;6,7
+last/strict/none|133|2;3,4
+last/strict/none|136|2;6,7 5;6,7
+last/strict/none|140|3;4,5
+last/strict/none|155|1;2,3
+last/strict/none|157|1;2,3
+last/strict/none|21|4;6,7
+last/strict/none|24|1;6,7 2;3,4
+last/strict/none|35|3;6,7 4;6,7 5;6,7
+last/strict/none|43|0;2,3
+last/strict/none|44|0;1,2
+last/strict/none|73|4;5,6
+last/strict/none|97|0;1,2
+last/strict/none|98|2;4,5 3;4,5
+last/strict/past|106|4;5,6
+last/strict/past|113|5;6,7
+last/strict/past|119|3;5,6
+last/strict/past|12|0;2,3
+last/strict/past|123|4;6,7
+last/strict/past|133|2;3,4
+last/strict/past|136|2;6,7
+last/strict/past|140|3;4,5
+last/strict/past|155|1;2,3
+last/strict/past|157|1;2,3
+last/strict/past|21|4;6,7
+last/strict/past|24|1;6,7
+last/strict/past|35|3;6,7
+last/strict/past|43|0;2,3
+last/strict/past|44|0;1,2
+last/strict/past|73|4;5,6
+last/strict/past|97|0;1,2
+last/strict/past|98|2;4,5
+last/strict/start|106|4;5,6
+last/strict/start|113|5;6,7
+last/strict/start|119|3;5,6
+last/strict/start|12|0;2,3
+last/strict/start|123|4;6,7
+last/strict/start|133|2;3,4
+last/strict/start|136|2;6,7 5;6,7
+last/strict/start|140|3;4,5
+last/strict/start|155|1;2,3
+last/strict/start|157|1;2,3
+last/strict/start|21|4;6,7
+last/strict/start|24|1;6,7 2;3,4
+last/strict/start|35|3;6,7 4;6,7 5;6,7
+last/strict/start|43|0;2,3
+last/strict/start|44|0;1,2
+last/strict/start|73|4;5,6
+last/strict/start|97|0;1,2
+last/strict/start|98|2;4,5 3;4,5
+middle/any/first|124|2;4,6;7
+middle/any/first|135|0;1,3;6
+middle/any/first|140|0;1,4;5
+middle/any/first|155|1;2,3;5
+middle/any/first|44|0;1,2;3
+middle/any/first|97|0;1,2;3
+middle/any/last|124|2;4,6;7
+middle/any/last|135|0;1,3;6
+middle/any/last|140|0;1,4;5
+middle/any/last|155|1;2,3;5
+middle/any/last|44|0;1,2;3
+middle/any/last|97|0;1,2;3
+middle/any/next|124|2;4,6;7 3;4,6;7
+middle/any/next|135|0;1,3;6
+middle/any/next|140|0;1,4;5
+middle/any/next|155|1;2,3;5
+middle/any/next|44|0;1,2;3
+middle/any/next|97|0;1,2;3
+middle/any/none|124|2;4,6;7 3;4,6;7
+middle/any/none|135|0;1,3;6
+middle/any/none|140|0;1,4;5
+middle/any/none|155|1;2,3;5 1;2,5;7 1;3,5;7
+middle/any/none|44|0;1,2;3 0;1,3;4 0;1,4;5 0;1,5;7 0;2,3;4 0;2,4;5 0;2,5;7 0;3,4;5 0;3,5;7 0;4,5;7
+middle/any/none|97|0;1,2;3 0;1,3;6 0;2,3;6
+middle/any/past|124|2;4,6;7
+middle/any/past|135|0;1,3;6
+middle/any/past|140|0;1,4;5
+middle/any/past|155|1;2,3;5
+middle/any/past|44|0;1,2;3
+middle/any/past|97|0;1,2;3
+middle/any/start|124|2;4,6;7 3;4,6;7
+middle/any/start|135|0;1,3;6
+middle/any/start|140|0;1,4;5
+middle/any/start|155|1;2,3;5 1;2,5;7 1;3,5;7
+middle/any/start|44|0;1,2;3 0;1,3;4 0;1,4;5 0;1,5;7 0;2,3;4 0;2,4;5 0;2,5;7 0;3,4;5 0;3,5;7 0;4,5;7
+middle/any/start|97|0;1,2;3 0;1,3;6 0;2,3;6
+middle/default/first|124|2;4,6;7
+middle/default/first|135|0;1,3;6
+middle/default/first|140|0;1,4;5
+middle/default/first|155|1;2,3;5
+middle/default/first|44|0;1,2;3
+middle/default/first|97|0;1,2;3
+middle/default/last|124|2;4,6;7
+middle/default/last|135|0;1,3;6
+middle/default/last|140|0;1,4;5
+middle/default/last|155|1;2,3;5
+middle/default/last|44|0;1,2;3
+middle/default/last|97|0;1,2;3
+middle/default/next|124|2;4,6;7 3;4,6;7
+middle/default/next|135|0;1,3;6
+middle/default/next|140|0;1,4;5
+middle/default/next|155|1;2,3;5
+middle/default/next|44|0;1,2;3
+middle/default/next|97|0;1,2;3
+middle/default/none|124|2;4,6;7 3;4,6;7
+middle/default/none|135|0;1,3;6
+middle/default/none|140|0;1,4;5
+middle/default/none|155|1;2,3;5 1;3,5;7
+middle/default/none|44|0;1,2;3 0;2,3;4 0;3,4;5 0;4,5;7
+middle/default/none|97|0;1,2;3 0;2,3;6
+middle/default/past|124|2;4,6;7
+middle/default/past|135|0;1,3;6
+middle/default/past|140|0;1,4;5
+middle/default/past|155|1;2,3;5
+middle/default/past|44|0;1,2;3
+middle/default/past|97|0;1,2;3
+middle/default/start|124|2;4,6;7 3;4,6;7
+middle/default/start|135|0;1,3;6
+middle/default/start|140|0;1,4;5
+middle/default/start|155|1;2,3;5 1;3,5;7
+middle/default/start|44|0;1,2;3 0;2,3;4 0;3,4;5 0;4,5;7
+middle/default/start|97|0;1,2;3 0;2,3;6
+middle/strict/first|155|1;2,3;5
+middle/strict/first|44|0;1,2;3
+middle/strict/first|97|0;1,2;3
+middle/strict/last|155|1;2,3;5
+middle/strict/last|44|0;1,2;3
+middle/strict/last|97|0;1,2;3
+middle/strict/next|155|1;2,3;5
+middle/strict/next|44|0;1,2;3
+middle/strict/next|97|0;1,2;3
+middle/strict/none|155|1;2,3;5
+middle/strict/none|44|0;1,2;3 0;2,3;4 0;3,4;5 0;4,5;7
+middle/strict/none|97|0;1,2;3 0;2,3;6
+middle/strict/past|155|1;2,3;5
+middle/strict/past|44|0;1,2;3
+middle/strict/past|97|0;1,2;3
+middle/strict/start|155|1;2,3;5
+middle/strict/start|44|0;1,2;3 0;2,3;4 0;3,4;5 0;4,5;7
+middle/strict/start|97|0;1,2;3 0;2,3;6

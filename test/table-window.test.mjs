@@ -366,6 +366,39 @@ test("session timers close split windows and discard late changes", async () => 
 	assert.deepEqual(await collect(env, table), [{ s: 0, e: 5, total: 2 }]);
 });
 
+test("a retraction closes every split session already behind the watermark", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	const rows = [0, 4, 8, 12, 16].map((t) => ({ t, v: 1 }));
+	const events = [
+		...rows.map((row) => ({ kind: "insert", row, wm: -1 })),
+		{ kind: "delete", row: rows[1], wm: 14 },
+		{ kind: "delete", row: rows[3], wm: 14 },
+		{ kind: "delete", row: rows[0], wm: 14 },
+		{ kind: "delete", row: rows[2], wm: 14 },
+		{ kind: "delete", row: rows[4], wm: 14 },
+	];
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(event, _timestamp, output) {
+			output.emitWatermark(event.wm);
+		},
+		onPeriodicEmit() {},
+	}));
+	const stream = env
+		.fromCollection(events)
+		.assignTimestampsAndWatermarks((event) => event.wm, strategy)
+		.mapSync(({ kind, row }) => ({ kind, row }));
+	tables.createTemporaryView("T", tables.fromChangelogStream(stream));
+	const table =
+		tables.sqlQuery(`SELECT window_start AS s, window_end AS e, SUM(v) AS total
+		FROM SESSION(TABLE T, DESCRIPTOR(t), INTERVAL '5' MILLISECONDS)
+		GROUP BY window_start, window_end`);
+	assert.deepEqual(sortWindows(await collect(env, table)), [
+		{ s: 0, e: 5, total: 1 },
+		{ s: 8, e: 13, total: 1 },
+	]);
+});
+
 test("named window arguments match positional arguments", async () => {
 	const cases = [
 		[

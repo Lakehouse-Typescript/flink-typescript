@@ -1,4 +1,5 @@
 import type { DataStream } from "./data-stream.js";
+import { isSqlDecimal } from "./sql-decimal.js";
 import {
 	aggregateWindowChanges,
 	normalizeNumeric,
@@ -117,6 +118,17 @@ export function planSubqueryMark(
 				...mark,
 				prepare: (candidates) => {
 					const rows = [...candidates];
+					if (
+						!subquery.outerReferences?.length &&
+						!subquery.subqueries?.length &&
+						!subquery.projectionSubqueries?.length &&
+						!subquery.aggregation?.havingSubqueries?.length &&
+						!subquery.setBase &&
+						!subquery.setOperations?.length
+					) {
+						const evaluate = prepareIndependentMark(subquery, rows);
+						return ({ row }) => evaluate(outer(row));
+					}
 					return ({ row }) => evaluateMark(outer(row), rows, subquery);
 				},
 			}),
@@ -135,6 +147,47 @@ export function planSubqueryMark(
 		...mark,
 	});
 	return { changes, windowed: window !== undefined };
+}
+
+/** Evaluate an independent subquery once per right-side change. */
+function prepareIndependentMark(
+	subquery: ParsedSqlSubquery,
+	rows: readonly Row[],
+): (outer: Row) => unknown {
+	let evaluate: ((outer: Row) => unknown) | undefined;
+	return (outer) => {
+		if (!evaluate) {
+			if (subquery.kind !== "in") {
+				const result = evaluateMark({}, rows, subquery);
+				evaluate = () => result;
+			} else {
+				const values = Array.from(
+					subqueryRows({}, rows, subquery),
+					(row) => row[0],
+				);
+				const types = new Set(
+					values.filter((value) => value != null).map(scalarType),
+				);
+				const type = types.size === 1 ? types.values().next().value : undefined;
+				const index = type ? new Map<string, unknown>() : undefined;
+				const hasNull = values.some((value) => value == null);
+				if (index)
+					for (const value of values)
+						if (value != null)
+							index.set(keyedValueToken(normalizeNumeric(value)), value);
+				evaluate = (row) => {
+					const value = subquery.leftValue!(row);
+					if (!index || !type || scalarType(value) !== type || value == null)
+						return sqlIn(value, values);
+					const candidate = index.get(keyedValueToken(normalizeNumeric(value)));
+					if (candidate !== undefined && sqlIn(value, [candidate]) === true)
+						return true;
+					return hasNull ? null : false;
+				};
+			}
+		}
+		return evaluate(outer);
+	};
 }
 
 export interface SubquerySource {
@@ -209,7 +262,12 @@ interface CandidateIndex {
 }
 
 function scalarType(value: unknown): ScalarType | undefined {
-	if (typeof value === "number" || typeof value === "bigint") return "number";
+	if (
+		typeof value === "number" ||
+		typeof value === "bigint" ||
+		isSqlDecimal(value)
+	)
+		return "number";
 	if (typeof value === "string") return "string";
 	if (typeof value === "boolean") return "boolean";
 	return undefined;

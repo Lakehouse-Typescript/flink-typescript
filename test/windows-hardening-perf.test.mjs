@@ -225,8 +225,8 @@ test("count-window checkpoints keep the last window values in order", async () =
 	assert.deepEqual(
 		savedStates(output).map((state) => [...state.values()]),
 		[
-			[{ key: "all", count: 7n, nextWindowEnd: 8n, values: [5, 6, 7] }],
-			[{ key: "all", count: 11n, nextWindowEnd: 12n, values: [9, 10, 11] }],
+			[{ key: "all", count: 7n, nextWindowEnd: 8n, values: [6, 7] }],
+			[{ key: "all", count: 11n, nextWindowEnd: 12n, values: [10, 11] }],
 		],
 	);
 	assert.deepEqual(records(output), [3, 9, 15, 21, 27]);
@@ -240,6 +240,29 @@ test("count-window checkpoints keep the last window values in order", async () =
 		),
 	);
 	assert.deepEqual(records(restored), [33]);
+});
+
+test("completed tumbling count windows release their keyed state", async () => {
+	const registration = harness((stream) =>
+		stream
+			.keyBy((value) => value.key)
+			.countWindow(2)
+			.reduce((left, right) => ({ key: left.key, n: left.n + right.n })),
+	);
+	const output = await collect(
+		registration.transform(
+			(async function* () {
+				for (let key = 0; key < 1000; key++) {
+					yield { value: { key, n: 1 }, timestamp: key };
+					yield { value: { key, n: 2 }, timestamp: key };
+				}
+				yield barrier(1n);
+			})(),
+			context(),
+		),
+	);
+	assert.equal(records(output).length, 1000);
+	assert.equal(savedStates(output)[0].size, 0);
 });
 
 test("large count windows preserve captured records across callbacks and restore", async () => {
@@ -276,7 +299,7 @@ test("large count windows preserve captured records across callbacks and restore
 		);
 		assert.equal([...saved.values()][0].values.length, 599);
 		assert.ok([...saved.values()][0].values.every(({ n }) => n === 1));
-		assert.ok([...after.values()][0].values.every(({ n }) => n === 1));
+		assert.equal(after.size, 0);
 		const restored = await collect(
 			registration.transform(
 				elements([{ value: { n: 1 } }]),
@@ -384,15 +407,5 @@ test("tumbling count windows emit every full window over many records", async ()
 	const checkpoint = await materializeCheckpointBarrier(
 		output.find((element) => element.kind === "checkpoint"),
 	);
-	assert.deepEqual(
-		[...checkpoint.states.get("operator:2").values()].map(
-			(state) => state.values,
-		),
-		[0, 1, 2].map((key) =>
-			Array.from(
-				{ length: 1_000 },
-				(_, index) => count - 3_000 + key + index * 3,
-			),
-		),
-	);
+	assert.equal(checkpoint.states.get("operator:2").size, 0);
 });

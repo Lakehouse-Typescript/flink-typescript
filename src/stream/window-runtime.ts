@@ -48,6 +48,7 @@ import type {
 	ProcessWindowContext,
 	ProcessWindowFunction,
 } from "./window-function.js";
+import { validateProcessWindowFunction } from "./window-function.js";
 import type { MetricGroup } from "./metrics.js";
 
 export type KeyedComparableValue = number | string | bigint | Date;
@@ -1267,6 +1268,7 @@ export function createProcessWindowRuntime<K, IN, ACC, OUT>(
 	const processor = isFactory
 		? (processorOrFactory as () => ProcessWindowFunction<IN, OUT, K>)()
 		: (processorOrFactory as ProcessWindowFunction<IN, OUT, K>);
+	validateProcessWindowFunction(processor);
 	const globalBackend =
 		backends?.global ??
 		new KeyedStateBackend<K | undefined>(

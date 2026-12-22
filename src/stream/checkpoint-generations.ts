@@ -297,6 +297,7 @@ interface ComparableCheckpoint<T> {
 	readonly phase: CheckpointPhase;
 	readonly states: ReadonlyMap<string, T>;
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	readonly pendingSinkCommitBatches?: StreamCheckpointSnapshot["pendingSinkCommitBatches"];
 }
 
 type StatesEqual<T> = (
@@ -323,6 +324,10 @@ function generationsAgree<T>(
 		isDeepStrictEqual(
 			leftCheckpoint!.pendingSinkCommits,
 			rightCheckpoint!.pendingSinkCommits,
+		) &&
+		isDeepStrictEqual(
+			leftCheckpoint!.pendingSinkCommitBatches ?? [],
+			rightCheckpoint!.pendingSinkCommitBatches ?? [],
 		)
 	);
 }
@@ -453,7 +458,11 @@ export async function assertCheckpointProgress(
 	}
 	if (
 		previous.phase === "prepared" &&
-		!isDeepStrictEqual(previous.pendingSinkCommits, next.pendingSinkCommits)
+		(!isDeepStrictEqual(previous.pendingSinkCommits, next.pendingSinkCommits) ||
+			!isDeepStrictEqual(
+				previous.pendingSinkCommitBatches ?? [],
+				next.pendingSinkCommitBatches ?? [],
+			))
 	) {
 		throw new Error(
 			`Prepared checkpoint ${checkpointId} has conflicting state`,

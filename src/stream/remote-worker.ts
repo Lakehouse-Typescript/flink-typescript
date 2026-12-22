@@ -222,6 +222,9 @@ export interface RemoteRelaySettings {
  * displace workers connecting from another.
  */
 export class RelayAdmission {
+	private readonly failedRegistrations = new Map<string, number>();
+	private failureWindowStartedAt = Date.now();
+	private totalFailedRegistrations = 0;
 	/** Waiting connections and the order they arrived in. */
 	private readonly waiting = new Map<
 		Duplex,
@@ -263,6 +266,38 @@ export class RelayAdmission {
 	/** Stop counting an accepted connection once it registers a worker. */
 	registered(socket: Duplex): void {
 		this.release(socket);
+	}
+
+	/** Limit failed registration attempts per address and across the relay. */
+	canRegister(socket: Duplex): boolean {
+		this.refreshFailureWindow();
+		const address = this.waiting.get(socket)?.address ?? "";
+		return (
+			this.totalFailedRegistrations < 200 &&
+			(this.failedRegistrations.get(address) ?? 0) < 20
+		);
+	}
+
+	recordFailedRegistration(socket: Duplex): void {
+		this.refreshFailureWindow();
+		const address = this.waiting.get(socket)?.address ?? "";
+		this.totalFailedRegistrations += 1;
+		this.failedRegistrations.set(
+			address,
+			(this.failedRegistrations.get(address) ?? 0) + 1,
+		);
+	}
+
+	private refreshFailureWindow(): void {
+		const now = Date.now();
+		if (
+			now < this.failureWindowStartedAt ||
+			now - this.failureWindowStartedAt >= 60_000
+		) {
+			this.failureWindowStartedAt = now;
+			this.totalFailedRegistrations = 0;
+			this.failedRegistrations.clear();
+		}
 	}
 
 	private evict(socket: Duplex): void {
@@ -533,8 +568,17 @@ export class RunningRemoteWorkerGroup {
 		admitted: Duplex,
 		envelope: WorkerNetworkEnvelope,
 	): number | undefined {
+		const admission = this.settings.admission;
+		if (admission && !admission.canRegister(admitted)) {
+			rejectRemoteWorker(
+				channel,
+				"Too many failed worker registrations. Try again later.",
+			);
+			return undefined;
+		}
 		const problem = this.checkRegistration(envelope);
 		if (typeof problem === "string") {
+			admission?.recordFailedRegistration(admitted);
 			rejectRemoteWorker(channel, problem);
 			return undefined;
 		}

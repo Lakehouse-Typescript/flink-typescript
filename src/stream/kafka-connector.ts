@@ -528,6 +528,7 @@ async function initializeKafkaReader<T>(
 		options.fromBeginning,
 		restoring,
 		owns,
+		context.signal,
 	);
 	const offsets = new Map(initial.map((offset) => [offsetKey(offset), offset]));
 	for (const offset of restored) {
@@ -996,6 +997,7 @@ export function kafkaSink<T>(
 
 	return {
 		name: options.name ?? "Kafka Sink",
+		deliveryGuarantee: "at-least-once",
 		createWriter(context) {
 			let producer: KafkaProducerClient | undefined;
 			const batches = new Map<string, KafkaMessage[]>();

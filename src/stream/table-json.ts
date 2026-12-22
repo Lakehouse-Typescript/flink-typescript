@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { formatSqlDecimal, isSqlDecimal } from "./sql-decimal.js";
 import { TableQueryError } from "./table-query-error.js";
 
 export type SqlJsonKind = "VALUE" | "SCALAR" | "ARRAY" | "OBJECT";
@@ -55,6 +56,32 @@ function scanContainerEnd(text: string, start: number): number | undefined {
 	return undefined;
 }
 
+/** Checks the boundary used after a top-level JSON scalar. */
+export function isSqlJsonScalarBoundary(
+	text: string,
+	end: number,
+	kind: "number" | "keyword",
+): boolean {
+	const next = text[end];
+	if (next === undefined) return true;
+	if (kind === "number") return " \t\r\n".includes(next);
+	return (
+		next.charCodeAt(0) < 0x30 ||
+		!/[\p{L}\p{Nl}\p{Sc}\p{Pc}\p{Nd}\p{Mn}\p{Mc}\p{Cf}\u007f-\u009f]/u.test(
+			next,
+		)
+	);
+}
+
+function jsonKeywordEnd(
+	text: string,
+	start: number,
+	keyword: string,
+): number | undefined {
+	const end = start + keyword.length;
+	return isSqlJsonScalarBoundary(text, end, "keyword") ? end : undefined;
+}
+
 function parseFirstJsonValue(text: string): ParsedJson {
 	const start = skipWhitespace(text, 0);
 	const first = text[start];
@@ -63,17 +90,20 @@ function parseFirstJsonValue(text: string): ParsedJson {
 	let end: number | undefined;
 	if (first === '"') end = scanStringEnd(text, start);
 	else if (first === "{" || first === "[") end = scanContainerEnd(text, start);
-	else if (text.startsWith("true", start)) end = start + 4;
-	else if (text.startsWith("false", start)) end = start + 5;
-	else if (text.startsWith("null", start)) end = start + 4;
+	else if (text.startsWith("true", start))
+		end = jsonKeywordEnd(text, start, "true");
+	else if (text.startsWith("false", start))
+		end = jsonKeywordEnd(text, start, "false");
+	else if (text.startsWith("null", start))
+		end = jsonKeywordEnd(text, start, "null");
 	else {
 		const number =
 			/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/u.exec(
 				text.slice(start),
 			);
 		if (!number) return { valid: false };
-		const next = text[start + number[0].length];
-		if (next === "." || next === "e" || next === "E") return { valid: false };
+		if (!isSqlJsonScalarBoundary(text, start + number[0].length, "number"))
+			return { valid: false };
 		end = start + number[0].length;
 	}
 	if (end === undefined) return { valid: false };
@@ -85,12 +115,6 @@ function parseFirstJsonValue(text: string): ParsedJson {
 	}
 }
 
-/** Parses the first JSON value in a string, leaving following text unread. */
-export function parseFirstSqlJsonValue(text: string): unknown | undefined {
-	const parsed = parseFirstJsonValue(text);
-	return parsed.valid ? parsed.value : undefined;
-}
-
 /** Checks the first JSON value in a string and optionally restricts its kind. */
 export function isSqlJsonText(text: string, kind: SqlJsonKind): boolean {
 	const parsed = parseFirstJsonValue(text);
@@ -98,7 +122,11 @@ export function isSqlJsonText(text: string, kind: SqlJsonKind): boolean {
 	if (kind === "VALUE") return true;
 	if (kind === "ARRAY") return Array.isArray(parsed.value);
 	if (kind === "OBJECT")
-		return parsed.value !== null && typeof parsed.value === "object";
+		return (
+			parsed.value !== null &&
+			typeof parsed.value === "object" &&
+			!Array.isArray(parsed.value)
+		);
 	return parsed.value === null || typeof parsed.value !== "object";
 }
 
@@ -117,6 +145,7 @@ function quoteDate(value: Date): string {
 
 function serializeSqlJsonValue(value: unknown, seen: WeakSet<object>): string {
 	if (value == null) return "null";
+	if (isSqlDecimal(value)) return formatSqlDecimal(value);
 	if (typeof value === "string") return JSON.stringify(value);
 	if (typeof value === "boolean") return value ? "true" : "false";
 	if (typeof value === "bigint") return value.toString();

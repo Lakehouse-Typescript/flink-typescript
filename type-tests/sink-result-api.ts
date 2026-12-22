@@ -1,7 +1,9 @@
 import {
 	collectSink,
 	type DataStreamSink,
+	type SinkDeliveryGuarantee,
 	type SinkFactoryValue,
+	type SinkToOptions,
 	StreamExecutionEnvironment,
 	type StreamRecord,
 	type StreamSinkFactory,
@@ -24,7 +26,19 @@ expectType<
 	>
 >();
 
+const atLeastOnce: SinkDeliveryGuarantee = "at-least-once";
+const collectionOptions: SinkToOptions = {
+	name: "collected numbers",
+	deliveryGuarantee: atLeastOnce,
+};
+const declaredCollection = numbers.sinkTo(
+	collectSink<number>(),
+	collectionOptions,
+);
+expectType<Equal<typeof declaredCollection, typeof collected>>();
+
 const counting: StreamSinkFactory<number, number> = {
+	deliveryGuarantee: "at-least-once",
 	createWriter() {
 		return {
 			async write(records) {
@@ -35,7 +49,9 @@ const counting: StreamSinkFactory<number, number> = {
 		};
 	},
 };
-const counted = numbers.keyBy((value) => value % 2).sinkTo(counting);
+const counted = numbers
+	.keyBy((value) => value % 2)
+	.sinkTo(counting, { deliveryGuarantee: "at-least-once" });
 expectType<
 	Equal<typeof counted, DataStreamSink<number, SinkFactoryValue<number>>>
 >();
@@ -46,6 +62,7 @@ const doubled: number[] = records.map(({ value }) => value * 2);
 const counts: number | readonly number[] = counted.valueFrom(result);
 void doubled;
 void counts;
+void declaredCollection;
 
 // @ts-expect-error a collect sink of numbers does not hold strings.
 const wrong: readonly StreamRecord<string>[] = collected.valueFrom(result);

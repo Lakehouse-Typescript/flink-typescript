@@ -5,14 +5,15 @@ import type {
 import { transformAsyncIterable } from "./async-iterable.js";
 import type {
 	MaybePromise,
+	OutputTag,
 	SinkContext,
+	SinkToOptions,
 	StreamElement,
 	StreamFlatMap,
 	StreamPredicate,
 	StreamRecord,
 	StreamSink,
 	StreamSinkFactory,
-	OutputTag,
 	StreamTransform,
 } from "./types.js";
 import {
@@ -372,6 +373,25 @@ export class DataStream<T> {
 		return this.environment.stream<U>(
 			this.addElementOperator(name, mapOperator(mapper)),
 		);
+	}
+
+	/** @internal Map records while forwarding the operator's side outputs. */
+	mapWithSideOutputs<U>(
+		mapper: StreamTransform<T, U>,
+		name: string,
+	): DataStream<U> {
+		const { processElement } = mapOperator(mapper);
+		const nodeId = this.environment.addTransform<T, U>(
+			this.nodeId,
+			name,
+			(input) => transformAsyncIterable(input, processElement),
+			{
+				parallelizable: true,
+				inputPartitioner: this.inputPartitioner,
+				sideOutputMode: "forward",
+			},
+		);
+		return this.environment.stream<U>(nodeId);
 	}
 
 	/**
@@ -998,25 +1018,32 @@ export class DataStream<T> {
 	 */
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, TResult>;
 	sinkTo<TResult>(
 		sink: StreamSinkFactory<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
-		name?: string,
+		nameOrOptions?: string | SinkToOptions,
 	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>>;
 	sinkTo<TResult>(
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
-		name = sink.name ?? "Sink",
+		nameOrOptions: string | SinkToOptions = sink.name ?? "Sink",
 	): DataStreamSink<T, TResult | SinkFactoryValue<TResult>> {
+		const options =
+			typeof nameOrOptions === "string" ? undefined : nameOrOptions;
+		const name =
+			typeof nameOrOptions === "string"
+				? nameOrOptions
+				: (nameOrOptions.name ?? sink.name ?? "Sink");
 		return this.environment.registerSink(
 			this.nodeId,
 			sink,
 			name,
 			this.inputPartitioner,
+			options?.deliveryGuarantee,
 		);
 	}
 

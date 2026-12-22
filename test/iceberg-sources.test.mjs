@@ -336,7 +336,7 @@ test("continuous Iceberg sources scan bounded snapshot batches and checkpoint th
 	};
 	const table = {
 		metadata,
-		async refresh(signal) {
+		async refresh({ signal }) {
 			assert.ok(signal instanceof AbortSignal);
 			return {
 				metadata,

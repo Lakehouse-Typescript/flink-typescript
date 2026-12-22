@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { formatSqlDecimal, isSqlDecimal } from "./sql-decimal.js";
 import { castSqlValue, type SqlCastType } from "./table-cast.js";
 import {
 	evaluateJsonPathFilter,
@@ -7,7 +8,7 @@ import {
 	type JsonPathFilterExpression,
 	type JsonPathUnionSelector,
 } from "./table-json-filter.js";
-import { parseFirstSqlJsonValue } from "./table-json.js";
+import { isSqlJsonScalarBoundary } from "./table-json.js";
 import { TableQueryError } from "./table-query-error.js";
 
 export type SqlJsonExistsOnError = "TRUE" | "FALSE" | "UNKNOWN" | "ERROR";
@@ -111,7 +112,15 @@ class SqlJsonDocumentParser {
 	constructor(private readonly text: string) {}
 
 	parse(): unknown {
+		this.skipWhitespace();
 		const value = this.parseValue(0);
+		if (
+			(isSqlJsonNumber(value) &&
+				!isSqlJsonScalarBoundary(this.text, this.index, "number")) ||
+			((value === null || typeof value === "boolean") &&
+				!isSqlJsonScalarBoundary(this.text, this.index, "keyword"))
+		)
+			this.fail();
 		this.skipWhitespace();
 		return value;
 	}
@@ -682,8 +691,8 @@ function parsePath(pathSpec: string): ParsedPath {
 		if (path[index] === ".") {
 			const recursive = path[index + 1] === ".";
 			index += recursive ? 2 : 1;
-			if (recursive && path[index] === "*") {
-				selectors.push({ kind: "recursiveWildcard" });
+			if (path[index] === "*") {
+				selectors.push({ kind: recursive ? "recursiveWildcard" : "wildcard" });
 				index += 1;
 				continue;
 			}
@@ -762,8 +771,8 @@ function collectRecursiveMatches(
 ): void {
 	if (depth > 512) return;
 	if (Array.isArray(value)) {
+		if (property === undefined) output.push(...value);
 		for (const child of value) {
-			if (property === undefined) output.push(child);
 			collectRecursiveMatches(child, property, output, depth + 1);
 		}
 	} else if (
@@ -771,8 +780,10 @@ function collectRecursiveMatches(
 		typeof value === "object" &&
 		!isSqlJsonNumber(value)
 	) {
-		for (const [name, child] of Object.entries(value)) {
-			if (property === undefined || name === property) output.push(child);
+		if (property === undefined) output.push(...Object.values(value));
+		else if (Object.hasOwn(value, property))
+			output.push((value as Record<string, unknown>)[property]);
+		for (const child of Object.values(value)) {
 			collectRecursiveMatches(child, property, output, depth + 1);
 		}
 	}
@@ -825,6 +836,19 @@ function pathFunctionNumber(value: unknown): number | undefined {
 			? value
 			: undefined;
 	return number !== undefined && Number.isFinite(number) ? number : undefined;
+}
+
+function jsonPathDouble(value: number): SqlJsonNumber {
+	const absolute = Math.abs(value);
+	let source: string;
+	if (absolute !== 0 && (absolute < 0.001 || absolute >= 10_000_000)) {
+		const [mantissa, exponent] = value.toExponential().split("e");
+		source = `${mantissa!.includes(".") ? mantissa : `${mantissa}.0`}E${Number(exponent)}`;
+	} else {
+		const text = Object.is(value, -0) ? "-0" : String(value);
+		source = text.includes(".") ? text : `${text}.0`;
+	}
+	return { [sqlJsonNumberMarker]: true, source };
 }
 
 function evaluatePathFunction(
@@ -939,9 +963,56 @@ function evaluatePathFunction(
 			}
 			if (!Number.isFinite(value))
 				throw new TableQueryError("JSON path function result is out of range");
-			return value;
+			return jsonPathDouble(value);
 		}
 	}
+}
+
+function selectWildcardValues(values: readonly unknown[]): unknown[] {
+	const selected: unknown[] = [];
+	for (const value of values) {
+		if (Array.isArray(value)) selected.push(...value);
+		else if (
+			value !== null &&
+			typeof value === "object" &&
+			!isSqlJsonNumber(value)
+		)
+			selected.push(...Object.values(value));
+	}
+	return selected;
+}
+
+function selectPluralValues(
+	value: unknown,
+	selector: Extract<PathSelector, { readonly kind: "union" | "slice" }>,
+	terminal: boolean,
+): unknown[] | undefined {
+	if (selector.kind === "slice")
+		return Array.isArray(value)
+			? jsonPathSliceIndexes(value.length, selector.start, selector.end).map(
+					(index) => value[index],
+				)
+			: undefined;
+	if (
+		terminal &&
+		selector.selectors[0]?.kind === "property" &&
+		value !== null &&
+		typeof value === "object" &&
+		!Array.isArray(value) &&
+		!isSqlJsonNumber(value)
+	) {
+		const selected: Record<string, unknown> = Object.create(null) as Record<
+			string,
+			unknown
+		>;
+		for (const property of selector.selectors)
+			if (property.kind === "property" && Object.hasOwn(value, property.name))
+				selected[property.name] = (value as Record<string, unknown>)[
+					property.name
+				];
+		return [selected];
+	}
+	return selectUnionValues(value, selector.selectors);
 }
 
 function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
@@ -970,23 +1041,7 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 		}
 		if (selector.kind === "wildcard") {
 			multiValue = true;
-			const next: unknown[] = [];
-			for (const value of values) {
-				if (Array.isArray(value)) {
-					next.push(...value);
-				} else if (
-					value !== null &&
-					typeof value === "object" &&
-					!isSqlJsonNumber(value)
-				) {
-					next.push(...Object.values(value));
-				} else if (parsedPath.mode === "STRICT") {
-					throw new TableQueryError(
-						pathPrefix(parsedPath.selectors.slice(0, position + 1)),
-					);
-				}
-			}
-			values = next;
+			values = selectWildcardValues(values);
 			resolved = true;
 			if (values.length === 0) break;
 			continue;
@@ -996,6 +1051,7 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 			selector.kind === "recursiveWildcard" ||
 			selector.kind === "filter"
 		) {
+			const previousMultiValue = multiValue;
 			multiValue = true;
 			const next: unknown[] = [];
 			for (const value of values) {
@@ -1003,19 +1059,25 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 					collectRecursiveMatches(value, selector.name, next, 0);
 				else if (selector.kind === "recursiveWildcard")
 					collectRecursiveMatches(value, undefined, next, 0);
-				else if (Array.isArray(value)) {
-					for (const candidate of value) {
+				else if (
+					Array.isArray(value) ||
+					(value !== null &&
+						typeof value === "object" &&
+						!isSqlJsonNumber(value))
+				) {
+					for (const candidate of Array.isArray(value) ? value : [value]) {
 						if (
 							evaluateJsonPathFilter(
 								selector.expression,
 								candidate,
 								root,
 								(item) => (isSqlJsonNumber(item) ? item.source : undefined),
+								parsedPath.mode,
 							)
 						)
 							next.push(candidate);
 					}
-				} else if (parsedPath.mode === "STRICT") {
+				} else if (parsedPath.mode === "STRICT" && !previousMultiValue) {
 					throw new TableQueryError(
 						pathPrefix(parsedPath.selectors.slice(0, position + 1)),
 					);
@@ -1027,21 +1089,17 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 			continue;
 		}
 		if (selector.kind === "union" || selector.kind === "slice") {
+			const previousMultiValue = multiValue;
 			multiValue = true;
 			const next: unknown[] = [];
 			for (const value of values) {
-				const selected =
-					selector.kind === "union"
-						? selectUnionValues(value, selector.selectors)
-						: Array.isArray(value)
-							? jsonPathSliceIndexes(
-									value.length,
-									selector.start,
-									selector.end,
-								).map((index) => value[index])
-							: undefined;
+				const selected = selectPluralValues(
+					value,
+					selector,
+					position === parsedPath.selectors.length - 1,
+				);
 				if (selected) next.push(...selected);
-				else if (parsedPath.mode === "STRICT")
+				else if (parsedPath.mode === "STRICT" && !previousMultiValue)
 					throw new TableQueryError(
 						pathPrefix(parsedPath.selectors.slice(0, position + 1)),
 					);
@@ -1076,13 +1134,13 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 				}
 			}
 			if (found) next.push(selected);
-			else if (parsedPath.mode === "STRICT")
+			else if (parsedPath.mode === "STRICT" && !multiValue)
 				throw new TableQueryError(
 					pathPrefix(parsedPath.selectors.slice(0, position + 1)),
 				);
 		}
 		values = next;
-		resolved = values.length > 0;
+		resolved = multiValue || values.length > 0;
 		if (!resolved) break;
 	}
 	return {
@@ -1099,13 +1157,13 @@ function sqlJsonPathValues(
 ): readonly unknown[] | undefined {
 	if (/^(?:lax|strict)\s+/iu.test(path.trim()))
 		throw new TableQueryError("JSON_TYPE and JSON_LENGTH paths omit the mode");
-	const root = parseFirstSqlJsonValue(jsonText);
-	if (root === undefined) return undefined;
 	let result: PathResult;
 	try {
+		const root = parseSqlJsonDocument(jsonText);
 		result = applyPath(root, { ...parsePath(path), mode: "LAX" });
 	} catch (error) {
-		if (error instanceof TableQueryError) return undefined;
+		if (error instanceof TableQueryError || error instanceof SyntaxError)
+			return undefined;
 		throw error;
 	}
 	if (!result.resolved) return undefined;
@@ -1120,6 +1178,7 @@ export function sqlJsonType(jsonText: string, path = "$"): string | null {
 	if (values?.length !== 1) return null;
 	const value = values[0];
 	if (value === null) return "null";
+	if (isSqlJsonNumber(value)) return "number";
 	if (Array.isArray(value)) return "array";
 	switch (typeof value) {
 		case "string":
@@ -1142,7 +1201,7 @@ export function sqlJsonLength(jsonText: string, path = "$"): number | null {
 	const value = values[0];
 	return Array.isArray(value)
 		? value.length
-		: value !== null && typeof value === "object"
+		: value !== null && typeof value === "object" && !isSqlJsonNumber(value)
 			? Object.keys(value).length
 			: 1;
 }
@@ -1225,6 +1284,7 @@ function evaluateSqlJsonPath(
 }
 
 function jsonNumericText(value: unknown): string {
+	if (isSqlDecimal(value)) return formatSqlDecimal(value);
 	if (isSqlJsonNumber(value)) return value.source;
 	if (typeof value === "string") return value.trim();
 	if (typeof value === "number" && Number.isFinite(value)) return String(value);
@@ -1374,7 +1434,10 @@ export function evaluateSqlJsonValue(
 			new TableQueryError("JSON_VALUE path did not resolve to a value"),
 		);
 	}
-	if (path.multiValue) {
+	if (
+		path.multiValue &&
+		(!Array.isArray(path.value) || path.value.length !== 1)
+	) {
 		if (path.mode === "LAX")
 			return jsonValueBehaviorResult(
 				onEmpty,
@@ -1389,7 +1452,9 @@ export function evaluateSqlJsonValue(
 			new TableQueryError("JSON_VALUE requires exactly one scalar value"),
 		);
 	}
-	const value = path.value;
+	const value = path.multiValue
+		? (path.value as readonly unknown[])[0]
+		: path.value;
 	if (value === null) {
 		if (path.mode === "LAX")
 			return jsonValueBehaviorResult(
@@ -1519,7 +1584,7 @@ export function evaluateSqlJsonQuery(
 		);
 	}
 	let value = path.value;
-	if (wrapper === "UNCONDITIONAL_ARRAY") value = [value];
+	if (wrapper === "UNCONDITIONAL_ARRAY" && !path.multiValue) value = [value];
 	else if (wrapper === "CONDITIONAL_ARRAY" && !Array.isArray(value))
 		value = [value];
 	const structured =

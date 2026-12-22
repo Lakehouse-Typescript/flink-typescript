@@ -26,6 +26,7 @@ import {
 import { StreamGraphBuilder } from "./graph.js";
 import type {
 	StreamExecutionPlan,
+	StreamSinkRegistration,
 	TransformNodeOptions,
 	TwoInputTransformNodeOptions,
 } from "./graph.js";
@@ -42,8 +43,9 @@ import type { MetricReporterRegistration } from "./metric-reporter-runtime.js";
 import type { WorkerRuntimeContext } from "./worker-exchange.js";
 import type {
 	CheckpointableStreamSource,
-	StreamElement,
+	SinkDeliveryGuarantee,
 	SourceContext,
+	StreamElement,
 	StreamSink,
 	StreamSinkFactory,
 	StreamSource,
@@ -362,8 +364,15 @@ export class StreamExecutionEnvironment {
 		sink: StreamSink<T, unknown> | StreamSinkFactory<T, unknown>,
 		name: string,
 		inputPartitioner?: StreamEdgePartitioner,
+		requestedDeliveryGuarantee?: SinkDeliveryGuarantee,
 	): DataStreamSink<T, TValue> {
-		const id = this.graph.addSink(nodeId, sink, name, inputPartitioner);
+		const id = this.graph.addSink(
+			nodeId,
+			sink,
+			name,
+			inputPartitioner,
+			requestedDeliveryGuarantee,
+		);
 		return new DataStreamSink<T, TValue>(id, nodeId, name, this);
 	}
 
@@ -566,7 +575,10 @@ export class StreamExecutionEnvironment {
 		if (!snapshot) {
 			throw new Error(`Job ${jobName} has no completed checkpoint to save`);
 		}
-		if (snapshot.pendingSinkCommits.size !== 0) {
+		if (
+			snapshot.pendingSinkCommits.size !== 0 ||
+			snapshot.pendingSinkCommitBatches?.length
+		) {
 			throw new Error(
 				`Checkpoint ${snapshot.checkpointId} still has pending sink commits`,
 			);
@@ -662,6 +674,10 @@ export class StreamExecutionEnvironment {
 		}
 		options.signal?.throwIfAborted();
 		const graph = this.graph.executionGraph();
+		validateSinkDeliveryGuarantees(
+			graph.sinks,
+			this.checkpointOptions !== undefined,
+		);
 		let graphSignature = executionGraphSignature(graph);
 		const metricReporterRegistrations = this.metricReporterRegistrations.map(
 			(registration) => ({
@@ -866,6 +882,33 @@ export class StreamExecutionEnvironment {
 			freshRun,
 			...(freshCheckpointFloor !== undefined && { freshCheckpointFloor }),
 		});
+	}
+}
+
+function validateSinkDeliveryGuarantees(
+	sinks: readonly StreamSinkRegistration[],
+	checkpointingEnabled: boolean,
+): void {
+	const guaranteeRank: Record<SinkDeliveryGuarantee, number> = {
+		"at-least-once": 1,
+		"exactly-once": 2,
+	};
+	for (const sink of sinks) {
+		const requested = sink.requestedDeliveryGuarantee;
+		if (!requested) continue;
+		const declared = sink.deliveryGuarantee;
+		if (!declared || guaranteeRank[declared] < guaranteeRank[requested]) {
+			throw new Error(
+				`Sink ${sink.name} does not declare support for the requested ` +
+					`${requested} delivery guarantee`,
+			);
+		}
+		if (requested === "exactly-once" && !checkpointingEnabled) {
+			throw new Error(
+				`Sink ${sink.name} requires checkpointing for the requested ` +
+					"exactly-once delivery guarantee",
+			);
+		}
 	}
 }
 

@@ -120,7 +120,7 @@ interface IcebergContinuousSourceState {
 /**
  * Poll an Iceberg table for append snapshots and checkpoint at scan boundaries.
  *
- * Each poll calls `table.refresh(signal)` with the job's signal, and reads
+ * Each poll calls `table.refresh({ signal })` with the job's signal, and reads
  * the appends of new snapshots on the branch with `scanAppends()`. A
  * checkpoint can complete once the source has fixed its start position,
  * while it waits for new snapshots, and after each scan; a checkpoint
@@ -138,7 +138,7 @@ export function icebergTableContinuousAppendSource<
 >(
 	table: {
 		readonly metadata: IcebergSourceMetadata;
-		refresh(signal?: AbortSignal): Promise<{
+		refresh(options?: { readonly signal?: AbortSignal }): Promise<{
 			readonly metadata: IcebergSourceMetadata;
 			scanAppends(
 				options?: TScanOptions & IcebergAppendScanBounds,
@@ -149,7 +149,7 @@ export function icebergTableContinuousAppendSource<
 ): StreamSource<T> {
 	const settings = continuousAppendSettings(options);
 	return continuousAppendSource(async (signal) => {
-		const fresh = await table.refresh(signal);
+		const fresh = await table.refresh({ signal });
 		return {
 			metadata: fresh.metadata,
 			scanAppends: (bounds) =>

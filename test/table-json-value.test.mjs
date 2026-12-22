@@ -3,6 +3,7 @@ import test from "node:test";
 import {
 	collectSink,
 	StreamExecutionEnvironment,
+	sqlDecimal,
 	TableEnvironment,
 	TableQueryError,
 } from "../dist/index.js";
@@ -32,11 +33,11 @@ test("JSON_VALUE extracts JSON scalars and converts supported return types", asy
 		await evaluate("JSON_VALUE('{\"n\": 13.89}', '$.n' RETURNING INT)"),
 		13,
 	);
-	assert.equal(
+	assert.deepEqual(
 		await evaluate(
 			"JSON_VALUE('{\"n\": 13.379}', '$.n' RETURNING DECIMAL(4, 2))",
 		),
-		13.38,
+		sqlDecimal("13.38", 4, 2),
 	);
 	assert.equal(
 		await evaluate("JSON_VALUE('{\"a\": \"héllo\"}', '$.a')"),

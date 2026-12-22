@@ -179,6 +179,48 @@ test("synchronous sliding windows reuse negative timestamp slots for numeric key
 	]);
 });
 
+test("synchronous sliding windows match the general path across boundaries", async () => {
+	for (const [sizeMs, slideMs, offsetMs] of [
+		[10, 5, 0],
+		[7, 3, -2],
+		[2, 5, 1],
+		[17, 1, 0],
+	]) {
+		const assigner = {
+			kind: "sliding",
+			sizeMs,
+			slideMs,
+			offsetMs,
+			descriptor: `sliding:${sizeMs}:${slideMs}:${offsetMs}`,
+		};
+		const fast = operator(assigner, { accumulatorFunctionsAreSync: true });
+		const general = operator(assigner);
+		for (const timestamp of [
+			Number.MIN_SAFE_INTEGER + 100,
+			...Array.from({ length: 80 }, (_, index) => ((index * 37) % 101) - 50),
+			Number.MAX_SAFE_INTEGER - 100,
+		]) {
+			const input = record(timestamp % 3 === 0 ? 0 : "other", 1, timestamp);
+			assert.deepEqual(
+				await fast.processRecord(input),
+				await general.processRecord(input),
+			);
+		}
+		assert.deepEqual(fast.state, general.state, assigner.descriptor);
+		const watermark = {
+			kind: "watermark",
+			timestamp: Number.POSITIVE_INFINITY,
+		};
+		const outputs = (await fast.processWatermark(watermark)).map((item) =>
+			item.kind === "watermark" ? "watermark" : item.value,
+		);
+		const expected = (await general.processWatermark(watermark)).map((item) =>
+			item.kind === "watermark" ? "watermark" : item.value,
+		);
+		assert.deepEqual(outputs.sort(), expected.sort());
+	}
+});
+
 test("synchronous sliding windows keep all windows when their cache is disabled", async () => {
 	const wideSliding = {
 		kind: "sliding",

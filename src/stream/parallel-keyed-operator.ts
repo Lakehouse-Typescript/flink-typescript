@@ -1,6 +1,7 @@
 import { mergeStreamElements } from "./async-iterable.js";
 import {
 	keyedShuffle,
+	readsWithAbort,
 	workerKeyedShuffle,
 	workerSubtaskIndices,
 	withProducerSubtask,
@@ -19,6 +20,7 @@ export type KeyedSubtaskRunner<T, U> = (
 	input: AsyncIterable<StreamElement<T>>,
 	subtaskIndex: number | undefined,
 	metrics: OperatorIoMetrics,
+	keysRouted: boolean,
 ) => AsyncIterable<StreamElement<U>>;
 
 export function parallelKeyedOperator<T, U, K>(
@@ -31,10 +33,12 @@ export function parallelKeyedOperator<T, U, K>(
 	trackLateRecordsDropped = false,
 	recordInputInline = false,
 	keySelectorIsSync = false,
+	selectKeyInSubtask = false,
 ): AsyncIterable<StreamElement<U>> {
 	const run = (
 		taskInput: AsyncIterable<StreamElement<T>>,
 		subtaskIndex: number | undefined,
+		keysRouted = true,
 	): AsyncIterable<StreamElement<U>> => {
 		const metrics = createOperatorIoMetrics(
 			subtaskMetricGroup(context.metricGroup, subtaskIndex),
@@ -45,7 +49,7 @@ export function parallelKeyedOperator<T, U, K>(
 			? taskInput
 			: observeOperatorInput(taskInput, metrics);
 		return observeOperatorOutput(
-			runSubtask(observedInput, subtaskIndex, metrics),
+			runSubtask(observedInput, subtaskIndex, metrics, keysRouted),
 			metrics,
 		);
 	};
@@ -53,20 +57,27 @@ export function parallelKeyedOperator<T, U, K>(
 	const distributedRuntime =
 		workerRuntime && workerRuntime.workerCount > 1 ? workerRuntime : undefined;
 	if (parallelism === 1 && !distributedRuntime) {
+		// A single subtask can select its own key without tagging every record.
+		const keysRouted = !(selectKeyInSubtask && keySelectorIsSync);
 		const [subtaskInput] = keyedShuffle(
-			input,
+			keysRouted ? input : readsWithAbort(input, context.signal),
 			parallelism,
 			selector,
 			context.signal,
 			context.maxParallelism ?? parallelism,
-			true,
+			keysRouted,
 			keySelectorIsSync,
 			context.inputIsExclusive ?? false,
 		);
 		if (!subtaskInput) {
 			throw new Error("Keyed input is missing for subtask 0");
 		}
-		return withProducerSubtask(run(subtaskInput, undefined), operatorId, 1, 0);
+		return withProducerSubtask(
+			run(subtaskInput, undefined, keysRouted),
+			operatorId,
+			1,
+			0,
+		);
 	}
 	const inputs = distributedRuntime
 		? workerKeyedShuffle(
@@ -102,12 +113,13 @@ export function parallelKeyedOperator<T, U, K>(
 			if (!subtaskInput) {
 				throw new Error(`Keyed input is missing for subtask ${subtaskIndex}`);
 			}
-			return withProducerSubtask(
-				run(subtaskInput, parallelism === 1 ? undefined : subtaskIndex),
-				operatorId,
-				parallelism,
-				subtaskIndex,
+			const output = run(
+				subtaskInput,
+				parallelism === 1 ? undefined : subtaskIndex,
 			);
+			return context.trackProducerSubtask === false
+				? output
+				: withProducerSubtask(output, operatorId, parallelism, subtaskIndex);
 		}),
 	);
 }

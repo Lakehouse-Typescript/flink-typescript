@@ -1,4 +1,5 @@
 import { TableQueryError } from "./table-query-error.js";
+import { compareDecimalNumbers, isSqlDecimal } from "./sql-decimal.js";
 
 type SqlBoolean = boolean | null;
 
@@ -149,7 +150,12 @@ type SqlOrderType = "number" | "string" | "date" | "binary";
 function sqlOrderType(value: unknown): SqlOrderType | undefined {
 	if (value instanceof Uint8Array) return "binary";
 	if (value instanceof Date && Number.isFinite(value.getTime())) return "date";
-	if (typeof value === "number" || typeof value === "bigint") return "number";
+	if (
+		typeof value === "number" ||
+		typeof value === "bigint" ||
+		isSqlDecimal(value)
+	)
+		return "number";
 	if (typeof value === "string") return "string";
 	return undefined;
 }
@@ -237,6 +243,31 @@ function compareScalarValues(
 	left: unknown,
 	right: unknown,
 ): boolean {
+	if (isSqlDecimal(left) || isSqlDecimal(right)) {
+		const comparison = compareDecimalNumbers(
+			left as Parameters<typeof compareDecimalNumbers>[0],
+			right as Parameters<typeof compareDecimalNumbers>[1],
+		);
+		switch (operator) {
+			case "=":
+				return comparison === 0;
+			case "<>":
+			case "!=":
+				return comparison !== 0;
+			case "<":
+				return comparison < 0;
+			case "<=":
+				return comparison <= 0;
+			case ">":
+				return comparison > 0;
+			case ">=":
+				return comparison >= 0;
+			default:
+				throw new TableQueryError(
+					`Unsupported comparison operator ${operator}`,
+				);
+		}
+	}
 	// JavaScript's relational operators compare mixed numbers and bigints
 	// exactly. NaN fails every comparison, and -0 compares equal to 0.
 	const first = (left instanceof Date ? left.getTime() : left) as number;
@@ -264,6 +295,7 @@ function compareScalarValues(
 function sqlScalarType(
 	value: unknown,
 ): "number" | "string" | "boolean" | "date" | undefined {
+	if (isSqlDecimal(value)) return "number";
 	if (value instanceof Date && Number.isFinite(value.getTime())) return "date";
 	switch (typeof value) {
 		case "number":

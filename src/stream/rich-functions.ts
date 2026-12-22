@@ -17,7 +17,11 @@ import type {
 	KeyedStateContext,
 	OperatorStateContext,
 } from "./managed-state.js";
-import { OperatorStateBackend } from "./managed-state.js";
+import {
+	KeyedStateBackend,
+	OperatorStateBackend,
+	registerOwnedStateContext,
+} from "./managed-state.js";
 import {
 	rescaleOperatorState,
 	UnsupportedOperatorStateRedistributionError,
@@ -228,7 +232,7 @@ export function createKeyedRuntimeContext<K>(
 	operatorName: string,
 	stateBackend: KeyedStateContext<K>,
 ): KeyedRuntimeContext<K> {
-	return {
+	const runtime = {
 		...createRuntimeContextInfo(context, operatorId, operatorName),
 		getState: <TState>(descriptor: ValueStateDescriptor<TState>) =>
 			stateBackend.getState(descriptor),
@@ -237,6 +241,9 @@ export function createKeyedRuntimeContext<K>(
 		getMapState: <TKey, TValue>(descriptor: MapStateDescriptor<TKey, TValue>) =>
 			stateBackend.getMapState(descriptor),
 	};
+	if (stateBackend instanceof KeyedStateBackend)
+		registerOwnedStateContext(runtime, stateBackend);
+	return runtime;
 }
 
 export function createOperatorRuntimeContext(

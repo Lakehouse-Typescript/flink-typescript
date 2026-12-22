@@ -406,6 +406,7 @@ export class ExecutionAttempt {
 		const deferStateCopy =
 			this.leadsCheckpoints &&
 			checkpointSnapshot?.pendingSinkCommits.size === 0 &&
+			!checkpointSnapshot.pendingSinkCommitBatches?.length &&
 			!graph.sinks.some((sink) => sink.initialize || sink.restoreState);
 		// The file loader and a worker's received snapshot own fresh values.
 		// Transfer them when this attempt can safely use the original values.
@@ -945,10 +946,12 @@ export class ExecutionAttempt {
 			}
 			const state = await sink.restoreState({
 				...context,
-				hasPendingCheckpointCommit:
-					checkpointSnapshot?.pendingSinkCommits.has(
-						this.checkpointSinkId(sink),
-					) ?? false,
+				hasPendingCheckpointCommit: checkpointSnapshot
+					? hasPendingSinkCommit(
+							checkpointSnapshot,
+							this.checkpointSinkId(sink),
+						)
+					: false,
 			});
 			if (state !== undefined) {
 				restoredState.set(sink.stateKey!, state);
@@ -1059,7 +1062,8 @@ export class ExecutionAttempt {
 					reads.push(probe);
 					return this.probe(
 						streamsMayHaveSideOutputs.get(parent) === true &&
-							node.sideOutputMode !== "accept"
+							node.sideOutputMode !== "accept" &&
+							node.sideOutputMode !== "forward"
 							? dropSideOutputElements(input)
 							: input,
 						probe,
@@ -1068,7 +1072,10 @@ export class ExecutionAttempt {
 				this.inputReads.set(node.id, reads);
 				output = node.create(inputs, sourceContext);
 			}
-			streamsMayHaveSideOutputs.set(node.id, node.sideOutputMode === "emit");
+			streamsMayHaveSideOutputs.set(
+				node.id,
+				node.sideOutputMode === "emit" || node.sideOutputMode === "forward",
+			);
 			const consumers = consumerCounts.get(node.id)!;
 			streams.set(
 				node.id,
@@ -1396,7 +1403,8 @@ function recoveryContexts(
 			if (!context) continue;
 			contexts.set(entry.checkpointSink.id, {
 				...context,
-				hasPendingCheckpointCommit: checkpointSnapshot.pendingSinkCommits.has(
+				hasPendingCheckpointCommit: hasPendingSinkCommit(
+					checkpointSnapshot,
 					entry.checkpointSink.id,
 				),
 			});
@@ -1406,12 +1414,25 @@ function recoveryContexts(
 	for (const [sinkId, context] of sinkContexts) {
 		contexts.set(
 			sinkId,
-			checkpointSnapshot.pendingSinkCommits.has(sinkId)
+			hasPendingSinkCommit(checkpointSnapshot, sinkId)
 				? { ...context, hasPendingCheckpointCommit: true }
 				: context,
 		);
 	}
 	return contexts;
+}
+
+function hasPendingSinkCommit(
+	snapshot: StreamCheckpointSnapshot,
+	sinkId: number,
+): boolean {
+	return (
+		snapshot.pendingSinkCommits.has(sinkId) ||
+		(snapshot.pendingSinkCommitBatches?.some(({ commits }) =>
+			commits.has(sinkId),
+		) ??
+			false)
+	);
 }
 
 /** Counts the operators and sinks that read each node's stream. */

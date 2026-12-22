@@ -152,6 +152,25 @@ export function normalizeWorkerGroupCheckpointSnapshot(
 	workerRuntime: WorkerRuntimeContext,
 ): StreamCheckpointSnapshot | undefined {
 	if (!snapshot) return undefined;
+	if (snapshot.pendingSinkCommitBatches?.length) {
+		const { pendingSinkCommitBatches, ...base } = snapshot;
+		const current = normalizeWorkerGroupCheckpointSnapshot(
+			base,
+			sinks,
+			workerRuntime,
+		)!;
+		const batches = pendingSinkCommitBatches.map(
+			({ checkpointId, commits }) => {
+				const normalized = normalizeWorkerGroupCheckpointSnapshot(
+					{ ...base, checkpointId, pendingSinkCommits: commits },
+					sinks,
+					workerRuntime,
+				)!;
+				return { checkpointId, commits: normalized.pendingSinkCommits };
+			},
+		);
+		return { ...current, pendingSinkCommitBatches: batches };
+	}
 	const nextWorkerCount = workerRuntime.workerCount;
 	const previousWorkerCount = snapshot.workerGroupWorkerCount;
 	if (

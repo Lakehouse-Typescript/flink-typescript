@@ -459,12 +459,7 @@ function aggregateSessions(
 			},
 			processElement(event, context) {
 				if (events.isEmpty()) {
-					const deadline = event.bounds!.end - 1;
-					const timer =
-						deadline <= context.currentWatermark
-							? checkedWindowEnd(context.currentWatermark, 1)
-							: deadline;
-					context.timerService().registerEventTimeTimer(timer);
+					context.timerService().registerEventTimeTimer(event.bounds!.end - 1);
 				}
 				events.add(event);
 			},

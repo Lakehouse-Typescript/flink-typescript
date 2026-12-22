@@ -130,20 +130,36 @@ test("a CEP savepoint from an earlier build restores partial matches and waiting
 		const { environment } = cepJob.buildJob(cepJob.laterEvents);
 		environment.restoreFromSavepoint(path);
 		const values = cepJob.sinkValues(await environment.execute(cepJob.jobName));
-		// In event-time order. y-start-1's match expired at 140, before y-end-1.
-		assert.deepEqual(values.bounded, [
-			["z-start", "z-middle", "z-end"],
-			["x-start-1", "x-middle-1", "x-end-1"],
-			["x-start-2", "x-middle-2", "x-end-1"],
-			["y-start-2", "y-middle-2", "y-end-1"],
-		]);
-		// In arrival order; z matched before the savepoint.
-		assert.deepEqual(values.unbounded, [
-			["x-start-1", "x-end-1"],
-			["x-start-2", "x-end-1"],
-			["y-start-1", "y-end-1"],
-			["y-start-2", "y-end-1"],
-		]);
+		// Keyed subtasks can emit in different orders. Preserve order within each key.
+		const byKey = (matches) => {
+			const groups = {};
+			for (const match of matches) {
+				const key = match[0].split("-")[0];
+				groups[key] ??= [];
+				groups[key].push(match);
+			}
+			return groups;
+		};
+		// y-start-1's match expired at 140, before y-end-1.
+		assert.deepEqual(byKey(values.bounded), {
+			x: [
+				["x-start-1", "x-middle-1", "x-end-1"],
+				["x-start-2", "x-middle-2", "x-end-1"],
+			],
+			y: [["y-start-2", "y-middle-2", "y-end-1"]],
+			z: [["z-start", "z-middle", "z-end"]],
+		});
+		// z matched before the savepoint.
+		assert.deepEqual(byKey(values.unbounded), {
+			x: [
+				["x-start-1", "x-end-1"],
+				["x-start-2", "x-end-1"],
+			],
+			y: [
+				["y-start-1", "y-end-1"],
+				["y-start-2", "y-end-1"],
+			],
+		});
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

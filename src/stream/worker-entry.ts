@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { serialize } from "node:v8";
+import { Worker } from "node:worker_threads";
 import type {
 	RunningStreamJob,
 	StreamExecutionEnvironment,
@@ -55,6 +56,21 @@ let jobSucceeded = false;
 let workerFailure: Error | undefined;
 const queuedControls: WorkerControlMessage[] = [];
 const settings = readWorkerSettings(process.env[WORKER_SETTINGS_ENV]);
+// The watchdog runs on a separate event loop so it can stop a worker whose
+// job is blocking this one after its parent exits.
+if (settings.parentProcessId !== undefined) {
+	const watchdog = new Worker(
+		new URL("./worker-parent-watchdog.js", import.meta.url),
+		{
+			workerData: {
+				parentProcessId: settings.parentProcessId,
+				timeoutMs: settings.orphanTimeoutMs,
+			},
+		},
+	);
+	watchdog.on("error", failWorker);
+	watchdog.unref();
+}
 const workerIndex = readWorkerIndex(process.argv[4], 0, "Worker index");
 const workerCount = readWorkerIndex(process.argv[5], 1, "Worker count");
 const workerId = process.argv[6] ?? `worker-${workerIndex}`;
@@ -186,6 +202,13 @@ if (process.connected === false) {
 // end the worker, and the parent's registration timeout covers the rest.
 if (!parentDisconnected) {
 	void sendMessage({ type: "ready" }).catch(() => {});
+	if (scheduledWorkerGroup && settings.heartbeatIntervalMs) {
+		const heartbeat = setInterval(() => {
+			void sendMessage({ type: "heartbeat" }).catch(() => {});
+		}, settings.heartbeatIntervalMs);
+		heartbeat.unref();
+		process.once("disconnect", () => clearInterval(heartbeat));
+	}
 	void runWorkerJob();
 }
 
@@ -362,6 +385,12 @@ function readWorkerSettings(value: string | undefined): WorkerProcessSettings {
 			parsed.orphanTimeoutMs,
 			defaults.orphanTimeoutMs,
 		),
+		...(parsed.parentProcessId && {
+			parentProcessId: positiveOr(parsed.parentProcessId, process.ppid),
+		}),
+		...(parsed.heartbeatIntervalMs && {
+			heartbeatIntervalMs: positiveOr(parsed.heartbeatIntervalMs, 5_000),
+		}),
 	};
 }
 

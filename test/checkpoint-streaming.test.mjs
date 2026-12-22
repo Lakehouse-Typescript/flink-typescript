@@ -100,7 +100,8 @@ test("streamed spill checkpoints retain barrier values and collect obsolete part
 		await checkpoints.save(snapshot(pending));
 		const path = join(directory, "stream.checkpoint");
 		const manifest = deserialize(await readFile(path));
-		assert.equal(manifest.formatVersion, 5);
+		assert.equal(manifest.formatVersion, 6);
+		assert.equal(manifest.manifestVersion, 5);
 		const root = manifest.snapshot.stateChunks.get("operator:1");
 		const parts = manifest.snapshot.streams.get(root);
 		assert.ok(parts.length >= 3);
@@ -261,7 +262,8 @@ test("streamed and segmented state share a manifest and retain their generations
 		const manifest = deserialize(
 			await readFile(join(directory, "stream.checkpoint")),
 		);
-		assert.equal(manifest.formatVersion, 5);
+		assert.equal(manifest.formatVersion, 6);
+		assert.equal(manifest.manifestVersion, 5);
 		assert.equal(manifest.snapshot.streams.size, 1);
 		assert.equal(manifest.snapshot.segments.size, 1);
 		await checkpoints.save(snapshot("new", 2n));
@@ -482,7 +484,7 @@ test("streaming is opt-in and abort releases captured views", async () => {
 		await checkpoints.save(snapshot(ordinary));
 		assert.equal(
 			deserialize(await readFile(join(directory, "stream.checkpoint")))
-				.formatVersion,
+				.manifestVersion,
 			3,
 		);
 	});
@@ -704,7 +706,7 @@ test("local jobs write streamed state and savepoints load the durable checkpoint
 		assert.equal(
 			deserialize(
 				await readFile(join(directory, "checkpoints", "stream-job.checkpoint")),
-			).formatVersion,
+			).manifestVersion,
 			5,
 		);
 	});
@@ -864,7 +866,7 @@ test("a restarted job restores streamed spill state", async () => {
 				await readFile(
 					join(directory, "checkpoints", "stream-restart.checkpoint"),
 				),
-			).formatVersion,
+			).manifestVersion,
 			5,
 		);
 	});

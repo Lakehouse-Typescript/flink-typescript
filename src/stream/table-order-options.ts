@@ -1,6 +1,7 @@
 import type { ParsedSqlRank } from "./table-sql.js";
+import type { SqlDecimal } from "./sql-decimal.js";
 
-type OrderScalar = string | number | bigint | boolean | Date;
+type OrderScalar = string | number | bigint | boolean | Date | SqlDecimal;
 
 /** Columns with scalar values that can be used as ordering keys. */
 export type TableOrderColumn<Row extends object> = {

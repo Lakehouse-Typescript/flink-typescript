@@ -354,6 +354,7 @@ export function forEachRecordSink<T>(
 ): StreamSink<T, number> {
 	return {
 		name,
+		deliveryGuarantee: "at-least-once",
 		async write(records, context) {
 			let count = 0;
 			for await (const { value, timestamp } of records) {
@@ -376,6 +377,7 @@ export function keyedForEachSink<T>(
 ): StreamSinkFactory<T, number> {
 	return {
 		name,
+		deliveryGuarantee: "at-least-once",
 		createWriter(context) {
 			return {
 				async write(records) {

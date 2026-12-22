@@ -127,6 +127,115 @@ function hungWorkers(marker) {
 	}
 }
 
+test("local groups detect a worker that stops sending heartbeats", {
+	skip: process.platform === "win32",
+}, async () => {
+	const { handle: group, children } = await startHung(
+		() =>
+			submitWorkerGroup(
+				hungJob,
+				[{ id: "hung", slots: 1 }],
+				"heartbeat-group",
+				{
+					...fastEscalation,
+					heartbeatIntervalMs: 100,
+					heartbeatTimeoutMs: 1_500,
+				},
+			),
+		1,
+	);
+	try {
+		assert.equal(children[0].kill("SIGSTOP"), true);
+		await assert.rejects(group.completion, /no heartbeat or messages/u);
+	} finally {
+		group.close();
+		await Promise.all(children.map((child) => waitForExit(child)));
+	}
+});
+
+test("awaiting cancellation waits for local worker exit", async () => {
+	for (const groupMode of [false, true]) {
+		const { handle, children } = await startHung(
+			() =>
+				groupMode
+					? submitWorkerGroup(
+							hungJob,
+							[{ id: "hung", slots: 1 }],
+							"cancel-group",
+							fastEscalation,
+						)
+					: submitJobModule(hungJob, "cancel-job", fastEscalation),
+			1,
+		);
+		await handle.cancel(new Error("stop"));
+		assert.ok(children.every(hasExited));
+		await assert.rejects(handle.completion, /stop/u);
+	}
+});
+
+test("a busy worker exits after its parent is killed", {
+	skip: process.platform === "win32",
+}, async () => {
+	const directory = mkdtempSync(join(tmpdir(), "flink-busy-"));
+	const marker = join(directory, "ready");
+	const parent = childProcess.spawn(
+		process.execPath,
+		[
+			fileURLToPath(
+				new URL("./worker-fixture-busy-parent.mjs", import.meta.url),
+			),
+		],
+		{
+			env: { ...process.env, FLINK_TYPESCRIPT_BUSY_MARKER: marker },
+			stdio: ["ignore", "pipe", "inherit"],
+		},
+	);
+	let pid;
+	try {
+		pid = await new Promise((resolve, reject) => {
+			parent.stdout.once("data", (data) =>
+				resolve(Number(data.toString().trim())),
+			);
+			parent.once("error", reject);
+			parent.once("exit", () =>
+				reject(new Error("Parent exited before reporting its worker")),
+			);
+		});
+		const deadline = Date.now() + 10_000;
+		while (Date.now() < deadline) {
+			try {
+				readFileSync(marker);
+				break;
+			} catch {}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		assert.doesNotThrow(() => readFileSync(marker));
+		parent.kill("SIGKILL");
+		await new Promise((resolve) => parent.once("exit", resolve));
+		const stoppedBy = Date.now() + 5_000;
+		while (workerRunning(pid) && Date.now() < stoppedBy)
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(workerRunning(pid), false);
+	} finally {
+		parent.kill("SIGKILL");
+		if (pid && workerRunning(pid)) process.kill(pid, "SIGKILL");
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+function workerRunning(pid) {
+	if (!isAlive(pid)) return false;
+	if (process.platform === "linux") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			return stat[stat.lastIndexOf(")") + 2] !== "Z";
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
 test("cancelling a hung worker group escalates to SIGTERM and settles", async () => {
 	const { handle: group, children } = await startHung(
 		() =>

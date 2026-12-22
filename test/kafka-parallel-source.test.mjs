@@ -3,7 +3,9 @@ import test from "node:test";
 import { AssignerProtocol } from "kafkajs";
 import {
 	kafkaParallelSource,
+	OutputTag,
 	StreamExecutionEnvironment,
+	WatermarkStrategy,
 } from "../dist/index.js";
 import {
 	kafkaPartitionOwner,
@@ -520,5 +522,112 @@ test("parallel Kafka source savepoints restore through the execution graph at ne
 	} finally {
 		for (const job of running) job.cancel(new Error("cleanup"));
 		await Promise.allSettled(running.map((job) => job.completion));
+	}
+});
+
+test("slow Kafka partitions hold back the watermark before their first record", {
+	timeout: 90_000,
+}, async () => {
+	const consumers = new Map();
+	const windows = [];
+	const late = [];
+	const seen = [];
+	const waitFor = async (predicate) => {
+		const deadline = Date.now() + 30_000;
+		while (!predicate()) {
+			if (Date.now() > deadline)
+				throw new Error("Timed out waiting for Kafka records");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	};
+	const source = kafkaParallelSource({
+		...parallelOptions,
+		topics: ["orders"],
+		createConsumer(ctx, assigner) {
+			const consumer = new Consumer();
+			const run = consumer.run.bind(consumer);
+			consumer.run = (options) => {
+				run(options);
+				consumer.join(
+					{
+						orders: [0, 1].filter(
+							(p) => kafkaPartitionOwner("orders", p, 2) === ctx.subtaskIndex,
+						),
+					},
+					assigner({ cluster }).name,
+				);
+			};
+			consumers.set(ctx.subtaskIndex, consumer);
+			return consumer;
+		},
+		deserialize: ({ message }) => JSON.parse(message.value),
+	});
+	const env = new StreamExecutionEnvironment();
+	const tag = new OutputTag("late");
+	const result = env
+		.fromSource(source, "Kafka")
+		.setParallelism(2)
+		.assignTimestampsAndWatermarks(
+			(event) => event.at,
+			WatermarkStrategy.forGenerator(() => ({
+				onEvent(event, timestamp, output) {
+					output.emitWatermark(timestamp);
+					if (timestamp === 29 || timestamp === 129) seen.push(event.fast);
+				},
+				onPeriodicEmit() {},
+			})),
+		)
+		.setParallelism(1)
+		.keyBy(() => "all")
+		.windowTumbling(10)
+		.sideOutputLateData(tag)
+		.aggregate({
+			createAccumulator: () => 0,
+			add: (_, n) => n + 1,
+			getResult: (n) => n,
+			merge: (a, b) => a + b,
+		});
+	result.forEach((value) => {
+		windows.push(value);
+	});
+	result.getSideOutput(tag).forEach((value) => {
+		late.push(value);
+	});
+	const job = env.submit("parallel-kafka-watermarks");
+	void job.completion.catch(() => {});
+	const emit = async (partition, start, fast) => {
+		const consumer = consumers.get(kafkaPartitionOwner("orders", partition, 2));
+		await consumer.options.eachBatch({
+			batch: {
+				topic: "orders",
+				partition,
+				messages: Array.from({ length: 30 }, (_, i) => ({
+					offset: String(i),
+					value: JSON.stringify({ at: start + i, fast }),
+				})),
+			},
+			resolveOffset() {},
+			async heartbeat() {},
+			isRunning: () => true,
+			isStale: () => false,
+		});
+	};
+	try {
+		await waitFor(
+			() =>
+				consumers.size === 2 && [...consumers.values()].every((c) => c.options),
+		);
+		await emit(0, 100, true);
+		await waitFor(() => seen.includes(true));
+		await emit(1, 0, false);
+		await waitFor(() => windows.length >= 3);
+		assert.deepEqual(late, []);
+		assert.equal(
+			windows.reduce((a, b) => a + b, 0),
+			30,
+		);
+	} finally {
+		job.cancel();
+		await job.completion.catch(() => {});
 	}
 });

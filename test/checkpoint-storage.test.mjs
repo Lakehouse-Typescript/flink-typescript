@@ -309,7 +309,8 @@ test("file checkpoint storage upgrades version 1 snapshots without pending sinks
 
 		await storage.save(checkpoint("legacy-format", 2));
 		const current = deserialize(await readFile(path));
-		assert.equal(current.formatVersion, 3);
+		assert.equal(current.formatVersion, 6);
+		assert.equal(current.manifestVersion, 3);
 		assert.equal((await storage.load("legacy-format"))?.checkpointId, 2n);
 	});
 });

@@ -7,7 +7,10 @@ import {
 	MemoryCheckpointStorage,
 	StreamExecutionEnvironment,
 } from "../dist/index.js";
-import { icebergCheckpointedAppendSink } from "../dist/iceberg/index.js";
+import {
+	icebergCheckpointedAppendSink,
+	icebergTableContinuousAppendSource,
+} from "../dist/iceberg/index.js";
 
 let localTableModule;
 try {
@@ -18,6 +21,38 @@ try {
 		throw error;
 	}
 }
+
+test("continuous Iceberg source refreshes a local table before reading", {
+	skip: localTableModule === undefined,
+}, async () => {
+	const directory = await mkdtemp(join(tmpdir(), "flink-iceberg-source-"));
+	try {
+		const table = await localTableModule.LocalTable.create(directory, {
+			type: "struct",
+			"schema-id": 0,
+			fields: [{ id: 1, name: "id", type: "long", required: true }],
+		});
+		await table.append([{ id: 1n }]);
+		const source = icebergTableContinuousAppendSource(table, {
+			startingStrategy: "earliest",
+		});
+		const iterator = source.openWithCheckpoints({
+			signal: new AbortController().signal,
+			checkpointingEnabled: false,
+		});
+		try {
+			assert.deepEqual((await iterator.next()).value, { kind: "checkpoint" });
+			assert.deepEqual((await iterator.next()).value, {
+				kind: "record",
+				value: { id: 1n },
+			});
+		} finally {
+			await iterator.return();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 test("checkpointed and grouped Iceberg writes publish to a local table", {
 	skip: localTableModule === undefined,

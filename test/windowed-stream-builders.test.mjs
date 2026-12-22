@@ -25,6 +25,33 @@ const processor = {
 	},
 };
 
+test("window processors validate their lifecycle methods when building the graph", () => {
+	const { stream, registrations } = harness();
+	const window = stream.keyBy((value) => value).windowTumbling(10);
+	const aggregate = {
+		createAccumulator: () => 0,
+		add: (value, accumulator) => value + accumulator,
+		getResult: (accumulator) => accumulator,
+		merge: (left, right) => left + right,
+	};
+	for (const invalid of [
+		null,
+		{},
+		{ process: 1 },
+		{ ...processor, clear: 1 },
+	]) {
+		assert.throws(() => window.process(invalid), TypeError);
+		if (invalid !== null) {
+			assert.throws(
+				() => window.reduce((left, right) => left + right, invalid),
+				TypeError,
+			);
+			assert.throws(() => window.aggregate(aggregate, invalid), TypeError);
+		}
+	}
+	assert.equal(registrations.length, 0);
+});
+
 test("window setParallelism returns a new stream and leaves the original unchanged", () => {
 	const { stream, registrations } = harness();
 	const window = stream.keyBy((value) => value).windowTumbling(10);

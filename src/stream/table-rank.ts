@@ -1,6 +1,13 @@
 import type { DataStream } from "./data-stream.js";
+import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	compareDecimalNumbers,
+	isSqlDecimal,
+	type SqlDecimal,
+} from "./sql-decimal.js";
 import {
 	keyedValueToken,
+	ownedValueState,
 	ValueStateDescriptor,
 	type ValueState,
 } from "./managed-state.js";
@@ -66,7 +73,7 @@ export function rankTable(
 		let state: ValueState<RankState>;
 		return {
 			open(context) {
-				state = context.getState(descriptor);
+				state = ownedValueState(context, descriptor);
 			},
 			processElement(change, _context, output) {
 				const current = state.value() ?? {
@@ -84,7 +91,8 @@ export function rankTable(
 					: [];
 				const before = spec.kind ? [] : current.entries.slice(0, spec.limit);
 				const emit = (value: TableChange<RankedRow>) => {
-					if (matchesRank(value.row.rank, spec)) output.collect(value);
+					if (matchesRank(value.row.rank, spec))
+						output.collect(cloneCheckpointState(value));
 				};
 				const includeRank =
 					spec.projectionIndex !== undefined || spec.filter !== undefined;
@@ -143,7 +151,7 @@ export function windowRankTable(
 		let state: ValueState<RankState>;
 		return {
 			open(context) {
-				state = context.getState(descriptor);
+				state = ownedValueState(context, descriptor);
 			},
 			processElement(change, context) {
 				const end = readSqlColumn(change.row, endColumn);
@@ -179,7 +187,10 @@ export function windowRankTable(
 					);
 				for (const { entry, rank } of rankedEntries(current.entries, spec))
 					if (matchesRank(rank, spec))
-						output.collect({ row: entry.row, rank }, timestamp);
+						output.collect(
+							{ row: cloneCheckpointState(entry.row), rank },
+							timestamp,
+						);
 				state.clear();
 			},
 		};
@@ -217,7 +228,11 @@ function applyRankChange(
 		rankScalar(readSqlColumn(change.row, order.column));
 	if (!Number.isSafeInteger(state.nextOrdinal))
 		throw new TableQueryError("Ranking sequence exhausted");
-	const entry = { row: change.row, token, ordinal: state.nextOrdinal++ };
+	const entry = {
+		row: cloneCheckpointState(change.row),
+		token,
+		ordinal: state.nextOrdinal++,
+	};
 	let low = 0;
 	let high = state.entries.length;
 	while (low < high) {
@@ -293,10 +308,12 @@ function emitTiedRankChanges(
 			emit({ kind: "insert", row: value });
 }
 
-function rankScalar(
-	value: unknown,
-): { type: string; value: string | number | bigint | boolean } | null {
+function rankScalar(value: unknown): {
+	type: string;
+	value: string | number | bigint | boolean | SqlDecimal;
+} | null {
 	if (value == null) return null;
+	if (isSqlDecimal(value)) return { type: "number", value };
 	if (value instanceof Date && Number.isFinite(value.getTime()))
 		return { type: "date", value: value.getTime() };
 	if (typeof value === "number" && Number.isFinite(value))
@@ -324,11 +341,16 @@ export function compareRows(
 		if (a.type !== b.type)
 			throw new TableQueryError("Ranking requires matching scalar types");
 		const comparison =
-			(a.value as number) < (b.value as number)
-				? -1
-				: (a.value as number) > (b.value as number)
-					? 1
-					: 0;
+			isSqlDecimal(a.value) || isSqlDecimal(b.value)
+				? compareDecimalNumbers(
+						a.value as number | bigint | SqlDecimal,
+						b.value as number | bigint | SqlDecimal,
+					)
+				: (a.value as number) < (b.value as number)
+					? -1
+					: (a.value as number) > (b.value as number)
+						? 1
+						: 0;
 		if (comparison) return order.descending ? -comparison : comparison;
 	}
 	return 0;

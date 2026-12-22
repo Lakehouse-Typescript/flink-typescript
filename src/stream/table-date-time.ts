@@ -184,24 +184,28 @@ export function addSqlTimestamp(
 	);
 }
 
-function calendarMonthsBetween(start: Date, end: Date): number {
-	let months =
-		(end.getUTCFullYear() - start.getUTCFullYear()) * 12 +
-		end.getUTCMonth() -
-		start.getUTCMonth();
-	const startTime =
-		((start.getUTCHours() * 60 + start.getUTCMinutes()) * 60 +
-			start.getUTCSeconds()) *
-			1000 +
-		start.getUTCMilliseconds();
-	const endTime =
-		((end.getUTCHours() * 60 + end.getUTCMinutes()) * 60 +
-			end.getUTCSeconds()) *
-			1000 +
-		end.getUTCMilliseconds();
+function calendarDaysInMonths(later: Date, earlier: Date): number {
+	if (later.getTime() < earlier.getTime())
+		return -calendarDaysInMonths(earlier, later);
+	const months =
+		(later.getUTCFullYear() - earlier.getUTCFullYear()) * 12 +
+		later.getUTCMonth() -
+		earlier.getUTCMonth();
+	return addCalendarMonths(earlier, months).getTime() > later.getTime()
+		? months - 1
+		: months;
+}
+
+function calendarMonthsBetween(first: Date, second: Date): number {
+	const firstDay =
+		Math.floor(first.getTime() / millisecondsPerDay) * millisecondsPerDay;
+	const secondDay =
+		Math.floor(second.getTime() / millisecondsPerDay) * millisecondsPerDay;
+	const start = new Date(secondDay);
+	let months = calendarDaysInMonths(new Date(firstDay), start);
 	if (
-		end.getUTCDate() < start.getUTCDate() ||
-		(end.getUTCDate() === start.getUTCDate() && endTime < startTime)
+		addCalendarMonths(start, months).getTime() === firstDay &&
+		first.getTime() - firstDay < second.getTime() - secondDay
 	)
 		months--;
 	return months;
@@ -218,18 +222,17 @@ export function diffSqlTimestamp(
 	const field = sqlTimestampUnit(unit);
 	if (!field) throw new TableQueryError(`Unsupported timestamp unit ${unit}`);
 	if (field === "YEAR" || field === "QUARTER" || field === "MONTH") {
-		const direction = first.getTime() <= second.getTime() ? 1 : -1;
-		const start = direction > 0 ? first : second;
-		const end = direction > 0 ? second : first;
-		const months = calendarMonthsBetween(start, end);
+		const months = calendarMonthsBetween(second, first);
 		return (
 			Math.trunc(
 				months / (field === "YEAR" ? 12 : field === "QUARTER" ? 3 : 1),
-			) * direction
+			) || 0
 		);
 	}
-	return Math.trunc(
-		(second.getTime() - first.getTime()) / timestampUnitMilliseconds(field),
+	return (
+		Math.trunc(
+			(second.getTime() - first.getTime()) / timestampUnitMilliseconds(field),
+		) || 0
 	);
 }
 
@@ -288,7 +291,7 @@ export function extractSqlDatePart(unit: string, value: unknown): number {
 		case "NANOSECOND":
 			return milliseconds * 1_000_000;
 		case "EPOCH":
-			return date.getTime() / 1000;
+			return Math.trunc(date.getTime() / 1000);
 		default:
 			throw new TableQueryError(`Unsupported date or time field ${unit}`);
 	}

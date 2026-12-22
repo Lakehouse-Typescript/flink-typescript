@@ -65,7 +65,8 @@ for (const remote of [false, true]) {
 				const manifest = deserialize(
 					await readFile(join(checkpointDirectory, "streamed.checkpoint")),
 				);
-				assert.equal(manifest.formatVersion, restart === true ? 3 : 5);
+				assert.equal(manifest.formatVersion, 6);
+				assert.equal(manifest.manifestVersion, restart === true ? 3 : 5);
 				if (restart)
 					assert.equal(
 						await readFile(join(directory, "failed"), "utf8"),

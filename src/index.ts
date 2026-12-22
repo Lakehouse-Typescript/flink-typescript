@@ -18,6 +18,12 @@ export type {
 } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
+export {
+	formatSqlDecimal,
+	isSqlDecimal,
+	sqlDecimal,
+	type SqlDecimal,
+} from "./stream/sql-decimal.js";
 export type {
 	SqlQueryOptions,
 	TemporaryViewOptions,
@@ -31,6 +37,7 @@ export type {
 	TableChangeKind,
 } from "./stream/table-aggregation.js";
 export type { SqlAggregateFunction } from "./stream/table-sql.js";
+export type { SqlNumericType } from "./stream/table-sql-number.js";
 export type { TableDistinctOptions } from "./stream/table-distinct.js";
 export type { TableSetOptions } from "./stream/table-set.js";
 export type {
@@ -190,6 +197,8 @@ export {
 	TumblingProcessingTimeWindows,
 } from "./stream/window-join.js";
 export { Pattern, PatternStream } from "./stream/cep.js";
+export { AfterMatchSkipStrategy } from "./stream/cep-skip.js";
+export type { AfterMatchSkipKind } from "./stream/cep-skip.js";
 export type {
 	PatternCondition,
 	PatternContiguity,
@@ -238,6 +247,18 @@ export {
 	collectSink,
 	forEachSink,
 } from "./stream/sinks.js";
+export {
+	ElasticsearchBulkSinkError,
+	elasticsearchSink,
+} from "./stream/elasticsearch-sink.js";
+export type {
+	ElasticsearchBulkClient,
+	ElasticsearchBulkIndexOperation,
+	ElasticsearchBulkItemFailure,
+	ElasticsearchBulkOperation,
+	ElasticsearchSink,
+	ElasticsearchSinkOptions,
+} from "./stream/elasticsearch-sink.js";
 export { WatermarkStrategy } from "./stream/watermarks.js";
 export {
 	kafkaParallelSource,
@@ -285,6 +306,8 @@ export type {
 	StreamSplitEnumerator,
 	MaybePromise,
 	SinkContext,
+	SinkDeliveryGuarantee,
+	SinkToOptions,
 	SinkWriterContext,
 	SourceContext,
 	StreamElement,

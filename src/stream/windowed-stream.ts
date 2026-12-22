@@ -39,7 +39,10 @@ import type { StateValueStorage } from "./managed-state.js";
 import { readRoutedKeyOr, validateParallelism } from "./local-exchange.js";
 import { routedKeyRequired } from "./routed-key.js";
 import type { AggregateFunction } from "./aggregate-function.js";
-import type { ProcessWindowFunction } from "./window-function.js";
+import {
+	type ProcessWindowFunction,
+	validateProcessWindowFunction,
+} from "./window-function.js";
 import type { MetricGroup, OperatorIoMetrics } from "./metrics.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import {
@@ -183,6 +186,12 @@ class CountWindowBuffer<K, T> {
 				return value;
 			}
 		});
+	}
+
+	/** Retains only records that can belong to the next sliding window. */
+	discardBeforeNextWindow(retained: number, size: number): void {
+		this.head = Math.max(this.head, this.values.length - retained);
+		if (this.head >= size && !this.shared) this.compact();
 	}
 
 	private compact(): void {
@@ -345,6 +354,8 @@ async function* runCountWindowTask<K, T, OUT>(
 				await evaluate(window.evaluationValues(), 0),
 			);
 			window.nextWindowEnd += slideCount;
+			if (slide >= size) state.delete(token);
+			else window.discardBeforeNextWindow(size - slide, size);
 			yield recordElement({ ...element, value });
 		}
 	}
@@ -634,6 +645,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		}
 
 		const isFactory = typeof processorOrName === "function";
+		if (!isFactory) validateProcessWindowFunction(processorOrName);
 		if (this.parallelism > 1 && !isFactory) {
 			throw new Error(
 				"Parallel window process functions must be created by a factory",
@@ -715,6 +727,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		name?: string,
 	): DataStream<OUT> {
 		const isFactory = typeof processorOrFactory === "function";
+		if (!isFactory) validateProcessWindowFunction(processorOrFactory);
 		if (this.parallelism > 1 && !isFactory) {
 			throw new Error(
 				"Parallel window process functions must be created by a factory",
@@ -810,6 +823,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 		}
 
 		const isFactory = typeof processorOrName === "function";
+		if (!isFactory) validateProcessWindowFunction(processorOrName);
 		if (this.parallelism > 1 && !isFactory) {
 			throw new Error(
 				"Parallel window process functions must be created by a factory",
@@ -881,7 +895,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					nodeId,
 					parallelism,
 					selector ?? (() => undefined as K),
-					(taskInput, subtaskIndex, metrics) => {
+					(taskInput, subtaskIndex, metrics, keysRouted) => {
 						const stateKey = checkpointStateKey(
 							"operator",
 							nodeId,
@@ -890,7 +904,13 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 						return runWindowTask(taskInput, context.signal, () =>
 							createWindowOperatorAsync<K, T, ACC, OUT>(
 								{
-									spec,
+									spec: keysRouted
+										? spec
+										: {
+												...spec,
+												routedKeysAlwaysPresent: false,
+												selectKeyFromRecord: true,
+											},
 									restored: context.restoredState.get(stateKey),
 									stateKey,
 									metrics,
@@ -916,6 +936,7 @@ export class TimeWindowedStream<K, T, PARALLELISM extends number = 1> {
 					true,
 					true,
 					selectorIsSync,
+					selector !== undefined,
 				),
 			{
 				parallelism,
@@ -942,6 +963,7 @@ export interface WindowOperatorSpec<K, T, ACC> {
 	readonly lateOutputTag: OutputTag<T> | undefined;
 	readonly selector: ((value: T) => MaybePromise<K>) | undefined;
 	readonly routedKeysAlwaysPresent?: boolean;
+	readonly selectKeyFromRecord?: boolean;
 	readonly initialize: (value: T) => MaybePromise<ACC>;
 	readonly addValue: (previous: ACC, current: T) => MaybePromise<ACC>;
 	readonly mergeValues: (previous: ACC, current: ACC) => MaybePromise<ACC>;
@@ -1201,6 +1223,11 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 	processRecord(
 		record: StreamRecord<T>,
 	): MaybePromise<readonly StreamElement<OUT>[]> {
+		if (this.spec.selectKeyFromRecord) {
+			const selector = this.spec.selector!;
+			const key = selector(record.value) as K;
+			return this.addRecord(record, this.recordTimestamp(record), key);
+		}
 		const timestamp = this.recordTimestamp(record);
 		if (this.routedKeysAlwaysPresent) {
 			return this.addRecord(
@@ -1854,9 +1881,15 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			this.spec.latenessMs === 0 &&
 			!this.hasSeenWatermark
 		) {
-			const earliestStart = start - (this.maximumWindows - 1) * slideMs;
+			const span = (this.maximumWindows - 1) * slideMs;
+			const earliestStart = start - span;
 			const earliestEnd = earliestStart + sizeMs;
-			if (Number.isSafeInteger(earliestEnd - 1)) {
+			if (
+				Number.isSafeInteger(span) &&
+				Number.isSafeInteger(earliestStart) &&
+				Number.isSafeInteger(start + sizeMs) &&
+				Number.isSafeInteger(earliestEnd - 1)
+			) {
 				return this.addToSlidingWindowsBeforeWatermarkSync(
 					record,
 					timestamp,
@@ -1930,27 +1963,32 @@ class FixedWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			if (cacheSlot < 0) cacheSlot += this.maximumWindows;
 		}
 		for (let index = 0; index < this.maximumWindows; index += 1) {
-			const end = checkedWindowEnd(start, sizeMs);
+			// Both ends of the range were checked before entering this loop.
+			const end = start + sizeMs;
 			if (end <= timestamp) break;
-			const cached = cache?.[cacheSlot];
-			const previous =
-				cached?.end === end ? cached : keyedWindows.windows.get(start);
-			const value = previous
-				? (this.spec.addValue(previous.value, record.value) as ACC)
-				: (this.spec.initialize(record.value) as ACC);
-			let accumulator: WindowAccumulator<ACC>;
-			if (previous && previous.end === end) {
-				previous.value = value;
-				previous.fired = false;
-				accumulator = previous;
+			let accumulator = cache?.[cacheSlot];
+			if (accumulator?.end === end) {
+				accumulator.value = this.spec.addValue(
+					accumulator.value,
+					record.value,
+				) as ACC;
+				accumulator.fired = false;
 			} else {
-				accumulator = { end, value, fired: false };
-				keyedWindows.windows.set(start, accumulator);
+				const previous = keyedWindows.windows.get(start);
+				const value = previous
+					? (this.spec.addValue(previous.value, record.value) as ACC)
+					: (this.spec.initialize(record.value) as ACC);
+				if (previous && previous.end === end) {
+					previous.value = value;
+					previous.fired = false;
+					accumulator = previous;
+				} else {
+					accumulator = { end, value, fired: false };
+					keyedWindows.windows.set(start, accumulator);
+				}
+				if (cache) cache[cacheSlot] = accumulator;
 			}
-			if (cache && cached?.end !== end) cache[cacheSlot] = accumulator;
-			const nextStart = start - slideMs;
-			if (!Number.isSafeInteger(nextStart)) break;
-			start = nextStart;
+			start -= slideMs;
 			if (cache && --cacheSlot < 0) {
 				cacheSlot = this.maximumWindows - 1;
 			}

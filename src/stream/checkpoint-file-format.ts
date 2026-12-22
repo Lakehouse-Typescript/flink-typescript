@@ -21,6 +21,11 @@ import {
 	isCheckpointStreamRoot,
 	verifyCheckpointStream,
 } from "./checkpoint-stream-format.js";
+import { InvalidCheckpointFileError } from "../error-definitions.js";
+import {
+	readCheckpointEnvelope,
+	sealCheckpointBytes,
+} from "./checkpoint-integrity.js";
 
 export type CheckpointPhase = "prepared" | "complete";
 
@@ -35,6 +40,7 @@ export interface CheckpointDescriptor {
 	readonly phase: CheckpointPhase;
 	readonly stateDigests: ReadonlyMap<string, string>;
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	readonly pendingSinkCommitBatches?: StreamCheckpointSnapshot["pendingSinkCommitBatches"];
 	readonly workerGroupWorkerCount?: number;
 }
 
@@ -58,6 +64,9 @@ interface ChunkedCheckpointManifest {
 	readonly checkpointId: bigint;
 	readonly stateChunks: ReadonlyMap<string, string>;
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	readonly pendingSinkCommitBatches?: NonNullable<
+		StreamCheckpointSnapshot["pendingSinkCommitBatches"]
+	>;
 	readonly workerGroupWorkerCount?: number;
 }
 
@@ -70,28 +79,16 @@ interface StreamedCheckpointManifest extends ChunkedCheckpointManifest {
 	readonly segments?: ReadonlyMap<string, readonly string[]>;
 }
 
-/**
- * A stored checkpoint file that cannot be read or fails validation. `cause`
- * holds the underlying error when there is one, such as a failed read or
- * deserialization. A failed check, such as a chunk whose digest does not
- * match, can leave `cause` undefined.
- */
-export class InvalidCheckpointFileError extends Error {
-	/** Create the error; the message names the job. */
-	constructor(
-		/** Name of the job whose checkpoint could not be loaded. */
-		readonly jobName: string,
-		cause?: unknown,
-	) {
-		super(`Invalid checkpoint file for job ${jobName}`, { cause });
-		this.name = "InvalidCheckpointFileError";
-	}
-}
+export { InvalidCheckpointFileError } from "../error-definitions.js";
 
 export function checkpointPhase(snapshot: {
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	readonly pendingSinkCommitBatches?: readonly unknown[];
 }): CheckpointPhase {
-	return snapshot.pendingSinkCommits.size === 0 ? "complete" : "prepared";
+	return snapshot.pendingSinkCommits.size === 0 &&
+		!snapshot.pendingSinkCommitBatches?.length
+		? "complete"
+		: "prepared";
 }
 
 export function compareCheckpointPosition(
@@ -339,6 +336,9 @@ export async function encodeCheckpoint(
 		checkpointId: snapshot.checkpointId,
 		stateChunks,
 		pendingSinkCommits: snapshot.pendingSinkCommits,
+		...(snapshot.pendingSinkCommitBatches?.length && {
+			pendingSinkCommitBatches: snapshot.pendingSinkCommitBatches,
+		}),
 		...(snapshot.workerGroupWorkerCount !== undefined && {
 			workerGroupWorkerCount: snapshot.workerGroupWorkerCount,
 		}),
@@ -356,19 +356,14 @@ function encodeManifest(
 	segments: ReadonlyMap<string, readonly string[]>,
 	streams: ReadonlyMap<string, readonly string[]>,
 ): Uint8Array {
-	return serialize(
-		streams.size
-			? {
-					formatVersion: 5,
-					snapshot: {
-						...manifest,
-						streams,
-						...(segments.size && { segments }),
-					},
-				}
-			: segments.size
-				? { formatVersion: 4, snapshot: { ...manifest, segments } }
-				: { formatVersion: 3, snapshot: manifest },
+	const manifestVersion = streams.size ? 5 : segments.size ? 4 : 3;
+	const snapshot = streams.size
+		? { ...manifest, streams, ...(segments.size && { segments }) }
+		: segments.size
+			? { ...manifest, segments }
+			: manifest;
+	return sealCheckpointBytes(
+		serialize({ formatVersion: 6, manifestVersion, snapshot }),
 	);
 }
 
@@ -434,7 +429,7 @@ export function parseCheckpointFile(
 ): StoredCheckpointFile {
 	let envelope: unknown;
 	try {
-		envelope = deserialize(bytes);
+		envelope = checkpointManifestEnvelope(bytes);
 	} catch (cause) {
 		throw new InvalidCheckpointFileError(jobName, cause);
 	}
@@ -491,6 +486,19 @@ export function parseCheckpointFile(
 	};
 }
 
+function checkpointManifestEnvelope(bytes: Uint8Array): unknown {
+	const { envelope, verified } = readCheckpointEnvelope(bytes);
+	const value = envelope as {
+		readonly formatVersion?: unknown;
+		readonly manifestVersion?: unknown;
+		readonly snapshot?: unknown;
+	} | null;
+	if (value?.formatVersion !== 6) return envelope;
+	if (!verified || ![3, 4, 5].includes(value.manifestVersion as number))
+		throw new Error("Invalid checkpoint manifest");
+	return { formatVersion: value.manifestVersion, snapshot: value.snapshot };
+}
+
 /** Loads the state of a checkpoint file, verifying every chunk digest. */
 export async function materializeCheckpoint(
 	file: StoredCheckpointFile,
@@ -529,6 +537,9 @@ export async function materializeCheckpoint(
 		checkpointId: descriptor.checkpointId,
 		states,
 		pendingSinkCommits: descriptor.pendingSinkCommits,
+		...(descriptor.pendingSinkCommitBatches?.length && {
+			pendingSinkCommitBatches: descriptor.pendingSinkCommitBatches,
+		}),
 		...(descriptor.workerGroupWorkerCount !== undefined && {
 			workerGroupWorkerCount: descriptor.workerGroupWorkerCount,
 		}),
@@ -709,7 +720,7 @@ export async function readReferencedChunkDigests(
 	}
 	let envelope: unknown;
 	try {
-		envelope = deserialize(bytes);
+		envelope = checkpointManifestEnvelope(bytes);
 	} catch {
 		return [];
 	}
@@ -753,6 +764,9 @@ function describeManifest(
 		phase: checkpointPhase(manifest),
 		stateDigests: manifest.stateChunks,
 		pendingSinkCommits: manifest.pendingSinkCommits,
+		...(manifest.pendingSinkCommitBatches?.length && {
+			pendingSinkCommitBatches: manifest.pendingSinkCommitBatches,
+		}),
 		...(manifest.workerGroupWorkerCount !== undefined && {
 			workerGroupWorkerCount: manifest.workerGroupWorkerCount,
 		}),
@@ -790,6 +804,10 @@ function isChunkedCheckpointManifest(
 		manifest.pendingSinkCommits instanceof Map &&
 		[...manifest.pendingSinkCommits.keys()].every(
 			(key) => Number.isSafeInteger(key) && key >= 0,
+		) &&
+		validPendingCommitBatches(
+			manifest.pendingSinkCommitBatches,
+			manifest.checkpointId,
 		) &&
 		(manifest.workerGroupWorkerCount === undefined ||
 			(Number.isSafeInteger(manifest.workerGroupWorkerCount) &&
@@ -855,10 +873,40 @@ export function isCheckpointSnapshot(
 		snapshot.checkpointId >= 1n &&
 		snapshot.states instanceof Map &&
 		snapshot.pendingSinkCommits instanceof Map &&
+		validPendingCommitBatches(
+			snapshot.pendingSinkCommitBatches,
+			snapshot.checkpointId,
+		) &&
 		(snapshot.workerGroupWorkerCount === undefined ||
 			(Number.isSafeInteger(snapshot.workerGroupWorkerCount) &&
 				snapshot.workerGroupWorkerCount > 1))
 	);
+}
+
+function validPendingCommitBatches(
+	value: unknown,
+	checkpointId: bigint,
+): boolean {
+	if (value === undefined) return true;
+	if (!Array.isArray(value)) return false;
+	let previous = 0n;
+	for (const batch of value) {
+		if (
+			!batch ||
+			typeof batch !== "object" ||
+			typeof batch.checkpointId !== "bigint" ||
+			batch.checkpointId <= previous ||
+			batch.checkpointId >= checkpointId ||
+			!(batch.commits instanceof Map) ||
+			batch.commits.size === 0 ||
+			![...batch.commits.keys()].every(
+				(key) => Number.isSafeInteger(key) && key >= 0,
+			)
+		)
+			return false;
+		previous = batch.checkpointId;
+	}
+	return true;
 }
 
 function upgradeLegacyCheckpointSnapshot(value: unknown): unknown {

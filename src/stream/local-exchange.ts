@@ -526,7 +526,7 @@ function withRoutedKeys<T, K>(
  * Returns `input` with its pending reads rejected when `signal` aborts, as
  * `readWithAbort()` does. Reads that complete synchronously pass through.
  */
-function readsWithAbort<T>(
+export function readsWithAbort<T>(
 	input: AsyncIterable<T>,
 	signal: AbortSignal,
 ): AsyncIterable<T> {
@@ -868,36 +868,40 @@ async function sendPartitionToWorker<T>(
 		);
 	};
 	const inputIterator = partition[Symbol.asyncIterator]();
+	const fastNext = (inputIterator as FastStreamIterator<T>)[STREAM_FAST_NEXT];
 	const abortSafe = isAbortSafeForRead(partition);
 	const readInput = () =>
 		readWorkerExchangeInput(inputIterator, signal, abortSafe);
 	let inputCompleted = false;
-	let nextInput = readInput();
+	let nextInput: Promise<WorkerExchangeInputEvent<T>> | undefined;
 	try {
 		while (true) {
 			signal.throwIfAborted();
-			let event: WorkerExchangeInputEvent<T> | { readonly kind: "flush" };
-			if (batch.length === 0) {
-				event = await nextInput;
-			} else {
-				let flush = batchFlush;
-				if (flush === undefined) {
-					flush = createBatchFlush();
-					batchFlush = flush;
+			let element: StreamElement<T> | typeof STREAM_FAST_NEXT_DONE | undefined;
+			if (!nextInput && fastNext) element = fastNext(signal);
+			if (element === undefined) {
+				nextInput ??= readInput();
+				let event: WorkerExchangeInputEvent<T> | { readonly kind: "flush" };
+				if (batch.length === 0) {
+					event = await nextInput;
+				} else {
+					batchFlush ??= createBatchFlush();
+					event = await raceBatchFlush(nextInput, batchFlush);
 				}
-				event = await raceBatchFlush(nextInput, flush);
+				if (event.kind === "flush") {
+					await flushBatch();
+					continue;
+				}
+				if (event.kind === "error") throw event.error;
+				nextInput = undefined;
+				element = event.result.done
+					? STREAM_FAST_NEXT_DONE
+					: event.result.value;
 			}
-			if (event.kind === "flush") {
-				await flushBatch();
-				continue;
-			}
-			if (event.kind === "error") throw event.error;
-			if (event.result.done) {
+			if (element === STREAM_FAST_NEXT_DONE) {
 				inputCompleted = true;
 				break;
 			}
-			nextInput = readInput();
-			const element = event.result.value;
 			signal.throwIfAborted();
 			if (isStreamControlElement(element)) {
 				await flushBatch();

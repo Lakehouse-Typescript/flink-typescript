@@ -4,6 +4,7 @@ import { checkpointStateKey } from "./checkpoint-storage.js";
 import type {
 	MaybePromise,
 	ParallelCheckpointableStreamSource,
+	SinkDeliveryGuarantee,
 	SinkContext,
 	StreamCheckpointBarrier,
 	StreamElement,
@@ -109,7 +110,7 @@ export type StreamInputPartitioning =
 	| "broadcast"
 	| "keyed";
 
-export type StreamSideOutputMode = "drop" | "emit" | "accept";
+export type StreamSideOutputMode = "drop" | "emit" | "accept" | "forward";
 
 /** How a one-input transform node runs. Every field is optional. */
 export interface TransformNodeOptions<T, U> {
@@ -217,6 +218,8 @@ export interface StreamSinkRegistration {
 	readonly nodeId: number;
 	readonly name: string;
 	readonly stateKey: string;
+	readonly deliveryGuarantee?: SinkDeliveryGuarantee;
+	readonly requestedDeliveryGuarantee?: SinkDeliveryGuarantee;
 	readonly parallelism: number;
 	readonly supportsParallelism: boolean;
 	readonly inputPartitioner?: StreamEdgePartitioner;
@@ -310,6 +313,8 @@ export interface StreamExecutionPlan {
 		readonly name: string;
 		readonly input: number;
 		readonly parallelism: number;
+		readonly deliveryGuarantee?: SinkDeliveryGuarantee;
+		readonly requestedDeliveryGuarantee?: SinkDeliveryGuarantee;
 		readonly inputPartitioning?: StreamEdgePartitioner["kind"];
 	}[];
 }
@@ -838,10 +843,18 @@ export class StreamGraphBuilder {
 		sink: StreamSink<T, TResult> | StreamSinkFactory<T, TResult>,
 		name: string,
 		inputPartitioner?: StreamEdgePartitioner,
+		requestedDeliveryGuarantee?: SinkDeliveryGuarantee,
 	): number {
 		const id = this.nextSinkId++;
 		this.sinks.push(
-			createSinkRegistration(id, nodeId, sink, name, inputPartitioner),
+			createSinkRegistration(
+				id,
+				nodeId,
+				sink,
+				name,
+				inputPartitioner,
+				requestedDeliveryGuarantee,
+			),
 		);
 		return id;
 	}
@@ -923,6 +936,12 @@ export class StreamGraphBuilder {
 				name: sink.name,
 				input: sink.nodeId,
 				parallelism: sink.parallelism,
+				...(sink.deliveryGuarantee && {
+					deliveryGuarantee: sink.deliveryGuarantee,
+				}),
+				...(sink.requestedDeliveryGuarantee && {
+					requestedDeliveryGuarantee: sink.requestedDeliveryGuarantee,
+				}),
 				...(sink.inputPartitioning && {
 					inputPartitioning: sink.inputPartitioning,
 				}),
@@ -986,6 +1005,12 @@ export class StreamGraphBuilder {
 						parallelism,
 						operatorContext.signal,
 					);
+		const trackProducerSubtask =
+			spec.partitionsInputByKey &&
+			parallelism > 1 &&
+			this.nodeNeedsProducerSubtask(id);
+		const inputIsExclusive =
+			spec.partitionsInputByKey && this.nodeHasSingleConsumer(spec.inputId);
 		const runSubtask = (
 			subtaskInput: AsyncIterable<StreamElement<T>>,
 			subtaskContext: SourceContext,
@@ -999,8 +1024,12 @@ export class StreamGraphBuilder {
 					);
 			const transformed = spec.transform(
 				metrics ? observeOperatorInput(subtaskInput, metrics) : subtaskInput,
-				spec.partitionsInputByKey && this.nodeHasSingleConsumer(spec.inputId)
-					? { ...subtaskContext, inputIsExclusive: true }
+				spec.partitionsInputByKey
+					? {
+							...subtaskContext,
+							...(inputIsExclusive && { inputIsExclusive: true }),
+							trackProducerSubtask,
+						}
 					: subtaskContext,
 			) as AsyncIterable<StreamElement<unknown>>;
 			return metrics
@@ -1120,10 +1149,6 @@ export class StreamGraphBuilder {
 		return this.nodes.find((candidate) => candidate.id === nodeId)!.parallelism;
 	}
 
-	/**
-	 * Reports whether an edge leaving the node routes records by the subtask
-	 * that produced them, so the node must tag its parallel outputs.
-	 */
 	/**
 	 * Whether a consumer of the node routes records by their producer subtask.
 	 * Tagging records costs a wrapper and a lookup per record, so other

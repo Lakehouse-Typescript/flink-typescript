@@ -175,6 +175,7 @@ export type WorkerMessage =
 	| WorkerExchangeMessage
 	| WorkerCheckpointMessage
 	| { readonly type: "ready" }
+	| { readonly type: "heartbeat" }
 	| {
 			readonly type: "plan";
 			readonly plan: StreamExecutionPlan;
@@ -258,6 +259,9 @@ export interface WorkerProcessSettings {
 	readonly requestTimeoutMs: number;
 	/** Exit this long after the parent disconnects if the job has not stopped. */
 	readonly orphanTimeoutMs: number;
+	/** Parent process that owns this worker. */
+	readonly parentProcessId?: number;
+	readonly heartbeatIntervalMs?: number;
 }
 
 /** Resolve an optional timeout setting to a positive safe integer of milliseconds. */

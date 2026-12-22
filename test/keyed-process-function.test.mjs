@@ -294,7 +294,7 @@ test("keyed process restores and snapshots additional function state", async () 
 	);
 });
 
-test("keyed process fires timers registered behind the current watermark", async () => {
+test("keyed process fires overdue timers on the next watermark", async () => {
 	const transform = keyedProcessTransform(
 		({ key }) => key,
 		{
@@ -313,16 +313,17 @@ test("keyed process fires timers registered behind the current watermark", async
 			(async function* () {
 				yield { kind: "watermark", timestamp: 5 };
 				yield { value: { key: "late", value: "record" }, timestamp: 1 };
+				yield { kind: "watermark", timestamp: 6 };
 			})(),
 			transformContext(),
 		),
 	);
-	assert.ok(
-		output.some(
-			(element) =>
-				element.value?.timestamp === 3 && element.value.watermark === 5,
-		),
-	);
+	assert.deepEqual(output.slice(0, 4), [
+		{ kind: "watermark", timestamp: 5 },
+		{ value: "record", timestamp: 1 },
+		{ value: { timestamp: 3, watermark: 6 }, timestamp: 3 },
+		{ kind: "watermark", timestamp: 6 },
+	]);
 });
 
 test("keyed process state and timers rescale to new subtasks", () => {

@@ -759,10 +759,13 @@ test("completed checkpoints release old abort notifications without repeating th
 	assert.equal(new Set(aborted).size, 100);
 });
 
-test("checkpoint coordinator keeps an expired checkpoint that may hold staged output", async () => {
+test("checkpoint coordinator carries staged output past an expired checkpoint", async () => {
 	const storage = recordingStorage();
 	const plain = sink(1, "sink:plain");
-	const committing = sink(2, "sink:committing", async () => undefined);
+	const commits = [];
+	const committing = sink(2, "sink:committing", async (barrier, value) => {
+		commits.push([barrier.checkpointId, value]);
+	});
 	const coordinator = new CheckpointCoordinator(
 		"staged-output",
 		"graph-v1",
@@ -770,13 +773,20 @@ test("checkpoint coordinator keeps an expired checkpoint that may hold staged ou
 		[plain, committing],
 	);
 	const first = coordinator.acknowledge(plain, barrier(1), 1, context());
-	// Discarding could drop output that the committing sink stages for it.
-	assert.equal(await coordinator.abortCheckpoint(1n), false);
+	assert.equal(await coordinator.abortCheckpoint(1n), true);
 	await Promise.all([
 		first,
 		coordinator.acknowledge(committing, barrier(1), "txn", context()),
 	]);
-	assert.deepEqual(storage.saves, ["1/1", "1/0"]);
+	await Promise.all([
+		coordinator.acknowledge(plain, barrier(2), 2, context()),
+		coordinator.acknowledge(committing, barrier(2), "txn-2", context()),
+	]);
+	assert.deepEqual(commits, [
+		[1n, "txn"],
+		[2n, "txn-2"],
+	]);
+	assert.deepEqual(storage.saves, ["2/1", "2/0"]);
 
 	const slowSave = deferred();
 	const slow = new CheckpointCoordinator(

@@ -62,8 +62,8 @@ test("SQL queries select aliases and filter registered append-only streams", asy
 	const environment = new StreamExecutionEnvironment();
 	const tableEnvironment = TableEnvironment.create(environment);
 	const purchases = environment.fromElements(
-		{ customer: "Ada", amount: 12, active: true, note: null },
-		{ customer: "Ben", amount: 7, active: true, note: "small" },
+		{ customer: "User01", amount: 12, active: true, note: null },
+		{ customer: "User05", amount: 7, active: true, note: "small" },
 		{ customer: "Cid", amount: 18, active: false, note: null },
 		{ customer: "Dee", amount: 22, active: false, note: "large" },
 	);
@@ -80,7 +80,7 @@ test("SQL queries select aliases and filter registered append-only streams", asy
 		.sinkTo(collectSink());
 
 	assert.deepEqual(values(await environment.execute("sql-table-query")), [
-		{ client: "Ada", amount: 12 },
+		{ client: "User01", amount: 12 },
 		{ client: "Cid", amount: 18 },
 	]);
 });

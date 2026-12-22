@@ -3,6 +3,7 @@ import test from "node:test";
 import {
 	collectSink,
 	StreamExecutionEnvironment,
+	sqlDecimal,
 	TableEnvironment,
 	TableQueryError,
 } from "../dist/index.js";
@@ -116,12 +117,15 @@ test("scalar casts support numeric, string, boolean and temporal values", async 
 		["CAST(300 AS TINYINT)", 44],
 		["CAST('-9223372036854775808' AS BIGINT)", -9223372036854775808n],
 		["CAST(3.9 AS SMALLINT)", 3],
-		["CAST(1 AS DECIMAL(5, 2)) / 2", 0.5],
-		["CASE WHEN TRUE THEN CAST(1 AS DECIMAL(5, 2)) ELSE 0 END / 2", 0.5],
+		["CAST(1 AS DECIMAL(5, 2)) / 2", sqlDecimal("0.5", 16, 13)],
+		[
+			"CASE WHEN TRUE THEN CAST(1 AS DECIMAL(5, 2)) ELSE 0 END / 2",
+			sqlDecimal("0.5", 16, 13),
+		],
 		["CASE WHEN FALSE THEN 0 ELSE CAST(3 AS DOUBLE) END / 2", 1.5],
 		["CASE 1 WHEN 1 THEN 3 ELSE 0 END / 2", 1],
-		["CAST('12.345' AS DECIMAL(5, 2))", 12.35],
-		["CAST('-1.235' AS DECIMAL(5, 2))", -1.24],
+		["CAST('12.345' AS DECIMAL(5, 2))", sqlDecimal("12.35", 5, 2)],
+		["CAST('-1.235' AS DECIMAL(5, 2))", sqlDecimal("-1.24", 5, 2)],
 		["CAST('1.25e2' AS DOUBLE PRECISION)", 125],
 		["CAST('1.5' AS FLOAT)", 1.5],
 		["CAST(TRUE AS STRING)", "true"],
@@ -164,7 +168,7 @@ test("casts fail at the right stage and validate type parameters", async () => {
 		"CAST(1 AS UNKNOWN)",
 		"CAST(1 AS INT(2))",
 		"CAST(1 AS DECIMAL(0, 0))",
-		"CAST(1 AS DECIMAL(16, 0))",
+		"CAST(1 AS DECIMAL(39, 0))",
 		"CAST(1 AS DECIMAL(3, 4))",
 		"CAST(1 AS VARCHAR(0))",
 		"CAST(1 AS CHAR(65536))",
@@ -228,8 +232,8 @@ test("casts handle precision, defaults and invalid runtime values", async () => 
 	const cases = [
 		["CAST('abc' AS CHAR)", "a"],
 		["CAST('abc' AS VARCHAR)", "abc"],
-		["CAST('1.5' AS DEC)", 2],
-		["CAST('-.5' AS NUMERIC(3, 1))", -0.5],
+		["CAST('1.5' AS DEC)", sqlDecimal(2, 10)],
+		["CAST('-.5' AS NUMERIC(3, 1))", sqlDecimal("-0.5", 3, 1)],
 		[
 			"CAST('2024-02-29 12:34:56.987' AS TIMESTAMP(2))",
 			new Date("2024-02-29T12:34:56.980Z"),

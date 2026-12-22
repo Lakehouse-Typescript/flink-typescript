@@ -196,6 +196,8 @@ export interface SourceContext {
 	readonly operatorParallelism?: number;
 	/** @internal The transform's input has exactly one graph consumer. */
 	readonly inputIsExclusive?: boolean;
+	/** @internal Whether downstream routing needs the producer subtask. */
+	readonly trackProducerSubtask?: boolean;
 	/** Current operator ID when a parallel source creates its reader tasks. */
 	readonly operatorId?: number;
 	/** Key-group count used by the current operator for keyed routing. */
@@ -667,6 +669,17 @@ export type StreamSource<T> =
 	| CheckpointableStreamSource<T>
 	| SplitStreamSource<T, unknown, unknown, unknown>;
 
+/** Delivery behavior a sink declares it can provide. */
+export type SinkDeliveryGuarantee = "at-least-once" | "exactly-once";
+
+/** Optional registration settings for `DataStream.sinkTo()`. */
+export interface SinkToOptions {
+	/** Name the sink gets in the execution graph. */
+	readonly name?: string;
+	/** Guarantee the runtime must verify before opening any source. */
+	readonly deliveryGuarantee?: SinkDeliveryGuarantee;
+}
+
 /**
  * A sink that writes the records of a stream. In each execution attempt the
  * runtime calls `restoreState()`, replays an unfinished commit of the
@@ -678,6 +691,11 @@ export type StreamSource<T> =
 export interface StreamSink<T, TResult = unknown> {
 	/** Name the sink gets when `sinkTo()` is called without one. */
 	readonly name?: string;
+	/**
+	 * Delivery capability this sink declares. Exactly-once requests also
+	 * require checkpointing to be enabled for the execution.
+	 */
+	readonly deliveryGuarantee?: SinkDeliveryGuarantee;
 	/**
 	 * Key of the sink's state in checkpoints and savepoints; defaults to the
 	 * sink's name. A sink with `restoreState()` or `commitCheckpoint()` needs
@@ -739,6 +757,11 @@ export interface StreamSink<T, TResult = unknown> {
 export interface StreamSinkFactory<T, TResult = unknown> {
 	/** Name the sink gets when `sinkTo()` is called without one. */
 	readonly name?: string;
+	/**
+	 * Delivery capability shared by every writer the factory creates.
+	 * Exactly-once requests also require checkpointing for the execution.
+	 */
+	readonly deliveryGuarantee?: SinkDeliveryGuarantee;
 	/**
 	 * Key of the sink's state in checkpoints and savepoints; defaults to the
 	 * sink's name. It must be unique in the job and must not start with

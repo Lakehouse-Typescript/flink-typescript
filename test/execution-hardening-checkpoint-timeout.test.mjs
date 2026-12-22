@@ -57,6 +57,45 @@ test("tolerated checkpoint expiries let the job finish and are counted", async (
 	assert.ok(failedCheckpoints(result) >= 1);
 });
 
+test("a slow branch can time out while a transactional sink retains its output", async () => {
+	const env = new StreamExecutionEnvironment().enableCheckpointing({
+		intervalMs: 10,
+		checkpointTimeoutMs: 25,
+		tolerableCheckpointFailures: 100,
+	});
+	const committed = [];
+	const committedIds = new Set();
+	let buffer = [];
+	env.fromElements(1, 2, 3).sinkTo({
+		open() {
+			buffer = [];
+		},
+		async write(records) {
+			for await (const { value } of records) buffer.push(value);
+		},
+		prepareCheckpoint() {
+			const staged = buffer;
+			buffer = [];
+			return staged;
+		},
+		commitCheckpoint(barrier, staged) {
+			if (committedIds.has(barrier.checkpointId)) return;
+			committedIds.add(barrier.checkpointId);
+			committed.push(...staged);
+		},
+	});
+	env
+		.fromElements(1, 2, 3)
+		.map(async (value) => {
+			await sleep(60);
+			return value;
+		})
+		.sinkTo(collectSink());
+	const result = await env.execute("transactional-timeouts");
+	assert.deepEqual(committed, [1, 2, 3]);
+	assert.ok(failedCheckpoints(result) >= 1);
+});
+
 test("checkpoint timeout options are validated and kept by setCheckpointStorage", async () => {
 	const env = new StreamExecutionEnvironment();
 	assert.throws(

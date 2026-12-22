@@ -2,6 +2,7 @@
 // when a method returns `DataStream<any>`; `Equal` does not.
 import {
 	MapStateDescriptor,
+	OutputTag,
 	StreamExecutionEnvironment,
 	TumblingEventTimeWindows,
 	type AggregateFunction,
@@ -230,12 +231,24 @@ const clickViews: ProcessJoinFunction<Click, View, string> = {
 		output.collect(`${click.x}:${view.page}`);
 	},
 };
-const intervalJoined = clicks
+const lateClicks = new OutputTag<Click>("late-clicks");
+const lateViews = new OutputTag<View>("late-views");
+const intervalWindow = clicks
 	.keyBy((click) => click.user)
 	.intervalJoin(viewStream.keyBy((view) => view.user))
 	.between(-1_000, 1_000)
-	.process(clickViews);
+	.sideOutputLeftLateData(lateClicks)
+	.sideOutputRightLateData(lateViews);
+// @ts-expect-error Left-side tags must carry the left input type.
+intervalWindow.sideOutputLeftLateData(lateViews);
+// @ts-expect-error Right-side tags must carry the right input type.
+intervalWindow.sideOutputRightLateData(lateClicks);
+const intervalJoined = intervalWindow.process(clickViews);
 expectType<Equal<typeof intervalJoined, DataStream<string>>>();
+const lateClickStream = intervalJoined.getSideOutput(lateClicks);
+const lateViewStream = intervalJoined.getSideOutput(lateViews);
+expectType<Equal<typeof lateClickStream, DataStream<Click>>>();
+expectType<Equal<typeof lateViewStream, DataStream<View>>>();
 
 // Connected streams.
 const connected = clicks.connect(viewStream);

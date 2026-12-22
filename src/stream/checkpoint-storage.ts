@@ -9,7 +9,7 @@ import {
 	rm,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { deserialize, serialize } from "node:v8";
+import { serialize } from "node:v8";
 import {
 	type CheckpointDescriptor,
 	checkpointPhase,
@@ -55,6 +55,10 @@ import {
 import type { KeyGroupHashAlgorithm } from "./local-exchange.js";
 import { MAX_PARALLELISM } from "./local-exchange.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
+import {
+	readCheckpointEnvelope,
+	sealCheckpointBytes,
+} from "./checkpoint-integrity.js";
 import { mergeCheckpointState } from "./checkpoint-pending.js";
 import type { StreamCheckpointBarrier } from "./types.js";
 import { CheckpointRecoveryFiles } from "./checkpoint-recovery-files.js";
@@ -91,6 +95,11 @@ export interface StreamCheckpointSnapshot {
 	 * sink ID. Recovery replays these commits before the sinks open.
 	 */
 	readonly pendingSinkCommits: ReadonlyMap<number, unknown>;
+	/** Earlier timed-out checkpoints whose staged sink output must be committed. */
+	readonly pendingSinkCommitBatches?: readonly {
+		readonly checkpointId: bigint;
+		readonly commits: ReadonlyMap<number, unknown>;
+	}[];
 	/** Number of workers when a worker group took the checkpoint. */
 	readonly workerGroupWorkerCount?: number;
 }
@@ -815,11 +824,23 @@ export class FileCheckpointStorage implements StreamCheckpointStorage {
 	}
 
 	private pathFor(jobName: string): string {
-		const encoded = encodeURIComponent(jobName);
+		// Preserve unpaired UTF-16 surrogates in file names without letting them
+		// collide with ordinary percent-encoded names.
+		let unpaired = false;
+		const encoded = Array.from(jobName, (character) => {
+			const unit = character.charCodeAt(0);
+			if (character.length === 1 && unit >= 0xd800 && unit <= 0xdfff) {
+				unpaired = true;
+				return `%u${unit.toString(16).toUpperCase()}`;
+			}
+			return encodeURIComponent(character);
+		}).join("");
 		const name =
 			encoded.length <= 128
 				? encoded
-				: `${encoded.slice(0, 64)}~${createHash("sha256").update(jobName).digest("hex")}`;
+				: `${encoded.slice(0, 64)}~${createHash("sha256")
+						.update(jobName, unpaired ? "utf16le" : "utf8")
+						.digest("hex")}`;
 		return resolve(this.directory, `${name}.checkpoint`);
 	}
 }
@@ -877,14 +898,19 @@ export class FileSavepointStorage implements StreamSavepointStorage {
 			readonly snapshot?: unknown;
 		};
 		try {
-			envelope = deserialize(bytes);
+			const decoded = readCheckpointEnvelope(bytes);
+			envelope = decoded.envelope as typeof envelope;
+			if (envelope?.formatVersion === 3 && !decoded.verified)
+				throw new Error("Missing savepoint digest");
 		} catch (error) {
 			throw new Error(`Invalid savepoint file at ${filePath}`, {
 				cause: error,
 			});
 		}
 		if (
-			(envelope?.formatVersion !== 1 && envelope?.formatVersion !== 2) ||
+			(envelope?.formatVersion !== 1 &&
+				envelope?.formatVersion !== 2 &&
+				envelope?.formatVersion !== 3) ||
 			!isSavepointSnapshot(envelope.snapshot)
 		) {
 			throw new Error(`Invalid savepoint file at ${filePath}`);
@@ -908,7 +934,9 @@ export class FileSavepointStorage implements StreamSavepointStorage {
 		const handle = await open(temporaryPath, "wx", 0o600);
 		let renamed = false;
 		try {
-			await handle.writeFile(serialize({ formatVersion: 2, snapshot }));
+			await handle.writeFile(
+				sealCheckpointBytes(serialize({ formatVersion: 3, snapshot })),
+			);
 			await handle.sync();
 			await handle.close();
 			await rename(temporaryPath, filePath);

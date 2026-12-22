@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	collectSink,
+	sqlDecimal,
 	StreamExecutionEnvironment,
 	TableEnvironment,
 	TableQueryError,
@@ -68,21 +69,21 @@ test("COALESCE accepts literals and nested expressions", async () => {
 				n: 42,
 				text: "it's ready",
 				flag: false,
-				decimal: -1.5,
+				decimal: sqlDecimal("-1.5", 2, 1),
 				large: 9007199254740993n,
 			},
 			{
 				n: 7,
 				text: "it's ready",
 				flag: false,
-				decimal: -1.5,
+				decimal: sqlDecimal("-1.5", 2, 1),
 				large: 9007199254740993n,
 			},
 			{
 				n: 0,
 				text: "it's ready",
 				flag: false,
-				decimal: -1.5,
+				decimal: sqlDecimal("-1.5", 2, 1),
 				large: 9007199254740993n,
 			},
 		],

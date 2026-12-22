@@ -22,6 +22,7 @@ export function forEachSink<T>(
 ): StreamSink<T, number> {
 	return {
 		name,
+		deliveryGuarantee: "at-least-once",
 		async write(records, context) {
 			let count = 0;
 			for await (const { value, timestamp } of records) {
@@ -45,6 +46,7 @@ export function collectSink<T>(
 ): StreamSink<T, readonly StreamRecord<T>[]> {
 	return {
 		name,
+		deliveryGuarantee: "at-least-once",
 		async write(records, context) {
 			const values: StreamRecord<T>[] = [];
 			for await (const record of records) {

@@ -193,13 +193,10 @@ export function temporalJoinTables<
 					sequence.update(index + 1);
 					probes.put(index, { time, change: input.change });
 				} else versions.put(time, { change: input.change });
-				// Keep late records until the next watermark advances. Keyed timers
-				// at or before the current watermark fire immediately.
+				// At the largest timestamp, only the terminal watermark can advance.
 				const deadline =
-					time <= context.currentWatermark
-						? context.currentWatermark >= Number.MAX_SAFE_INTEGER
-							? Number.POSITIVE_INFINITY
-							: context.currentWatermark + 1
+					context.currentWatermark >= Number.MAX_SAFE_INTEGER
+						? Number.POSITIVE_INFINITY
 						: time;
 				const scheduled = timer.value();
 				if (scheduled === undefined || deadline < scheduled) {

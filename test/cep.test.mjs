@@ -93,14 +93,22 @@ test("CEP followedByAny emits each match per key within the event-time bound", a
 		.within(10);
 
 	const matches = await runPattern(events, pattern);
+	const pairs = matches.map((match) => [
+		match.start?.[0]?.id,
+		match.end?.[0]?.id,
+	]);
 	assert.deepEqual(
-		matches.map((match) => [match.start?.[0]?.id, match.end?.[0]?.id]),
+		pairs.filter(([start]) => start === "start-a"),
 		[
 			["start-a", "end-a1"],
-			["start-b", "end-b"],
 			["start-a", "end-a2"],
 		],
 	);
+	assert.deepEqual(
+		pairs.filter(([start]) => start === "start-b"),
+		[["start-b", "end-b"]],
+	);
+	assert.equal(pairs.length, 3);
 });
 
 test("CEP patterns without within match before the watermark advances", async () => {
@@ -149,6 +157,43 @@ test("CEP patterns without within match before the watermark advances", async ()
 		clearTimeout(timeout);
 	}
 	assert.deepEqual(matches, ["start-end"]);
+});
+
+test("unbounded CEP matches decreasing timestamps in arrival order", async () => {
+	for (const contiguity of ["next", "followedBy", "followedByAny"]) {
+		const environment = new StreamExecutionEnvironment();
+		const matches = [];
+		const pattern = Pattern.begin("start").where(
+			(event) => event.kind === "start",
+		);
+		pattern[contiguity]("end").where((event) => event.kind === "end");
+		environment
+			.fromElements(
+				{ kind: "start", id: "a", at: 100 },
+				{ kind: "end", id: "b", at: 5 },
+				{ kind: "end", id: "c", at: 1 },
+			)
+			.assignTimestampsAndWatermarks(
+				(event) => event.at,
+				WatermarkStrategy.noWatermarks(),
+			)
+			.keyBy(() => "key")
+			.match(pattern)
+			.select((match) => [match.start[0].id, match.end[0].id])
+			.forEach((match) => {
+				matches.push(match);
+			});
+		await environment.execute(`cep-arrival-${contiguity}`);
+		assert.deepEqual(
+			matches,
+			contiguity === "followedByAny"
+				? [
+						["a", "b"],
+						["a", "c"],
+					]
+				: [["a", "b"]],
+		);
+	}
 });
 
 test("CEP within excludes events at the exact deadline", async () => {
@@ -223,6 +268,46 @@ test("CEP processes out-of-order input in event-time order", async () => {
 	assert.deepEqual(matches, [{ start: "start", end: "end" }]);
 });
 
+test("unbounded event-time CEP orders records and keeps partial matches across watermarks", async () => {
+	const environment = new StreamExecutionEnvironment();
+	const matches = [];
+	const strategy = WatermarkStrategy.forGenerator(() => ({
+		onEvent(event, timestamp, output) {
+			if (event.kind === "watermark") output.emitWatermark(timestamp);
+		},
+		onPeriodicEmit() {},
+	}));
+	environment
+		.fromElements(
+			{ kind: "end", id: "first-end", at: 105 },
+			{ kind: "start", id: "start", at: 100 },
+			{ kind: "end", id: "same-time-end", at: 105 },
+			{ kind: "watermark", at: 105 },
+			{ kind: "start", id: "late-start", at: 103 },
+			{ kind: "end", id: "later-end", at: 1_000_000 },
+			{ kind: "watermark", at: 1_000_000 },
+		)
+		.assignTimestampsAndWatermarks((event) => event.at, strategy)
+		.keyBy(() => "key")
+		.match(
+			Pattern.begin("start")
+				.where((event) => event.kind === "start")
+				.followedByAny("end")
+				.where((event) => event.kind === "end")
+				.inEventTime(),
+		)
+		.select((match) => [match.start[0].id, match.end[0].id])
+		.forEach((match) => {
+			matches.push(match);
+		});
+	await environment.execute("cep-unbounded-event-time");
+	assert.deepEqual(matches, [
+		["start", "first-end"],
+		["start", "same-time-end"],
+		["start", "later-end"],
+	]);
+});
+
 test("CEP DataStream match treats input records as one key", async () => {
 	const env = new StreamExecutionEnvironment();
 	const matches = [];
@@ -252,22 +337,26 @@ test("CEP DataStream match treats input records as one key", async () => {
 	assert.deepEqual(matches, [["a", "b"]]);
 });
 
-test("CEP requires event timestamps for bounded patterns", async () => {
-	const env = new StreamExecutionEnvironment();
-	env
-		.fromElements({ account: "a", kind: "start" })
-		.keyBy((event) => event.account)
-		.match(Pattern.begin("start").within(1))
-		.select((match) => match)
-		.forEach(() => {});
-
-	await assert.rejects(
-		env.execute("cep-timestamp-required"),
-		/timestamped records/,
-	);
+test("CEP requires event timestamps for event-time patterns", async () => {
+	for (const pattern of [
+		Pattern.begin("start").within(1),
+		Pattern.begin("start").inEventTime(),
+	]) {
+		const env = new StreamExecutionEnvironment();
+		env
+			.fromElements({ account: "a", kind: "start" })
+			.keyBy((event) => event.account)
+			.match(pattern)
+			.select((match) => match)
+			.forEach(() => {});
+		await assert.rejects(
+			env.execute("cep-timestamp-required"),
+			/timestamped records/,
+		);
+	}
 });
 
-test("CEP partial matches survive savepoint restore", async () => {
+async function checkCepSavepoint(mode) {
 	let firstRecordReady;
 	const started = new Promise((resolve) => {
 		firstRecordReady = resolve;
@@ -276,8 +365,9 @@ test("CEP partial matches survive savepoint restore", async () => {
 	const pattern = Pattern.begin("start")
 		.where((event) => event.kind === "start")
 		.followedBy("end")
-		.where((event) => event.kind === "end")
-		.within(10);
+		.where((event) => event.kind === "end");
+	if (mode === "bounded") pattern.within(10);
+	else pattern.inEventTime();
 	const createSource = () => {
 		const restoredExecutions = new Set();
 		return {
@@ -299,12 +389,28 @@ test("CEP partial matches survive savepoint restore", async () => {
 					];
 				}
 				return (async function* () {
-					firstRecordReady();
 					yield {
 						kind: "record",
-						value: { account: "a", kind: "start", id: "start", timestamp: 100 },
+						value: {
+							account: "a",
+							kind: "start",
+							id: "start",
+							timestamp: 100,
+						},
 						timestamp: 100,
 					};
+					yield { kind: "watermark", timestamp: 100 };
+					yield {
+						kind: "record",
+						value: {
+							account: "a",
+							kind: "noise",
+							id: "waiting",
+							timestamp: 102,
+						},
+						timestamp: 102,
+					};
+					firstRecordReady();
 					await new Promise((resolve) => {
 						context.signal.addEventListener("abort", resolve, { once: true });
 					});
@@ -340,6 +446,9 @@ test("CEP partial matches survive savepoint restore", async () => {
 	const running = first.submit("cep-savepoint");
 	await started;
 	assert.equal(await running.triggerSavepoint("memory://cep"), "memory://cep");
+	const saved = savedEventIds(savepoints.get("memory://cep")?.operators);
+	assert.ok(saved.has("start"));
+	assert.ok(saved.has("waiting"));
 	running.cancel(new Error("CEP savepoint captured"));
 	await assert.rejects(running.completion, /CEP savepoint captured/);
 
@@ -358,7 +467,12 @@ test("CEP partial matches survive savepoint restore", async () => {
 	await restored.execute("cep-savepoint");
 
 	assert.deepEqual(restoredMatches, [{ start: "start", end: "end" }]);
-});
+}
+
+for (const mode of ["bounded", "event-time"]) {
+	test(`CEP ${mode} partial matches and pending events survive savepoint restore`, () =>
+		checkCepSavepoint(mode));
+}
 
 /** Collects the `id` of every event held anywhere in saved state. */
 function savedEventIds(value, ids = new Set()) {
@@ -456,6 +570,13 @@ test("CEP pattern builders validate names, conditions, and intervals", () => {
 	const pattern = Pattern.begin("start").where(() => true);
 	const snapshot = pattern.compile();
 	pattern.next("end").where(() => true);
+	pattern.inEventTime();
+	assert.equal(snapshot.timeDomain, undefined);
+	assert.equal(pattern.compile().timeDomain, "event-time");
+	assert.equal(
+		Pattern.begin("start").within(10).compile().timeDomain,
+		undefined,
+	);
 	assert.deepEqual(
 		snapshot.stages.map((stage) => stage.name),
 		["start"],
@@ -491,7 +612,7 @@ test("CEP emits one-stage matches and validates bounded event timestamps", async
 	);
 });
 
-test("CEP preserves followedBy state across older timestamps and clears next state", async () => {
+test("unbounded CEP restores partial matches and applies arrival contiguity", async () => {
 	const partial = {
 		nextStage: 1,
 		events: { start: [{ id: "start" }] },
@@ -502,17 +623,20 @@ test("CEP preserves followedBy state across older timestamps and clears next sta
 		Pattern.begin("start")
 			.where(({ id }) => id === "start")
 			.followedBy("end")
-			.where(() => true),
+			.where(({ id }) => id === "end"),
 	);
 	relaxed.saved.update([partial]);
 	await relaxed.processElement({ id: "older" }, 5);
 	assert.deepEqual(relaxed.saved.value().partialMatches, [partial]);
+	await relaxed.processElement({ id: "end" }, 4);
+	assert.deepEqual(relaxed.matches, [[["start"], ["end"]]]);
+	assert.equal(relaxed.saved.value(), undefined);
 
 	const strict = patternHarness(
 		Pattern.begin("start")
 			.where(({ id }) => id === "start")
 			.next("end")
-			.where(() => true),
+			.where(({ id }) => id === "end"),
 	);
 	strict.saved.update([partial]);
 	await strict.processElement({ id: "older" }, 5);

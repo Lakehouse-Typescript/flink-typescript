@@ -12,7 +12,8 @@ import {
 /**
  * The key encoder as it was at commit 361c51b. Key tokens are persisted in
  * checkpoints and savepoints and compared across worker processes, so the
- * current encoder must produce exactly these tokens.
+ * current encoder preserves these tokens except for a single-hole array,
+ * which previously collided with an empty array.
  */
 function referenceToken(value) {
 	return referenceEncode(value, new Set());
@@ -48,6 +49,7 @@ function referenceEncode(key, ancestors) {
 	ancestors.add(key);
 	try {
 		if (Array.isArray(key)) {
+			if (key.length === 1 && !(0 in key)) return "array:[hole]";
 			return `array:[${key.map((item) => referenceEncode(item, ancestors)).join(",")}]`;
 		}
 		if (key instanceof Map) {

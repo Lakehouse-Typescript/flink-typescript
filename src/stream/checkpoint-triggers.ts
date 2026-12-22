@@ -1,3 +1,4 @@
+import { CheckpointExpiredError } from "../error-definitions.js";
 export const checkpointTriggerContext = Symbol("checkpointTriggerContext");
 
 export interface CheckpointTriggerReader {
@@ -44,21 +45,7 @@ export interface CheckpointTriggerOptions {
 	readonly onCheckpointFailure?: (failure: CheckpointFailure) => void;
 }
 
-/** A checkpoint that did not complete within `checkpointTimeoutMs`. */
-export class CheckpointExpiredError extends Error {
-	/** Create the error; the message names the checkpoint and the timeout. */
-	constructor(
-		/** ID of the checkpoint that expired. */
-		readonly checkpointId: bigint,
-		/** The checkpoint timeout in milliseconds. */
-		readonly timeoutMs: number,
-	) {
-		super(
-			`Checkpoint ${checkpointId} expired before completing within ${timeoutMs} ms`,
-		);
-		this.name = "CheckpointExpiredError";
-	}
-}
+export { CheckpointExpiredError } from "../error-definitions.js";
 
 export function validateCheckpointTriggerOptions(
 	options: Pick<

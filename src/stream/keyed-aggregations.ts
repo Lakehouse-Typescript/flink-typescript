@@ -58,7 +58,7 @@ export function keyedReduceSubtask<K, T>(
 	reducerIsSync = false,
 	selectorIsSync = false,
 ): KeyedSubtaskRunner<T, T> {
-	return (taskInput, subtaskIndex, metrics) => {
+	return (taskInput, subtaskIndex, metrics, keysRouted = true) => {
 		const stateKey = checkpointStateKey("operator", nodeId, subtaskIndex);
 		const restored = context.restoredState.get(stateKey);
 		const state: KeyedReduceState<K, T> = new Map();
@@ -96,9 +96,10 @@ export function keyedReduceSubtask<K, T>(
 					if (isStreamWatermarkStatus(element)) return element;
 
 					const record = element as StreamRecord<T>;
-					const key = hasRoutedKey(record)
-						? (routedKeyRequired(record) as K)
-						: (selector(record.value) as K);
+					const key =
+						keysRouted && hasRoutedKey(record)
+							? (routedKeyRequired(record) as K)
+							: (selector(record.value) as K);
 					return reduceSyncRecord(key, record);
 				},
 			);
@@ -116,9 +117,10 @@ export function keyedReduceSubtask<K, T>(
 				if (isStreamWatermarkStatus(element)) return element;
 
 				const record = element as StreamRecord<T>;
-				const selected = hasRoutedKey(record)
-					? (routedKeyRequired(record) as K)
-					: selector(record.value);
+				const selected =
+					keysRouted && hasRoutedKey(record)
+						? (routedKeyRequired(record) as K)
+						: selector(record.value);
 				return isPromiseLike(selected)
 					? Promise.resolve(selected).then((key) => reduceRecord(key, record))
 					: reduceRecord(selected, record);

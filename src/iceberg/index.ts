@@ -23,6 +23,7 @@ export type {
 	LocalIcebergCheckpointedAppendTarget,
 	RestIcebergCheckpointedAppendCatalog,
 	RestIcebergAppendCatalog,
+	RestIcebergAppendTableLoader,
 } from "./sinks.js";
 export {
 	icebergAppendSink,

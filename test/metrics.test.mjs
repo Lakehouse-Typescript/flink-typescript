@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { collectSink, StreamExecutionEnvironment } from "../dist/index.js";
 import {
 	MetricRegistry,
 	createOperatorInputMetrics,
@@ -21,6 +22,34 @@ async function collect(input) {
 async function* from(values) {
 	yield* values;
 }
+
+test("keyed reductions count each input once", async () => {
+	for (const parallelism of [1, 2]) {
+		for (const sync of [false, true]) {
+			const env = new StreamExecutionEnvironment();
+			const keyed = env
+				.fromElements(1, 2, 3, 4)
+				.keyBySync((value) => value % 2)
+				.setParallelism(parallelism);
+			const reduced = sync
+				? keyed.reduceSync((a, b) => a + b)
+				: keyed.reduce((a, b) => a + b);
+			reduced.sinkTo(collectSink());
+			const result = await env.execute();
+			const metrics = result.metrics.filter(({ scope }) =>
+				scope.includes("-Keyed%20Reduce/subtask-"),
+			);
+			assert.equal(metrics.length, parallelism);
+			assert.equal(
+				metrics.reduce(
+					(sum, group) => sum + group.metrics.numRecordsIn.value,
+					0,
+				),
+				4,
+			);
+		}
+	}
+});
 
 test("metric groups register reusable metrics and snapshot values or gauge errors", () => {
 	const registry = new MetricRegistry();

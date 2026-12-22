@@ -72,8 +72,8 @@ export interface EventTimeTimerService {
 	currentWatermark(): number;
 	/**
 	 * Registers a timer that fires once the watermark reaches `timestamp`.
-	 * A timer at or before the current watermark fires right after the
-	 * current call. When the input ends, all remaining timers fire.
+	 * A timer at or before the current watermark fires on the next advancing watermark.
+	 * When the input ends, all remaining timers fire.
 	 *
 	 * @throws RangeError when `timestamp` is not a safe integer.
 	 */
@@ -627,7 +627,6 @@ export function keyedProcessTransform<K, I, O>(
 					stateBackend.clearCurrentKey();
 				}
 				yield* emitted;
-				yield* fireDue(timers.currentWatermark, "event-time");
 			}
 			if (timers.currentWatermark < Number.POSITIVE_INFINITY) {
 				yield* finishEventTime();

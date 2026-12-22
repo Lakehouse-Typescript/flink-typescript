@@ -36,6 +36,8 @@ interface CheckpointAck {
 	readonly barrier: StreamCheckpointBarrier;
 }
 
+type DeferredSinkAck = Pick<CheckpointAck, "sink" | "committable" | "context">;
+
 interface PendingCheckpoint {
 	readonly checkpointId: bigint;
 	readonly acknowledgements: Map<number, CheckpointAck>;
@@ -49,7 +51,10 @@ interface PendingCheckpoint {
 
 export class CheckpointCoordinator {
 	private readonly activeSinks: Set<number>;
-	private readonly committingSinks: ReadonlySet<number>;
+	private readonly deferredSinkCommits = new Map<
+		bigint,
+		Map<number, DeferredSinkAck>
+	>();
 	private readonly pending = new Map<bigint, PendingCheckpoint>();
 	private readonly abortedCheckpointIds = new Set<bigint>();
 	private readonly discardedCheckpointIds = new Set<bigint>();
@@ -105,11 +110,6 @@ export class CheckpointCoordinator {
 			);
 		}
 		this.activeSinks = new Set(sinks.map(({ id }) => id));
-		this.committingSinks = new Set(
-			sinks.flatMap(({ id, commitCheckpoint }) =>
-				commitCheckpoint ? [id] : [],
-			),
-		);
 		this.latestStateKeys = new Set(restored?.states.keys());
 		this.restoredStates = restored?.states;
 		this.lastCompletedCheckpointId = restored?.checkpointId ?? 0n;
@@ -149,7 +149,12 @@ export class CheckpointCoordinator {
 			);
 		}
 		if (this.discardedCheckpointIds.has(barrier.checkpointId)) {
-			// The checkpoint was aborted; a later checkpoint captures this progress.
+			// A late sink may already have staged output for the aborted barrier.
+			this.deferSinkCommit(barrier.checkpointId, {
+				sink,
+				committable,
+				context,
+			});
 			closeCheckpointStreams(barrier.states.values());
 			return;
 		}
@@ -273,50 +278,42 @@ export class CheckpointCoordinator {
 			);
 		}
 		const states = cloneRestoredCheckpointStates(snapshot?.states ?? new Map());
-		if (!snapshot || snapshot.pendingSinkCommits.size === 0) {
+		if (
+			!snapshot ||
+			(snapshot.pendingSinkCommits.size === 0 &&
+				!snapshot.pendingSinkCommitBatches?.length)
+		) {
 			return states;
 		}
 
 		const registrations = new Map(sinks.map((sink) => [sink.id, sink]));
-		const pendingSinkCommits = new Map(snapshot.pendingSinkCommits);
-		const committedStates = new Map<
-			string,
+		for (const batch of [
+			...(snapshot.pendingSinkCommitBatches ?? []),
 			{
-				readonly sink: CheckpointSink;
-				state: unknown;
-			}
-		>();
-		for (const [sinkId, committable] of pendingSinkCommits) {
-			const sink = registrations.get(sinkId);
-			const context = contexts.get(sinkId);
-			if (!sink?.commitCheckpoint || !context) {
-				throw new Error(
-					`Checkpoint ${snapshot.checkpointId} has an unavailable sink commit ` +
-						`for sink ${sinkId}`,
-				);
-			}
+				checkpointId: snapshot.checkpointId,
+				commits: snapshot.pendingSinkCommits,
+			},
+		]) {
 			const barrier: StreamCheckpointBarrier = {
 				kind: "checkpoint",
-				checkpointId: snapshot.checkpointId,
+				checkpointId: batch.checkpointId,
 				states: snapshot.states,
 			};
-			this.throwIfFailed();
-			const state = await sink.commitCheckpoint(barrier, committable, context);
-			if (state !== undefined) {
-				mergeSinkCommitState(committedStates, sink, state);
+			const acknowledgements: CheckpointAck[] = [];
+			for (const [sinkId, committable] of batch.commits) {
+				const sink = registrations.get(sinkId);
+				const context = contexts.get(sinkId);
+				if (!sink?.commitCheckpoint || !context)
+					throw new Error(
+						`Checkpoint ${batch.checkpointId} has an unavailable sink commit for sink ${sinkId}`,
+					);
+				acknowledgements.push({ sink, context, committable, barrier });
 			}
-			pendingSinkCommits.delete(sinkId);
+			await this.commitSinks(acknowledgements, states);
 		}
 
-		for (const [stateKey, committed] of committedStates) {
-			states.set(stateKey, cloneCheckpointState(committed.state));
-		}
-
-		await this.save({
-			...snapshot,
-			states,
-			pendingSinkCommits,
-		});
+		const { pendingSinkCommitBatches: _batches, ...completed } = snapshot;
+		await this.save({ ...completed, states, pendingSinkCommits: new Map() });
 		this.latestStateKeys = new Set(states.keys());
 		this.restoredStates = states;
 		return states;
@@ -324,24 +321,24 @@ export class CheckpointCoordinator {
 
 	/**
 	 * Discards a pending checkpoint that will not complete, so the next
-	 * checkpoint can complete instead. A checkpoint is only discarded while no
-	 * snapshot write has started and no active sink stages commits; otherwise
-	 * discarding could drop staged output, so it stays pending and this
-	 * returns false.
+	 * checkpoint can complete instead. Staged sink output is carried to the
+	 * next successful checkpoint, retaining its original checkpoint ID.
+	 * A checkpoint that has started completion cannot be discarded.
 	 */
 	async abortCheckpoint(checkpointId: bigint): Promise<boolean> {
 		if (
 			this.failed ||
 			checkpointId <= this.lastCompletedCheckpointId ||
 			this.discardedCheckpointIds.has(checkpointId) ||
-			this.pending.get(checkpointId)?.processing ||
-			[...this.activeSinks].some((sinkId) => this.committingSinks.has(sinkId))
+			this.pending.get(checkpointId)?.processing
 		) {
 			return false;
 		}
 		const pending = this.pending.get(checkpointId);
-		for (const ack of pending?.acknowledgements.values() ?? [])
+		for (const ack of pending?.acknowledgements.values() ?? []) {
+			this.deferSinkCommit(checkpointId, ack);
 			closeCheckpointStreams(ack.barrier.states.values());
+		}
 		this.discardedCheckpointIds.add(checkpointId);
 		this.pending.delete(checkpointId);
 		pending?.resolve();
@@ -350,6 +347,24 @@ export class CheckpointCoordinator {
 		}
 		await this.notifyCheckpointAborted(checkpointId);
 		return true;
+	}
+
+	private deferSinkCommit(checkpointId: bigint, ack: DeferredSinkAck): void {
+		if (!ack.sink.commitCheckpoint) return;
+		let batch = this.deferredSinkCommits.get(checkpointId);
+		if (!batch) {
+			batch = new Map();
+			this.deferredSinkCommits.set(checkpointId, batch);
+		}
+		if (batch.has(ack.sink.id))
+			throw new Error(
+				`Sink ${ack.sink.id} acknowledged checkpoint ${checkpointId} twice`,
+			);
+		batch.set(ack.sink.id, {
+			sink: ack.sink,
+			context: ack.context,
+			committable: cloneCheckpointState(ack.committable),
+		});
 	}
 
 	private nextCheckpointToComplete(): bigint {
@@ -384,13 +399,16 @@ export class CheckpointCoordinator {
 	private async complete(pending: PendingCheckpoint): Promise<void> {
 		let checkpointCommitted = false;
 		const acknowledgements = [...pending.acknowledgements.values()];
+		const deferred = [...this.deferredSinkCommits]
+			.filter(([id]) => id < pending.checkpointId)
+			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 		try {
 			let checkpointStates = mergeCheckpointStates(
 				...acknowledgements.map(({ barrier }) => barrier.states),
 			);
-			const sinksCommit = acknowledgements.some(
-				({ sink }) => sink.commitCheckpoint,
-			);
+			const sinksCommit =
+				deferred.length > 0 ||
+				acknowledgements.some(({ sink }) => sink.commitCheckpoint);
 			if (sinksCommit) {
 				checkpointStates = new Map(
 					(
@@ -414,7 +432,7 @@ export class CheckpointCoordinator {
 				}
 			}
 
-			const prepared: StreamCheckpointSnapshot = {
+			const base: StreamCheckpointSnapshot = {
 				jobName: this.jobName,
 				graphSignature: this.graphSignature,
 				checkpointId: pending.checkpointId,
@@ -424,21 +442,44 @@ export class CheckpointCoordinator {
 					workerGroupWorkerCount: this.workerGroupWorkerCount,
 				}),
 			};
+			const prepared: StreamCheckpointSnapshot = {
+				...base,
+				...(deferred.length > 0 && {
+					pendingSinkCommitBatches: deferred.map(([checkpointId, acks]) => ({
+						checkpointId,
+						commits: new Map(
+							[...acks].map(([id, ack]) => [id, ack.committable]),
+						),
+					})),
+				}),
+			};
 			// A prepared snapshot only matters when sinks have commits to replay.
 			// The detached state values stay unchanged between saves. Sink commits
 			// replace their entries with new copies.
-			const encoding: CheckpointEncodingCache | undefined =
-				pendingSinkCommits.size > 0 ? new Map() : undefined;
-			if (pendingSinkCommits.size > 0) {
+			const encoding: CheckpointEncodingCache | undefined = sinksCommit
+				? new Map()
+				: undefined;
+			if (sinksCommit) {
 				this.throwIfFailed();
 				pending.preparedSnapshotWriteStarted = true;
 				await this.save(prepared, encoding);
 				this.throwIfFailed();
+				for (const [checkpointId, acks] of deferred) {
+					const barrier: StreamCheckpointBarrier = {
+						kind: "checkpoint",
+						checkpointId,
+						states,
+					};
+					await this.commitSinks(
+						[...acks.values()].map((ack) => ({ ...ack, barrier })),
+						states,
+					);
+				}
 				await this.commitSinks(acknowledgements, states);
 			}
 
 			const completed: StreamCheckpointSnapshot = {
-				...prepared,
+				...base,
 				states,
 				pendingSinkCommits: new Map(),
 			};
@@ -446,6 +487,8 @@ export class CheckpointCoordinator {
 			pending.finalSnapshotWriteStarted = true;
 			await this.save(completed, encoding);
 			checkpointCommitted = true;
+			for (const [checkpointId] of deferred)
+				this.deferredSinkCommits.delete(checkpointId);
 			this.recordCompletedCheckpoint(
 				pending.checkpointId,
 				states,

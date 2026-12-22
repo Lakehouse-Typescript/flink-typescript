@@ -1,4 +1,5 @@
 import type { DataStream } from "./data-stream.js";
+import type { StreamCollector } from "./keyed-process-function.js";
 import type { KeyedStream } from "./keyed-stream.js";
 import {
 	keyedValueToken,
@@ -48,7 +49,7 @@ export function updatingSessions(
 				rows = context.getMapState(rowsDescriptor);
 				sessions = context.getState(sessionsDescriptor);
 			},
-			processElement(event, context) {
+			processElement(event, context, output) {
 				const saved = sessions.value();
 				if (saved && saved.gap !== gap)
 					throw new TableQueryError("Restored session has a different gap");
@@ -96,8 +97,15 @@ export function updatingSessions(
 					rows.remove(token);
 					next = rebuildSessions(rows, gap);
 				}
-				updateTimers(windows, next, context.timerService());
-				if (next.length) sessions.update({ gap, windows: next });
+				const open: TimeWindow[] = [];
+				for (const window of next) {
+					// A retraction can split a session into windows already due.
+					if (window.end - 1 <= context.currentWatermark)
+						emitSession(rows, window, output);
+					else open.push(window);
+				}
+				updateTimers(windows, open, context.timerService());
+				if (open.length) sessions.update({ gap, windows: open });
 				else sessions.clear();
 			},
 			onTimer(timestamp, _context, output) {
@@ -107,20 +115,7 @@ export function updatingSessions(
 					throw new TableQueryError("Restored session has a different gap");
 				const window = saved.windows.find(({ end }) => end - 1 === timestamp);
 				if (!window) return;
-				for (const [token, entry] of rows.entries()) {
-					if (
-						entry.event.timestamp < window.start ||
-						entry.event.timestamp >= window.end
-					)
-						continue;
-					rows.remove(token);
-					for (let index = 0; index < entry.count; index++)
-						output.collect({
-							...entry.event,
-							change: { kind: "insert", row: entry.event.change.row },
-							bounds: window,
-						});
-				}
+				emitSession(rows, window, output);
 				const remaining = saved.windows.filter(
 					(item) => item.end !== window.end,
 				);
@@ -129,6 +124,27 @@ export function updatingSessions(
 			},
 		};
 	}, "Updating SQL Session Assignments");
+}
+
+function emitSession(
+	rows: MapState<string, SessionRow>,
+	window: TimeWindow,
+	output: StreamCollector<WindowEvent>,
+): void {
+	for (const [token, entry] of rows.entries()) {
+		if (
+			entry.event.timestamp < window.start ||
+			entry.event.timestamp >= window.end
+		)
+			continue;
+		rows.remove(token);
+		for (let index = 0; index < entry.count; index++)
+			output.collect({
+				...entry.event,
+				change: { kind: "insert", row: entry.event.change.row },
+				bounds: window,
+			});
+	}
 }
 
 function addSession(

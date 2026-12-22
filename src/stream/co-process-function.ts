@@ -70,6 +70,7 @@ export interface CoProcessTimerService {
 	currentWatermark(): number;
 	/**
 	 * Registers a timer that fires once the watermark reaches `timestamp`.
+	 * A timer at or before the current watermark fires on the next advancing watermark.
 	 * When the input ends, all remaining event-time timers fire.
 	 *
 	 * @throws RangeError when `timestamp` is not a safe integer.
@@ -694,7 +695,6 @@ export function coProcessTransform<IN1, IN2, OUT>(
 					);
 				}
 				yield* emitted;
-				yield* fireDue(timers.currentWatermark, "event-time");
 			}
 
 			if (timers.currentWatermark < Number.POSITIVE_INFINITY) {

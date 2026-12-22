@@ -36,6 +36,8 @@ import {
 
 /** Default time between SIGTERM and SIGKILL for a worker that will not stop. */
 export const DEFAULT_WORKER_KILL_TIMEOUT_MS = 5_000;
+const defaultHeartbeatIntervalMs = 5_000;
+const defaultHeartbeatTimeoutMs = 30_000;
 
 /**
  * Options for {@link submitJobModule} and {@link submitWorkerGroup}.
@@ -55,12 +57,18 @@ export interface WorkerProcessOptions
 	 * commits and source split requests. Defaults to five minutes.
 	 */
 	readonly requestTimeoutMs?: number;
+	/** Local group heartbeat interval in milliseconds. Defaults to 5 seconds. */
+	readonly heartbeatIntervalMs?: number;
+	/** Maximum silence for a local group worker. Defaults to 30 seconds. */
+	readonly heartbeatTimeoutMs?: number;
 }
 
 interface ResolvedWorkerProcessOptions {
 	readonly cancelTimeoutMs: number;
 	readonly killTimeoutMs: number;
 	readonly requestTimeoutMs: number;
+	readonly heartbeatIntervalMs: number;
+	readonly heartbeatTimeoutMs: number;
 }
 
 interface PendingSavepoint {
@@ -122,7 +130,9 @@ export class RunningWorkerJob {
 		});
 
 		if (signal) {
-			const abort = () => this.cancel(signal.reason);
+			const abort = () => {
+				void this.cancel(signal.reason);
+			};
 			this.abortListener = () => signal.removeEventListener("abort", abort);
 			if (signal.aborted) abort();
 			else signal.addEventListener("abort", abort, { once: true });
@@ -133,11 +143,15 @@ export class RunningWorkerJob {
 	 * Ask the job to stop. A worker that has not exited within the cancel
 	 * timeout receives SIGTERM, then SIGKILL after the kill timeout.
 	 */
-	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
-		if (this.settled) return;
+	cancel(
+		reason: unknown = new Error("Stream execution cancelled"),
+	): Promise<void> {
+		void this.completion.catch(() => {});
+		if (this.settled) return waitForChildExit(this.child);
 		this.exchangeCoordinator.close(asError(reason));
 		this.send({ type: "cancel", reason: describeReason(reason) });
 		this.termination.schedule(describeReason(reason));
+		return waitForChildExit(this.child);
 	}
 
 	/** Fail the job immediately and kill its process. */
@@ -290,7 +304,12 @@ class WorkerGroupAttempt {
 			(child) => new ChildTermination(child, settings),
 		);
 		for (const [workerIndex, child] of children.entries()) {
-			this.attachChild(workerIndex, child, this.terminations[workerIndex]!);
+			this.attachChild(
+				workerIndex,
+				child,
+				this.terminations[workerIndex]!,
+				settings,
+			);
 		}
 		if (signal) {
 			const abort = () => this.cancel(signal.reason);
@@ -339,8 +358,29 @@ class WorkerGroupAttempt {
 		workerIndex: number,
 		child: ChildProcess,
 		termination: ChildTermination,
+		settings: ResolvedWorkerProcessOptions,
 	): void {
 		let completed = false;
+		let ready = false;
+		let lastMessageAt = Date.now();
+		const heartbeat = setInterval(() => {
+			if (
+				ready &&
+				!completed &&
+				Date.now() - lastMessageAt >= settings.heartbeatTimeoutMs
+			) {
+				clearInterval(heartbeat);
+				this.coordinator.failWorker(
+					workerIndex,
+					new Error(
+						`Worker ${workerIndex} sent no heartbeat or messages for ${settings.heartbeatTimeoutMs} ms`,
+					),
+				);
+			}
+		}, settings.heartbeatIntervalMs);
+		heartbeat.unref();
+		const stopHeartbeat = () => clearInterval(heartbeat);
+		void this.completion.then(stopHeartbeat, stopHeartbeat);
 		this.coordinator.attachWorker(workerIndex, {
 			send: (message) => sendWorkerMessage(child, message),
 			close: (error) => {
@@ -351,6 +391,8 @@ class WorkerGroupAttempt {
 			},
 		});
 		child.on("message", (message: WorkerMessage) => {
+			lastMessageAt = Date.now();
+			if (message?.type === "ready") ready = true;
 			if (message?.type === "completed") completed = true;
 			this.coordinator.receive(workerIndex, message);
 		});
@@ -359,6 +401,7 @@ class WorkerGroupAttempt {
 		);
 		// "close" follows the last IPC message, unlike "exit".
 		child.on("close", (code, signalName) => {
+			stopHeartbeat();
 			if (completed) return;
 			this.coordinator.failWorker(
 				workerIndex,
@@ -375,6 +418,7 @@ export class RunningWorkerGroup {
 	private stopped = false;
 	private readonly stopping = new AbortController();
 	private readonly recoveryStore = new WorkerRecoveryStore();
+	private children: readonly ChildProcess[];
 
 	/** @internal Use submitWorkerGroup to enable process relaunches. */
 	constructor(
@@ -384,6 +428,7 @@ export class RunningWorkerGroup {
 		private readonly options: Omit<WorkerProcessOptions, "signal"> = {},
 		private readonly spawn?: () => readonly ChildProcess[],
 	) {
+		this.children = children;
 		this.attempt = new WorkerGroupAttempt(children, workers, signal, options, {
 			recoveryStore: this.recoveryStore,
 		});
@@ -392,10 +437,14 @@ export class RunningWorkerGroup {
 		);
 	}
 
-	cancel(reason: unknown = new Error("Stream execution cancelled")): void {
+	cancel(
+		reason: unknown = new Error("Stream execution cancelled"),
+	): Promise<void> {
 		this.stopped = true;
 		this.stopping.abort(reason);
 		this.attempt.cancel(reason);
+		void this.completion.catch(() => {});
+		return Promise.all(this.children.map(waitForChildExit)).then(() => {});
 	}
 
 	close(reason: unknown = new Error("Worker group closed")): void {
@@ -441,6 +490,7 @@ export class RunningWorkerGroup {
 				);
 				if (this.stopped) throw error;
 				children = this.spawn();
+				this.children = children;
 				this.attempt = new WorkerGroupAttempt(
 					children,
 					this.workers,
@@ -705,6 +755,8 @@ function forkWorker(
 	const childSettings: WorkerProcessSettings = {
 		requestTimeoutMs: settings.requestTimeoutMs,
 		orphanTimeoutMs: settings.cancelTimeoutMs + settings.killTimeoutMs,
+		parentProcessId: process.pid,
+		heartbeatIntervalMs: settings.heartbeatIntervalMs,
 	};
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
@@ -752,7 +804,21 @@ function workerExecArguments(args: readonly string[]): string[] {
 function resolveWorkerProcessOptions(
 	options: Omit<WorkerProcessOptions, "signal">,
 ): ResolvedWorkerProcessOptions {
+	const heartbeatIntervalMs = resolveTimeoutMs(
+		options.heartbeatIntervalMs,
+		defaultHeartbeatIntervalMs,
+		"Worker heartbeat interval",
+	);
+	const heartbeatTimeoutMs = resolveTimeoutMs(
+		options.heartbeatTimeoutMs,
+		Math.max(defaultHeartbeatTimeoutMs, heartbeatIntervalMs * 2),
+		"Worker heartbeat timeout",
+	);
+	if (heartbeatTimeoutMs <= heartbeatIntervalMs)
+		throw new RangeError("Worker heartbeat timeout must exceed its interval");
 	return {
+		heartbeatIntervalMs,
+		heartbeatTimeoutMs,
 		cancelTimeoutMs: resolveTimeoutMs(
 			options.cancelTimeoutMs,
 			DEFAULT_WORKER_CANCEL_TIMEOUT_MS,

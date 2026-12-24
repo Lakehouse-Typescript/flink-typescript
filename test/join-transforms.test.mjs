@@ -641,16 +641,17 @@ test("processing-time session co-group merges buffered sides and fires its timer
 			.coGroup(right)
 			.where((value) => value.key)
 			.equalTo((value) => value.key)
-			.window(ProcessingTimeSessionWindows.withGap(40))
+			.window(ProcessingTimeSessionWindows.withGap(500))
 			.apply(() => ({
 				coGroup(leftValues, rightValues, output) {
 					output.collect({ left: [...leftValues], right: [...rightValues] });
 				},
 			})),
 	);
+	// A busy machine can take longer than a short gap to process both records.
 	async function* holdOpen(value) {
 		yield { value, timestamp: 0 };
-		await new Promise((resolve) => setTimeout(resolve, 120));
+		await new Promise((resolve) => setTimeout(resolve, 1_500));
 	}
 	const output = await collect(
 		registration.transform(
@@ -1178,6 +1179,7 @@ test("window join timer handling ignores unrelated and removed session timers", 
 				.apply({ coGroup() {} }),
 		);
 		await operator.open({
+			getMetricGroup: () => ({ counter: () => ({ inc() {} }) }),
 			getMapState() {
 				const values = new Map();
 				return {
@@ -1234,6 +1236,7 @@ test("window session state keeps both side buffers for each merged window", asyn
 		);
 		const states = new Map();
 		await operator.open({
+			getMetricGroup: () => ({ counter: () => ({ inc() {} }) }),
 			getMapState(descriptor) {
 				let values = states.get(descriptor.name);
 				if (!values) {

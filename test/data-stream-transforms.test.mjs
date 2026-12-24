@@ -212,10 +212,10 @@ test("timestamp assignment and watermark generation validate and restore state",
 			context(),
 		),
 	);
+	// The generator replaces event time, so it drops the upstream watermark 8.
 	assert.deepEqual(output, [
 		{ value: "a", timestamp: 10 },
 		{ kind: "watermark", timestamp: 7 },
-		{ kind: "watermark", timestamp: 8 },
 		{ value: "b", timestamp: 12 },
 		{ kind: "watermark", timestamp: 9 },
 		sideOutput,

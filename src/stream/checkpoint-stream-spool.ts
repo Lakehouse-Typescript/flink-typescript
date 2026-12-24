@@ -12,6 +12,8 @@ import { openCheckpointStream } from "./checkpoint-stream-format.js";
 import { deferCheckpointStream } from "./checkpoint-deferred.js";
 import type { StreamCheckpointBarrier } from "./types.js";
 
+export const checkpointStreamDirectoryPrefix = "flink-checkpoint-stream-";
+
 export interface TransferredCheckpointState {
 	readonly transferId: string;
 	readonly root: Uint8Array;
@@ -26,6 +28,9 @@ export type TransferredCheckpointBarrier = StreamCheckpointBarrier & {
 export class CheckpointStreamSpool {
 	private directory: string | undefined;
 	private closed = false;
+
+	/** Keeps the parts below `root`, or in the system's temporary directory. */
+	constructor(private readonly root?: string) {}
 
 	/** Opens a replayable recovery view, retained until the spool closes. */
 	defer(state: TransferredCheckpointState): unknown {
@@ -53,7 +58,7 @@ export class CheckpointStreamSpool {
 		validateTransfer(transferId, digest);
 		if (contentDigest(bytes) !== digest)
 			throw new Error("Invalid checkpoint part digest");
-		this.directory ??= mkdtempSync(join(tmpdir(), "flink-checkpoint-stream-"));
+		this.directory ??= this.createDirectory();
 		const directory = join(this.directory, transferId);
 		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const temporary = join(directory, `${digest}.${randomUUID()}.tmp`);
@@ -70,6 +75,13 @@ export class CheckpointStreamSpool {
 		} finally {
 			await rm(temporary, { force: true });
 		}
+	}
+
+	private createDirectory(): string {
+		if (this.root) mkdirSync(this.root, { recursive: true, mode: 0o700 });
+		return mkdtempSync(
+			join(this.root ?? tmpdir(), checkpointStreamDirectoryPrefix),
+		);
 	}
 
 	open(

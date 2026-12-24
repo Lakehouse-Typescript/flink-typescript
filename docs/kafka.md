@@ -87,8 +87,8 @@ the new ownership. Keep the source UID stable across restores.
 The admin client resolves starting offsets before readers open. This includes
 partitions that have yet to emit a record, so their positions are saved in
 checkpoints. The client needs permission to read topic offsets and the group's
-committed offsets. Newly discovered partitions start at the earliest retained
-offset. During a fresh start, the source retries temporary group coordinator
+committed offsets. Partitions created while the job runs start at the earliest
+retained offset, whatever `fromBeginning` says. During a fresh start, the source retries temporary group coordinator
 errors up to six times with increasing delays. Cancelling the job stops the
 retry wait.
 
@@ -137,6 +137,12 @@ from a partition, it keeps its own position there: after a rebalance or a
 consumer restart, it seeks the partition back to its next unread record
 ([details](#rebalances-and-consumer-crashes)).
 
+That position can stop existing, for example when the topic was deleted and
+created again. The broker then rejects it, and KafkaJS reads from its own
+default offset. The source logs the reset with `console.warn` and continues
+from there. It needs a consumer with `on()` and batches with `fetchedOffset`,
+which KafkaJS has, to tell a reset from records it has already read.
+
 ### Offset commits
 
 When a checkpoint completes, the source commits the offsets captured by that
@@ -180,13 +186,16 @@ source listens for both events from before `run()` until the source closes:
   fails or restarts according to its restart strategy.
 - If KafkaJS restarts the consumer, the source keeps running. The restarted
   consumer rejoins its group, and the source seeks each partition as after a
-  rebalance.
+  rebalance. Partitions that watermark alignment had paused are paused again.
+- If a heartbeat fails while the source reads a batch, KafkaJS gets the error
+  back, so it can retry, rejoin, or restart as for its own calls.
 
 A consumer client other than KafkaJS reports crashes and rejoins by
 implementing the optional `on(eventName, listener)` method of
 `KafkaConsumerClient` for `'consumer.crash'` and `'consumer.group_join'`. It
 returns a function that removes the listener. Without `on`, the source cannot
-observe crashes that `run()` does not report, or seek after a rebalance.
+observe crashes that `run()` does not report, or seek after a rebalance, so a
+failed heartbeat other than a rebalance fails the source.
 
 ## Write to a topic
 
@@ -218,6 +227,10 @@ const orderSink = kafkaSink<Order>({
 
 orders.sinkTo(orderSink, { deliveryGuarantee: 'at-least-once' });
 ```
+
+Keys, values, and headers can be strings, `Buffer`s, or other `Uint8Array`s.
+A header that is `undefined` is left out. KafkaJS 2 cannot encode a `null`
+header value, so use an empty string or leave the header out.
 
 The connector provides at-least-once delivery. If execution resumes from an
 earlier completed checkpoint, Kafka records accepted after that checkpoint are

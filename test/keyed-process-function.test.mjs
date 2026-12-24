@@ -833,7 +833,8 @@ test("keyed process rejects malformed saved processing timers", async () => {
 	);
 });
 
-test("keyed process rejects a timer that is re-registered while firing", async () => {
+test("keyed process defers a timer re-registered while it fires to the next watermark", async () => {
+	const fired = [];
 	const transform = keyedProcessTransform(
 		({ key }) => key,
 		{
@@ -841,22 +842,56 @@ test("keyed process rejects a timer that is re-registered while firing", async (
 				context.timerService().registerEventTimeTimer(5);
 			},
 			onTimer(timestamp, context) {
+				fired.push([timestamp, context.currentWatermark]);
 				context.timerService().registerEventTimeTimer(timestamp);
 			},
 		},
 		() => 1,
 	);
 
-	await assert.rejects(
-		collect(
-			transform(
-				(async function* () {
-					yield { value: { key: "user" }, timestamp: 1 };
-					yield { kind: "watermark", timestamp: 5 };
-				})(),
-				transformContext(),
-			),
+	await collect(
+		transform(
+			(async function* () {
+				yield { value: { key: "user" }, timestamp: 1 };
+				yield { kind: "watermark", timestamp: 5 };
+				yield { kind: "watermark", timestamp: 6 };
+			})(),
+			transformContext(),
 		),
-		/re-registered event-time timer/u,
 	);
+	assert.deepEqual(fired, [
+		[5, 5],
+		[5, 6],
+		[5, Number.POSITIVE_INFINITY],
+	]);
+});
+
+test("keyed process fires a timer again when another timer registers it in the same advance", async () => {
+	const fired = [];
+	const transform = keyedProcessTransform(
+		({ key }) => key,
+		{
+			processElement(value, context) {
+				context.timerService().registerEventTimeTimer(value.t);
+			},
+			onTimer(timestamp, context) {
+				fired.push(timestamp);
+				if (timestamp === 20 && fired.length === 2)
+					context.timerService().registerEventTimeTimer(10);
+			},
+		},
+		() => 1,
+	);
+
+	await collect(
+		transform(
+			(async function* () {
+				yield { value: { key: "a", t: 10 }, timestamp: 1 };
+				yield { value: { key: "a", t: 20 }, timestamp: 2 };
+				yield { kind: "watermark", timestamp: 100 };
+			})(),
+			transformContext(),
+		),
+	);
+	assert.deepEqual(fired, [10, 20, 10]);
 });

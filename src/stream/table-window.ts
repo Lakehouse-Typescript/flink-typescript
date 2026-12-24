@@ -7,7 +7,7 @@ import {
 	appendWindowRow,
 	assertTableChange,
 	normalizeNumeric,
-	tableAggregateProjection,
+	tableAggregateProjections,
 	type AppendWindowState,
 	type TableAggregate,
 	type TableChange,
@@ -494,9 +494,7 @@ function windowProjections(
 		"__window_aggregate_",
 	);
 	return {
-		aggregates: aggregates.map((projection) =>
-			tableAggregateProjection(projection, projection.alias),
-		),
+		aggregates: tableAggregateProjections(aggregates, query.numericTypes),
 		projections: [...columns],
 	};
 }

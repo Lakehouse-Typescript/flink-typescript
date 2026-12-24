@@ -418,7 +418,7 @@ them. The relay cannot signal processes on other hosts: after
 `cancelTimeoutMs` it fails the group and closes the worker
 connections, and each `runRemoteWorkerModule()` call then rejects.
 
-Relays and workers speak worker network protocol version 3. Until a
+Relays and workers speak worker network protocol version 4. Until a
 worker registers, both sides exchange only small JSON messages; the
 relay decodes structured job data only from registered workers.
 Upgrade relays and workers together: a relay rejects a worker on

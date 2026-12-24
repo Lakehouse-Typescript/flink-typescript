@@ -17,6 +17,7 @@ import {
 	isStreamCheckpointBarrier,
 	isStreamControlElement,
 	isPromiseLike,
+	resumedWatermark,
 } from "./types.js";
 import {
 	checkpointStateKey,
@@ -1172,7 +1173,7 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 		const processingTime = spec.timeDomain === "processing-time";
 		this.currentWatermark = processingTime
 			? Number.NEGATIVE_INFINITY
-			: (restored?.currentWatermark ?? Number.NEGATIVE_INFINITY);
+			: resumedWatermark(restored?.currentWatermark);
 		this.eventTimeWatermark = processingTime
 			? Number.NEGATIVE_INFINITY
 			: this.currentWatermark;

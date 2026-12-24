@@ -3,7 +3,7 @@ import { isSqlDecimal } from "./sql-decimal.js";
 import {
 	aggregateWindowChanges,
 	normalizeNumeric,
-	tableAggregateProjection,
+	tableAggregateProjections,
 	type TableChange,
 } from "./table-aggregation.js";
 import type { TableJoinKey } from "./table-join.js";
@@ -424,8 +424,9 @@ function subqueryRows(
 			const required = projectValues
 				? aggregation.aggregates
 				: (aggregation.havingAggregates ?? []);
-			const aggregates = required.map((item) =>
-				tableAggregateProjection(item, item.alias),
+			const aggregates = tableAggregateProjections(
+				required,
+				subquery.query.numericTypes,
 			);
 			for (const row of aggregateWindowChanges(
 				inserts(),

@@ -454,7 +454,8 @@ test("co-process closes cleanly when an active input is aborted", async () => {
 	assert.equal(closed, 1);
 });
 
-test("co-process rejects timer registration that repeats a timer already fired", async () => {
+test("co-process defers a timer registered again after it fired to the next watermark", async () => {
+	const fired = [];
 	const transform = coProcessTransform(
 		() => ({
 			processElement1(_value, callback) {
@@ -462,18 +463,32 @@ test("co-process rejects timer registration that repeats a timer already fired",
 			},
 			processElement2() {},
 			onTimer(timestamp, callback) {
+				fired.push(timestamp);
 				callback.timerService().registerEventTimeTimer(timestamp === 5 ? 4 : 5);
 			},
 		}),
 		() => 15,
 		"timer-re-registration",
 	);
-	await assert.rejects(
-		collect(
-			transform([from([{ value: "left", timestamp: 1 }]), from([])], context()),
+	await collect(
+		transform(
+			[
+				from([
+					{ value: "left", timestamp: 1 },
+					{ kind: "watermark", timestamp: 10 },
+					{ kind: "watermark", timestamp: 20 },
+				]),
+				from([
+					{ kind: "watermark", timestamp: 10 },
+					{ kind: "watermark", timestamp: 20 },
+				]),
+			],
+			context(),
 		),
-		/re-registered event-time timer 5/u,
 	);
+	// Each advance fires 5, then the 4 that 5 registers; the 5 that 4
+	// registers waits for the next advance instead of looping.
+	assert.deepEqual(fired, [5, 4, 5, 4, 5, 4]);
 });
 
 test("co-process rejects malformed restored snapshots and rescale indices", async () => {

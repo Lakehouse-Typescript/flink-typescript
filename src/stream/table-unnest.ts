@@ -1,3 +1,4 @@
+import { isSqlDecimal } from "./sql-decimal.js";
 import { TableQueryError } from "./table-query-error.js";
 
 export interface SqlUnnestOptions {
@@ -162,7 +163,8 @@ function multiplicity(value: unknown): number {
 }
 
 function isRowValue(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null) return false;
+	if (typeof value !== "object" || value === null || isSqlDecimal(value))
+		return false;
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null;
 }

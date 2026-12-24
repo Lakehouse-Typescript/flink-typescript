@@ -1,5 +1,119 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- A watermark generator after another operator now drops that operator's
+  watermarks and idleness, as in Flink, keeping only the final watermark.
+  Assigning timestamps again therefore no longer marks records late against
+  the earlier watermarks.
+- A timer that `onTimer()` registers again for a timestamp that already fired
+  in the same watermark advance now waits for the next advance instead of
+  failing the job.
+- SQL casts follow Flink: `'yes'`, `'y'`, `'1'`, `'no'`, `'n'`, and `'0'` cast
+  to `BOOLEAN`; strings with a fraction cast to `INT` and `BIGINT` by
+  truncating it; and floating-point values saturate at the integer limits.
+- In SQL regex functions, `.` no longer matches `\r`, U+0085, U+2028, or
+  U+2029, and `\s` matches only ASCII whitespace, as in Java.
+- SQL regex functions reject character class intersections such as
+  `[a-z&&[^b]]` and nesting with negated classes, which gave wrong matches.
+- Casting a SQL timestamp to `STRING` returns `2024-01-31 10:11:12.345`, as in
+  Flink, instead of an ISO 8601 string.
+- `DATE_FORMAT` with the week fields `YYYY` and `ww` follows ISO 8601 weeks.
+- Partitions that `kafkaParallelSource()` finds while a job runs always start
+  at their earliest offset, even with `fromBeginning: false`.
+- Workers use network protocol version 4. Upgrade relays and remote workers
+  together.
+
+### Fixed
+
+#### Checkpoints and workers
+
+- Records staged by a final checkpoint that expired are committed by one more
+  checkpoint instead of being lost, and a source that finished in it does not
+  start over after a failure.
+- A union no longer fails the job when one input is late for an expired
+  checkpoint, or when spilled state of an input that ended is streamed to
+  checkpoint files.
+- Split sources keep their enumerator in checkpoints after reader 0 finishes.
+  Splits assigned later were read twice after a failure.
+- Checkpoints complete while a split reader waits for the first record of a
+  newly assigned split, instead of expiring.
+- Watermark alignment no longer blocks checkpoints of a paused source, which
+  could deadlock the job.
+- Records of one key keep their order when a stream enters a parallel keyed
+  operator, also across workers.
+- The final checkpoint of a worker other than the first starts at once instead
+  of waiting for the next interval, where it could expire.
+- Worker processes that are stopped after a failure no longer leave
+  `flink-checkpoint-stream-*` directories behind.
+
+#### Streams, windows, and state
+
+- When one watermark closes several windows of a key, each window is cleaned up
+  before a later one fires.
+- Windows accept `allowedLateness(Number.MAX_SAFE_INTEGER)`.
+- Window joins and co-groups count late records in `numLateRecordsDropped`.
+- Event-time timers registered while the input ends no longer fire twice with
+  checkpointing enabled.
+- Changing a `MapState` with a TTL while iterating over it works as without a
+  TTL.
+- The final checkpoint no longer waits for the backoff of an `asyncWait()`
+  retry.
+
+#### Connectors
+
+- The Iceberg sink commits rows staged by an expired checkpoint once. A second
+  checkpoint in that state failed the job, also after each restart.
+- Iceberg writers no longer run out of retries by conflicting with each other
+  when `writerParallelism` exceeds the configured `retries`.
+- Iceberg scans of the current table read renamed and added columns by the
+  table's current schema, also before a snapshot with that schema exists.
+- The Kafka source follows KafkaJS to its default offset when the saved offset
+  is out of range, instead of skipping the records there.
+- KafkaJS recovers from failed heartbeats during a batch instead of the source
+  failing.
+- Kafka partitions that watermark alignment paused stay paused after KafkaJS
+  restarts its consumer.
+- The Kafka sink sends `Uint8Array` keys, values, and headers as bytes instead
+  of text such as `104,105`, and leaves out undefined headers.
+
+#### Table API and SQL
+
+- Declared column types carry through joins, set operations, subqueries,
+  `ORDER BY`, `OVER`, and windows. A `DOUBLE` column was divided as an integer
+  there when it held a whole number.
+- `SUM` accepts groups that mix integers and decimals, and stays floating-point
+  for `DOUBLE` columns beyond the safe integer range.
+- Joins and `IN` subqueries match equal `Date` values.
+- `UNNEST` expands an array of decimals into values instead of the decimals'
+  internal fields.
+- `IS DISTINCT FROM` works in a query that also has a scalar subquery.
+- Booleans cast to numeric types.
+- Regex functions free compiled patterns, which could exhaust the regex
+  engine's memory after several thousand distinct patterns.
+- SQL `SUM` and `AVG` add integers exactly beyond the safe integer range,
+  promoting the sum to `bigint`, and accept number and bigint inputs in one
+  group.
+
+#### Other fixes
+
+- Restoring from a savepoint of a finished bounded job no longer restores its
+  final watermark, which made every new record late.
+- Keyed state for keys between -1 and 0, such as `-0.5`, restores after a
+  failure instead of being rejected as legacy negative zero.
+- The Elasticsearch sink sends its buffered documents at each checkpoint, so
+  restoring from that checkpoint does not lose them.
+- A cancelled or restarting job waits for a source read by several operators
+  to finish closing.
+- `asyncWait()` keeps restored in-flight requests within `capacity`, and stops
+  retries at the end of input even when every slot is busy.
+- Heap `MapState` iteration visits only the entries present when it began.
+- Sink `numRecordsIn` no longer counts side outputs that pass the sink by.
+- `triggerSavepoint()` rejects instead of staying pending when a submitted job
+  fails before it starts.
+
 ## 0.4.0 — 2026-12-16
 
 - Add sink delivery guarantee declarations and preflight requests on `sinkTo()`.

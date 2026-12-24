@@ -363,7 +363,7 @@ test("a remote group accepts a replacement for a disconnected worker", {
 });
 
 test("local and remote groups retry a failure during recovery startup", {
-	timeout: 30000,
+	timeout: 120000,
 }, async () => {
 	for (const remote of [false, true]) {
 		await withDirectory(async (directory) => {

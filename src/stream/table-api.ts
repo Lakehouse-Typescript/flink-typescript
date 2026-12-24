@@ -1,6 +1,15 @@
+import {
+	materialize,
+	type MaterializedView,
+	type MaterializedViewOptions,
+} from "./materialized-view.js";
 import { createHash } from "node:crypto";
 import { isSqlDecimal } from "./sql-decimal.js";
-import type { SqlNumericType } from "./table-sql-number.js";
+import {
+	widerSqlNumericType,
+	type SqlColumnTypes,
+	type SqlNumericType,
+} from "./table-sql-number.js";
 import type { DataStream } from "./data-stream.js";
 import type { StreamExecutionEnvironment } from "./execution-environment.js";
 import type { MaybePromise } from "./types.js";
@@ -11,6 +20,7 @@ import {
 	readSqlColumn,
 	readSqlProjection,
 	sqlProjectionColumns,
+	sqlProjectionNumericType,
 	sqlNullCoalesceColumns,
 	sqlAggregationColumns,
 	sqlHasAggregate,
@@ -34,7 +44,7 @@ import type {
 } from "./table-sql.js";
 import {
 	aggregateTable,
-	tableAggregateProjection,
+	tableAggregateProjections,
 } from "./table-aggregation.js";
 import {
 	hasWindowBounds,
@@ -111,6 +121,10 @@ const windowBounds = new WeakMap<object, WindowBounds>();
 const eventTimeColumns = new WeakMap<object, string>();
 const orderedColumns = new WeakMap<object, string>();
 const sqlMultisetColumns = new WeakMap<object, ReadonlySet<string>>();
+const sqlColumnTypes = new WeakMap<
+	object,
+	ReadonlyMap<string, SqlNumericType>
+>();
 const unsafeTemporalFilters = new WeakSet<object>();
 
 function withUnsafeTemporalFilter<Row extends object>(
@@ -761,6 +775,11 @@ export class Table<Row extends object> {
 		return this.stream;
 	}
 
+	/** Attach a checkpointed view that follows inserts, updates and deletes. */
+	materialize(options: MaterializedViewOptions<Row>): MaterializedView<Row> {
+		return materialize(this.toChangelogStream(), options);
+	}
+
 	/** Convert this table to row changes. Append-only rows become inserts. */
 	toChangelogStream(): DataStream<TableChange<Row>> {
 		return (
@@ -834,57 +853,6 @@ interface PlannedSqlTable {
 	readonly columns: readonly string[] | undefined;
 	readonly columnTypes?: ReadonlyMap<string, SqlNumericType>;
 	readonly primaryKey?: readonly string[];
-}
-
-function sqlAggregateNumericType(
-	projection: SqlAggregateProjection,
-	types: ReadonlyMap<string, SqlNumericType> | undefined,
-): SqlNumericType | undefined {
-	if (projection.aggregate === "count") return "BIGINT";
-	if (
-		["stddev_pop", "stddev_samp", "var_pop", "var_samp"].includes(
-			projection.aggregate,
-		)
-	)
-		return "DOUBLE";
-	if (
-		!["sum", "avg", "min", "max", "first_value", "last_value"].includes(
-			projection.aggregate,
-		)
-	)
-		return undefined;
-	return (
-		projection.expression?.numericType?.() ??
-		(projection.column ? types?.get(projection.column) : undefined)
-	);
-}
-
-function sqlOutputColumnTypes(
-	query: ParsedSelectQuery,
-	view: TemporaryView,
-): ReadonlyMap<string, SqlNumericType> {
-	const result = new Map<string, SqlNumericType>();
-	if (query.projections === "*") {
-		for (const [column, type] of view.columnTypes ?? [])
-			result.set(query.join ? `${query.viewAlias}.${column}` : column, type);
-		return result;
-	}
-	for (const projection of query.projections) {
-		if ("star" in projection && projection.star) {
-			for (const [column, type] of view.columnTypes ?? [])
-				result.set(column, type);
-			continue;
-		}
-		const type =
-			"aggregate" in projection
-				? sqlAggregateNumericType(projection, query.numericTypes)
-				: (projection.expression?.numericType?.() ??
-					(!projection.coalesce
-						? query.numericTypes?.get(projection.column)
-						: undefined));
-		if (type) result.set(projection.alias, type);
-	}
-	return result;
 }
 
 function validateSqlOperatorOptions(
@@ -1727,6 +1695,48 @@ function singleTableColumn(column: string, alias: string): string {
 		: column;
 }
 
+/**
+ * Finds the output column for an ORDER BY name that is not one, or adds the
+ * source column to the query's hidden columns with `hideColumn`.
+ */
+function resolveOrderColumnName(
+	column: string,
+	query: ParsedSelectQuery,
+	columns: readonly string[] | undefined,
+	normalize: (column: string) => string,
+	hideColumn: (key: string) => string,
+): string {
+	const source = normalize(column);
+	if (columns?.includes(source)) return source;
+	if (query.projections === "*") {
+		const matches = columns?.filter((name) => name.endsWith(`.${source}`));
+		if (matches?.length === 1) return matches[0]!;
+		if (columns)
+			throw new TableQueryError(
+				`Unknown or ambiguous ORDER BY column ${column}`,
+			);
+		return source;
+	}
+	if (query.sourceLess)
+		throw new TableQueryError(`Unknown ORDER BY column ${column}`);
+	const projection = query.projections.find(
+		(item) =>
+			!("aggregate" in item) &&
+			!item.expression &&
+			!item.coalesce &&
+			!item.star &&
+			normalize(item.column) === source,
+	);
+	if (projection) return projection.alias;
+	const grouped = query.groupBy?.find((key) => normalize(key) === source);
+	const aggregate = query.having || query.projections.some(sqlHasAggregate);
+	if (query.distinct || ((query.groupBy || aggregate) && !grouped))
+		throw new TableQueryError(
+			`ORDER BY column ${column} must be projected or grouped`,
+		);
+	return hideColumn(grouped ?? source);
+}
+
 function orderExpressionGroups(
 	query: ParsedSelectQuery | undefined,
 	columns: readonly string[] | undefined,
@@ -1951,7 +1961,7 @@ export class TableEnvironment {
 			throw new Error(`Temporary view ${name} is already registered`);
 		}
 		let columns = viewColumns(options);
-		const columnTypes = viewColumnTypes(options?.columnTypes, columns);
+		const declaredTypes = viewColumnTypes(options?.columnTypes, columns);
 		const processingTimeColumn = options?.processingTimeColumn;
 		const eventTimeColumn = options?.eventTimeColumn;
 		const orderedColumn = options?.orderedColumn;
@@ -2007,6 +2017,12 @@ export class TableEnvironment {
 				"Temporary views must belong to the same execution environment",
 			);
 		}
+		const columnTypes = new Map([
+			...[...(sqlColumnTypes.get(table) ?? [])].filter(
+				([column]) => !columns || columns.has(column),
+			),
+			...declaredTypes,
+		]);
 		const inheritedTime = eventTimeColumns.get(table);
 		const timeColumn =
 			eventTimeColumn ??
@@ -2090,10 +2106,12 @@ export class TableEnvironment {
 		statement: string,
 		options: SqlQueryOptions = {},
 	): Table<Record<string, unknown>> {
-		return this.planSqlExpression(
+		const { table, columnTypes } = this.planSqlExpression(
 			parseSetExpression(statement, this.sqlGroupingResolver),
 			options,
-		).table;
+		);
+		if (columnTypes?.size) sqlColumnTypes.set(table, columnTypes);
+		return table;
 	}
 
 	private readonly sqlGroupingResolver: SqlGroupingSourceResolver = (
@@ -2196,7 +2214,15 @@ export class TableEnvironment {
 						: expression.all
 							? a.minusAll(b, settings)
 							: a.minus(b, settings);
-			return { table, columns: l.columns };
+			const columnTypes = new Map<string, SqlNumericType>();
+			for (const [index, column] of l.columns.entries()) {
+				const type = widerSqlNumericType(
+					l.columnTypes?.get(column),
+					r.columnTypes?.get(r.columns[index]!),
+				);
+				if (type) columnTypes.set(column, type);
+			}
+			return { table, columns: l.columns, columnTypes };
 		}
 		if (options.set)
 			throw new TableQueryError("Set options require a set operation");
@@ -2236,7 +2262,7 @@ export class TableEnvironment {
 		return {
 			table: result,
 			columns: this.queryOutputColumns(query),
-			columnTypes: sqlOutputColumnTypes(query, this.queryView(query)),
+			columnTypes: this.sqlOutputColumnTypes(query),
 			...(primaryKey && { primaryKey }),
 		};
 	}
@@ -2415,6 +2441,7 @@ export class TableEnvironment {
 			projection: SqlColumnProjection;
 			columns: readonly string[];
 			bindings: Map<string, string>;
+			numericTypes: SqlColumnTypes | undefined;
 		}[] = [];
 		const hiddenGroups = new Map<string, string>();
 		let joinedColumn: ReturnType<SqlGroupingSourceResolver> | undefined;
@@ -2442,7 +2469,12 @@ export class TableEnvironment {
 		const orderBy = spec.orderBy.map((order) => {
 			let column = order.column;
 			if (typeof column === "object") {
-				const { projection, references: inputs, definition } = column;
+				const {
+					projection,
+					references: inputs,
+					definition,
+					numericTypes,
+				} = column;
 				const alias = hiddenAlias(definition);
 				const groupInputs = orderExpressionGroups(
 					query,
@@ -2455,7 +2487,13 @@ export class TableEnvironment {
 					(query?.projections === "*" || groupInputs !== undefined);
 				if (canCompute && !("aggregate" in projection)) {
 					const bindings = new Map<string, string>();
-					computed.push({ alias, projection, columns: inputs, bindings });
+					computed.push({
+						alias,
+						projection,
+						columns: inputs,
+						bindings,
+						numericTypes,
+					});
 					for (const [name, key] of groupInputs ?? []) {
 						let hiddenName = hiddenGroups.get(key);
 						if (!hiddenName) {
@@ -2487,47 +2525,18 @@ export class TableEnvironment {
 					);
 				column = columns[column - 1]!;
 			} else if (!columns?.includes(column) && query) {
-				const source = normalize(column);
-				if (columns?.includes(source)) column = source;
-				else if (query.projections === "*") {
-					const matches = columns?.filter((name) =>
-						name.endsWith(`.${source}`),
-					);
-					if (matches?.length === 1) column = matches[0]!;
-					else if (columns)
-						throw new TableQueryError(
-							`Unknown or ambiguous ORDER BY column ${column}`,
-						);
-					else column = source;
-				} else {
-					if (query.sourceLess)
-						throw new TableQueryError(`Unknown ORDER BY column ${column}`);
-					const projection = query.projections.find(
-						(item) =>
-							!("aggregate" in item) &&
-							!item.expression &&
-							!item.coalesce &&
-							!item.star &&
-							normalize(item.column) === source,
-					);
-					if (projection) column = projection.alias;
-					else {
-						const grouped = query.groupBy?.find(
-							(key) => normalize(key) === source,
-						);
-						const aggregate =
-							query.having || query.projections.some(sqlHasAggregate);
-						if (query.distinct || ((query.groupBy || aggregate) && !grouped))
-							throw new TableQueryError(
-								`ORDER BY column ${column} must be projected or grouped`,
-							);
-						const key = grouped ?? source;
+				column = resolveOrderColumnName(
+					column,
+					query,
+					columns,
+					normalize,
+					(key) => {
 						const alias = hiddenAlias(key);
 						hidden.push({ column: key, alias });
 						references.push(key);
-						column = alias;
-					}
-				}
+						return alias;
+					},
+				);
 			} else if (!columns && query?.projections === "*")
 				column = normalize(column);
 			if (typeof column !== "string")
@@ -2590,6 +2599,19 @@ export class TableEnvironment {
 		};
 		let inputTable = planned.table;
 		if (computed.length) {
+			const local = (name: string) =>
+				input.kind === "select" && !input.query.join
+					? singleTableColumn(name, input.query.viewAlias)
+					: name;
+			// These expressions read output columns, which can hide source columns.
+			const { columnTypes } = planned;
+			for (const { columns: inputs, bindings, numericTypes } of computed)
+				for (const name of inputs)
+					numericTypes?.set(
+						name,
+						columnTypes?.get(bindings.get(name) ?? name) ??
+							columnTypes?.get(local(name)),
+					);
 			inputTable = inputTable.select((row) => {
 				const result = { ...row };
 				for (const {
@@ -2602,21 +2624,18 @@ export class TableEnvironment {
 						throw new TableQueryError(`Duplicate ORDER BY column ${alias}`);
 					const values = { ...row };
 					for (const name of inputs) {
-						const local =
-							input.kind === "select" && !input.query.join
-								? singleTableColumn(name, input.query.viewAlias)
-								: name;
+						const localName = local(name);
 						const binding = bindings.get(name);
 						const value = binding
 							? readSqlColumn(row, binding)
 							: Object.hasOwn(row, name)
 								? readSqlColumn(row, name)
-								: readSqlColumn(row, local);
+								: readSqlColumn(row, localName);
 						if (!Object.hasOwn(values, name)) values[name] = value;
 						if (input.kind === "select" && !input.query.join) {
 							const grouped = input.query.groupBy?.find(
 								(key) =>
-									singleTableColumn(key, input.query.viewAlias) === local,
+									singleTableColumn(key, input.query.viewAlias) === localName,
 							);
 							if (grouped && !Object.hasOwn(values, grouped))
 								values[grouped] = value;
@@ -2674,6 +2693,7 @@ export class TableEnvironment {
 		return {
 			table,
 			columns: columns ?? planned.columns,
+			...(planned.columnTypes && { columnTypes: planned.columnTypes }),
 			...(primaryKey && { primaryKey }),
 		};
 	}
@@ -2768,13 +2788,7 @@ export class TableEnvironment {
 		drainWindowOnEnd = false,
 	): Table<Record<string, unknown>> {
 		const view = viewOverride ?? this.queryView(query);
-		if (query.numericTypes && view.columnTypes) {
-			for (const [column, type] of view.columnTypes) {
-				query.numericTypes.set(column, type);
-				query.numericTypes.set(`${query.viewAlias}.${column}`, type);
-				query.numericTypes.set(`${query.viewName}.${column}`, type);
-			}
-		}
+		this.bindSqlColumnTypes(query, view);
 		if (query.rank) return this.planRankQuery(query, options, view);
 		if (query.rankings || query.qualify)
 			return this.planWindows(query, options, view);
@@ -2902,6 +2916,49 @@ export class TableEnvironment {
 		);
 	}
 
+	/** Gives a query's expressions the declared types of its source columns. */
+	private bindSqlColumnTypes(
+		query: ParsedSelectQuery,
+		root: TemporaryView,
+	): void {
+		const types = query.numericTypes;
+		if (!types) return;
+		const views = this.sqlJoinViews(query, root);
+		for (const [alias, view] of views)
+			for (const [column, type] of view.columnTypes ?? []) {
+				types.set(`${alias}.${column}`, type);
+				if (view === root) types.set(`${query.viewName}.${column}`, type);
+				const ambiguous = [...views.values()].some(
+					(other) =>
+						other !== view &&
+						(other.columns?.has(column) || other.columnTypes?.has(column)),
+				);
+				if (!ambiguous) types.set(column, type);
+			}
+	}
+
+	private sqlOutputColumnTypes(
+		query: ParsedSelectQuery,
+	): ReadonlyMap<string, SqlNumericType> {
+		const result = new Map<string, SqlNumericType>();
+		for (const projection of query.projections === "*"
+			? [undefined]
+			: query.projections) {
+			if (!projection || "star" in projection) {
+				for (const [alias, view] of this.sqlJoinViews(
+					query,
+					this.queryView(query),
+				))
+					for (const [column, type] of view.columnTypes ?? [])
+						result.set(query.join ? `${alias}.${column}` : column, type);
+				continue;
+			}
+			const type = sqlProjectionNumericType(projection, query.numericTypes);
+			if (type) result.set(projection.alias, type);
+		}
+		return result;
+	}
+
 	private planSqlAggregation(
 		table: Table<Record<string, unknown>>,
 		query: ParsedSelectQuery,
@@ -2917,18 +2974,7 @@ export class TableEnvironment {
 			groupBy,
 			query.having?.aggregates ?? [],
 		);
-		const aggregates = parsed.map((projection) => {
-			const aggregate = tableAggregateProjection(projection, projection.alias);
-			const numericType = sqlAggregateNumericType(
-				projection,
-				query.numericTypes,
-			);
-			if (numericType) query.numericTypes?.set(projection.alias, numericType);
-			const inputType =
-				projection.expression?.numericType?.() ??
-				(projection.column && query.numericTypes?.get(projection.column));
-			return inputType ? { ...aggregate, numericType: inputType } : aggregate;
-		});
+		const aggregates = tableAggregateProjections(parsed, query.numericTypes);
 		const { uid, parallelism } = options.aggregate ?? {};
 		const aggregation = {
 			groupBy,
@@ -3074,6 +3120,8 @@ export class TableEnvironment {
 			const navigation = projections.filter(
 				(p): p is SqlOverNavigation => "navigation" in p,
 			);
+			for (const { column, navigation: item } of navigation)
+				query.numericTypes?.set(column, item.numericType());
 			const uid = options.over?.uid;
 			const base =
 				uid === undefined
@@ -3099,7 +3147,7 @@ export class TableEnvironment {
 				const changes =
 					kind === "navigation"
 						? navigationTable(input, navigation, mode, settings)
-						: overTable(input, aggregates, mode, settings);
+						: overTable(input, aggregates, mode, settings, query.numericTypes);
 				table = new Table(
 					this.executionEnvironment,
 					changes.mapSync((change) => change.row),
@@ -3414,6 +3462,11 @@ export class TableEnvironment {
 		validateSqlGroupingDeterminism(subquery.aggregation?.groupingSets, true);
 		const query = subquery.query;
 		const view = this.queryView(query);
+		this.bindSqlColumnTypes(query, view);
+		tableAggregateProjections(
+			subquery.aggregation?.aggregates ?? [],
+			query.numericTypes,
+		);
 		if (query.join) {
 			const views = this.sqlJoinViews(query, view);
 			const table = this.planSqlQuery(query, {}, view);

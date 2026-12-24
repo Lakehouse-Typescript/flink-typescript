@@ -710,18 +710,27 @@ export class DataStream<T> {
 
 	/**
 	 * @internal Generates watermarks from the timestamps records carry,
-	 * without the strategy's timestamp assigner.
+	 * without the strategy's timestamp assigner. Upstream operators'
+	 * watermarks are ignored; `followsSource` keeps the ones a source emits
+	 * when `fromSource()` was given the strategy.
 	 */
 	generateWatermarks(
 		strategy: WatermarkStrategy<T>,
 		name: string,
+		followsSource = false,
 	): DataStream<T> {
 		let nodeId = 0;
 		nodeId = this.environment.addTransform<T, T>(
 			this.nodeId,
 			name,
 			(input, context) =>
-				generateSplitAwareWatermarks(input, context, strategy, nodeId),
+				generateSplitAwareWatermarks(
+					input,
+					context,
+					strategy,
+					nodeId,
+					followsSource,
+				),
 			{
 				parallelizable: true,
 				rescaleState: parallelismStateRescaler(rescaleWatermarkGeneratorState),

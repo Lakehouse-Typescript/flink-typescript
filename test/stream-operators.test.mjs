@@ -666,7 +666,10 @@ test("keyed process validates timers, factories, and restore payloads", async ()
 		/safe integer millisecond timestamps/u,
 	);
 
+	// A timer that registers itself again waits for the next advance, so the
+	// job ends instead of firing it forever.
 	const reRegister = new StreamExecutionEnvironment();
+	let refired = 0;
 	reRegister
 		.fromElements({ key: "a", time: 1 })
 		.assignTimestamps(({ time }) => time)
@@ -676,11 +679,13 @@ test("keyed process validates timers, factories, and restore payloads", async ()
 				context.timerService().registerEventTimeTimer(5);
 			},
 			onTimer(timestamp, context) {
+				refired += 1;
 				context.timerService().registerEventTimeTimer(timestamp);
 			},
 		})
 		.sinkTo(collectSink());
-	await assert.rejects(reRegister.execute(), /re-registered event-time timer/u);
+	await reRegister.execute();
+	assert.equal(refired, 1);
 });
 
 test("keyed process restores ordered timers and validates saved timer buckets", async () => {

@@ -3,6 +3,7 @@ import { mergeCheckpointStates } from "./checkpoint-storage.js";
 import {
 	hasCheckpointStream,
 	materializeCheckpointBarrier,
+	mergedBarrierEnd,
 } from "./checkpoint-pending.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { StreamSinkRegistration } from "./graph.js";
@@ -582,7 +583,8 @@ function recordsWithMetrics<T>(
 						}
 					).kind;
 					if (elementKind !== undefined) {
-						recordInput(element);
+						// Side outputs pass the sink by: it never writes them.
+						if (elementKind !== "side-output") recordInput(element);
 						switch (elementKind) {
 							case "checkpoint":
 								return onCheckpoint(element as StreamCheckpointBarrier).then(
@@ -700,6 +702,7 @@ function parallelCheckpointAcknowledger(
 					states: mergeCheckpointStates(
 						...entries.map(([, entry]) => entry.barrier.states),
 					),
+					...mergedBarrierEnd(entries.map(([, entry]) => entry.barrier)),
 				};
 				const writerCommittables = new Map(
 					entries.map(([index, entry]) => [index, entry.committable]),

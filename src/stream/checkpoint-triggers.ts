@@ -13,6 +13,12 @@ export interface CheckpointLifecycleListener {
 	notifyCheckpointAborted?(checkpointId: bigint): void | PromiseLike<void>;
 }
 
+/** A change to a stored state that its finished task can no longer send. */
+export interface CheckpointStateUpdate {
+	readonly stateKey: string;
+	apply(state: unknown): Promise<unknown>;
+}
+
 /** Matches Flink's default `execution.checkpointing.timeout` of 10 minutes. */
 export const DEFAULT_CHECKPOINT_TIMEOUT_MS = 600_000;
 /** Matches Flink's default: the first failed checkpoint fails the job. */
@@ -43,6 +49,12 @@ export interface CheckpointTriggerOptions {
 	 * to abort the pending checkpoint in the checkpoint coordinator.
 	 */
 	readonly onCheckpointFailure?: (failure: CheckpointFailure) => void;
+	/**
+	 * Asks worker 0 for a checkpoint, on the other workers of a group. Only
+	 * worker 0 numbers checkpoints and expires them; its trigger arrives
+	 * through `trigger()`.
+	 */
+	readonly requestFromLeader?: () => Promise<void>;
 }
 
 export { CheckpointExpiredError } from "../error-definitions.js";
@@ -101,6 +113,15 @@ export class CheckpointTriggerCoordinator {
 		bigint,
 		Set<{ resolve: () => void; reject: (error: unknown) => void }>
 	>();
+	/** Calls of `startCheckpoint()` that wait for a trigger of worker 0. */
+	private readonly startWaiters = new Set<{
+		resolve: (checkpointId: bigint) => void;
+		reject: (error: unknown) => void;
+	}>();
+	private readonly requestFromLeader: (() => Promise<void>) | undefined;
+	private readonly stateUpdaters: ((
+		checkpointId: bigint,
+	) => CheckpointStateUpdate | undefined)[] = [];
 	private activeCheckpointId: bigint | undefined;
 	private nextCheckpointId: bigint;
 	private lastCompletedCheckpointId: bigint;
@@ -135,6 +156,7 @@ export class CheckpointTriggerCoordinator {
 			options.tolerableCheckpointFailures ??
 			DEFAULT_TOLERABLE_CHECKPOINT_FAILURES;
 		this.onCheckpointFailure = options.onCheckpointFailure;
+		this.requestFromLeader = options.requestFromLeader;
 		this.minPauseMs = options.minPauseBetweenCheckpointsMs;
 	}
 
@@ -196,6 +218,29 @@ export class CheckpointTriggerCoordinator {
 		return checkpointId;
 	}
 
+	/**
+	 * Joins the checkpoint in progress, or starts one: directly, or through
+	 * worker 0 on the other workers of a group.
+	 */
+	async startCheckpoint(): Promise<bigint> {
+		const { requestFromLeader } = this;
+		if (
+			this.closed ||
+			this.activeCheckpointId !== undefined ||
+			!requestFromLeader
+		) {
+			return this.requestCheckpoint();
+		}
+		const requested = this.startWaiters.size > 0;
+		const started = observeRejection(
+			new Promise<bigint>((resolve, reject) => {
+				this.startWaiters.add({ resolve, reject });
+			}),
+		);
+		if (!requested) await requestFromLeader();
+		return started;
+	}
+
 	trigger(checkpointId: bigint): void {
 		// Worker 0 keeps triggering until its own attempt ends, so a trigger can
 		// reach a worker whose attempt already finished. There is nothing left
@@ -210,6 +255,18 @@ export class CheckpointTriggerCoordinator {
 		}
 		this.nextCheckpointId += 1n;
 		this.activate(checkpointId);
+	}
+
+	/** Lets a source change its stored state while a checkpoint completes. */
+	registerStateUpdater(
+		updater: (checkpointId: bigint) => CheckpointStateUpdate | undefined,
+	): void {
+		this.stateUpdaters.push(updater);
+	}
+
+	/** The registered state changes for a checkpoint that every sink reached. */
+	stateUpdates(checkpointId: bigint): CheckpointStateUpdate[] {
+		return this.stateUpdaters.flatMap((updater) => updater(checkpointId) ?? []);
 	}
 
 	registerCheckpointListener(
@@ -244,9 +301,8 @@ export class CheckpointTriggerCoordinator {
 			this.lastCompletedCheckpointId = checkpointId;
 			this.consecutiveFailures = 0;
 		}
-		// In a worker group, a worker whose sources finish requests its final
-		// checkpoint itself. Worker 0 learns of that ID only when the checkpoint
-		// completes, and must not trigger the same ID again.
+		// A completed ID is never triggered again, even if its trigger did not
+		// reach this coordinator.
 		if (checkpointId >= this.nextCheckpointId) {
 			this.nextCheckpointId = checkpointId + 1n;
 		}
@@ -316,6 +372,7 @@ export class CheckpointTriggerCoordinator {
 			}
 		}
 		this.completionWaiters.clear();
+		this.rejectStartWaiters(error);
 	}
 
 	close(
@@ -339,6 +396,7 @@ export class CheckpointTriggerCoordinator {
 			}
 		}
 		this.completionWaiters.clear();
+		this.rejectStartWaiters(error);
 	}
 
 	isOpen(): boolean {
@@ -422,6 +480,14 @@ export class CheckpointTriggerCoordinator {
 		this.activeCheckpointId = checkpointId;
 		this.activatedAt = performance.now();
 		for (const reader of this.readers) reader.notify();
+		const waiters = [...this.startWaiters];
+		this.startWaiters.clear();
+		for (const waiter of waiters) waiter.resolve(checkpointId);
+	}
+
+	private rejectStartWaiters(error: unknown): void {
+		for (const waiter of this.startWaiters) waiter.reject(error);
+		this.startWaiters.clear();
 	}
 
 	private async notifyCheckpointListeners(

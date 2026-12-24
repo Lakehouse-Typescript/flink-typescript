@@ -1,5 +1,7 @@
 import { SOURCE_SPLIT_FINISHED_STATUS } from "./async-iterable.js";
 import { validateParallelism } from "./local-exchange.js";
+import { checkpointStateKey } from "./checkpoint-storage.js";
+import { checkpointTriggersFromContext } from "./checkpoint-triggers.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import type {
 	CheckpointableStreamSource,
@@ -108,6 +110,10 @@ export function toParallelCheckpointableSource<
 class SplitReaderInbox<SplitT, SourceEventT> {
 	/** Highest sequence applied; lower sequences were applied before it. */
 	applied = 0;
+	/** Copies of the splits assigned since the last reader snapshot. */
+	private assigned: unknown[] = [];
+	/** Whether the reader handled a source event since its last snapshot. */
+	private handledEvent = false;
 	private queued = 0;
 	private readonly early = new Map<
 		number,
@@ -125,7 +131,25 @@ class SplitReaderInbox<SplitT, SourceEventT> {
 
 	constructor(
 		private readonly reader: StreamSourceReader<unknown, SplitT, SourceEventT>,
+		private readonly checkpointing: boolean,
 	) {}
+
+	/** Forget the changes that a reader snapshot now contains. */
+	snapshotTaken(): void {
+		this.assigned = [];
+		this.handledEvent = false;
+	}
+
+	/**
+	 * Takes the splits assigned since the last reader snapshot, or returns
+	 * undefined when only the reader can tell what changed since then.
+	 */
+	takeAssigned(): unknown[] | undefined {
+		if (this.handledEvent) return undefined;
+		const assigned = this.assigned;
+		this.assigned = [];
+		return assigned;
+	}
 
 	receive(sequence: number, action: SplitReaderAction): Promise<void> {
 		if (sequence <= this.queued || this.early.has(sequence)) {
@@ -174,12 +198,19 @@ class SplitReaderInbox<SplitT, SourceEventT> {
 	): Promise<void> {
 		const run = this.tail.then(async () => {
 			while (this.paused) await this.resumed;
+			// The reader may change a split as it reads, so copy it first.
+			const split =
+				this.checkpointing && action.kind === "assign"
+					? cloneCheckpointState(action.split)
+					: undefined;
 			const applying = Promise.resolve().then(() =>
 				applyReaderAction(this.reader, action),
 			);
 			this.current = applying;
 			try {
 				await applying;
+				if (split !== undefined) this.assigned.push(split);
+				if (action.kind === "event") this.handledEvent = true;
 				if (sequence !== undefined) this.applied = sequence;
 			} finally {
 				this.current = undefined;
@@ -337,6 +368,17 @@ class SplitEnumeratorCoordinator<SplitT, EnumeratorState, SourceEventT> {
 		};
 	}
 
+	/**
+	 * The enumerator fields of a checkpoint that no snapshot of subtask 0
+	 * took because that reader finished in an earlier one.
+	 */
+	unclaimedSnapshot(
+		checkpointId: bigint,
+	): (() => Promise<EnumeratorSnapshotFields>) | undefined {
+		const checkpoint = this.checkpoints.get(checkpointId);
+		return checkpoint && (() => this.snapshot(checkpoint, checkpointId));
+	}
+
 	readerFinished(subtaskIndex: number): void {
 		this.outboxes.get(subtaskIndex)?.finish();
 	}
@@ -395,7 +437,7 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 	readonly inbox: SplitReaderInbox<SplitT, SourceEventT>;
 	unregisterRemoteHandler: (() => void) | undefined;
 	unregisterControl: (() => void) | undefined;
-	private closed = false;
+	private closing: Promise<void> | undefined;
 
 	constructor(
 		readonly subtaskIndex: number,
@@ -407,7 +449,10 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 			SourceEventT
 		>,
 	) {
-		this.inbox = new SplitReaderInbox(reader);
+		this.inbox = new SplitReaderInbox(
+			reader,
+			context.checkpointingEnabled ?? false,
+		);
 	}
 
 	/** Handle an action relayed from the enumerator on worker 0. */
@@ -437,6 +482,7 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 				this.context,
 				checkpointId,
 			);
+			this.inbox.snapshotTaken();
 			const appliedAction = this.inbox.applied;
 			const enumeratorFields =
 				this.subtaskIndex === 0
@@ -460,9 +506,17 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 		await this.reader.close?.(this.context);
 	}
 
+	/** Closes the reader once; later callers wait for that close to finish. */
 	async close(): Promise<void> {
-		if (this.closed) return;
-		this.closed = true;
+		if (this.closing) {
+			await this.closing.catch(() => {});
+			return;
+		}
+		this.closing = this.closeOnce();
+		await this.closing;
+	}
+
+	private async closeOnce(): Promise<void> {
 		try {
 			this.unregisterRemoteHandler?.();
 			this.unregisterControl?.();
@@ -520,6 +574,11 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 		};
 	}
 
+	/**
+	 * Completes the state saved before the read in progress. The read may never
+	 * end when the reader waits for its splits to get records, so splits that
+	 * arrived since then join the saved ones instead of delaying the barrier.
+	 */
 	private async prepareCheckpoint(
 		state: unknown,
 		checkpointId: bigint,
@@ -527,7 +586,9 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 		const saved = state as SplitSourceCheckpoint;
 		await this.inbox.pause();
 		try {
-			if (this.inbox.applied !== (saved.appliedAction ?? 0)) return undefined;
+			const assigned = this.inbox.takeAssigned();
+			if (!assigned) return undefined;
+			const appliedAction = this.inbox.applied;
 			const checkpoint = await this.host.readerBarrier(
 				this.subtaskIndex,
 				checkpointId,
@@ -538,10 +599,8 @@ class SplitReaderSubtask<T, SplitT, EnumeratorState, SourceEventT> {
 					: undefined;
 			return {
 				version: 1,
-				readerState: saved.readerState,
-				...(saved.appliedAction !== undefined && {
-					appliedAction: saved.appliedAction,
-				}),
+				readerState: [...saved.readerState, ...assigned],
+				...(appliedAction > 0 && { appliedAction }),
 				...fields,
 			} satisfies SplitSourceCheckpoint;
 		} finally {
@@ -594,6 +653,7 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 	private enumeratorClosed = false;
 	private unregisterEnumerator: (() => void) | undefined;
 	private unregisterReaderFinished: (() => void) | undefined;
+	private unregisterEnumeratorListener: (() => void) | undefined;
 	private releaseEnumeratorRequests!: () => void;
 	private readonly enumeratorStarted = new Promise<void>((resolve) => {
 		this.releaseEnumeratorRequests = resolve;
@@ -829,6 +889,7 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 			this.context,
 			this.createOutboxes(),
 		);
+		this.registerEnumeratorCheckpoints(this.coordinator);
 		const enumeratorContext = this.enumeratorContext();
 		if (runtime && runtime.workerCount > 1) {
 			this.unregisterEnumerator = runtime.exchange.registerSourceEnumerator(
@@ -858,6 +919,60 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 			});
 		}
 		await this.closeEnumeratorIfComplete();
+	}
+
+	/**
+	 * Keeps the enumerator in checkpoints that complete after reader 0, whose
+	 * snapshot normally carries its state, has finished.
+	 */
+	private registerEnumeratorCheckpoints(
+		coordinator: SplitEnumeratorCoordinator<
+			SplitT,
+			EnumeratorState,
+			SourceEventT
+		>,
+	): void {
+		if (this.parallelism === 1) return;
+		checkpointTriggersFromContext(this.context)?.registerStateUpdater(
+			(checkpointId) => {
+				const snapshot = coordinator.unclaimedSnapshot(checkpointId);
+				return (
+					snapshot && {
+						stateKey: checkpointStateKey("source", this.sourceId, 0),
+						apply: async (state) => {
+							const { version, readerState, appliedAction } =
+								readSplitSourceCheckpoint(state, 0)!;
+							return {
+								version,
+								readerState,
+								...(appliedAction !== undefined && { appliedAction }),
+								...(await snapshot()),
+							} satisfies SplitSourceCheckpoint;
+						},
+					}
+				);
+			},
+		);
+	}
+
+	/** Notifies the enumerator itself once reader 0 no longer does. */
+	private registerEnumeratorListener(): void {
+		const { enumerator } = this;
+		if (!enumerator || this.enumeratorClosed) return;
+		this.unregisterEnumeratorListener ??= checkpointTriggersFromContext(
+			this.context,
+		)?.registerCheckpointListener({
+			...(enumerator.notifyCheckpointComplete && {
+				notifyCheckpointComplete: async (checkpointId) => {
+					await enumerator.notifyCheckpointComplete!(checkpointId);
+				},
+			}),
+			...(enumerator.notifyCheckpointAborted && {
+				notifyCheckpointAborted: async (checkpointId) => {
+					await enumerator.notifyCheckpointAborted!(checkpointId);
+				},
+			}),
+		});
 	}
 
 	/** Give splits that no reader checkpoint contains back to the enumerator. */
@@ -1013,6 +1128,7 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 		validateSubtaskIndex(subtaskIndex, this.parallelism);
 		this.finishedSubtasks.add(subtaskIndex);
 		this.coordinator?.readerFinished(subtaskIndex);
+		if (subtaskIndex === 0) this.registerEnumeratorListener();
 		await this.closeEnumeratorIfComplete();
 	}
 
@@ -1027,6 +1143,7 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 		this.enumeratorClosed = true;
 		this.unregisterEnumerator?.();
 		this.unregisterReaderFinished?.();
+		this.unregisterEnumeratorListener?.();
 		await this.enumerator.close?.(this.context);
 	}
 }

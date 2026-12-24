@@ -150,9 +150,19 @@ export function ttlMapState<K, V>(
 	};
 	const read = (key: K): TtlValue<V> | undefined => inspect(key, raw.get(key));
 	function* entries(): Iterable<readonly [K, V]> {
-		for (const [key, stored] of raw.entries()) {
-			const entry = inspect(key, stored);
-			if (entry !== undefined) yield [key, entry.value];
+		for (const [key, entry] of raw.entries()) {
+			const now = Date.now();
+			const expired = isStateTtlExpired(entry, config, now);
+			if (expired || config.updateOnRead) {
+				// `raw.entries()` is a snapshot. The caller may have replaced or
+				// removed this entry since, so expire or refresh the live one.
+				const live = raw.get(key);
+				if (live && isStateTtlExpired(live, config, now)) raw.remove(key);
+				else if (live && config.updateOnRead)
+					raw.put(key, stamped(live.value, now));
+			}
+			if (!expired || config.visibility === "return-expired-if-not-cleaned-up")
+				yield [key, entry.value];
 		}
 	}
 	return {

@@ -754,7 +754,14 @@ interface CheckpointedSinkSettings<T extends object>
 
 interface ActiveCheckpointedWrite<T extends object> {
 	batch: CheckpointBatchBuffer<T>;
+	/** Progress of the last checkpoint committed to the table. */
 	checkpoint: IcebergSinkCheckpoint | undefined;
+	/**
+	 * Progress of the last checkpoint staged. It is ahead of `checkpoint` while
+	 * a commit is outstanding, which lasts past the next barrier when a
+	 * checkpoint expires and the next one commits its staged rows.
+	 */
+	staged: IcebergSinkCheckpoint | undefined;
 }
 
 function createCheckpointedSink<T extends object>(
@@ -778,6 +785,7 @@ function createCheckpointedSink<T extends object>(
 				throw new Error("Iceberg sink checkpoint arrived before sink startup");
 			}
 			const pendingBatch = active.batch;
+			const previous = active.staged;
 			active.batch = newCheckpointBatchBuffer(settings);
 			try {
 				const batch = await pendingBatch.take();
@@ -788,17 +796,14 @@ function createCheckpointedSink<T extends object>(
 								settings.jobId,
 								settings.sinkId,
 								barrier.checkpointId,
-								active.checkpoint,
+								previous,
 								batch.recordCount,
 							);
 				const staged = next
 					? await settings.stageBatch(batch, next, context)
 					: undefined;
-				return {
-					staged,
-					previous: active.checkpoint,
-					next,
-				};
+				if (next) active.staged = next;
+				return { staged, previous, next };
 			} finally {
 				await pendingBatch.dispose();
 			}
@@ -839,6 +844,7 @@ function createCheckpointedSink<T extends object>(
 			const active: ActiveCheckpointedWrite<T> = {
 				batch: newCheckpointBatchBuffer(settings),
 				checkpoint: previous,
+				staged: previous,
 			};
 			activeExecutions.set(context, active);
 			try {

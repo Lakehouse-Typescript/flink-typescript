@@ -1386,3 +1386,154 @@ test("Kafka sink rejects a record with an empty dynamic topic", async () => {
 	await writer.close(context);
 	assert.equal(disconnected, 1);
 });
+
+/** Opens a source on the consumer and returns its records' iterator. */
+async function openKafkaSource(consumer, executionId, options = {}) {
+	const context = sourceContext(executionId);
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+		...options,
+	});
+	await source.restoreState(undefined, context);
+	const input = await source.openWithCheckpoints(context);
+	const iterator = input[Symbol.asyncIterator]();
+	return {
+		iterator,
+		async close() {
+			await iterator.return();
+			await source.close(context);
+		},
+	};
+}
+
+test("Kafka source follows KafkaJS when it resets an offset that is out of range", {
+	timeout: 10_000,
+}, async (t) => {
+	const warn = t.mock.method(console, "warn", () => {});
+	const consumer = new CrashReportingConsumer();
+	const { iterator, close } = await openKafkaSource(consumer, "kafka-reset");
+	const emit = (fetchedOffset, messages, overrides) =>
+		emitPartition(consumer, 2, messages, {
+			batch: { topic: "events", partition: 2, messages, fetchedOffset },
+			...overrides,
+		});
+	const before = emit("4", [kafkaMessage(4, "old")]);
+	assert.equal((await iterator.next()).value?.value, "old");
+	await before;
+
+	// A batch fetched before a rebalance does not move the position back.
+	await emit("0", [kafkaMessage(0, "stale")], { isStale: () => true });
+	assert.equal(warn.mock.callCount(), 0);
+
+	// The topic was recreated: position 5 no longer exists, so KafkaJS reads
+	// from the start, and its first batch says so.
+	const after = emit("0", [kafkaMessage(0, "new-0"), kafkaMessage(1, "new-1")]);
+	assert.equal((await iterator.next()).value?.value, "new-0");
+	assert.equal((await iterator.next()).value?.value, "new-1");
+	assert.deepEqual(await after, ["0", "1"]);
+	assert.deepEqual(consumer.seeks, []);
+	assert.equal(warn.mock.callCount(), 1);
+	assert.match(
+		warn.mock.calls[0].arguments[0],
+		/reset events\[2\] from offset 5 to 0/u,
+	);
+	await close();
+});
+
+test("Kafka source leaves heartbeat errors to a consumer that reports crashes", {
+	timeout: 10_000,
+}, async () => {
+	const failure = new Error("broker connection closed");
+	const heartbeat = async () => {
+		throw failure;
+	};
+	const reporting = new CrashReportingConsumer();
+	const source = await openKafkaSource(reporting, "kafka-heartbeat-events");
+	// KafkaJS sees its own error, so it can retry, rejoin, or restart.
+	await assert.rejects(
+		emitPartition(reporting, 2, [kafkaMessage(4, "four")], { heartbeat }),
+		(error) => error === failure,
+	);
+	assert.equal((await source.iterator.next()).value?.value, "four");
+	const next = emitPartition(reporting, 2, [kafkaMessage(5, "five")]);
+	assert.equal((await source.iterator.next()).value?.value, "five");
+	await next;
+	await source.close();
+
+	// Without events nothing would report that the consumer gave up.
+	const silent = new FakeConsumer();
+	const plain = await openKafkaSource(silent, "kafka-heartbeat-silent");
+	await silent.emit([kafkaMessage(4, "four")], { heartbeat }).catch(() => {});
+	await assert.rejects(async () => {
+		while (!(await plain.iterator.next()).done);
+	}, /broker connection closed/u);
+	await plain.close().catch(() => {});
+});
+
+test("Kafka source pauses aligned partitions again after the consumer restarts", async () => {
+	const consumer = new CrashReportingConsumer();
+	const pauses = [];
+	consumer.pause = (topics) => pauses.push(topics);
+	consumer.resume = () => {};
+	const router = new SourceReaderControlRouter();
+	const context = sourceContext("kafka-pause-restart", {
+		sourceReaderControl: router,
+	});
+	const source = kafkaSource({
+		createConsumer: () => consumer,
+		topics: ["events"],
+		deserialize: ({ message }) => message.value.toString(),
+	});
+	const reader = readSourceInput(7, source, context)[Symbol.asyncIterator]();
+	const first = reader.next();
+	while (!consumer.runOptions)
+		await new Promise((resolve) => setImmediate(resolve));
+	consumer.rejoin({ events: [0, 1] });
+	await first;
+	await router.pauseOrResumeSplits(7, 0, ['["events",0]', '["events",1]'], []);
+	await router.pauseOrResumeSplits(7, 0, [], ['["events",0]']);
+	pauses.length = 0;
+
+	consumer.crash(new Error("connection lost"), true);
+	consumer.rejoin({ events: [0, 1] });
+	assert.deepEqual(pauses, [[{ topic: "events", partitions: [1] }]]);
+	// A partition that another member owns now is not paused here.
+	consumer.rejoin({ events: [0] });
+	assert.equal(pauses.length, 1);
+	await reader.return();
+});
+
+test("Kafka sink sends Uint8Array values as bytes and leaves out undefined headers", async () => {
+	const sent = [];
+	const env = new StreamExecutionEnvironment();
+	const bytes = new TextEncoder().encode("-hi-").subarray(1, 3);
+	env.fromElements(1).sinkTo(
+		kafkaSink({
+			createProducer: () => ({
+				async connect() {},
+				async send({ messages }) {
+					sent.push(...messages);
+				},
+				async disconnect() {},
+			}),
+			topic: "events",
+			serialize: () => ({
+				key: bytes,
+				value: bytes,
+				headers: { one: bytes, many: [bytes, "text"], none: undefined },
+			}),
+		}),
+	);
+	await env.execute("kafka-bytes");
+	const expected = Buffer.from("hi");
+	assert.deepEqual(sent, [
+		{
+			key: expected,
+			value: expected,
+			headers: { one: expected, many: [expected, "text"] },
+		},
+	]);
+	assert.ok(Buffer.isBuffer(sent[0].value));
+});

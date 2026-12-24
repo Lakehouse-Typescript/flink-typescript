@@ -25,7 +25,7 @@ npm run check
 
 | Step | What it checks |
 | --- | --- |
-| `npm run format:check` | Biome formatting of `src/`, `test/`, `type-tests/`, `benchmarks/`, and `scripts/`. |
+| `npm run format:check` | Biome formatting of `src/`, `test/`, `type-tests/`, and `scripts/`. |
 | `npm run lint` | Biome's recommended rules, plus `noFloatingPromises` in `src/` (see [Lint rules](#lint-rules)). |
 | `npm run typecheck` | The source, and the API type tests in `type-tests/` against `src/`. |
 | `npm run check:structure` | No value-level import cycles between `src/` modules and no function longer than 150 lines ([`scripts/check-structure.mjs`](scripts/check-structure.mjs)). |

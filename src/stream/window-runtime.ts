@@ -629,13 +629,18 @@ export interface WindowFiring<K, ACC> {
 	readonly value: ACC;
 }
 
-interface DueWindows<K, ACC> {
-	readonly ready: WindowFiring<K, ACC>[];
-	readonly cleanup: Array<{
-		readonly key: K | undefined;
-		readonly window: TimeWindow;
-	}>;
-}
+/** A window to fire or to clear, and the time its timer was set for. */
+type DueWindow<K, ACC> =
+	| (WindowFiring<K, ACC> & {
+			readonly kind: "fire";
+			readonly timestamp: number;
+	  })
+	| {
+			readonly kind: "cleanup";
+			readonly timestamp: number;
+			readonly key: K | undefined;
+			readonly window: TimeWindow;
+	  };
 
 /**
  * Fires and cleans up the windows whose deadlines are at or before `time`
@@ -652,16 +657,19 @@ export function advanceWindowWatermark<K, ACC, OUT>(
 	latenessMs: number,
 	hasSeenWatermark: boolean,
 ): MaybePromise<StreamElement<OUT>[]> {
-	const due: DueWindows<K, ACC> = { ready: [], cleanup: [] };
+	const due: DueWindow<K, ACC>[] = [];
 	if (hasSeenWatermark) {
 		popDueWindows(state, deadlines, time, due);
 	} else {
 		scanWindowsOnFirstWatermark(state, deadlines, time, latenessMs, due);
 	}
-	if (due.ready.length === 0 && due.cleanup.length === 0) return [];
-	due.ready.sort(
+	if (due.length === 0) return [];
+	// One watermark can pass the cleanup of one window and the end of a later
+	// one. Running them in time order gives the same result as many small steps.
+	due.sort(
 		(left, right) =>
-			left.window.end - right.window.end ||
+			left.timestamp - right.timestamp ||
+			Number(left.kind === "cleanup") - Number(right.kind === "cleanup") ||
 			left.window.start - right.window.start,
 	);
 	return fireAndClearWindows(runtime, due, functionWatermark);
@@ -676,21 +684,29 @@ function scanWindowsOnFirstWatermark<K, ACC>(
 	deadlines: WindowDeadlineQueue,
 	time: number,
 	latenessMs: number,
-	due: DueWindows<K, ACC>,
+	due: DueWindow<K, ACC>[],
 ): void {
 	for (const [token, activeWindows] of state) {
 		for (const [start, activeWindow] of activeWindows.windows) {
 			const window = { start, end: activeWindow.end };
 			if (!activeWindow.fired && windowMaxTimestamp(activeWindow.end) <= time) {
-				due.ready.push({
+				due.push({
+					kind: "fire",
+					timestamp: windowMaxTimestamp(activeWindow.end),
 					key: activeWindows.key,
 					window,
 					value: activeWindow.value,
 				});
 				activeWindow.fired = true;
 			}
-			if (windowCleanupTime(activeWindow.end, latenessMs) <= time) {
-				due.cleanup.push({ key: activeWindows.key, window });
+			const cleanupTime = windowCleanupTime(activeWindow.end, latenessMs);
+			if (cleanupTime <= time) {
+				due.push({
+					kind: "cleanup",
+					timestamp: cleanupTime,
+					key: activeWindows.key,
+					window,
+				});
 				activeWindows.windows.delete(start);
 			} else {
 				scheduleWindowDeadlines(
@@ -710,7 +726,7 @@ function popDueWindows<K, ACC>(
 	state: Map<string, KeyedWindowState<K, ACC>>,
 	deadlines: WindowDeadlineQueue,
 	time: number,
-	due: DueWindows<K, ACC>,
+	due: DueWindow<K, ACC>[],
 ): void {
 	while (true) {
 		const deadline = deadlines.peek();
@@ -724,7 +740,9 @@ function popDueWindows<K, ACC>(
 		const window = { start: deadline.start, end: activeWindow.end };
 		if (deadline.kind === "fire") {
 			if (!activeWindow.fired) {
-				due.ready.push({
+				due.push({
+					kind: "fire",
+					timestamp: deadline.timestamp,
 					key: activeWindows.key,
 					window,
 					value: activeWindow.value,
@@ -733,7 +751,12 @@ function popDueWindows<K, ACC>(
 			}
 			continue;
 		}
-		due.cleanup.push({ key: activeWindows.key, window });
+		due.push({
+			kind: "cleanup",
+			timestamp: deadline.timestamp,
+			key: activeWindows.key,
+			window,
+		});
 		activeWindows.windows.delete(deadline.start);
 		deadlines.removeWindow(deadline.token, deadline.start, activeWindow.end);
 		if (activeWindows.windows.size === 0) state.delete(deadline.token);
@@ -742,28 +765,23 @@ function popDueWindows<K, ACC>(
 
 async function fireAndClearWindows<K, ACC, OUT>(
 	runtime: WindowRuntime<K, ACC, OUT>,
-	due: DueWindows<K, ACC>,
+	due: readonly DueWindow<K, ACC>[],
 	functionWatermark: number,
 ): Promise<StreamElement<OUT>[]> {
 	const outputs: StreamElement<OUT>[] = [];
 	// Append in a loop: a window function can emit more records than a call
 	// can take as spread arguments.
-	for (const item of due.ready) {
-		const fired = await runtime.fire(
-			item.key,
-			item.window,
-			item.value,
-			functionWatermark,
-		);
-		for (const output of fired) outputs.push(output);
-	}
-	for (const item of due.cleanup) {
-		const cleared = await runtime.clear(
-			item.key,
-			item.window,
-			functionWatermark,
-		);
-		for (const output of cleared) outputs.push(output);
+	for (const item of due) {
+		const emitted =
+			item.kind === "fire"
+				? await runtime.fire(
+						item.key,
+						item.window,
+						item.value,
+						functionWatermark,
+					)
+				: await runtime.clear(item.key, item.window, functionWatermark);
+		for (const output of emitted) outputs.push(output);
 	}
 	return outputs;
 }
@@ -1073,9 +1091,14 @@ export function windowMaxTimestamp(end: number): number {
 	return safeWindowBoundary(BigInt(end) - 1n, "max timestamp");
 }
 
+/**
+ * When a window's state can be dropped. A sum past the largest timestamp means
+ * the end of the input, so a very large lateness keeps windows until then.
+ */
 export function windowCleanupTime(end: number, latenessMs: number): number {
 	const cleanupTime = end - 1 + latenessMs;
 	if (Number.isSafeInteger(cleanupTime)) return cleanupTime;
+	if (cleanupTime > 0) return Number.MAX_SAFE_INTEGER;
 	return safeWindowBoundary(
 		BigInt(end) - 1n + BigInt(latenessMs),
 		"cleanup time",

@@ -979,7 +979,7 @@ async function planIcebergTaskGroups<T, TOptions extends object>(
 	const planningOptions =
 		snapshotId === null
 			? scanOptions
-			: pinIcebergScanSnapshot(scanOptions, snapshotId);
+			: pinIcebergScanSnapshot(table, scanOptions, snapshotId);
 	const taskGroups: (readonly unknown[])[] = [];
 	for await (const group of table.iterateTaskGroups({
 		...planningOptions,
@@ -1169,7 +1169,7 @@ async function createIcebergSubtaskSources<
 	const scanSettings =
 		plannedSnapshotId === null
 			? source.scanOptions
-			: pinIcebergScanSnapshot(source.scanOptions, plannedSnapshotId);
+			: pinIcebergScanSnapshot(table, source.scanOptions, plannedSnapshotId);
 	const completedGroups = restoredCompletedGroups(
 		restoredStates,
 		taskGroups,
@@ -1513,7 +1513,32 @@ function hasPinnedIcebergSnapshot(options: object): boolean {
 	return snapshotId !== undefined && snapshotId !== null;
 }
 
+/**
+ * Whether a scan with these options reads the table's current schema. Iceberg
+ * reads a chosen snapshot, time, or tag with the schema of that snapshot, but
+ * the table itself and its branches with the current one.
+ */
+function scansCurrentIcebergSchema(table: object, options: object): boolean {
+	const { asOf, ref } = options as {
+		readonly asOf?: unknown;
+		readonly ref?: unknown;
+	};
+	if (hasPinnedIcebergSnapshot(options) || asOf != null) return false;
+	if (ref == null || ref === "main") return true;
+	const { metadata } = table as {
+		readonly metadata?: {
+			readonly refs?: Readonly<Record<string, { readonly type?: unknown }>>;
+		};
+	};
+	return metadata?.refs?.[String(ref)]?.type === "branch";
+}
+
+/**
+ * Point a scan at one snapshot, so that planning, reading, and recovery agree
+ * on it, without changing the schema that the original options read with.
+ */
 function pinIcebergScanSnapshot<TOptions extends object>(
+	table: object,
 	options: TOptions,
 	snapshotId: bigint,
 ): TOptions {
@@ -1521,7 +1546,14 @@ function pinIcebergScanSnapshot<TOptions extends object>(
 		asOf?: unknown;
 		ref?: unknown;
 		snapshotId?: unknown;
+		useSnapshotSchema?: unknown;
 	};
+	if (
+		pinned.useSnapshotSchema === undefined &&
+		scansCurrentIcebergSchema(table, options)
+	) {
+		pinned.useSnapshotSchema = false;
+	}
 	delete pinned.asOf;
 	delete pinned.ref;
 	pinned.snapshotId = snapshotId;

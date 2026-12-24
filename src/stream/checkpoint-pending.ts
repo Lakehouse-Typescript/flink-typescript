@@ -160,6 +160,28 @@ export function combineCheckpointStates<T, U, V>(
 	);
 }
 
+/** The keys of a barrier's states that no later barrier replaces. */
+export function finalStateKeys(
+	barrier: StreamCheckpointBarrier,
+): ReadonlySet<string> {
+	return barrier.isTerminal
+		? new Set(barrier.states.keys())
+		: (barrier.finalStateKeys ?? new Set());
+}
+
+/** What a barrier merged from `barriers` says about the end of its tasks. */
+export function mergedBarrierEnd(barriers: Iterable<StreamCheckpointBarrier>): {
+	readonly isTerminal?: true;
+	// Spelled out because published types leave the internal field out.
+	readonly finalStateKeys?: ReadonlySet<string>;
+} {
+	const all = [...barriers];
+	if (all.length > 0 && all.every((barrier) => barrier.isTerminal))
+		return { isTerminal: true };
+	const keys = new Set(all.flatMap((barrier) => [...finalStateKeys(barrier)]));
+	return keys.size > 0 ? { finalStateKeys: keys } : {};
+}
+
 export function closeCheckpointStreams(states: Iterable<unknown>): void {
 	for (const state of states)
 		if (state instanceof PendingCheckpointState) state.close();

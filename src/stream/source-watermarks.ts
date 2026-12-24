@@ -3,6 +3,8 @@ import {
 	checkpointStateKey,
 	withCheckpointState,
 } from "./checkpoint-storage.js";
+import { checkpointTriggersFromContext } from "./checkpoint-triggers.js";
+import type { CheckpointTriggerReader } from "./checkpoint-triggers.js";
 import type {
 	SourceContext,
 	StreamCheckpointBarrier,
@@ -17,6 +19,7 @@ import {
 	isStreamSideOutput,
 	isStreamWatermark,
 	isStreamWatermarkStatus,
+	resumedWatermark,
 } from "./types.js";
 import {
 	boundedOutOfOrdernessWatermark,
@@ -67,16 +70,27 @@ interface WatermarkSplitState {
  * output: the minimum over active splits, or idle when no split is active.
  * A split leaves the combination, and the checkpointed state, once its reader
  * reports it finished.
+ *
+ * Like Flink's timestamps-and-watermarks operator, the generator replaces
+ * event time: it ignores watermarks and watermark statuses that upstream
+ * operators emit, except the end-of-input watermark. It follows those that
+ * source readers emit for a split, and, when `followsSource` is set because
+ * the strategy was given to `fromSource()`, those the source emits without
+ * a split.
  */
 export function generateSplitAwareWatermarks<T>(
 	input: AsyncIterable<StreamElement<T>>,
 	context: SourceContext,
 	strategy: WatermarkStrategy<T>,
 	nodeId: number,
+	followsSource = false,
 ): AsyncIterable<StreamElement<T>> {
-	return new SplitAwareWatermarkGenerator<T>(context, strategy, nodeId).run(
-		input,
-	);
+	return new SplitAwareWatermarkGenerator<T>(
+		context,
+		strategy,
+		nodeId,
+		followsSource,
+	).run(input);
 }
 
 /**
@@ -233,10 +247,17 @@ class SplitStateTable {
 
 /** One watermark generator subtask registered with the alignment runtime. */
 class SplitAlignmentParticipant {
+	/** Aborts when a checkpoint starts, to end the wait in progress. */
+	private checkpointStarted: AbortController | undefined;
+	/** Set once the final barrier arrived: only the end of input follows. */
+	private inputEnded = false;
+
 	constructor(
 		private readonly runtime: WatermarkAlignmentRuntime,
 		private readonly participantId: string,
 		private readonly signal: AbortSignal,
+		/** Set when the job checkpoints. */
+		private readonly checkpoints: CheckpointTriggerReader | undefined,
 	) {}
 
 	reportWatermark(watermark: number): void | Promise<void> {
@@ -251,8 +272,67 @@ class SplitAlignmentParticipant {
 		return this.runtime.finish(this.participantId);
 	}
 
-	waitUntilAllowed(): Promise<void> {
-		return this.runtime.waitUntilAllowed(this.participantId, this.signal);
+	/**
+	 * Waits while this subtask is ahead of its group, unless a checkpoint needs
+	 * its barrier. The barrier is still behind the generator then, and the rest
+	 * of the group may be unable to catch up until it arrives, so the generator
+	 * reads on and waits again once the barrier has passed.
+	 */
+	async waitUntilAllowed(): Promise<void> {
+		const { checkpoints, participantId, runtime, signal } = this;
+		if (!checkpoints) {
+			await runtime.waitUntilAllowed(participantId, signal);
+			return;
+		}
+		if (this.inputEnded || checkpoints.pendingCheckpointId !== undefined) {
+			signal.throwIfAborted();
+			return;
+		}
+		const started = this.nextCheckpointStart(checkpoints);
+		try {
+			await runtime.waitUntilAllowed(participantId, started);
+		} catch (error) {
+			signal.throwIfAborted();
+			if (!started.aborted) throw error;
+		}
+	}
+
+	/**
+	 * Records that the barrier of a checkpoint reached the generator. It passes
+	 * a final barrier on only after the end of input, so it stops waiting then.
+	 */
+	receivedBarrier({ checkpointId, isTerminal }: StreamCheckpointBarrier): void {
+		if (isTerminal) this.inputEnded = true;
+		const pending = this.checkpoints?.pendingCheckpointId;
+		if (pending !== undefined && pending <= checkpointId) {
+			this.checkpoints!.markHandled(checkpointId);
+		}
+	}
+
+	close(): void {
+		this.checkpoints?.close();
+	}
+
+	private nextCheckpointStart(checkpoints: CheckpointTriggerReader) {
+		let controller = this.checkpointStarted;
+		if (!controller || controller.signal.aborted) {
+			const next = new AbortController();
+			controller = next;
+			this.checkpointStarted = next;
+			const { signal } = this;
+			const onAbort = () => next.abort(signal.reason);
+			signal.addEventListener("abort", onAbort, { once: true });
+			if (signal.aborted) onAbort();
+			void checkpoints
+				.waitForCheckpoint(signal)
+				.then(
+					() => next.abort(),
+					// The job stops, which aborts the wait through its own signal.
+					() => {},
+				)
+				.finally(() => signal.removeEventListener("abort", onAbort));
+		}
+		return controller.signal;
 	}
 
 	alignmentState() {
@@ -315,6 +395,7 @@ class SplitAwareWatermarkGenerator<T> {
 		private readonly context: SourceContext,
 		private readonly strategy: WatermarkStrategy<T>,
 		private readonly nodeId: number,
+		private readonly followsSource: boolean,
 	) {}
 
 	async *run(
@@ -342,6 +423,7 @@ class SplitAwareWatermarkGenerator<T> {
 				nextInput = new ObservedInput(Promise.resolve(iterator.next()));
 			}
 		} finally {
+			this.alignment?.close();
 			await iterator.return?.();
 		}
 		yield* this.finish();
@@ -357,8 +439,7 @@ class SplitAwareWatermarkGenerator<T> {
 		const restored = readWatermarkGeneratorSnapshot(
 			context.restoredState.get(this.stateKey),
 		);
-		this.currentWatermark =
-			restored?.currentWatermark ?? Number.NEGATIVE_INFINITY;
+		this.currentWatermark = resumedWatermark(restored?.currentWatermark);
 		const idleTimeoutMs = strategy.idleTimeoutMs;
 		this.idleTimeoutMs = idleTimeoutMs;
 		if (strategy.watermarkAlignment) {
@@ -369,6 +450,9 @@ class SplitAwareWatermarkGenerator<T> {
 				context.watermarkAlignment,
 				watermarkAlignmentParticipantId(this.nodeId, context.subtaskIndex),
 				context.signal,
+				context.checkpointingEnabled
+					? checkpointTriggersFromContext(context)?.subscribe()
+					: undefined,
 			);
 		}
 		this.intervalMs =
@@ -555,6 +639,7 @@ class SplitAwareWatermarkGenerator<T> {
 			| StreamSideOutput,
 	): AsyncGenerator<StreamElement<T>> {
 		if (isStreamCheckpointBarrier(element)) {
+			this.alignment?.receivedBarrier(element);
 			if (element.isTerminal) {
 				this.terminalCheckpoint = element;
 			} else {
@@ -563,14 +648,34 @@ class SplitAwareWatermarkGenerator<T> {
 		} else if (isStreamSideOutput(element)) {
 			yield* this.onSideOutput(element);
 		} else if (isStreamWatermarkStatus(element)) {
-			yield* isSourceSplitFinished(element)
-				? this.onSplitFinished(element)
-				: this.onSplitStatus(element);
+			if (isSourceSplitFinished(element)) {
+				yield* this.onSplitFinished(element);
+			} else if (this.followsInput(element)) {
+				yield* this.onSplitStatus(element);
+			}
 		} else if (isStreamWatermark(element)) {
-			yield* this.onSplitWatermark(element);
+			assertWatermarkTimestamp(element.timestamp);
+			if (
+				this.followsInput(element) ||
+				element.timestamp === Number.POSITIVE_INFINITY
+			) {
+				yield* this.onSplitWatermark(element);
+			}
 		} else {
 			yield* this.onRecord(element as StreamRecord<T>);
 		}
+	}
+
+	/**
+	 * Whether a watermark or status in the input comes from a source reader
+	 * rather than from an upstream operator, whose event time this generator
+	 * replaces. Only readers tag them with a split, and generators drop the
+	 * tag.
+	 */
+	private followsInput(
+		element: StreamWatermark | StreamWatermarkStatus,
+	): boolean {
+		return this.followsSource || element.sourceSplitId !== undefined;
 	}
 
 	private async *onSideOutput(
@@ -962,7 +1067,7 @@ class SplitAwareWatermarkGenerator<T> {
 			sourceSubtaskIndex,
 			generator: this.strategy.createWatermarkGenerator(),
 			maximumTimestamp: saved?.maximumTimestamp,
-			currentWatermark: saved?.currentWatermark ?? Number.NEGATIVE_INFINITY,
+			currentWatermark: resumedWatermark(saved?.currentWatermark),
 			status: "active",
 			lastActivityAt: Date.now(),
 			paused: false,

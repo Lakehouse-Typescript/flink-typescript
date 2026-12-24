@@ -56,6 +56,7 @@ import {
 	isStreamControlElement,
 	isStreamWatermark,
 	type OutputTag,
+	resumedWatermark,
 } from "./types.js";
 import { readRoutedKey, validateParallelism } from "./local-exchange.js";
 
@@ -144,8 +145,8 @@ export interface CoProcessFunction<IN1, IN2, OUT> {
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
 	/**
-	 * Called when a timer fires. Registering the same timer again while it
-	 * fires throws.
+	 * Called when a timer fires. A timer registered again for the same
+	 * timestamp waits until time advances again.
 	 */
 	onTimer?(
 		timestamp: number,
@@ -232,8 +233,8 @@ export interface KeyedCoProcessFunction<K, IN1, IN2, OUT> {
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
 	/**
-	 * Called when a timer fires. Registering the same timer again while it
-	 * fires throws.
+	 * Called when a timer fires. A timer registered again for the same
+	 * timestamp waits until time advances again.
 	 */
 	onTimer?(
 		timestamp: number,
@@ -449,8 +450,7 @@ class CoProcessTimers {
 		for (const timestamp of this.processingTimers.keys()) {
 			this.processingQueue.push(timestamp);
 		}
-		this.currentWatermark =
-			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
+		this.currentWatermark = resumedWatermark(snapshot?.currentWatermark);
 	}
 
 	/** Races input reads against this operator's processing-time timers. */
@@ -489,7 +489,13 @@ class CoProcessTimers {
 		};
 	}
 
-	/** Fires every timer of `timeDomain` that is due at `time`, in order. */
+	/**
+	 * Fires every timer of `timeDomain` that is due at `time`, in order,
+	 * including timers that the callbacks register at or before `time`. A
+	 * timer that a callback registers again after it fired in this call is
+	 * behind the watermark, so it waits for the next advance, as other
+	 * overdue timers do; firing it again here could loop forever.
+	 */
 	async *fireDue<IN1, IN2, OUT>(
 		time: number,
 		timeDomain: TimeDomain,
@@ -498,36 +504,57 @@ class CoProcessTimers {
 		const timers = this.domainTimers(timeDomain);
 		const queue = this.domainQueue(timeDomain);
 		const fired = new Set<number>();
-		while (true) {
-			const timestamp = queue.peek();
-			if (timestamp === undefined || timestamp > time) return;
-			if (fired.has(timestamp)) {
-				throw new Error(
-					`Co-process function re-registered ${timeDomain} timer ${timestamp} while it was firing`,
-				);
+		const deferred = new Set<number>();
+		try {
+			while (true) {
+				const timestamp = queue.peek();
+				if (timestamp === undefined || timestamp > time) return;
+				queue.pop();
+				if (fired.has(timestamp)) {
+					deferred.add(timestamp);
+					continue;
+				}
+				fired.add(timestamp);
+				const count = timers.get(timestamp)!;
+				timers.delete(timestamp);
+				if (timeDomain === "processing-time") this.scheduler.update();
+				for (let index = 0; index < count; index += 1) {
+					yield* this.fireTimer(timestamp, timeDomain, operator);
+				}
 			}
-			fired.add(timestamp);
-			queue.pop();
-			const count = timers.get(timestamp)!;
-			timers.delete(timestamp);
-			if (timeDomain === "processing-time") this.scheduler.update();
-			for (let index = 0; index < count; index += 1) {
-				const emitted: StreamElement<OUT>[] = [];
-				const sideOutput = sideOutputCollector(emitted, timestamp);
-				await operator.onTimer?.(
-					timestamp,
-					{
-						timestamp: () => timestamp,
-						currentWatermark: () => this.currentWatermark,
-						timeDomain,
-						timerService: () => this.timerService(this.currentWatermark),
-						output: (tag, value) => sideOutput(tag, value),
-					},
-					collector(emitted, timestamp),
-				);
-				yield* emitted;
+		} finally {
+			let changed = false;
+			for (const timestamp of deferred) {
+				if (timers.has(timestamp) && !queue.has(timestamp)) {
+					queue.push(timestamp);
+					changed = true;
+				}
+			}
+			if (changed && timeDomain === "processing-time") {
+				this.scheduler.update();
 			}
 		}
+	}
+
+	private async *fireTimer<IN1, IN2, OUT>(
+		timestamp: number,
+		timeDomain: TimeDomain,
+		operator: CoProcessFunction<IN1, IN2, OUT>,
+	): AsyncGenerator<StreamElement<OUT>, void, unknown> {
+		const emitted: StreamElement<OUT>[] = [];
+		const sideOutput = sideOutputCollector(emitted, timestamp);
+		await operator.onTimer?.(
+			timestamp,
+			{
+				timestamp: () => timestamp,
+				currentWatermark: () => this.currentWatermark,
+				timeDomain,
+				timerService: () => this.timerService(this.currentWatermark),
+				output: (tag, value) => sideOutput(tag, value),
+			},
+			collector(emitted, timestamp),
+		);
+		yield* emitted;
 	}
 
 	private timerService(currentWatermark: number): CoProcessTimerService {
@@ -651,7 +678,11 @@ export function coProcessTransform<IN1, IN2, OUT>(
 				nextInput = readInputEvent(inputIterator);
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
-					if (element.isTerminal) yield* finishEventTime();
+					if (
+						element.isTerminal &&
+						timers.currentWatermark < Number.POSITIVE_INFINITY
+					)
+						yield* finishEventTime();
 					const state = captureCheckpointState(stateBackend, context.signal);
 					const snapshot = timers.snapshot(undefined);
 					yield withIsolatedCheckpointState(

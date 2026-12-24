@@ -108,6 +108,9 @@ const rows = env.fromSource(
 ```
 
 The scan pins a snapshot and emits rows as groups make progress.
+A scan of the table or of a branch uses the table's current schema, also
+when that schema is newer than the snapshot. A scan of a chosen snapshot,
+time, or tag uses the schema of that snapshot.
 `limit` caps the combined row count across readers. A checkpoint
 records the snapshot ID and completed groups so recovery can
 redistribute the remaining work.
@@ -237,7 +240,10 @@ both IDs and the branch on recovery. The default branch is `main`.
 - Set `writerParallelism` to stage a checkpoint batch with more than
   one Iceberg writer. Rows are assigned to writers by a hash of their
   content, not by partition, so each writer can write to any partition;
-  the table's partition spec still decides each row's partition.
+  the table's partition spec still decides each row's partition. The
+  writers commit to one table and can conflict with each other, so each
+  writer retries once per other writer on top of the configured
+  `retries`.
 - Set the table property `write.target-file-size-bytes` to target a
   file size. Pass `maxRowsPerFile` in `writeOptions` to cap rows per file.
 - Pass `partitionWriter: { mode: 'bounded', maxOpenFiles: 16 }` in

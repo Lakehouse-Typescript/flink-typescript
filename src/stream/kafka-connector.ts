@@ -79,6 +79,8 @@ export interface KafkaSourceRecord {
 interface KafkaBatch {
 	readonly topic: string;
 	readonly partition: number;
+	/** Offset the fetch asked for. Every message is at or after it. */
+	readonly fetchedOffset?: string;
 	readonly messages: readonly (KafkaMessage & { readonly offset: string })[];
 }
 
@@ -282,6 +284,8 @@ interface KafkaSourceRuntime<T> {
 	readonly consumer: KafkaConsumerClient;
 	readonly queue: AsyncBoundedQueue<QueuedKafkaRecord<T> | QueuedKafkaStatus>;
 	readonly assignedPartitions: Set<string>;
+	/** Splits that watermark alignment paused, to pause again after a restart. */
+	readonly pausedSplits: Set<string>;
 	/**
 	 * Positions to seek to on the first batch of each partition: restored
 	 * checkpoint offsets, or the queued offsets after the consumer rejoined
@@ -396,7 +400,9 @@ function createKafkaSource<T>(
 				await startKafkaConsumer(
 					runtime,
 					options,
-					isRestoring ? true : options.fromBeginning,
+					// A parallel source resolves its own starting offsets, so this
+					// only decides where partitions found later start.
+					isRestoring || owner ? true : options.fromBeginning,
 					owner,
 				);
 			} catch (error) {
@@ -424,15 +430,17 @@ function createKafkaSource<T>(
 			return state;
 		},
 		async pauseOrResumeSplits(splitsToPause, splitsToResume, context) {
-			const { consumer } = runtimeFor(runtimes, context);
+			const { consumer, pausedSplits } = runtimeFor(runtimes, context);
 			if (splitsToPause.length) {
 				if (!consumer.pause)
 					throw new Error("Kafka consumer does not support partition pausing");
+				for (const splitId of splitsToPause) pausedSplits.add(splitId);
 				await consumer.pause(kafkaSplitControls(splitsToPause));
 			}
 			if (splitsToResume.length) {
 				if (!consumer.resume)
 					throw new Error("Kafka consumer does not support partition resuming");
+				for (const splitId of splitsToResume) pausedSplits.delete(splitId);
 				await consumer.resume(kafkaSplitControls(splitsToResume));
 			}
 		},
@@ -623,6 +631,7 @@ function createKafkaSourceRuntime<T>(
 		consumer,
 		queue: new AsyncBoundedQueue(bufferCapacity),
 		assignedPartitions: new Set(),
+		pausedSplits: new Set(),
 		seekOffsets: new Map(initialOffsets),
 		seekedPartitions: new Set(),
 		pendingSeeks: new Map(),
@@ -716,6 +725,7 @@ async function startKafkaConsumer<T>(
 						if (owner)
 							seekNewKafkaPartitions(runtime, payload.memberAssignment);
 						seekAssignedPartitions(runtime, payload.memberAssignment);
+						pauseAssignedPartitions(runtime, payload.memberAssignment);
 						updateKafkaAssignments(runtime, payload.memberAssignment);
 					}
 				} catch (error) {
@@ -732,12 +742,25 @@ async function startKafkaConsumer<T>(
 			partitionsConsumedConcurrently: options.partitionsConsumedConcurrently,
 		}),
 		eachBatch: async (payload) => {
+			let heartbeatFailure: { readonly error: unknown } | undefined;
+			const heartbeat = async () => {
+				try {
+					await payload.heartbeat();
+				} catch (error) {
+					heartbeatFailure = { error };
+					throw error;
+				}
+			};
 			try {
 				if (owner && !assigned?.has(offsetKey(payload.batch)))
 					throw new Error("Kafka source received an unassigned partition");
-				await queueKafkaBatch(runtime, options, payload);
+				await queueKafkaBatch(runtime, options, payload, heartbeat);
 			} catch (error) {
 				if (isKafkaRebalanceError(error)) return;
+				// KafkaJS retries, rejoins, or restarts after its own errors, and
+				// reports through `consumer.crash` when it gives up. A consumer
+				// without events could give up silently, so it fails here.
+				if (consumer.on && heartbeatFailure?.error === error) throw error;
 				if (!runtime.stopped) {
 					runtime.stopped = true;
 					runtime.queue.fail(error);
@@ -799,6 +822,25 @@ function seekAssignedPartitions<T>(
 	}
 }
 
+/** A restarted KafkaJS consumer forgets its pauses, so apply them again. */
+function pauseAssignedPartitions<T>(
+	runtime: KafkaSourceRuntime<T>,
+	assignment: Readonly<Record<string, readonly number[]>>,
+): void {
+	const paused = Object.entries(assignment)
+		.flatMap(([topic, partitions]) =>
+			partitions.map((partition) => kafkaSplitId({ topic, partition })),
+		)
+		.filter((splitId) => runtime.pausedSplits.has(splitId));
+	if (paused.length === 0) return;
+	void Promise.resolve(
+		runtime.consumer.pause?.(kafkaSplitControls(paused)),
+	).catch((error: unknown) => {
+		runtime.stopped = true;
+		runtime.queue.fail(error);
+	});
+}
+
 function validateKafkaAssignment(
 	owner: KafkaSourceOwner,
 	payload: {
@@ -842,6 +884,7 @@ async function queueKafkaBatch<T>(
 	runtime: KafkaSourceRuntime<T>,
 	options: KafkaSourceOptions<T>,
 	payload: KafkaEachBatchPayload,
+	heartbeat: () => Promise<void>,
 ): Promise<void> {
 	const { batch } = payload;
 	const batchKey = offsetKey({
@@ -855,6 +898,7 @@ async function queueKafkaBatch<T>(
 		runtime.seekedPartitions.add(batchKey);
 		return;
 	}
+	acceptKafkaOffsetReset(runtime, payload);
 	const first = batch.messages[0];
 	if (
 		first &&
@@ -901,13 +945,43 @@ async function queueKafkaBatch<T>(
 				offset: nextOffset,
 				...(timestamp !== undefined && { timestamp }),
 			},
-			payload.heartbeat,
-			isKafkaRebalanceError,
+			heartbeat,
+			(error) =>
+				runtime.consumer.on !== undefined || isKafkaRebalanceError(error),
 		);
 		runtime.queuedOffsets.set(key, nextOffset);
 		payload.resolveOffset(message.offset);
-		await payload.heartbeat();
+		await heartbeat();
 	}
+}
+
+/**
+ * Follow KafkaJS when it resets a partition backwards. The broker rejects a
+ * position past the end of a partition, as after its topic was recreated, and
+ * KafkaJS then reads from its default offset. Without this, the source would
+ * skip those records as already read. Seeks and rejoins never fetch below the
+ * next unqueued record while the consumer reports group events, so a lower
+ * fetch can only be a reset.
+ */
+function acceptKafkaOffsetReset<T>(
+	runtime: KafkaSourceRuntime<T>,
+	payload: KafkaEachBatchPayload,
+): void {
+	const { topic, partition, fetchedOffset } = payload.batch;
+	if (
+		fetchedOffset === undefined ||
+		!runtime.consumer.on ||
+		!payload.isRunning() ||
+		payload.isStale()
+	)
+		return;
+	const key = offsetKey({ topic, partition });
+	const position = runtime.queuedOffsets.get(key);
+	if (!position || compareOffsets(fetchedOffset, position.offset) >= 0) return;
+	console.warn(
+		`Kafka reset ${topic}[${partition}] from offset ${position.offset} to ${fetchedOffset} because the saved offset is out of range; the source continues from there`,
+	);
+	runtime.queuedOffsets.set(key, { topic, partition, offset: fetchedOffset });
 }
 
 /** Structural subset of the KafkaJS Producer API used by `kafkaSink()`. */
@@ -1039,7 +1113,7 @@ export function kafkaSink<T>(
 							record.timestamp,
 						);
 						const topicBatch = batches.get(topic) ?? [];
-						topicBatch.push(message);
+						topicBatch.push(kafkaProducerMessage(message));
 						batches.set(topic, topicBatch);
 						buffered += 1;
 						count += 1;
@@ -1059,6 +1133,38 @@ export function kafkaSink<T>(
 			};
 		},
 	};
+}
+
+/**
+ * KafkaJS writes only strings and Buffers as bytes: it turns any other
+ * `Uint8Array` into text such as `"104,105"`. It also cannot encode an
+ * undefined header, which stands for an absent one.
+ */
+function kafkaProducerMessage(message: KafkaMessage): KafkaMessage {
+	const { key, value, headers } = message;
+	return {
+		...message,
+		...(key !== undefined && { key: kafkaBytes(key) }),
+		value: kafkaBytes(value),
+		...(headers !== undefined && {
+			headers: Object.fromEntries(
+				Object.entries(headers)
+					.filter(([, header]) => header !== undefined)
+					.map(([name, header]) => [
+						name,
+						Array.isArray(header)
+							? header.map(kafkaBytes)
+							: kafkaBytes(header as KafkaByteValue),
+					]),
+			),
+		}),
+	};
+}
+
+function kafkaBytes(value: KafkaByteValue): KafkaByteValue {
+	return value instanceof Uint8Array && !Buffer.isBuffer(value)
+		? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+		: value;
 }
 
 function validateTopics(topics: readonly string[]): void {

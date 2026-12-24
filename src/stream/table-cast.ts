@@ -84,22 +84,40 @@ function conversionError(): never {
 
 function integerValue(value: unknown, bits: 8 | 16 | 32 | 64): number | bigint {
 	let integer: bigint;
-	if (typeof value === "string") {
-		const text = value.trim();
-		if (text.length > 4096 || !/^[+-]?\d+$/u.test(text))
+	if (typeof value === "boolean") integer = value ? 1n : 0n;
+	else if (typeof value === "string") {
+		// As in Flink, a fractional part is allowed and truncated.
+		const match = /^([+-]?)(\d*)(?:\.(\d*))?$/u.exec(value.trim());
+		if (
+			!match ||
+			value.length > 4096 ||
+			(match[2] === "" && (match[3] ?? "") === "")
+		)
 			return conversionError();
-		integer = BigInt(text);
+		integer = BigInt(`${match[1]}${match[2] || "0"}`);
 		if (BigInt.asIntN(bits, integer) !== integer) return conversionError();
 	} else if (isSqlDecimal(value))
 		integer = BigInt.asIntN(bits, value.unscaled / 10n ** BigInt(value.scale));
 	else if (typeof value === "bigint") integer = BigInt.asIntN(bits, value);
-	else if (typeof value === "number" && Number.isFinite(value))
-		integer = BigInt.asIntN(bits, BigInt(Math.trunc(value)));
-	else return conversionError();
+	else if (typeof value === "number" && Number.isFinite(value)) {
+		// Java narrows a double to int or long by saturating at the range,
+		// then wraps to TINYINT or SMALLINT.
+		const range = bits === 64 ? 64 : 32;
+		const max = (1n << BigInt(range - 1)) - 1n;
+		const truncated = BigInt(Math.trunc(value));
+		integer = BigInt.asIntN(
+			bits,
+			truncated > max ? max : truncated < -max - 1n ? -max - 1n : truncated,
+		);
+	} else return conversionError();
 	return bits === 64 ? integer : Number(integer);
 }
 
+const trueStrings = new Set(["true", "t", "yes", "y", "1"]);
+const falseStrings = new Set(["false", "f", "no", "n", "0"]);
+
 function numericText(value: unknown): string {
+	if (typeof value === "boolean") return value ? "1" : "0";
 	if (isSqlDecimal(value)) return formatSqlDecimal(value);
 	if (typeof value === "bigint") return value.toString();
 	if (typeof value === "number" && Number.isFinite(value))
@@ -131,6 +149,12 @@ function dateValue(value: unknown, dateOnly: boolean): Date {
 	return date;
 }
 
+/** Formats a timestamp as Flink does, with `precision` fractional digits. */
+export function sqlTimestampText(value: Date, precision = 3): string {
+	const text = value.toISOString().replace("T", " ").slice(0, -1);
+	return text.slice(0, text.length - (precision === 0 ? 4 : 3 - precision));
+}
+
 /** Converts a scalar value using the requested SQL type. */
 export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 	if (value == null) return null;
@@ -158,8 +182,11 @@ export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 				typeof value === "bigint"
 			)
 				return value !== 0 && value !== 0n;
-			if (typeof value === "string" && /^(true|false)$/iu.test(value.trim()))
-				return value.trim().toLowerCase() === "true";
+			if (typeof value === "string") {
+				const text = value.trim().toLowerCase();
+				if (trueStrings.has(text)) return true;
+				if (falseStrings.has(text)) return false;
+			}
 			return conversionError();
 		case "string": {
 			if (
@@ -176,7 +203,7 @@ export function castSqlValue(value: unknown, type: SqlCastType): unknown {
 			let text = isSqlDecimal(value)
 				? formatSqlDecimal(value)
 				: value instanceof Date
-					? value.toISOString()
+					? sqlTimestampText(value)
 					: String(value);
 			if (type.length !== undefined) {
 				const chars = Array.from(text).slice(0, type.length);

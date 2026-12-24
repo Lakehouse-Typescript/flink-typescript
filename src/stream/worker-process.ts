@@ -1,12 +1,16 @@
 import { fork } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { deserialize } from "node:v8";
 import { fileURLToPath } from "node:url";
 import type {
 	StreamExecutionOptions,
 	StreamExecutionResult,
 } from "./execution-environment.js";
+import { checkpointStreamDirectoryPrefix } from "./checkpoint-stream-spool.js";
 import type { WorkerGroupCoordinatorOptions } from "./worker-group-coordinator.js";
 import { WorkerRecoveryStore } from "./worker-recovery-store.js";
 import type { WorkerSlotPoolEntry } from "./worker-scheduler.js";
@@ -752,7 +756,12 @@ function forkWorker(
 	const entryFile = fileURLToPath(
 		new URL("./worker-entry.js", import.meta.url),
 	);
+	const spoolDirectory = join(
+		tmpdir(),
+		`${checkpointStreamDirectoryPrefix}${randomUUID()}`,
+	);
 	const childSettings: WorkerProcessSettings = {
+		spoolDirectory,
 		requestTimeoutMs: settings.requestTimeoutMs,
 		orphanTimeoutMs: settings.cancelTimeoutMs + settings.killTimeoutMs,
 		parentProcessId: process.pid,
@@ -763,12 +772,17 @@ function forkWorker(
 		[WORKER_SETTINGS_ENV]: JSON.stringify(childSettings),
 	};
 	delete env.WATCH_REPORT_DEPENDENCIES;
-	return fork(entryFile, [...args], {
+	const child = fork(entryFile, [...args], {
 		execArgv: workerExecArguments(process.execArgv),
 		env,
 		serialization: "advanced",
 		stdio: ["inherit", "inherit", "inherit", "ipc"],
 	});
+	// The worker creates the directory only when it receives streamed state.
+	child.once("exit", () => {
+		rm(spoolDirectory, { recursive: true, force: true }).catch(() => {});
+	});
+	return child;
 }
 
 /** Remove entry-point and watch flags that would change the worker process. */

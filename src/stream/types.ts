@@ -67,6 +67,11 @@ export interface StreamCheckpointBarrier {
 	readonly states: ReadonlyMap<string, unknown>;
 	/** Set on the last checkpoint barrier emitted by a finite source. */
 	readonly isTerminal?: true;
+	/**
+	 * @internal Keys of `states` whose task has finished, on a barrier that is
+	 * not terminal itself. No later barrier brings newer state for them.
+	 */
+	readonly finalStateKeys?: ReadonlySet<string>;
 }
 
 /** A value sent to a side output, before `getSideOutput()` selects it. */
@@ -128,6 +133,17 @@ export function isStreamCheckpointBarrier(
 	element: StreamElement<unknown>,
 ): element is StreamCheckpointBarrier {
 	return "kind" in element && element.kind === "checkpoint";
+}
+
+/**
+ * The watermark an operator resumes from when it restores `saved`. The final
+ * watermark of input that ended does not carry over: a restored job reads
+ * new input, whose event time would otherwise all be late.
+ */
+export function resumedWatermark(saved: number | undefined): number {
+	return saved === undefined || saved === Number.POSITIVE_INFINITY
+		? Number.NEGATIVE_INFINITY
+		: saved;
 }
 
 export function isStreamSideOutput(

@@ -73,6 +73,10 @@ values directly. Use the regular methods when a callback returns a promise;
 they also accept callbacks that return values. `forEach()` registers the
 output and `env.execute()` starts the job.
 
+After recovery, `forEach()` can run again for events processed since the last
+completed checkpoint. For external writes, use a stable event ID as an
+idempotency key so repeated calls have the same effect.
+
 Next, [total purchases in one-minute windows](docs/windows.md#total-purchases-by-event-time)
 or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table).
 

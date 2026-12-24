@@ -767,9 +767,11 @@ test("non-coordinator workers register checkpoint notification handlers", async 
 	const taskSchedule = schedule();
 	const runtime = workerRuntime(1, network, taskSchedule);
 	const notifications = [];
+	const leaderCheckpoints = groupCheckpointRuntime(0, 2);
 	runtime.checkpoints = groupCheckpointRuntime(1, 2);
 	runtime.checkpoints.acknowledge = async () => {};
-	runtime.checkpoints.finishSink = async () => {};
+	// The leader waits for the sinks of every worker before it finishes.
+	runtime.checkpoints.finishSink = leaderCheckpoints.finishSink;
 	runtime.checkpoints.registerTriggerHandler = (handler) => {
 		notifications.push("trigger");
 		handler(1n);
@@ -789,7 +791,7 @@ test("non-coordinator workers register checkpoint notification handlers", async 
 					? runtime
 					: workerRuntime(workerIndex, network, taskSchedule);
 			if (workerIndex === 0) {
-				worker.checkpoints = groupCheckpointRuntime(0, 2);
+				worker.checkpoints = leaderCheckpoints;
 			}
 			const environment = buildEnvironment();
 			environment.enableCheckpointing(60_000);

@@ -17,7 +17,7 @@ On this page
 | `numRecordsIn`, `numRecordsOut` | Records entering and leaving a stage. |
 | `numRecordsInPerSecond`, `numRecordsOutPerSecond` | Rolling throughput. |
 | `currentInputWatermark`, `currentOutputWatermark` | Event-time progress. Connected operators also expose each input's watermark. |
-| `numLateRecordsDropped` | Late records discarded after a window's cleanup. Use a [late-data side output](windows.md#handle-late-records) to keep them. |
+| `numLateRecordsDropped` | Late records discarded after a window's cleanup, including by window joins and co-groups. For keyed windows, use a [late-data side output](windows.md#handle-late-records) to keep them. |
 | `process` scope | Process memory in bytes, CPU time in microseconds, and uptime in seconds. |
 
 ## Register a custom metric

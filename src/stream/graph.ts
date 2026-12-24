@@ -1038,11 +1038,12 @@ export class StreamGraphBuilder {
 		};
 		if (!spec.parallelizable || parallelism === 1) {
 			let subtaskInput = input;
-			if (distributed) {
+			if (spec.partitionsInputByKey) {
+				// The operator exchanges its input by key itself. Another exchange
+				// before that one could overtake records of the same key.
+			} else if (distributed) {
 				const subtaskInputs = partitionInput();
-				if (localSubtasks.length === 0 && !spec.partitionsInputByKey) {
-					return mergeStreamElements([]);
-				}
+				if (localSubtasks.length === 0) return mergeStreamElements([]);
 				// Merge only the inputs of this worker's subtasks. The input of a
 				// subtask on another worker ends only when the whole exchange
 				// does, so merging it would hold back every checkpoint barrier.

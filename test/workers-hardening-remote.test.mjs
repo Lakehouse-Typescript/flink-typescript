@@ -67,7 +67,7 @@ function register(socket, workerId, token) {
 	});
 	void channel.send({
 		type: "remote-register",
-		protocolVersion: 3,
+		protocolVersion: 4,
 		workerId,
 		token,
 	});
@@ -162,7 +162,7 @@ test("a remote group drops a registered worker that stops sending heartbeats", a
 	);
 	await channel.send({
 		type: "remote-register",
-		protocolVersion: 3,
+		protocolVersion: 4,
 		workerId: "remote-a",
 		token: group.endpoint.token,
 	});
@@ -272,7 +272,7 @@ test("a relay never decodes structured frames before a worker registers", async 
 		frame(
 			{
 				type: "remote-register",
-				protocolVersion: 3,
+				protocolVersion: 4,
 				workerId: "remote-a",
 				token: group.endpoint.token,
 			},
@@ -299,7 +299,7 @@ test("a relay never decodes structured frames before a worker registers", async 
 	const reply = Buffer.concat(chunks);
 	assert.match(
 		deserialize(reply.subarray(4, 4 + reply.readUInt32BE(0))).reason,
-		/protocol version 1 is not supported; this relay requires version 3/u,
+		/protocol version 1 is not supported; this relay requires version 4/u,
 	);
 
 	// A newer peer is told which version the relay speaks.
@@ -312,13 +312,13 @@ test("a relay never decodes structured frames before a worker registers", async 
 	);
 	await channel.send({
 		type: "remote-register",
-		protocolVersion: 4,
+		protocolVersion: 5,
 		workerId: "remote-a",
 		token: group.endpoint.token,
 	});
 	assert.match(
 		(await rejected).reason,
-		/Worker protocol version 4 is not supported; this relay requires version 3/u,
+		/Worker protocol version 5 is not supported; this relay requires version 4/u,
 	);
 	channel.close();
 

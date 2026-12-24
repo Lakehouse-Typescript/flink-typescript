@@ -21,6 +21,7 @@ type TableJoinScalar =
 	| bigint
 	| SqlDecimal
 	| boolean
+	| Date
 	| null
 	| undefined;
 
@@ -526,6 +527,7 @@ export function joinKey(
 		if (
 			part != null &&
 			!isSqlDecimal(part) &&
+			!(part instanceof Date && Number.isFinite(part.getTime())) &&
 			!["string", "number", "bigint", "boolean"].includes(typeof part)
 		) {
 			throw new TableQueryError("Join keys must contain scalar values");

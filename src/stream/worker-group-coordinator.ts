@@ -753,6 +753,11 @@ export class WorkerGroupCoordinator {
 				return;
 			case "worker-group-finish-result":
 				throw new Error("Worker sent a group completion result");
+			case "checkpoint-request":
+				if (workerIndex === 0)
+					throw new Error("Worker 0 must start its checkpoints locally");
+				this.sendControl(0, message);
+				return;
 			case "checkpoint-ack-request":
 			case "checkpoint-ack-result":
 			case "checkpoint-sink-finished":

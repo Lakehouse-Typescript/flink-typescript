@@ -304,6 +304,7 @@ class UncheckpointedSourceIterator<T> {
 	private opening: Promise<void> | undefined;
 	private finished = false;
 	private closed = false;
+	private closing: Promise<void> | undefined;
 	private fastClose: Promise<void> | undefined;
 	private readonly signal: AbortSignal;
 	private readonly metrics: OperatorIoMetrics | undefined;
@@ -496,9 +497,24 @@ class UncheckpointedSourceIterator<T> {
 		return undefined;
 	}
 
+	/**
+	 * Closes the source once. A caller that arrives while the close runs,
+	 * such as a fan-out consumer's cleanup during cancellation, waits for it
+	 * to finish, so the attempt does not settle or restart before the
+	 * source's `finally` blocks have run. The first caller reports a failure.
+	 */
 	private async close(returnIterator: boolean): Promise<void> {
+		if (this.closing) {
+			await this.closing.catch(() => {});
+			return;
+		}
 		if (this.closed) return;
 		this.closed = true;
+		this.closing = this.closeOnce(returnIterator);
+		await this.closing;
+	}
+
+	private async closeOnce(returnIterator: boolean): Promise<void> {
 		if (returnIterator) {
 			await returnSourceIterator(this.iterator, this.read.context.signal);
 		}
@@ -731,7 +747,7 @@ class SourceCheckpointSession<T> {
 			this.pendingCheckpointId ?? this.triggerReader?.pendingCheckpointId;
 		if (pending !== undefined) return pending;
 		const coordinator = this.triggerCoordinator!;
-		let checkpointId = coordinator.requestCheckpoint();
+		let checkpointId = await coordinator.startCheckpoint();
 		while (
 			this.lastBarrierId !== undefined &&
 			checkpointId <= this.lastBarrierId
@@ -743,7 +759,7 @@ class SourceCheckpointSession<T> {
 				// a closed coordinator fails the source.
 				if (!coordinator.isOpen()) throw error;
 			}
-			checkpointId = coordinator.requestCheckpoint();
+			checkpointId = await coordinator.startCheckpoint();
 		}
 		return checkpointId;
 	}

@@ -69,6 +69,14 @@ upstream partition in order. A generator that reads several merged
 partitions follows the fastest one, so a slower partition's records can
 arrive behind the watermark and count as late.
 
+A watermark generator replaces event time, as Flink's does: it drops the
+watermarks and idleness that operators before it emit, keeping only the
+final watermark at the end of the input. To assign timestamps again from
+another field, call `assignTimestampsAndWatermarks()` again; the earlier
+watermarks then no longer apply, so they cannot make records late. Watermarks
+that a source emits still count when you pass the strategy to
+`fromSource()`.
+
 ## Choose a window
 
 Durations are in milliseconds.
@@ -357,3 +365,8 @@ A source that gets ahead pauses when its watermark exceeds the group's
 minimum by more than the allowed drift. Worker groups coordinate the
 minimum across workers. [Split readers](streams.md#build-a-split-source)
 can pause and resume individual splits as the group watermark moves.
+
+With checkpointing enabled, a source that alignment has paused reads on when
+a checkpoint starts, until it has passed the checkpoint barrier on. The
+checkpoint therefore does not wait for the slower sources, and the paused
+source can get a few records further ahead than the drift limit.

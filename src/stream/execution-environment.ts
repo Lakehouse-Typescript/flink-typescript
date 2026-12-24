@@ -254,17 +254,20 @@ export class StreamExecutionEnvironment {
 		if (!strategy) return sourceStream;
 		const operatorName = `${sourceName} Timestamps and Watermarks`;
 		const assigner = strategy.timestampAssigner;
-		if (assigner) {
-			return sourceStream.assignTimestampsAndWatermarks(
-				(event, previousTimestamp) => assigner(event, previousTimestamp),
-				strategy,
-				operatorName,
-			);
-		}
 		// Without an assigner, records keep the timestamps their source set.
-		return strategy.kind === "none"
-			? sourceStream
-			: sourceStream.withWatermarks(strategy, `${operatorName} Generator`);
+		if (!assigner && strategy.kind === "none") return sourceStream;
+		const timed = assigner
+			? sourceStream.assignTimestamps(
+					(event, previousTimestamp) => assigner(event, previousTimestamp),
+					`${operatorName} Timestamp Assigner`,
+				)
+			: sourceStream;
+		// The generator follows the watermarks the source itself emits.
+		return timed.generateWatermarks(
+			strategy,
+			`${operatorName} Generator`,
+			true,
+		);
 	}
 
 	/** Creates a stream from a checkpointable source, like `fromSource()`. */
@@ -666,19 +669,29 @@ export class StreamExecutionEnvironment {
 		options: StreamExecutionOptions,
 		savepointRequests?: RunningSavepointRequests,
 	): Promise<StreamExecutionResult> {
-		if (this.executing) {
-			throw new Error("This execution environment is already running a job");
+		let graph: ReturnType<StreamGraphBuilder["executionGraph"]>;
+		let graphSignature: string;
+		try {
+			if (this.executing) {
+				throw new Error("This execution environment is already running a job");
+			}
+			if (options.workerRuntime) {
+				validateWorkerRuntime(options.workerRuntime);
+			}
+			options.signal?.throwIfAborted();
+			graph = this.graph.executionGraph();
+			validateSinkDeliveryGuarantees(
+				graph.sinks,
+				this.checkpointOptions !== undefined,
+			);
+			graphSignature = executionGraphSignature(graph);
+		} catch (error) {
+			// The job ends before it starts: settle savepoint requests now.
+			savepointRequests?.close(
+				new Error("The job ended before another checkpoint completed"),
+			);
+			throw error;
 		}
-		if (options.workerRuntime) {
-			validateWorkerRuntime(options.workerRuntime);
-		}
-		options.signal?.throwIfAborted();
-		const graph = this.graph.executionGraph();
-		validateSinkDeliveryGuarantees(
-			graph.sinks,
-			this.checkpointOptions !== undefined,
-		);
-		let graphSignature = executionGraphSignature(graph);
 		const metricReporterRegistrations = this.metricReporterRegistrations.map(
 			(registration) => ({
 				factory: registration.factory,

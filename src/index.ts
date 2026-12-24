@@ -17,6 +17,10 @@ export type {
 	TimestampAssigner,
 } from "./stream/data-stream.js";
 export { StreamExecutionEnvironment } from "./stream/execution-environment.js";
+export type {
+	MaterializedView,
+	MaterializedViewOptions,
+} from "./stream/materialized-view.js";
 export { Table, TableEnvironment } from "./stream/table-api.js";
 export {
 	formatSqlDecimal,

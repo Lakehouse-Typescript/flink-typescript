@@ -257,6 +257,12 @@ enumerator's saved state. Splits that the enumerator assigned before a
 checkpoint but that the reader had not applied by its snapshot come
 back through `addSplitsBack()` before `start()`.
 
+A checkpoint can complete while `read()` waits for the next record. It then
+stores the reader's last snapshot together with the splits added since. After
+a source event, only the reader knows what changed, so the checkpoint waits
+for the read to return. The enumerator stays in every checkpoint until the
+last reader finishes.
+
 For parallel readers without an enumerator, implement
 `ParallelCheckpointableStreamSource`: its `createSubtaskSources()`
 returns one `CheckpointableStreamSource` per subtask, which the runtime

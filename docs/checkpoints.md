@@ -23,6 +23,20 @@ On this page
 | Save state while a job runs | `env.submit(jobName)`, then `job.triggerSavepoint(path)` |
 | Restore a job from a savepoint | `env.restoreFromSavepoint(path, options?)` |
 
+## Try recovery across process exits
+
+After building, run `node examples/checkpoint-publication.mjs` from the
+repository root on a system with hard links and SIGKILL support.
+The [example](../examples/checkpoint-publication.mjs) saves two orders in
+a file checkpoint, exits once before publication and twice after publication,
+then starts a fresh worker to acknowledge the pending commit.
+
+The sink links a complete draft to a checkpoint-specific filename. A retry
+checks the existing file against the staged contents. Each run uses its own
+temporary directory and verifies a single published file. In shared storage,
+scope the publication key to the job, sink, writer and checkpoint. Use the
+store's atomic create-if-absent operation and retain receipts through recovery.
+
 ## Enable checkpoints and retries
 
 Set the checkpoint interval in milliseconds. The default storage keeps
@@ -97,7 +111,9 @@ and any requested guarantee for each sink.
 
 For bounded jobs, the final watermark closes remaining event-time
 windows. Pending async results also drain before the terminal
-checkpoint, which captures the final output.
+checkpoint, which captures the final output. That final watermark is not
+restored: a job restored from the terminal checkpoint, or from a savepoint
+of it, starts event time again, so its new records are not late.
 
 Memory checkpoints copy fixed-size shared buffers and their views. Coordinate
 concurrent writers while a copy is taken when the bytes must form a consistent
@@ -169,6 +185,8 @@ triggers a new one. A completed checkpoint resets the count. If a sink has
 already staged output for an expired checkpoint, the runtime carries that
 output into the next completed checkpoint and commits it in checkpoint order.
 Recovery replays pending commits, so sink commit methods must be idempotent.
+A job with staged output or final state left over from an expired final
+checkpoint takes one more checkpoint before it finishes.
 
 Once an attempt fails, it starts no new checkpoint save and no sink
 commit. A save it already started can still land, so the restart waits

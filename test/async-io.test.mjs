@@ -34,6 +34,12 @@ async function* from(values) {
 	yield* values;
 }
 
+/** Yields `values`, then ends only once `open` settles. */
+async function* fromUntil(values, open) {
+	yield* values;
+	await open;
+}
+
 function deferred() {
 	let resolve;
 	const promise = new Promise((done) => {
@@ -430,10 +436,14 @@ test("async retry strategies retry maxAttempts times and then fail", async () =>
 		assert.equal(strategy.canRetry(2), true, name);
 		assert.equal(strategy.canRetry(3), false, name);
 		let attempts = 0;
+		// The end of input stops retries, so keep the input open until the
+		// last attempt.
+		const exhausted = deferred();
 		const transform = asyncWaitTransform(
 			() => ({
 				asyncInvoke(_value, future) {
 					attempts += 1;
+					if (attempts === 3) exhausted.resolve();
 					future.completeExceptionally(new Error(`attempt ${attempts}`));
 				},
 			}),
@@ -442,7 +452,12 @@ test("async retry strategies retry maxAttempts times and then fail", async () =>
 			{ capacity: 1, timeoutMs: 1_000, retryStrategy: strategy },
 		);
 		await assert.rejects(
-			collect(transform(from([{ value: "x", timestamp: 1 }]), context())),
+			collect(
+				transform(
+					fromUntil([{ value: "x", timestamp: 1 }], exhausted.promise),
+					context(),
+				),
+			),
 			/attempt 3/,
 			name,
 		);
@@ -772,6 +787,7 @@ test("async wait closes retry timers at end of input and reports callback failur
 		(error) => error === invokeFailure,
 	);
 
+	const timedOut = deferred();
 	const retryTimerTimeout = asyncWaitTransform(
 		() => ({
 			attempts: 0,
@@ -780,6 +796,7 @@ test("async wait closes retry timers at end of input and reports callback failur
 				future.complete(["retry"]);
 			},
 			timeout(_value, future) {
+				timedOut.resolve();
 				future.complete(["timeout"]);
 			},
 		}),
@@ -797,7 +814,10 @@ test("async wait closes retry timers at end of input and reports callback failur
 	);
 	assert.deepEqual(
 		await collect(
-			retryTimerTimeout(from([{ value: 1, timestamp: 1 }]), context()),
+			retryTimerTimeout(
+				fromUntil([{ value: 1, timestamp: 1 }], timedOut.promise),
+				context(),
+			),
 		),
 		[{ value: "timeout", timestamp: 1 }],
 	);
@@ -1066,10 +1086,14 @@ test("async wait cancellation closes the pending request and input iterator", as
 	const controller = new AbortController();
 	let functionClosed = false;
 	let inputClosed = false;
+	// Like an upstream operator, the input stops reading when the job is
+	// cancelled.
 	const input = (async function* () {
 		try {
 			yield { value: "pending", timestamp: 1 };
-			await new Promise(() => {});
+			await new Promise((resolve) =>
+				controller.signal.addEventListener("abort", resolve, { once: true }),
+			);
 		} finally {
 			inputClosed = true;
 		}

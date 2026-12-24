@@ -6,10 +6,12 @@ import test from "node:test";
 import {
 	MemoryCheckpointStorage,
 	StreamExecutionEnvironment,
+	collectSink,
 } from "../dist/index.js";
 import {
 	icebergCheckpointedAppendSink,
 	icebergTableContinuousAppendSource,
+	icebergTableSource,
 } from "../dist/iceberg/index.js";
 
 let localTableModule;
@@ -183,4 +185,137 @@ test("restart after a completed checkpoint resumes a local Iceberg sink once", {
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+/** Runs `action` on a new local table whose rows have an ID and a name. */
+async function withLocalTable(action) {
+	const directory = await mkdtemp(join(tmpdir(), "flink-iceberg-table-"));
+	try {
+		return await action(
+			await localTableModule.LocalTable.create(directory, {
+				type: "struct",
+				"schema-id": 0,
+				fields: [
+					{ id: 1, name: "id", type: "long", required: true },
+					{ id: 2, name: "name", type: "string", required: false },
+				],
+			}),
+		);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
+async function tableIds(table) {
+	const ids = [];
+	for await (const { id } of (await table.refresh()).scan()) {
+		ids.push(Number(id));
+	}
+	return ids.sort((left, right) => left - right);
+}
+
+test("the Iceberg sink commits rows staged by an expired checkpoint once", {
+	skip: localTableModule === undefined,
+}, async () => {
+	await withLocalTable(async (table) => {
+		const storage = new MemoryCheckpointStorage();
+		const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+		let stall = true;
+		// The second run restores the state that the first one saved.
+		for (let run = 0; run < 2; run += 1) {
+			const env = new StreamExecutionEnvironment().enableCheckpointing({
+				intervalMs: 30,
+				checkpointTimeoutMs: 300,
+				tolerableCheckpointFailures: 100,
+				storage,
+			});
+			let position = 0;
+			const rows = env.fromSource(
+				{
+					restoreState(state) {
+						position = state ?? 0;
+					},
+					snapshotState: () => position,
+					async *open() {
+						while (position < 40) {
+							const id = BigInt(position++);
+							yield { id };
+							await sleep(10);
+						}
+					},
+				},
+				"rows",
+			);
+			rows.sinkTo(
+				icebergCheckpointedAppendSink(table, { jobId: "job", sinkId: "sink" }),
+				"iceberg",
+			);
+			// One slow barrier makes a checkpoint expire after Iceberg staged it.
+			rows.sinkTo(
+				{
+					name: "slow",
+					async write(records) {
+						for await (const _record of records);
+					},
+					async prepareCheckpoint() {
+						if (!stall) return;
+						stall = false;
+						await sleep(500);
+					},
+				},
+				"slow",
+			);
+			await env.execute("expired-iceberg-checkpoint");
+			assert.deepEqual(
+				await tableIds(table),
+				Array.from({ length: 40 }, (_, index) => index),
+			);
+		}
+	});
+});
+
+test("more Iceberg writers than commit retries still publish every row", {
+	skip: localTableModule === undefined,
+}, async () => {
+	for (const retries of [undefined, 0]) {
+		await withLocalTable(async (table) => {
+			const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+			env
+				.fromCollection(
+					Array.from({ length: 60 }, (_, index) => ({ id: BigInt(index) })),
+				)
+				.sinkTo(
+					icebergCheckpointedAppendSink(table, {
+						jobId: "job",
+						sinkId: "sink",
+						writerParallelism: 6,
+						...(retries !== undefined && { retries }),
+					}),
+				);
+			await env.execute("parallel-iceberg-writers");
+			assert.equal((await tableIds(table)).length, 60);
+		});
+	}
+});
+
+test("the Iceberg source reads a renamed column under its current name", {
+	skip: localTableModule === undefined,
+}, async () => {
+	await withLocalTable(async (created) => {
+		const written = await created.append([{ id: 1n, name: "a" }]);
+		// The rename writes no snapshot, so the newest one has the old schema.
+		const table = await written.updateSchema((update) =>
+			update.renameColumn("name", "label"),
+		);
+		const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+		const sink = env
+			.fromSource(icebergTableSource(table))
+			.sinkTo(collectSink());
+		assert.deepEqual(
+			sink
+				.valueFrom(await env.execute("renamed-column"))
+				.map(({ value }) => value),
+			[{ id: 1n, label: "a" }],
+		);
+	});
 });

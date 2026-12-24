@@ -13,6 +13,38 @@ function compileRe2(pattern: string, flags: string): RE2 {
 	return new re2Constructor(pattern, flags);
 }
 
+/** Free a pattern's WASM memory, which garbage collection does not reach. */
+function releasePattern(compiled: CompiledPattern | undefined): void {
+	if (!compiled || compiled instanceof RegExp) return;
+	(
+		compiled as unknown as { readonly wrapper: { delete(): void } }
+	).wrapper.delete();
+}
+
+/** The engine aborts for good when its fixed 16 MB heap runs out. */
+function isEngineAbort(error: unknown): boolean {
+	return error instanceof Error && error.name === "RuntimeError";
+}
+
+/** Run a search, and once more on a new engine if the first one aborted. */
+function withRegexEngine<R>(run: () => R): R {
+	for (let retried = false; ; retried = true) {
+		try {
+			return run();
+		} catch (error) {
+			if (!isEngineAbort(error)) throw error;
+			patternCache.clear();
+			re2Constructor = undefined;
+			for (const id of Object.keys(require.cache))
+				if (/[\\/]re2-wasm[\\/]/u.test(id)) delete require.cache[id];
+			if (retried)
+				throw new TableQueryError(
+					"Regular expression evaluation ran out of memory",
+				);
+		}
+	}
+}
+
 const patternCache = new Map<string, CompiledPattern>();
 const patternCacheLimit = 512;
 // Each RE2 search crosses the WASM boundary with the full input string.
@@ -21,6 +53,10 @@ const javaWord = String.raw`[\p{L}\p{Nd}_]`;
 const javaWordBoundary = `(?:(?<!${javaWord})(?=${javaWord})|(?<=${javaWord})(?!${javaWord}))`;
 const horizontalWhitespace = String.raw`\t\x20\u00A0\u1680\u180E\u2000-\u200A\u202F\u205F\u3000`;
 const verticalWhitespace = String.raw`\n\x0B\f\r\u0085\u2028\u2029`;
+// Java's \s without UNICODE_CHARACTER_CLASS, and the line terminators `.`
+// does not match without DOTALL.
+const javaWhitespace = String.raw` \t\n\x0B\f\r`;
+const javaDot = String.raw`[^\n\r\u0085\u2028\u2029]`;
 
 const javaPropertyAliases: Readonly<Record<string, string>> = {
 	javaLowerCase: "Lowercase",
@@ -87,6 +123,8 @@ function preparePattern(
 ): { pattern: string; flags: string } {
 	let pattern = input;
 	let extended = false;
+	let unixLines = false;
+	let unicodeClasses = false;
 	const flags = new Set(global ? ["g", "u"] : ["u"]);
 	for (;;) {
 		const inlineFlags = /^\(\?([dimsuxU]+)\)/u.exec(pattern);
@@ -94,6 +132,8 @@ function preparePattern(
 		for (const flag of inlineFlags[1]!) {
 			if (flag === "i" || flag === "m" || flag === "s") flags.add(flag);
 			if (flag === "x") extended = true;
+			if (flag === "d") unixLines = true;
+			if (flag === "U") unicodeClasses = true;
 		}
 		pattern = pattern.slice(inlineFlags[0].length);
 	}
@@ -101,6 +141,7 @@ function preparePattern(
 
 	let translated = "";
 	let classDepth = 0;
+	let negatedClass = false;
 	for (let index = 0; index < pattern.length; index++) {
 		const character = pattern[index]!;
 		if (character === "\\") {
@@ -137,6 +178,10 @@ function preparePattern(
 					: `[${verticalWhitespace}]`;
 			else if (escapeCode === "V" && !classDepth)
 				translated += `[^${verticalWhitespace}]`;
+			else if (escapeCode === "s" && !unicodeClasses)
+				translated += classDepth ? javaWhitespace : `[${javaWhitespace}]`;
+			else if (escapeCode === "S" && !unicodeClasses && !classDepth)
+				translated += `[^${javaWhitespace}]`;
 			else if (escapeCode === "a") translated += "\\x07";
 			else if (escapeCode === "e") translated += "\\x1B";
 			else if (
@@ -172,8 +217,27 @@ function preparePattern(
 			index++;
 			continue;
 		}
-		if (character === "[") classDepth++;
-		else if (character === "]" && classDepth > 0) classDepth--;
+		if (character === "." && !classDepth && !flags.has("s")) {
+			translated += unixLines ? "[^\\n]" : javaDot;
+			continue;
+		}
+		if (classDepth && character === "&" && pattern[index + 1] === "&")
+			throw new SyntaxError("Character class intersections are not supported");
+		if (character === "[") {
+			classDepth++;
+			const negated = pattern[index + 1] === "^";
+			if (classDepth === 1) negatedClass = negated;
+			else {
+				// A nested class adds its characters to the class around it, which
+				// RE2 can only express as one flat class.
+				if (negated || negatedClass)
+					throw new SyntaxError("Negated nested classes are not supported");
+				continue;
+			}
+		} else if (character === "]" && classDepth > 0) {
+			classDepth--;
+			if (classDepth > 0) continue;
+		}
 		translated += character;
 	}
 	return {
@@ -212,12 +276,16 @@ function compilePattern(pattern: string, global = false): CompiledPattern {
 			literalLookaround || literalBoundaries || singleAtom
 				? new RegExp(prepared.pattern, prepared.flags)
 				: compileRe2(prepared.pattern, prepared.flags);
-	} catch {
+	} catch (error) {
+		if (isEngineAbort(error)) throw error;
 		compiled = null;
 	}
 	patternCache.set(key, compiled);
-	if (patternCache.size > patternCacheLimit)
-		patternCache.delete(patternCache.keys().next().value!);
+	if (patternCache.size > patternCacheLimit) {
+		const oldest = patternCache.keys().next().value!;
+		releasePattern(patternCache.get(oldest));
+		patternCache.delete(oldest);
+	}
 	return compiled;
 }
 
@@ -328,13 +396,17 @@ export function isSqlRegexFunction(name: string): boolean {
 }
 
 export function isSqlRegexPatternValid(pattern: string): boolean {
-	return compilePattern(pattern) !== null;
+	return withRegexEngine(() => compilePattern(pattern) !== null);
 }
 
 export function evaluateSqlRegex(
 	name: string,
 	args: readonly unknown[],
 ): unknown {
+	return withRegexEngine(() => evaluateRegex(name, args));
+}
+
+function evaluateRegex(name: string, args: readonly unknown[]): unknown {
 	const source = string(args[0]);
 	const pattern = string(args[1]);
 	if (name === "REGEXP" && !pattern) return false;

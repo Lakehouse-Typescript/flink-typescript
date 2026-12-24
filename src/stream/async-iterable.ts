@@ -11,7 +11,12 @@ import type {
 import { isPromiseLike } from "./types.js";
 import { EventLoopSlicer } from "./event-loop-slicer.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mergeCheckpointState } from "./checkpoint-pending.js";
+import {
+	closeCheckpointStreams,
+	finalStateKeys,
+	mergeCheckpointState,
+	mergedBarrierEnd,
+} from "./checkpoint-pending.js";
 
 export const STREAM_FAST_NEXT = Symbol("stream-fast-next");
 export const STREAM_FAST_NEXT_DONE = Symbol("stream-fast-next-done");
@@ -705,7 +710,8 @@ class StreamElementMerge<T> {
 	private readonly statuses: ("active" | "idle")[];
 	private readonly ended = new Set<number>();
 	private readonly blocked = new Map<number, StreamCheckpointBarrier>();
-	private readonly latestCheckpointStates: Map<string, unknown>[];
+	/** The last barrier of each input that a merged barrier has to include. */
+	private readonly latestBarriers: (StreamCheckpointBarrier | undefined)[];
 	private readonly lastCheckpointIds: bigint[];
 	private readonly pendingResults: (MergeResult<T> | undefined)[];
 	private readonly pendingFastElements: (StreamElement<T> | undefined)[];
@@ -736,7 +742,7 @@ class StreamElementMerge<T> {
 		this.inputCount = inputs.length;
 		this.watermarks = inputs.map(() => Number.NEGATIVE_INFINITY);
 		this.statuses = inputs.map((): "active" | "idle" => "active");
-		this.latestCheckpointStates = inputs.map(() => new Map<string, unknown>());
+		this.latestBarriers = new Array(inputs.length);
 		this.lastCheckpointIds = inputs.map(() => 0n);
 		this.pendingResults = new Array(inputs.length);
 		this.pendingFastElements = new Array(inputs.length);
@@ -1177,7 +1183,12 @@ class StreamElementMerge<T> {
 		}
 	}
 
-	/** Block an input at its barrier until every active input reaches one. */
+	/**
+	 * Block an input at its barrier until every active input reaches one. A
+	 * source only joins the checkpoint in progress, so a barrier with a higher
+	 * ID means that the job gave up the earlier checkpoints: their barriers can
+	 * no longer be aligned, and the inputs that wait at them read on.
+	 */
 	private onCheckpoint(index: number, element: StreamCheckpointBarrier): void {
 		const previousId = this.lastCheckpointIds[index] ?? 0n;
 		if (element.checkpointId <= previousId) {
@@ -1186,24 +1197,51 @@ class StreamElementMerge<T> {
 					`after ${previousId}`,
 			);
 		}
-		this.blocked.set(index, element);
-		this.latestCheckpointStates[index] = new Map(element.states);
 		this.lastCheckpointIds[index] = element.checkpointId;
+		if (this.lastCheckpointIds.some((id) => id > element.checkpointId)) {
+			this.dropBarrier(index, element);
+			return;
+		}
+		for (const [other, barrier] of this.blocked) {
+			if (barrier.checkpointId < element.checkpointId) {
+				this.blocked.delete(other);
+				this.dropBarrier(other, barrier);
+			}
+		}
+		this.blocked.set(index, element);
+		this.latestBarriers[index] = element;
 		if (this.blocked.size === this.inputCount - this.ended.size) {
 			this.emitAlignedCheckpoint();
 		}
 	}
 
+	/** Reads on past a barrier, keeping only the state that is final. */
+	private dropBarrier(index: number, barrier: StreamCheckpointBarrier): void {
+		const finalKeys = finalStateKeys(barrier);
+		const states = new Map<string, unknown>();
+		for (const [key, state] of barrier.states) {
+			if (finalKeys.has(key)) states.set(key, state);
+			else closeCheckpointStreams([state]);
+		}
+		this.latestBarriers[index] = { ...barrier, states };
+		this.readNext(index);
+	}
+
 	private emitAlignedCheckpoint(): void {
-		this.pendingOutputs.push(
-			alignedCheckpoint(
-				this.inputCount,
-				this.ended,
-				this.blocked,
-				this.latestCheckpointStates,
-				this.lastCheckpointIds,
-			),
-		);
+		const first = this.blocked.values().next().value!;
+		const barriers = this.latestBarriers.flatMap((barrier, index) => {
+			if (!barrier) return [];
+			// No state of an input that ended changes anymore.
+			return this.ended.has(index)
+				? [{ ...barrier, isTerminal: true as const }]
+				: [barrier];
+		});
+		this.pendingOutputs.push({
+			kind: "checkpoint",
+			checkpointId: first.checkpointId,
+			states: mergeInputCheckpointStates(barriers.map(({ states }) => states)),
+			...mergedBarrierEnd(barriers),
+		});
 		this.resumeBlocked = [...this.blocked.keys()];
 	}
 
@@ -1322,42 +1360,6 @@ function closeIteratorsWithoutWaiting<T>(
 	iterators: readonly AsyncIterator<T>[],
 ): void {
 	for (const iterator of iterators) detachCleanup(closeIterator(iterator));
-}
-
-function alignedCheckpoint(
-	inputCount: number,
-	ended: ReadonlySet<number>,
-	blocked: ReadonlyMap<number, StreamCheckpointBarrier>,
-	latestStates: readonly ReadonlyMap<string, unknown>[],
-	lastCheckpointIds: readonly bigint[],
-): StreamCheckpointBarrier {
-	const activeInputs = inputCount - ended.size;
-	const first = blocked.values().next().value as StreamCheckpointBarrier;
-	for (const barrier of blocked.values()) {
-		if (barrier.checkpointId !== first.checkpointId) {
-			throw new Error(
-				`Union checkpoint alignment expected ${first.checkpointId}, ` +
-					`received ${barrier.checkpointId}`,
-			);
-		}
-	}
-	for (const index of ended) {
-		const last = lastCheckpointIds[index] ?? 0n;
-		if (last > first.checkpointId) {
-			throw new Error(
-				`Union input ${index} advanced beyond an aligned checkpoint`,
-			);
-		}
-	}
-	return {
-		kind: "checkpoint",
-		checkpointId: first.checkpointId,
-		states: mergeInputCheckpointStates(latestStates),
-		...(blocked.size === activeInputs &&
-			[...blocked.values()].every((barrier) => barrier.isTerminal) && {
-				isTerminal: true as const,
-			}),
-	};
 }
 
 function mergeInputCheckpointStates(

@@ -1284,11 +1284,19 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 	): Iterable<readonly [UK, UV]> {
 		return {
 			*[Symbol.iterator]() {
-				for (const entry of stored?.values() ?? []) {
+				// Iterate the entries as they were when iteration began, as
+				// spilled state does, so a put() in the loop is not visited.
+				const entries = stored
+					? Array.from(
+							stored.values(),
+							({ key, value }) => [key, value] as const,
+						)
+					: [];
+				for (const [storedKey, storedValue] of entries) {
 					// The predicate gets copies, as with spilled state, so it
 					// cannot change stored values on any backend.
-					const key = cloneCheckpointState(entry.key);
-					const value = cloneCheckpointState(entry.value);
+					const key = cloneCheckpointState(storedKey);
+					const value = cloneCheckpointState(storedValue);
 					if (!predicate(key, value)) continue;
 					yield [key, value] as const;
 				}

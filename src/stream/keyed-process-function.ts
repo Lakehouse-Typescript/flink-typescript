@@ -41,6 +41,7 @@ import {
 	isStreamWatermark,
 	isStreamWatermarkStatus,
 	type OutputTag,
+	resumedWatermark,
 } from "./types.js";
 import { subtaskMetricGroup } from "./metrics.js";
 import {
@@ -178,8 +179,8 @@ export interface KeyedProcessFunction<K, I, O> {
 		output: StreamCollector<O>,
 	): MaybePromise<void>;
 	/**
-	 * Called when a timer fires. Registering the same timer again while it
-	 * fires throws.
+	 * Called when a timer fires. A timer registered again for the same
+	 * timestamp waits until time advances again.
 	 */
 	onTimer?(
 		timestamp: number,
@@ -224,6 +225,10 @@ export class TimerHeap<E, Id> {
 
 	peek(): E | undefined {
 		return this.entries[0];
+	}
+
+	has(id: Id): boolean {
+		return this.indices.has(id);
 	}
 
 	pop(): E {
@@ -326,8 +331,7 @@ class KeyedTimers<K> {
 				}
 			}
 		}
-		this.currentWatermark =
-			snapshot?.currentWatermark ?? Number.NEGATIVE_INFINITY;
+		this.currentWatermark = resumedWatermark(snapshot?.currentWatermark);
 	}
 
 	/** Races input reads against this operator's processing-time timers. */
@@ -389,7 +393,13 @@ class KeyedTimers<K> {
 		return service;
 	}
 
-	/** Fires every timer of `timeDomain` that is due at `time`, in order. */
+	/**
+	 * Fires every timer of `timeDomain` that is due at `time`, in order,
+	 * including timers that the callbacks register at or before `time`. A
+	 * timer that a callback registers again after it fired in this call is
+	 * behind the watermark, so it waits for the next advance, as other
+	 * overdue timers do; firing it again here could loop forever.
+	 */
 	async *fireDue<I, O>(
 		time: number,
 		timeDomain: TimeDomain,
@@ -399,47 +409,85 @@ class KeyedTimers<K> {
 		const timers = this.domainTimers(timeDomain);
 		const queue = this.domainQueue(timeDomain);
 		const fired = new Set<string>();
-		while (true) {
-			const candidate = queue.peek();
-			if (!candidate || candidate.timestamp > time) return;
-			queue.pop();
-			const bucket = timers.get(candidate.token);
-			if (!bucket?.timestamps.has(candidate.timestamp)) continue;
-			const { key } = bucket;
-			const { timestamp } = candidate;
-			const firedKey = scheduledTimerKey(candidate);
-			if (fired.has(firedKey)) {
-				throw new Error(
-					`Keyed process function re-registered ${timeDomain} timer ${timestamp} ` +
-						"while that timer was firing",
-				);
-			}
-			fired.add(firedKey);
-			bucket.timestamps.delete(timestamp);
-			if (bucket.timestamps.size === 0) timers.delete(candidate.token);
-			if (timeDomain === "processing-time") this.scheduler.update();
-
-			stateBackend.setCurrentKey(key);
-			const emitted: StreamElement<O>[] = [];
-			const timerService = this.timerService(key);
-			try {
-				await processor.onTimer?.(
+		const deferred = new Map<string, ScheduledTimer>();
+		try {
+			while (true) {
+				const candidate = queue.peek();
+				if (!candidate || candidate.timestamp > time) return;
+				queue.pop();
+				const bucket = timers.get(candidate.token);
+				if (!bucket?.timestamps.has(candidate.timestamp)) continue;
+				const { key } = bucket;
+				const { timestamp } = candidate;
+				const firedKey = scheduledTimerKey(candidate);
+				if (fired.has(firedKey)) {
+					deferred.set(firedKey, candidate);
+					continue;
+				}
+				fired.add(firedKey);
+				bucket.timestamps.delete(timestamp);
+				if (bucket.timestamps.size === 0) timers.delete(candidate.token);
+				if (timeDomain === "processing-time") this.scheduler.update();
+				yield* this.fireTimer(
+					key,
 					timestamp,
-					{
-						key,
-						timestamp,
-						timeDomain,
-						currentWatermark: this.currentWatermark,
-						timerService: () => timerService,
-						output: sideOutputCollector(emitted, timestamp),
-					},
-					collector(emitted, timestamp),
+					timeDomain,
+					processor,
+					stateBackend,
 				);
-			} finally {
-				stateBackend.clearCurrentKey();
 			}
-			yield* emitted;
+		} finally {
+			this.requeue(timeDomain, deferred.values());
 		}
+	}
+
+	private async *fireTimer<I, O>(
+		key: K,
+		timestamp: number,
+		timeDomain: TimeDomain,
+		processor: KeyedProcessFunction<K, I, O>,
+		stateBackend: KeyedStateBackend<K>,
+	): AsyncGenerator<StreamElement<O>, void, unknown> {
+		stateBackend.setCurrentKey(key);
+		const emitted: StreamElement<O>[] = [];
+		const timerService = this.timerService(key);
+		try {
+			await processor.onTimer?.(
+				timestamp,
+				{
+					key,
+					timestamp,
+					timeDomain,
+					currentWatermark: this.currentWatermark,
+					timerService: () => timerService,
+					output: sideOutputCollector(emitted, timestamp),
+				},
+				collector(emitted, timestamp),
+			);
+		} finally {
+			stateBackend.clearCurrentKey();
+		}
+		yield* emitted;
+	}
+
+	/** Queues deferred timers again unless a callback deleted them. */
+	private requeue(
+		timeDomain: TimeDomain,
+		entries: Iterable<ScheduledTimer>,
+	): void {
+		const timers = this.domainTimers(timeDomain);
+		const queue = this.domainQueue(timeDomain);
+		let changed = false;
+		for (const entry of entries) {
+			if (
+				timers.get(entry.token)?.timestamps.has(entry.timestamp) &&
+				!queue.has(scheduledTimerKey(entry))
+			) {
+				queue.push(entry);
+				changed = true;
+			}
+		}
+		if (changed && timeDomain === "processing-time") this.scheduler.update();
 	}
 
 	private domainTimers(domain: TimeDomain): Map<string, TimerBucket<K>> {
@@ -583,7 +631,11 @@ export function keyedProcessTransform<K, I, O>(
 				nextInput = readInputEvent(inputIterator);
 				const element = next.result.value;
 				if (isStreamCheckpointBarrier(element)) {
-					if (element.isTerminal) yield* finishEventTime();
+					if (
+						element.isTerminal &&
+						timers.currentWatermark < Number.POSITIVE_INFINITY
+					)
+						yield* finishEventTime();
 					yield withIsolatedCheckpointState(
 						element,
 						stateKey,

@@ -69,7 +69,11 @@ This example adds each payment to its account total. Each payment also
 registers a timer one minute after its event timestamp. An event-time
 timer fires when the watermark reaches the timer's timestamp. If the
 timestamp is already at or behind the current watermark, the timer fires
-when the next advancing watermark arrives.
+when the next advancing watermark arrives. While a watermark fires timers,
+`onTimer()` can register more: one at or behind that watermark fires in
+the same pass, unless that key's timer for that timestamp already fired in
+it. Then it waits for the next advancing watermark, so a timer that
+registers itself again cannot fire forever.
 
 ```ts
 import {

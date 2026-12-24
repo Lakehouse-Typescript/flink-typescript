@@ -74,9 +74,10 @@ function* checkKeyMap(
 			token.includes("number:-0") &&
 			"key" in keyed
 		) {
-			// Leave quoted strings unchanged when normalizing a token.
+			// Leave quoted strings unchanged when normalizing a token. Only a
+			// whole `-0` is legacy: `-0.5` is an ordinary negative number.
 			const normalized = token.replace(
-				/"(?:\\.|[^"\\])*"|number:-0/g,
+				/"(?:\\.|[^"\\])*"|number:-0(?![\d.eE])/g,
 				(part) => (part === "number:-0" ? "number:0" : part),
 			);
 			if (normalized !== token) {

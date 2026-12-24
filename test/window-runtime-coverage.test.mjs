@@ -282,9 +282,9 @@ test("window boundary helpers cover date conversion and safe integer limits", ()
 		() => windowMaxTimestamp(Number.MIN_SAFE_INTEGER),
 		/exceeds safe integer/u,
 	);
-	assert.throws(
-		() => windowCleanupTime(Number.MAX_SAFE_INTEGER, 2),
-		/exceeds safe integer/u,
+	assert.equal(
+		windowCleanupTime(Number.MAX_SAFE_INTEGER, 2),
+		Number.MAX_SAFE_INTEGER,
 	);
 	assert.deepEqual(
 		fixedWindowsFor(Number.MIN_SAFE_INTEGER, {

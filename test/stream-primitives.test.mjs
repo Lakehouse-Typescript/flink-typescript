@@ -284,7 +284,7 @@ test("mergeStreamElements aligns checkpoints and carries the latest per-input st
 	);
 });
 
-test("mergeStreamElements rejects invalid, regressing, and misaligned checkpoints", async () => {
+test("mergeStreamElements rejects invalid watermarks and regressing or conflicting checkpoints", async () => {
 	await assert.rejects(
 		collect(
 			mergeStreamElements([
@@ -296,15 +296,6 @@ test("mergeStreamElements rejects invalid, regressing, and misaligned checkpoint
 	await assert.rejects(
 		collect(mergeStreamElements([asAsyncIterable([barrier(1), barrier(1)])])),
 		/after 1/u,
-	);
-	await assert.rejects(
-		collect(
-			mergeStreamElements([
-				asAsyncIterable([barrier(1), barrier(2)]),
-				asAsyncIterable([barrier(1), barrier(3)]),
-			]),
-		),
-		/expected 2, received 3/u,
 	);
 	await assert.rejects(
 		collect(
@@ -323,6 +314,20 @@ test("mergeStreamElements rejects invalid, regressing, and misaligned checkpoint
 			]),
 		),
 		/conflicting state for shared/u,
+	);
+});
+
+test("mergeStreamElements drops a checkpoint that one input skipped", async () => {
+	// A source skips a checkpoint that expired before it could emit a barrier.
+	const output = await collect(
+		mergeStreamElements([
+			asAsyncIterable([barrier(1), barrier(2), barrier(3)]),
+			asAsyncIterable([barrier(1), barrier(3)]),
+		]),
+	);
+	assert.deepEqual(
+		output.map(({ checkpointId }) => checkpointId),
+		[1n, 3n],
 	);
 });
 

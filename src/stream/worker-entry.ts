@@ -85,7 +85,10 @@ const checkpoints = new WorkerCheckpointClient(
 	workerIndex,
 	workerCount,
 	{ send: sendMessage },
-	{ requestTimeoutMs: settings.requestTimeoutMs },
+	{
+		requestTimeoutMs: settings.requestTimeoutMs,
+		...(settings.spoolDirectory && { spoolDirectory: settings.spoolDirectory }),
+	},
 );
 let taskSchedule: StreamTaskSchedule | undefined;
 let recoverySnapshot: StreamCheckpointSnapshot | undefined;
@@ -390,6 +393,9 @@ function readWorkerSettings(value: string | undefined): WorkerProcessSettings {
 		}),
 		...(parsed.heartbeatIntervalMs && {
 			heartbeatIntervalMs: positiveOr(parsed.heartbeatIntervalMs, 5_000),
+		}),
+		...(typeof parsed.spoolDirectory === "string" && {
+			spoolDirectory: parsed.spoolDirectory,
 		}),
 	};
 }

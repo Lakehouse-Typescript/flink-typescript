@@ -80,7 +80,7 @@ async function publishToPeer(sends, maxFrameBytes) {
 	});
 	await peer.send({
 		type: "remote-register",
-		protocolVersion: 3,
+		protocolVersion: 4,
 		workerId: "remote-0",
 		token: group.endpoint.token,
 	});

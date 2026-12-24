@@ -20,12 +20,14 @@ import {
 	normalizeNumeric,
 	overAccumulatorResult,
 	percentileFrequencySignature,
-	tableAggregateProjection,
+	tableAggregateProjections,
 	updateOverAccumulator,
 	type OverAccumulator,
+	type TableAggregate,
 	type TableChange,
 } from "./table-aggregation.js";
 import { compareRows } from "./table-rank.js";
+import type { SqlColumnTypes } from "./table-sql-number.js";
 import {
 	readSqlColumn,
 	TableQueryError,
@@ -60,6 +62,7 @@ export function overTable(
 	projections: readonly SqlOverAggregate[],
 	mode: TimeMode,
 	options: { readonly uid?: string; readonly parallelism?: number } = {},
+	types?: SqlColumnTypes,
 ): DataStream<TableChange<Row>> {
 	const window = projections[0]!.window;
 	if (
@@ -70,8 +73,12 @@ export function overTable(
 		throw new RangeError("Global OVER requires parallelism 1");
 	if (mode !== "bounded" && window.orderBy.descending)
 		throw new TableQueryError("Time-attribute OVER requires ascending order");
-	const aggregates = projections.map(({ aggregate, column }) =>
-		tableAggregateProjection({ ...aggregate, alias: column }, column),
+	const aggregates = tableAggregateProjections(
+		projections.map(({ aggregate, column }) => ({
+			...aggregate,
+			alias: column,
+		})),
+		types,
 	);
 	const definition = JSON.stringify([
 		window,
@@ -142,7 +149,7 @@ export function overTable(
 function createOverProcessor(
 	window: SqlOverWindow,
 	mode: TimeMode,
-	aggregates: ReturnType<typeof tableAggregateProjection>[],
+	aggregates: readonly TableAggregate[],
 	definition: string,
 	projections: readonly SqlOverAggregate[],
 ): KeyedProcessFunction<unknown[], TableChange<Row>, TableChange<Row>> {
@@ -302,7 +309,7 @@ function validateOverInput(
 function createOverFlusher(
 	window: SqlOverWindow,
 	mode: TimeMode,
-	aggregates: ReturnType<typeof tableAggregateProjection>[],
+	aggregates: readonly TableAggregate[],
 	spec: Parameters<typeof compareRows>[2],
 ) {
 	return function flush(

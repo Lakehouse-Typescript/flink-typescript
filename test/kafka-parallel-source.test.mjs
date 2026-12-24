@@ -288,6 +288,31 @@ test("parallel Kafka sources reject consumers with incorrect ownership", async (
 	}
 });
 
+test("parallel Kafka readers start partitions found later at their beginning", async () => {
+	// The enumerator resolves where known partitions start, so the consumer's
+	// own setting applies only to partitions created while the job runs.
+	for (const fromBeginning of [undefined, false, true]) {
+		const consumer = new Consumer();
+		const subscriptions = [];
+		consumer.subscribe = async (subscription) => {
+			subscriptions.push(subscription);
+		};
+		const source = kafkaParallelSource({
+			...parallelOptions,
+			topics: ["orders"],
+			...(fromBeginning !== undefined && { fromBeginning }),
+			createConsumer: () => consumer,
+			deserialize: ({ message }) => message.value,
+		});
+		const ctx = context(0, 2);
+		const reader = (await source.createSubtaskSources(2, ctx, []))[0];
+		await reader.restoreState(undefined, ctx);
+		await reader.openWithCheckpoints(ctx);
+		assert.deepEqual(subscriptions, [{ topic: "orders", fromBeginning: true }]);
+		await reader.close(ctx);
+	}
+});
+
 test("Kafka seeks restored partitions on assignment without waiting for a batch", async () => {
 	for (const failure of [undefined, new Error("seek failed")]) {
 		const consumer = new Consumer();

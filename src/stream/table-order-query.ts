@@ -7,11 +7,14 @@ import {
 	type SqlGroupingSourceResolver,
 	type ParsedSelectQuery,
 } from "./table-sql.js";
+import type { SqlColumnTypes } from "./table-sql-number.js";
 
 export interface SqlOrderExpression {
 	readonly projection: SqlColumnProjection | SqlAggregateProjection;
 	readonly references: readonly string[];
 	readonly definition: string;
+	/** Types of the ordered query's columns, bound once it is planned. */
+	readonly numericTypes: SqlColumnTypes | undefined;
 }
 
 export interface SqlOrderSpec {
@@ -135,6 +138,7 @@ export function parseOrderSuffix(
 			projection,
 			references: parsed.columnReferences.map(({ column }) => column),
 			definition,
+			numericTypes: parsed.numericTypes,
 		};
 	};
 	const orderBy: SqlOrderSpec["orderBy"][number][] = [];

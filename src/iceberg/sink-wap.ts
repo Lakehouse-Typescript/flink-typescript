@@ -82,8 +82,13 @@ export async function stageWapAppend<T extends object>(
 		rowCount,
 		formatVersion: hashFormatVersion,
 	});
+	// The writers of one batch commit to the same table, and one of them wins
+	// each round, so a writer can lose to each of its siblings once. Those
+	// rounds come on top of the configured retries.
+	const siblings = settings.writerParallelism - 1;
+	const retries = settings.retries + siblings;
 	let lastError: unknown;
-	for (let attempt = 0; attempt <= settings.retries; attempt += 1) {
+	for (let attempt = 0; attempt <= retries; attempt += 1) {
 		context.signal.throwIfAborted();
 		const metadata = await loadMetadata();
 		const existing = findWapSnapshot(metadata, wapId);
@@ -128,8 +133,8 @@ export async function stageWapAppend<T extends object>(
 				throw error;
 			}
 			lastError = error;
-			if (attempt < settings.retries) {
-				await waitToRetry(context.signal, attempt);
+			if (attempt < retries) {
+				await waitToRetry(context.signal, Math.max(0, attempt - siblings));
 			}
 		}
 	}

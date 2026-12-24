@@ -567,9 +567,6 @@ export function asyncWaitTransform<IN, OUT>(
 		let failing = false;
 		try {
 			await run.asyncFunction.open?.(run.runtimeContext);
-			for (const record of run.restoredRecords) {
-				enqueueAsyncRequest(run, record);
-			}
 
 			while (true) {
 				context.signal.throwIfAborted();
@@ -578,12 +575,16 @@ export function asyncWaitTransform<IN, OUT>(
 					yield releaseAsyncWaitFence(run);
 					continue;
 				}
+				startWaitingAsyncRequests(run);
+				// Read one record past capacity and hold it, so the end of the
+				// input is seen, and retries cut short, even with every slot busy.
 				if (
 					run.fence === undefined &&
 					run.controls.length < options.capacity &&
 					!run.inputEnded &&
 					run.nextInput === undefined &&
-					run.slots.size < options.capacity
+					run.heldRecord === undefined &&
+					run.restoredIndex === run.restoredRecords.length
 				) {
 					const nextInput = readNext(run.iterator);
 					run.nextInput = nextInput;
@@ -622,8 +623,15 @@ interface AsyncWaitRun<IN, OUT> {
 	readonly runtimeContext: ReturnType<typeof createOperatorRuntimeContext>;
 	readonly retryStrategy: AsyncRetryStrategy<OUT> | undefined;
 	readonly retryPredicate: AsyncRetryPredicate<OUT> | undefined;
-	/** Requests still in flight at the restored checkpoint. */
+	/**
+	 * Requests still in flight at the restored checkpoint. They start, in
+	 * order and within capacity, before any new input is read.
+	 */
 	readonly restoredRecords: readonly StreamRecord<IN>[];
+	/** How many restored records have started. */
+	restoredIndex: number;
+	/** A record read while every slot was busy, waiting for a free one. */
+	heldRecord: StreamRecord<IN> | undefined;
 	readonly iterator: AsyncIterator<StreamElement<IN>>;
 	readonly requests: Map<number, AsyncRequestHandle<OUT>>;
 	/** Requests by sequence number, in arrival order. */
@@ -689,6 +697,8 @@ function createAsyncWaitRun<IN, OUT>(
 		retryStrategy,
 		retryPredicate,
 		restoredRecords: restoredAsyncState.pendingRecords,
+		restoredIndex: 0,
+		heldRecord: undefined,
 		iterator: input[Symbol.asyncIterator](),
 		requests: new Map(),
 		slots: new Map(),
@@ -703,6 +713,22 @@ function createAsyncWaitRun<IN, OUT>(
 		outputSegment: 0,
 		nextSequence: 0,
 	};
+}
+
+/** Starts restored and held records while slots are free. */
+function startWaitingAsyncRequests<IN, OUT>(run: AsyncWaitRun<IN, OUT>): void {
+	const { capacity } = run.options;
+	while (
+		run.restoredIndex < run.restoredRecords.length &&
+		run.slots.size < capacity
+	) {
+		enqueueAsyncRequest(run, run.restoredRecords[run.restoredIndex++]!);
+	}
+	if (run.heldRecord !== undefined && run.slots.size < capacity) {
+		const record = run.heldRecord;
+		run.heldRecord = undefined;
+		enqueueAsyncRequest(run, record);
+	}
 }
 
 function enqueueAsyncRequest<IN, OUT>(
@@ -767,13 +793,13 @@ function acceptAsyncWaitInput<IN, OUT>(
 	if (result.done) {
 		run.inputEnded = true;
 		run.iteratorEnded = true;
-		for (const request of run.requests.values()) {
-			request.finishRetries();
-		}
+		finishAsyncRetries(run);
 		return undefined;
 	}
 	const element = result.value;
 	if (isStreamCheckpointBarrier(element)) {
+		// No record follows a terminal barrier, so retries stop waiting here too.
+		if (element.isTerminal) finishAsyncRetries(run);
 		if (element.isTerminal || run.controls.length > 0) {
 			run.fence = element;
 			return undefined;
@@ -792,8 +818,17 @@ function acceptAsyncWaitInput<IN, OUT>(
 		run.inputSegment += 1;
 		return undefined;
 	}
-	enqueueAsyncRequest(run, element as StreamRecord<IN>);
+	if (run.slots.size < run.options.capacity) {
+		enqueueAsyncRequest(run, element as StreamRecord<IN>);
+	} else {
+		run.heldRecord = element as StreamRecord<IN>;
+	}
 	return undefined;
+}
+
+/** Runs each waiting retry now and stops further ones. */
+function finishAsyncRetries<IN, OUT>(run: AsyncWaitRun<IN, OUT>): void {
+	for (const request of run.requests.values()) request.finishRetries();
 }
 
 /** Record a finished request and emit every result that may now be output. */

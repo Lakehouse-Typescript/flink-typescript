@@ -16,7 +16,7 @@ const defaultGracefulCloseTimeoutMs = 5_000;
 const frameHeaderBytes = 5;
 
 /** Version of the framed worker network protocol spoken by this build. */
-export const WORKER_NETWORK_PROTOCOL_VERSION = 3;
+export const WORKER_NETWORK_PROTOCOL_VERSION = 4;
 
 /**
  * Frame kinds. Every frame is a 4-byte big-endian payload length, one kind

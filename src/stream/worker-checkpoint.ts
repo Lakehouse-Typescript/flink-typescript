@@ -92,6 +92,7 @@ export type WorkerCheckpointMessage =
 			readonly targetWorkerIndex?: number;
 			readonly streamedStates?: ReadonlyMap<string, TransferredCheckpointState>;
 	  }
+	| { readonly type: "checkpoint-request" }
 	| { readonly type: "checkpoint-trigger"; readonly checkpointId: bigint }
 	| { readonly type: "checkpoint-complete"; readonly checkpointId: bigint }
 	| { readonly type: "checkpoint-aborted"; readonly checkpointId: bigint }
@@ -213,6 +214,8 @@ export interface WorkerCheckpointClientOptions {
 	 * `operator:3:0`, for errors about checkpoint state that is too large.
 	 */
 	readonly describeStateKey?: (stateKey: string) => string | undefined;
+	/** @internal Directory for checkpoint state that other workers send. */
+	readonly spoolDirectory?: string;
 }
 
 /**
@@ -266,6 +269,16 @@ export interface WorkerCheckpointRuntime extends WatermarkAlignmentRuntime {
 	broadcastRecovered(): Promise<void>;
 	/** Wait until worker 0 reports that recovery finished. */
 	waitForRecovery(signal?: AbortSignal): Promise<void>;
+	/**
+	 * Ask worker 0 to start a checkpoint, or to go on with the one in progress.
+	 * Its trigger follows separately.
+	 */
+	requestCheckpoint?(): Promise<void>;
+	/**
+	 * Handle checkpoint requests from the other workers, including earlier
+	 * ones; worker 0 registers it.
+	 */
+	registerCheckpointRequestHandler?(handler: () => void): void;
 	/** Handle checkpoint triggers from worker 0, including any that arrived earlier. */
 	registerTriggerHandler(handler: (checkpointId: bigint) => void): void;
 	/**
@@ -390,7 +403,7 @@ type WorkerCheckpointRequest =
 
 /** Provides the worker-side RPC endpoint for group checkpoint coordination. */
 export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
-	private readonly streamSpool = new CheckpointStreamSpool();
+	private readonly streamSpool: CheckpointStreamSpool;
 	private readonly transferredStates = new WeakMap<
 		PendingCheckpointState<unknown>,
 		Map<number, Promise<TransferredCheckpointState>>
@@ -411,6 +424,9 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 		| undefined;
 	private closed = false;
 	private failure: Error | undefined;
+	private checkpointRequestHandler: (() => void) | undefined;
+	/** Whether a checkpoint request arrived before its handler. */
+	private checkpointRequested = false;
 	private readonly pendingCalls = new Map<string, PendingCall>();
 	private readonly availableSnapshots: {
 		readonly snapshot: StreamCheckpointSnapshot | undefined;
@@ -492,6 +508,7 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 			"Worker checkpoint request timeout",
 		);
 		this.describeStateKey = options.describeStateKey;
+		this.streamSpool = new CheckpointStreamSpool(options.spoolDirectory);
 		if (!Number.isSafeInteger(workerCount) || workerCount < 1) {
 			throw new RangeError("Worker count must be a positive safe integer");
 		}
@@ -665,6 +682,17 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 				if (signal.aborted) waiter.abort();
 			}
 		});
+	}
+
+	async requestCheckpoint(): Promise<void> {
+		this.ensureOpen();
+		await this.transport.send({ type: "checkpoint-request" });
+	}
+
+	registerCheckpointRequestHandler(handler: () => void): void {
+		this.checkpointRequestHandler = handler;
+		if (this.checkpointRequested) handler();
+		this.checkpointRequested = false;
 	}
 
 	async broadcastTrigger(checkpointId: bigint): Promise<void> {
@@ -1236,6 +1264,10 @@ export class WorkerCheckpointClient implements WorkerCheckpointRuntime {
 					),
 				);
 				return;
+			case "checkpoint-request":
+				if (this.checkpointRequestHandler) this.checkpointRequestHandler();
+				else this.checkpointRequested = true;
+				return;
 			case "checkpoint-trigger":
 				if (this.triggerHandler) this.triggerHandler(message.checkpointId);
 				else this.pendingTriggers.push(message.checkpointId);
@@ -1692,6 +1724,7 @@ export function isWorkerCheckpointMessage(
 		case "checkpoint-store-request":
 		case "checkpoint-store-result":
 		case "checkpoint-snapshot":
+		case "checkpoint-request":
 		case "checkpoint-trigger":
 		case "checkpoint-complete":
 		case "checkpoint-aborted":

@@ -19,8 +19,17 @@ import {
 	type SqlDecimal,
 } from "./sql-decimal.js";
 import { serializeSqlJson } from "./table-json.js";
-import { sqlIntegerBits, type SqlNumericType } from "./table-sql-number.js";
-import { readSqlColumn, TableQueryError } from "./table-sql.js";
+import {
+	sqlIntegerBits,
+	type SqlColumnTypes,
+	type SqlNumericType,
+} from "./table-sql-number.js";
+import {
+	readSqlColumn,
+	sqlAggregateInputType,
+	sqlAggregateNumericType,
+	TableQueryError,
+} from "./table-sql.js";
 import type {
 	SqlAggregateFilter,
 	SqlAggregateFunction,
@@ -51,6 +60,11 @@ export interface TableAggregate<Column extends string = string> {
 	readonly numericType?: SqlNumericType;
 	/** @internal Preserve the result type for an enclosing SQL expression. */
 	readonly arithmetic?: true;
+	/**
+	 * @internal Sum with SQL types: integers exactly, as bigints past the safe
+	 * range, and mixed inputs in their common type.
+	 */
+	readonly sqlSum?: true;
 	readonly function: TableAggregateKind;
 	readonly column?: Column;
 	/** Separator for `listagg`; defaults to `,`. */
@@ -345,13 +359,17 @@ export function updateOverAccumulator(
 			aggregate.function !== "first_value" &&
 			aggregate.function !== "last_value"
 		) {
+			const input = aggregateInputWithMetadata(aggregate, row);
+			if (aggregate.arithmetic) trackInputType(value, input);
 			updateAggregate(
 				value,
 				aggregate.function,
-				aggregateInputValue(aggregate, row),
+				input.value,
 				positive,
 				appendOnly,
 				index,
+				aggregate.sqlSum === true,
+				input.integer === false,
 			);
 		} else
 			updateTableAggregate(
@@ -378,8 +396,25 @@ export function overAccumulatorResult(
 	});
 }
 
-/** Converts a parsed SQL aggregate to a table aggregate. */
-export function tableAggregateProjection(
+/**
+ * Converts parsed SQL aggregates to table aggregates. Records the type of each
+ * result under its alias, for the expressions that read it.
+ */
+export function tableAggregateProjections(
+	projections: readonly SqlAggregateProjection[],
+	types: SqlColumnTypes | undefined,
+): TableAggregate[] {
+	return projections.map((projection) => {
+		const numericType = sqlAggregateInputType(projection, types);
+		types?.set(projection.alias, sqlAggregateNumericType(projection, types));
+		return {
+			...tableAggregateProjection(projection, projection.alias),
+			...(numericType && { numericType }),
+		};
+	});
+}
+
+function tableAggregateProjection(
 	{
 		aggregate,
 		column,
@@ -399,6 +434,7 @@ export function tableAggregateProjection(
 ): TableAggregate {
 	return {
 		function: aggregate,
+		sqlSum: true,
 		...(arithmetic && { arithmetic }),
 		...(column !== undefined && { column }),
 		...(columns && { columns }),
@@ -1216,19 +1252,36 @@ function updateTableAggregate(
 			extrema.remove(token);
 		} else extrema.put(token, { index, value: token, count: 1 });
 	}
-	if (
-		aggregate.arithmetic &&
-		(typeof value === "number" || typeof value === "bigint")
-	) {
-		if (input.integer === false) state.floatingCount = 1;
-		if (input.integerBits !== undefined)
-			state.integerBits = Math.max(state.integerBits ?? 0, input.integerBits) as
-				| 8
-				| 16
-				| 32
-				| 64;
-	}
-	updateAggregate(state, aggregate.function, value, positive, extrema, index);
+	if (aggregate.arithmetic) trackInputType(state, input);
+	updateAggregate(
+		state,
+		aggregate.function,
+		value,
+		positive,
+		extrema,
+		index,
+		aggregate.sqlSum === true,
+		input.integer === false,
+	);
+}
+
+/** Remembers the widest input type, which arithmetic on the result needs. */
+function trackInputType(
+	state: AggregateValue,
+	{
+		value,
+		integer,
+		integerBits,
+	}: ReturnType<typeof aggregateInputWithMetadata>,
+): void {
+	if (typeof value !== "number" && typeof value !== "bigint") return;
+	if (integer === false) state.floatingCount = 1;
+	if (integerBits !== undefined)
+		state.integerBits = Math.max(state.integerBits ?? 0, integerBits) as
+			| 8
+			| 16
+			| 32
+			| 64;
 }
 
 function updateListAggregate(
@@ -1796,53 +1849,18 @@ function updateAggregate(
 	positive: boolean,
 	extrema: ExtremumStore,
 	index: number,
+	sqlSum = false,
+	floating = false,
 ): void {
 	if (value == null) return;
 	const delta = positive ? 1 : -1;
 	if (fn === "count") {
 		state.count += delta;
 	} else if (fn === "sum" || fn === "sum0" || fn === "avg") {
-		const aggregateName = fn === "sum0" ? "SUM0" : undefined;
-		if (isSqlDecimal(value)) {
-			if (state.sum !== undefined && !isSqlDecimal(state.sum))
-				throw new TableQueryError(
-					"SUM and AVG require one numeric type per group",
-				);
-			try {
-				state.sum = decimalSum(state.sum, value, delta);
-			} catch (error) {
-				if (!(error instanceof TypeError)) throw error;
-				throw new TableQueryError("Decimal aggregate overflow");
-			}
-			state.count += delta;
-			if (state.count === 0) delete state.sum;
-			if (state.count < 0)
-				throw new TableQueryError("Cannot retract a missing aggregate value");
-			return;
-		}
-		if (
-			(typeof value !== "number" && typeof value !== "bigint") ||
-			(typeof value === "number" && !Number.isFinite(value))
-		) {
-			if (aggregateName)
-				throw new TableQueryError(
-					`${aggregateName} requires finite numeric values`,
-				);
-			throw new TableQueryError("SUM and AVG require finite numeric values");
-		}
-		if (state.sum !== undefined && typeof state.sum !== typeof value) {
-			if (aggregateName)
-				throw new TableQueryError(
-					`${aggregateName} requires one numeric type per group`,
-				);
-			throw new TableQueryError(
-				"SUM and AVG require one numeric type per group",
-			);
-		}
-		if (typeof value === "bigint")
-			state.sum =
-				((state.sum as bigint | undefined) ?? 0n) + BigInt(delta) * value;
-		else state.sum = ((state.sum as number | undefined) ?? 0) + delta * value;
+		updateSum(state, fn === "sum0" ? "SUM0" : "SUM and AVG", value, delta, {
+			sqlSum,
+			floating,
+		});
 		state.count += delta;
 		if (state.count === 0) delete state.sum;
 	} else if (isVarianceAggregate(fn)) {
@@ -1853,6 +1871,114 @@ function updateAggregate(
 	}
 	if (state.count < 0)
 		throw new TableQueryError("Cannot retract a missing aggregate value");
+}
+
+function updateSum(
+	state: AggregateValue,
+	name: string,
+	value: unknown,
+	delta: 1 | -1,
+	{ sqlSum, floating }: { sqlSum: boolean; floating: boolean },
+): void {
+	const plural = name !== "SUM0";
+	if (
+		!isSqlDecimal(value) &&
+		typeof value !== "bigint" &&
+		!(typeof value === "number" && Number.isFinite(value))
+	)
+		throw new TableQueryError(
+			`${name} ${plural ? "require" : "requires"} finite numeric values`,
+		);
+	const { sum } = state;
+	if (sqlSum) {
+		state.sum = addSqlNumbers(state, value, delta, floating);
+	} else if (isSqlDecimal(value) && (sum === undefined || isSqlDecimal(sum))) {
+		state.sum = addDecimals(sum, value, delta);
+	} else if (
+		typeof value === "bigint" &&
+		(sum === undefined || typeof sum === "bigint")
+	) {
+		state.sum = (sum ?? 0n) + BigInt(delta) * value;
+	} else if (
+		typeof value === "number" &&
+		(sum === undefined || typeof sum === "number")
+	) {
+		state.sum = (sum ?? 0) + delta * value;
+	} else
+		throw new TableQueryError(
+			`${name} ${plural ? "require" : "requires"} one numeric type per group`,
+		);
+}
+
+/**
+ * Adds a SQL value in the common type of the group's inputs, as Flink does:
+ * floating-point if any input is, else decimal if any input is, else an exact
+ * integer.
+ */
+function addSqlNumbers(
+	state: AggregateValue,
+	value: number | bigint | SqlDecimal,
+	delta: 1 | -1,
+	floating: boolean,
+): number | bigint | SqlDecimal {
+	const { sum } = state;
+	if (typeof value === "number" && (floating || !isExactInteger(value))) {
+		// A column has one type, so retracting its last fraction leaves it floating.
+		state.floatingCount = 1;
+		return toNumber(sum) + delta * value;
+	}
+	if (state.floatingCount || (typeof sum === "number" && !isExactInteger(sum)))
+		return toNumber(sum) + delta * toNumber(value);
+	if (isSqlDecimal(value) || isSqlDecimal(sum))
+		return addDecimals(
+			sum === undefined ? undefined : toDecimal(sum),
+			toDecimal(value),
+			delta,
+		);
+	return addExactIntegers(sum, value, delta);
+}
+
+function toNumber(value: number | bigint | SqlDecimal | undefined): number {
+	return Number(isSqlDecimal(value) ? formatSqlDecimal(value) : (value ?? 0));
+}
+
+function toDecimal(value: number | bigint | SqlDecimal): SqlDecimal {
+	return isSqlDecimal(value) ? value : sqlDecimal(value, 38);
+}
+
+function addDecimals(
+	sum: SqlDecimal | undefined,
+	value: SqlDecimal,
+	delta: 1 | -1,
+): SqlDecimal {
+	try {
+		return decimalSum(sum, value, delta);
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		throw new TableQueryError("Decimal aggregate overflow");
+	}
+}
+
+/** A bigint, or a number that is a safe integer. */
+function isExactInteger(value: unknown): value is number | bigint {
+	return typeof value === "bigint" || Number.isSafeInteger(value);
+}
+
+/**
+ * Adds `delta * value` to an integer sum without rounding. The sum stays a
+ * number while it is a safe integer and every input was a number, and is a
+ * bigint otherwise.
+ */
+function addExactIntegers(
+	sum: number | bigint | undefined,
+	value: number | bigint,
+	delta: 1 | -1,
+): number | bigint {
+	if (typeof sum !== "bigint" && typeof value !== "bigint") {
+		const result = (sum ?? 0) + delta * value;
+		if (Number.isSafeInteger(result)) return result;
+	}
+	return BigInt(sum ?? 0) + BigInt(delta) * BigInt(value);
 }
 
 type VarianceAggregateFunction =

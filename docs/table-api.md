@@ -5,6 +5,22 @@ DataStreams. SQL queries use the same stream bridge. Append-only tables return
 rows through `toDataStream()`, and updating tables return changes through
 `toChangelogStream()`.
 
+## Materialized views
+
+Attach a view to a table before starting the job. Each changelog event updates one process-local map. Use a unique name and keep the key columns in the same order across restarts.
+
+```ts
+const totals = tables.sqlQuery("SELECT region, SUM(amount) AS total FROM Orders GROUP BY region")
+const view = totals.materialize({ name: "regional", primaryKey: ["region"], maxRows: 10000 })
+await env.execute("regional totals")
+const west = view.lookup("west")
+const allRegions = view.snapshot()
+```
+
+For continuous jobs, read the view while execution is running. Both methods return independent copies. An update pair temporarily removes the old row before adding its replacement. Use an empty key array for a single global aggregate and call `lookup()` to read it.
+
+Enable checkpointing to restore the view with the job. Each checkpoint copies all current rows. Live reads can roll back to the latest checkpoint on retry. The optional `maxRows` limit fails the job when a new key would exceed capacity.
+
 ## Typed Table API
 
 Create a `TableEnvironment` from the execution environment, then convert an
@@ -212,6 +228,8 @@ tables.createTemporaryView('Measurements', measurements, {
 Supported types are `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, and `DOUBLE`.
 Integer division follows SQL integer semantics. A `DOUBLE` column keeps
 floating-point division even when its current value is a whole number.
+The declared type also carries through joins, set operations, subqueries,
+`ORDER BY`, `OVER`, and window table functions.
 
 ### JSON validation
 
@@ -374,6 +392,15 @@ alternation, character classes, quantifiers, Unicode categories,
 quoted literals with `\Q...\E`, and leading `(?i)`, `(?m)`, and `(?s)` flags.
 Simple literal lookarounds and word boundaries are also supported. General
 lookarounds and backreferences are outside the supported pattern syntax.
+As in Java, `.` does not match a line terminator (`\n`, `\r`, U+0085,
+U+2028, or U+2029) without `(?s)`, and `\s` matches only the ASCII
+whitespace characters space, `\t`, `\n`, `\x0B`, `\f`, and `\r`. Unlike
+Java, `$` without `(?m)` matches only at the very end of the input, not also
+before a final line terminator, and `^` and `$` with `(?m)` recognize only
+`\n`. For text with `\r\n` line endings, match the `\r` yourself, as in
+`(?m)^key=(.*?)\r?$`. A character class can contain another class, such as
+`[a[bc]]`, but class intersections (`[a-z&&[^b]]`) and nesting with a
+negated class are not supported.
 Repeated searches that exceed the work limit raise a `TableQueryError`.
 `REGEXP(str, regex)` checks for a match; an empty or invalid dynamic pattern
 returns false. `REGEXP_COUNT` counts nonoverlapping matches. `REGEXP_EXTRACT`
@@ -604,6 +631,8 @@ row. `UNIX_TIMESTAMP(text[, pattern])` parses a UTC timestamp with Java
 are truncated toward zero, and an unparseable value returns `Long.MIN_VALUE`.
 Null arguments return SQL `NULL`.
 `DATE_FORMAT(timestamp, pattern)` uses Java `DateTimeFormatter` patterns.
+`YYYY` and `ww` give the ISO week year and week number, so 2021-01-01
+formats as `2020-53` with `YYYY-ww`.
 The string overload parses `yyyy-MM-dd HH:mm:ss` and formats the result with
 Java `SimpleDateFormat` patterns.
 `TO_DATE(text[, pattern])` recognizes year, year-month, and full date values,
@@ -649,6 +678,9 @@ Aggregate arguments and results can also use arithmetic. For example,
 `SUM(price * quantity)` computes each order's total before summing, and
 `COALESCE(SUM(price * quantity), 0) + SUM(fee)` combines aggregate results.
 These expressions work in grouped queries, window queries, and subqueries.
+SQL `SUM` and `AVG` add integers exactly: a sum is a `bigint` once it leaves
+the safe integer range, and number and bigint integers can share a group.
+Floating-point inputs keep the sum floating-point.
 
 `VAR_POP` and `VAR_SAMP` compute population and sample variance;
 `STDDEV_POP` and `STDDEV_SAMP` return their square roots. `VARIANCE` is a
@@ -859,6 +891,15 @@ integer types, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `DATE`, and
 support millisecond precision. Dates and timestamps use JavaScript `Date`
 values in UTC. Integer casts return numbers through `INT` and bigints for
 `BIGINT`.
+
+Conversions follow Flink's cast rules. A string casts to `BOOLEAN` from
+`true`, `t`, `yes`, `y`, or `1`, and from `false`, `f`, `no`, `n`, or `0`,
+ignoring case and surrounding spaces. A string with a fractional part, such
+as `'12.7'`, casts to an integer type by dropping the fraction. A
+floating-point value beyond the range of `INT` or `BIGINT` casts to that
+type's limit, as a Java cast does. `TRUE` and `FALSE` cast to 1 and 0 in
+every numeric type. A timestamp casts to a string such as
+`2024-01-31 10:11:12.345`, and that string casts back to the same timestamp.
 Dates can also be used as grouping keys and with `MIN` and `MAX`.
 
 Decimal casts and decimal arithmetic return `SqlDecimal` values. Each value

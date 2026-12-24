@@ -8,6 +8,7 @@ import type { StreamCollector } from "./keyed-process-function.js";
 import { appendMapListValue, MapStateDescriptor } from "./managed-state.js";
 import type { KeyedStateContext, MapState } from "./managed-state.js";
 import { fixedWindowsFor, sessionsConnect } from "./window-runtime.js";
+import type { Counter } from "./metrics.js";
 import type { MaybePromise } from "./types.js";
 
 /**
@@ -632,6 +633,7 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 		if (!fn)
 			throw new TypeError("Window function factory returned no function");
 		let buffers: WindowPairBuffers<IN1, IN2> | undefined;
+		let lateRecordsDropped: Counter | undefined;
 		const requireBuffers = (): WindowPairBuffers<IN1, IN2> => {
 			if (!buffers) throw new Error("Window join state is not open");
 			return buffers;
@@ -646,27 +648,31 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 					: requireProcessingTimestamp(
 							context.timerService().currentProcessingTime(),
 						);
-			if (assigner.kind === "session") {
-				addSessionRecord(
-					assigner,
-					requireBuffers(),
-					record,
-					timestamp,
-					context,
-				);
-			} else {
-				addFixedWindowRecord(
-					assigner as FixedJoinWindowAssigner,
-					requireBuffers(),
-					record,
-					timestamp,
-					context,
-				);
-			}
+			const accepted =
+				assigner.kind === "session"
+					? addSessionRecord(
+							assigner,
+							requireBuffers(),
+							record,
+							timestamp,
+							context,
+						)
+					: addFixedWindowRecord(
+							assigner as FixedJoinWindowAssigner,
+							requireBuffers(),
+							record,
+							timestamp,
+							context,
+						);
+			if (!accepted) lateRecordsDropped?.inc();
 		};
 
 		return {
 			open: async (state: KeyedStateContext<K>) => {
+				if (assigner.timeDomain === "event-time")
+					lateRecordsDropped = state
+						.getMetricGroup()
+						.counter("numLateRecordsDropped");
 				buffers = {
 					leftBuffer: state.getMapState(leftBufferDescriptor),
 					rightBuffer: state.getMapState(rightBufferDescriptor),
@@ -760,13 +766,15 @@ function deleteWindowTimer(
 	}
 }
 
+/** Buffers a record in its open windows. Returns false when all have fired. */
 function addFixedWindowRecord<K, IN1, IN2>(
 	assigner: FixedJoinWindowAssigner,
 	buffers: WindowPairBuffers<IN1, IN2>,
 	record: WindowPairRecord<IN1, IN2>,
 	timestamp: number,
 	context: KeyedCoProcessContext<K>,
-): void {
+): boolean {
+	let accepted = false;
 	for (const window of windowsForTimestamp(timestamp, assigner)) {
 		if (
 			assigner.timeDomain === "event-time" &&
@@ -775,7 +783,9 @@ function addFixedWindowRecord<K, IN1, IN2>(
 			continue;
 		appendWindowPairRecord(buffers, window.start, record);
 		registerWindowTimer(assigner, window.maxTimestamp, context.timerService());
+		accepted = true;
 	}
+	return accepted;
 }
 
 /**
@@ -819,13 +829,14 @@ function connectedSessions(
 	return { merged, start, end };
 }
 
+/** Buffers a record in its session. Returns false when the record is late. */
 function addSessionRecord<K, IN1, IN2>(
 	assigner: NormalizedJoinWindowAssigner,
 	buffers: WindowPairBuffers<IN1, IN2>,
 	record: WindowPairRecord<IN1, IN2>,
 	timestamp: number,
 	context: KeyedCoProcessContext<K>,
-): void {
+): boolean {
 	const initialStart = BigInt(timestamp);
 	const initialEnd = initialStart + BigInt(assigner.sizeMs);
 	safeWindowBoundary(initialEnd, "end");
@@ -843,14 +854,14 @@ function addSessionRecord<K, IN1, IN2>(
 		assigner.timeDomain === "event-time" &&
 		sessionMaxTimestamp <= currentWatermark
 	) {
-		return;
+		return false;
 	}
 	const timerService = context.timerService();
 	if (merged.size === 0) {
 		appendWindowPairRecord(buffers, sessionStart, record);
 		buffers.sessionEnds.put(sessionStart, sessionEnd);
 		registerWindowTimer(assigner, sessionEnd - 1, timerService);
-		return;
+		return true;
 	}
 
 	if (merged.size === 1) {
@@ -862,7 +873,7 @@ function addSessionRecord<K, IN1, IN2>(
 				deleteWindowTimer(assigner, existingEnd - 1, timerService);
 				registerWindowTimer(assigner, sessionEnd - 1, timerService);
 			}
-			return;
+			return true;
 		}
 	}
 
@@ -891,6 +902,7 @@ function addSessionRecord<K, IN1, IN2>(
 	buffers.rightBuffer.put(sessionStart, rightValues);
 	buffers.sessionEnds.put(sessionStart, sessionEnd);
 	registerWindowTimer(assigner, sessionEnd - 1, timerService);
+	return true;
 }
 
 /** Remove and return the buffered window whose timer fired at `timestamp`. */

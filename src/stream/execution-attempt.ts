@@ -654,6 +654,12 @@ export class ExecutionAttempt {
 						}),
 						onCheckpointFailure: (failure) =>
 							this.handleCheckpointFailure(failure),
+						...(workerGroup &&
+							workerGroup.workerIndex !== 0 &&
+							workerGroup.checkpoints.requestCheckpoint && {
+								requestFromLeader: () =>
+									workerGroup.checkpoints.requestCheckpoint!(),
+							}),
 					},
 				)
 			: undefined;
@@ -665,6 +671,12 @@ export class ExecutionAttempt {
 					"numberOfFailedCheckpoints",
 					() => triggers.failedCheckpointCount,
 				);
+		}
+		if (workerGroup?.workerIndex === 0) {
+			workerGroup.checkpoints.registerCheckpointRequestHandler?.(() => {
+				if (checkpointTriggers?.isOpen())
+					checkpointTriggers.requestCheckpoint();
+			});
 		}
 		if (workerGroup && workerGroup.workerIndex !== 0) {
 			workerGroup.checkpoints.registerTriggerHandler((checkpointId) =>
@@ -856,6 +868,7 @@ export class ExecutionAttempt {
 				);
 			},
 			lastUsedCheckpointId,
+			(checkpointId) => checkpointTriggers?.stateUpdates(checkpointId) ?? [],
 		);
 	}
 
@@ -1224,6 +1237,12 @@ export class ExecutionAttempt {
 			SinkExecutionResult | undefined
 		>[];
 		await this.settings.workerRuntime?.exchange.waitForExchanges();
+		const { checkpointTriggers, coordinator } = runtime;
+		if (coordinator && checkpointTriggers) {
+			await coordinator.completeFinalCheckpoint(() =>
+				checkpointTriggers.requestCheckpoint(),
+			);
+		}
 		// Worker 0 coordinates checkpoints and watermark alignment for the whole
 		// group, so every worker stays up until all of them have finished: a
 		// sink on another worker may still need worker 0 to complete and commit

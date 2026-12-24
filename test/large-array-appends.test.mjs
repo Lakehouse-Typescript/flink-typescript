@@ -66,6 +66,7 @@ test("a session window join merges a session that buffers many records", async (
 	}
 	const states = [];
 	await operator.open({
+		getMetricGroup: () => ({ counter: () => ({ inc() {} }) }),
 		getMapState() {
 			const values = new Map();
 			states.push(values);

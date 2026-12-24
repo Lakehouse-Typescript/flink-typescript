@@ -137,8 +137,8 @@ export interface KeyedBroadcastProcessFunction<K, IN1, IN2, OUT> {
 		output: StreamCollector<OUT>,
 	): MaybePromise<void>;
 	/**
-	 * Called when a timer fires. Registering the same timer again while it
-	 * fires throws.
+	 * Called when a timer fires. A timer registered again for the same
+	 * timestamp waits until time advances again.
 	 */
 	onTimer?(
 		timestamp: number,

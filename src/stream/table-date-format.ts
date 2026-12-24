@@ -706,18 +706,32 @@ interface LocaleWeekInfo {
 	readonly minimalDays: number;
 }
 
+// Regions whose first week needs four days of the year, from the CLDR data that
+// Java uses; elsewhere one day is enough. Newer JavaScript runtimes leave
+// `minimalDays` out of `getWeekInfo()`.
+const fourDayWeekRegions = new Set(
+	(
+		"AD AT AX BE BG CH CZ DE DK EE ES FI FJ FO FR GB GF GG GI GP GR HU IE IM " +
+		"IS IT JE LI LT LU MC MQ NL NO PL PT RE RU SE SJ SK SM VA"
+	).split(" "),
+);
+
 function localeWeekInfo(): LocaleWeekInfo {
 	if (cachedLocaleWeekInfo) return cachedLocaleWeekInfo;
 	const locale = new Intl.Locale(
 		new Intl.DateTimeFormat().resolvedOptions().locale,
 	) as Intl.Locale & {
-		getWeekInfo?: () => LocaleWeekInfo;
-		weekInfo?: LocaleWeekInfo;
+		getWeekInfo?: () => Partial<LocaleWeekInfo>;
+		weekInfo?: Partial<LocaleWeekInfo>;
 	};
-	const info = locale.getWeekInfo?.() ??
-		locale.weekInfo ?? { firstDay: 1, minimalDays: 4 };
-	cachedLocaleWeekInfo = info;
-	return info;
+	const info = locale.getWeekInfo?.() ?? locale.weekInfo;
+	cachedLocaleWeekInfo = {
+		firstDay: info?.firstDay ?? 1,
+		minimalDays:
+			info?.minimalDays ??
+			(!info || fourDayWeekRegions.has(locale.maximize().region ?? "") ? 4 : 1),
+	};
+	return cachedLocaleWeekInfo;
 }
 
 function parsedDayPeriod(

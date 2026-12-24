@@ -262,6 +262,11 @@ export interface WorkerProcessSettings {
 	/** Parent process that owns this worker. */
 	readonly parentProcessId?: number;
 	readonly heartbeatIntervalMs?: number;
+	/**
+	 * Directory for checkpoint state in transfer. The parent removes it once
+	 * the worker has exited, which a killed worker cannot do itself.
+	 */
+	readonly spoolDirectory?: string;
 }
 
 /** Resolve an optional timeout setting to a positive safe integer of milliseconds. */

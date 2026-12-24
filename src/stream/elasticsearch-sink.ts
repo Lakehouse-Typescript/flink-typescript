@@ -91,27 +91,32 @@ export function elasticsearchSink<T extends object>(
 		deliveryGuarantee: "at-least-once",
 		idempotent: true,
 		createWriter() {
+			let pending = 0;
+			let operations: ElasticsearchBulkOperation<T>[] = [];
+
+			const flush = async (): Promise<void> => {
+				if (pending === 0) return;
+				const batch = operations;
+				const expectedItems = pending;
+				operations = [];
+				pending = 0;
+				const response = await options.client.bulk({
+					operations: batch,
+					...(options.refresh === undefined
+						? {}
+						: { refresh: options.refresh }),
+				});
+				assertSuccessfulBulkResponse(response, expectedItems);
+			};
+
 			return {
+				// A checkpoint completes only after the records before its
+				// barrier are indexed, so a restart from it loses none.
+				async prepareCheckpoint() {
+					await flush();
+				},
 				async write(records, context) {
 					let count = 0;
-					let pending = 0;
-					let operations: ElasticsearchBulkOperation<T>[] = [];
-
-					const flush = async (): Promise<void> => {
-						if (pending === 0) return;
-						const batch = operations;
-						const expectedItems = pending;
-						operations = [];
-						pending = 0;
-						const response = await options.client.bulk({
-							operations: batch,
-							...(options.refresh === undefined
-								? {}
-								: { refresh: options.refresh }),
-						});
-						assertSuccessfulBulkResponse(response, expectedItems);
-					};
-
 					for await (const record of records) {
 						context.signal.throwIfAborted();
 						const documentId = await options.documentId(record.value, context);

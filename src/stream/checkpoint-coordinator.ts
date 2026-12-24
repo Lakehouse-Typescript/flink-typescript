@@ -6,6 +6,7 @@ import {
 } from "./checkpoint-storage.js";
 import { cloneCheckpointState } from "./checkpoint-values.js";
 import { cloneRestoredCheckpointStates } from "./checkpoint-deferred.js";
+import type { CheckpointStateUpdate } from "./checkpoint-triggers.js";
 import type { CheckpointEncodingCache } from "./checkpoint-file-format.js";
 import type {
 	StreamCheckpointSnapshot,
@@ -14,6 +15,7 @@ import type {
 import type { SinkContext, StreamCheckpointBarrier } from "./types.js";
 import {
 	closeCheckpointStreams,
+	finalStateKeys,
 	materializeCheckpointBarrier,
 } from "./checkpoint-pending.js";
 
@@ -38,6 +40,12 @@ interface CheckpointAck {
 
 type DeferredSinkAck = Pick<CheckpointAck, "sink" | "committable" | "context">;
 
+interface Deferred {
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
+	readonly reject: (error: unknown) => void;
+}
+
 interface PendingCheckpoint {
 	readonly checkpointId: bigint;
 	readonly acknowledgements: Map<number, CheckpointAck>;
@@ -55,6 +63,18 @@ export class CheckpointCoordinator {
 		bigint,
 		Map<number, DeferredSinkAck>
 	>();
+	/**
+	 * Final states of finished tasks that an aborted checkpoint would have
+	 * stored. No later barrier may bring them again, so the next checkpoint to
+	 * complete stores them.
+	 */
+	private readonly unsavedFinalStates = new Map<string, unknown>();
+	/**
+	 * Keys whose final state a completed checkpoint stored. A merged input
+	 * repeats that state in every later barrier, but a streamed copy can only
+	 * be read once.
+	 */
+	private readonly savedFinalKeys = new Set<string>();
 	private readonly pending = new Map<bigint, PendingCheckpoint>();
 	private readonly abortedCheckpointIds = new Set<bigint>();
 	private readonly discardedCheckpointIds = new Set<bigint>();
@@ -77,6 +97,8 @@ export class CheckpointCoordinator {
 	 */
 	private readonly saves = new Set<Promise<void>>();
 	private readonly completions = new Set<Promise<void>>();
+	/** Ends the wait for the last sink to finish. */
+	private readonly sinksFinished = deferred();
 	private failed = false;
 	private failure: unknown;
 	private failureNotifications: Promise<void> | undefined;
@@ -99,6 +121,10 @@ export class CheckpointCoordinator {
 		 * run's checkpoints follow it, so no ID is used twice.
 		 */
 		lastUsedCheckpointId = 0n,
+		/** State changes of a checkpoint that no barrier carries. */
+		private readonly stateUpdates?: (
+			checkpointId: bigint,
+		) => readonly CheckpointStateUpdate[],
 	) {
 		if (
 			workerGroupWorkerCount !== undefined &&
@@ -110,6 +136,7 @@ export class CheckpointCoordinator {
 			);
 		}
 		this.activeSinks = new Set(sinks.map(({ id }) => id));
+		if (this.activeSinks.size === 0) this.sinksFinished.resolve();
 		this.latestStateKeys = new Set(restored?.states.keys());
 		this.restoredStates = restored?.states;
 		this.lastCompletedCheckpointId = restored?.checkpointId ?? 0n;
@@ -155,7 +182,7 @@ export class CheckpointCoordinator {
 				committable,
 				context,
 			});
-			closeCheckpointStreams(barrier.states.values());
+			this.releaseAbortedStates(barrier);
 			return;
 		}
 
@@ -200,6 +227,39 @@ export class CheckpointCoordinator {
 		for (const pending of this.pending.values()) {
 			this.tryComplete(pending);
 		}
+		if (this.activeSinks.size === 0) this.sinksFinished.resolve();
+	}
+
+	/**
+	 * Waits until every sink finished, then makes sure that a checkpoint holds
+	 * their last output and state. When the checkpoint of the final barriers was
+	 * aborted, no barrier follows that could carry its staged output into the
+	 * next one, so this runs one more checkpoint without any.
+	 */
+	async completeFinalCheckpoint(
+		requestCheckpoint: () => bigint,
+	): Promise<void> {
+		await this.sinksFinished.promise;
+		await this.completionsSettled();
+		this.throwIfFailed();
+		if (
+			this.deferredSinkCommits.size === 0 &&
+			this.unsavedFinalStates.size === 0
+		) {
+			return;
+		}
+		const checkpointId = requestCheckpoint();
+		const pending =
+			this.pending.get(checkpointId) ?? createPendingCheckpoint(checkpointId);
+		this.pending.set(checkpointId, pending);
+		this.tryComplete(pending);
+		if (!pending.processing) {
+			throw new Error(
+				`Final checkpoint ${checkpointId} does not follow ` +
+					`checkpoint ${this.lastCompletedCheckpointId}`,
+			);
+		}
+		await pending.completion;
 	}
 
 	/**
@@ -214,6 +274,8 @@ export class CheckpointCoordinator {
 		}
 		this.failed = true;
 		this.failure = error;
+		this.sinksFinished.reject(error);
+		closeCheckpointStreams(this.unsavedFinalStates.values());
 		const activePending =
 			activeCheckpointId === undefined
 				? undefined
@@ -337,7 +399,7 @@ export class CheckpointCoordinator {
 		const pending = this.pending.get(checkpointId);
 		for (const ack of pending?.acknowledgements.values() ?? []) {
 			this.deferSinkCommit(checkpointId, ack);
-			closeCheckpointStreams(ack.barrier.states.values());
+			this.releaseAbortedStates(ack.barrier);
 		}
 		this.discardedCheckpointIds.add(checkpointId);
 		this.pending.delete(checkpointId);
@@ -347,6 +409,59 @@ export class CheckpointCoordinator {
 		}
 		await this.notifyCheckpointAborted(checkpointId);
 		return true;
+	}
+
+	/** Releases the states of an aborted checkpoint, except final ones. */
+	private releaseAbortedStates(barrier: StreamCheckpointBarrier): void {
+		const finalKeys = finalStateKeys(barrier);
+		for (const [key, state] of barrier.states) {
+			if (finalKeys.has(key) && !this.savedFinalKeys.has(key)) {
+				if (!this.unsavedFinalStates.has(key)) {
+					this.unsavedFinalStates.set(key, state);
+				}
+				if (Object.is(this.unsavedFinalStates.get(key), state)) continue;
+			}
+			closeCheckpointStreams([state]);
+		}
+	}
+
+	/**
+	 * Merges the acknowledged states with the final states that aborted
+	 * checkpoints left behind, leaving out final states already stored.
+	 */
+	private acknowledgedStates(
+		acknowledgements: readonly CheckpointAck[],
+		finalStates: ReadonlyMap<string, unknown>,
+	): Map<string, unknown> {
+		const states = mergeCheckpointStates(
+			...acknowledgements.map(
+				({ barrier }) =>
+					new Map(
+						[...barrier.states].filter(
+							([key]) => !this.savedFinalKeys.has(key),
+						),
+					),
+			),
+		);
+		for (const [key, state] of finalStates) {
+			if (!states.has(key)) states.set(key, state);
+		}
+		return states;
+	}
+
+	/** Records which final states a completed checkpoint stored. */
+	private recordFinalStates(
+		acknowledgements: readonly CheckpointAck[],
+		finalStates: ReadonlyMap<string, unknown>,
+	): void {
+		for (const { barrier } of acknowledgements) {
+			for (const key of finalStateKeys(barrier)) this.savedFinalKeys.add(key);
+		}
+		for (const [key, state] of finalStates) {
+			this.savedFinalKeys.add(key);
+			this.unsavedFinalStates.delete(key);
+			closeCheckpointStreams([state]);
+		}
 	}
 
 	private deferSinkCommit(checkpointId: bigint, ack: DeferredSinkAck): void {
@@ -402,9 +517,12 @@ export class CheckpointCoordinator {
 		const deferred = [...this.deferredSinkCommits]
 			.filter(([id]) => id < pending.checkpointId)
 			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		const finalStates = new Map(this.unsavedFinalStates);
+		const updates = this.stateUpdates?.(pending.checkpointId) ?? [];
 		try {
-			let checkpointStates = mergeCheckpointStates(
-				...acknowledgements.map(({ barrier }) => barrier.states),
+			let checkpointStates = this.acknowledgedStates(
+				acknowledgements,
+				finalStates,
 			);
 			const sinksCommit =
 				deferred.length > 0 ||
@@ -425,6 +543,10 @@ export class CheckpointCoordinator {
 				checkpointStates,
 				sinksCommit,
 			);
+			for (const { stateKey, apply } of updates) {
+				if (!states.has(stateKey)) continue;
+				states.set(stateKey, await apply(states.get(stateKey)));
+			}
 			const pendingSinkCommits = new Map<number, unknown>();
 			for (const { sink, committable } of acknowledgements) {
 				if (sink.commitCheckpoint) {
@@ -489,6 +611,7 @@ export class CheckpointCoordinator {
 			checkpointCommitted = true;
 			for (const [checkpointId] of deferred)
 				this.deferredSinkCommits.delete(checkpointId);
+			this.recordFinalStates(acknowledgements, finalStates);
 			this.recordCompletedCheckpoint(
 				pending.checkpointId,
 				states,
@@ -715,18 +838,24 @@ function mergeSinkCommitState(
 	);
 }
 
-function createPendingCheckpoint(checkpointId: bigint): PendingCheckpoint {
+/** A promise to settle later. Nobody has to observe its rejection. */
+function deferred(): Deferred {
 	let resolve!: () => void;
 	let reject!: (error: unknown) => void;
-	const completion = new Promise<void>((done, fail) => {
+	const promise = new Promise<void>((done, fail) => {
 		resolve = done;
 		reject = fail;
 	});
-	completion.catch(() => {});
+	promise.catch(() => {});
+	return { promise, resolve, reject };
+}
+
+function createPendingCheckpoint(checkpointId: bigint): PendingCheckpoint {
+	const { promise, resolve, reject } = deferred();
 	return {
 		checkpointId,
 		acknowledgements: new Map(),
-		completion,
+		completion: promise,
 		resolve,
 		reject,
 		processing: false,

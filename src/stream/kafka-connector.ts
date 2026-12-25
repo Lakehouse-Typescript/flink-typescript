@@ -1005,7 +1005,9 @@ export type KafkaProducerClient = KafkaProducerLifecycle &
 	(
 		| {
 				readonly acknowledgement?: "partitions";
-				send(request: KafkaSendRequest): MaybePromise<readonly KafkaPartitionReceipt[]>;
+				send(
+					request: KafkaSendRequest,
+				): MaybePromise<readonly KafkaPartitionReceipt[]>;
 		  }
 		| {
 				readonly acknowledgement: "request";
@@ -1060,7 +1062,8 @@ async function sendKafkaMessages(
 	const send = async (group: KafkaMessage[]) => {
 		const expected = new Set(group.map((message) => message.partition));
 		const receipts = await producer.send({ topic, messages: group });
-		if (producer.acknowledgement === "request" && receipts === undefined) return;
+		if (producer.acknowledgement === "request" && receipts === undefined)
+			return;
 		if (!Array.isArray(receipts))
 			throw new Error(`Invalid Kafka receipts for ${topic}`);
 		for (const receipt of receipts) {

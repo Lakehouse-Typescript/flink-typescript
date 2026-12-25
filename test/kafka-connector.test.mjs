@@ -1546,13 +1546,11 @@ test("Kafka sink rejects incomplete partition receipts and keeps the checkpoint 
 	}));
 	for (const response of [
 		[],
-		records
-			.slice(0, 10)
-			.map(({ value }) => ({
-				topicName: "orders",
-				partition: value.partition,
-				errorCode: 0,
-			})),
+		records.slice(0, 10).map(({ value }) => ({
+			topicName: "orders",
+			partition: value.partition,
+			errorCode: 0,
+		})),
 		records.map(({ value }) => ({
 			topicName: value.partition === 0 ? "other" : "orders",
 			partition: value.partition,

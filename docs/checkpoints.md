@@ -399,20 +399,13 @@ redistributing unread records. Split sources, parallel Iceberg scans,
 and supported operator and sink state can also redistribute work.
 [Parallelism and state](workers.md#set-operator-parallelism)
 
-### Upgrade jobs that used negative zero as a key
+### Restore keyed state after a key conflict
 
-Keyed operations treat `-0` and `0` as the same key. If an older checkpoint
-contains separate negative-zero keys, restore reports them before opening
-the job. To rebuild that state, replay the source into a job using a fresh
-checkpoint directory. Coordinate the replay with downstream sinks so earlier
-output is accounted for.
-
-### Upgrade jobs that used sparse array keys
-
-A single-hole array now has its own key, distinct from an empty array. When an
-older checkpoint contains this key, restore identifies it before opening the
-job. Replay into a fresh checkpoint directory to rebuild the keyed state, and
-coordinate the replay with downstream sinks.
+Keyed operations group `-0` and `0` together. They distinguish an empty array
+from an array with a single hole. Restore checks these keys before the job
+starts. If a checkpoint contains separate negative-zero keys or an ambiguous
+sparse array key, replay the source into a fresh checkpoint directory.
+Coordinate the replay with downstream sinks to account for earlier output.
 
 ## Checkpoint a worker group
 

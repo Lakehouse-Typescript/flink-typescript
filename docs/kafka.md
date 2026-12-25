@@ -207,8 +207,10 @@ recover from its last completed checkpoint.
 For batching, return a numeric `partition` from `serialize` for each message.
 The writer groups consecutive explicitly routed messages by topic. With
 automatic routing it sends one message at a time to verify the partition
-chosen by the producer. A custom producer returning `void` takes responsibility
-for confirming the entire request before it resolves.
+chosen by the producer. KafkaJS producers use the default `"partitions"` mode. Custom producers that
+resolve with `void` must set `acknowledgement: "request"` on the producer and
+resolve only after the entire request succeeds. Rejecting the send fails
+the checkpoint in both modes.
 
 Given an `orders` stream of order objects, this example writes each
 order as JSON keyed by its customer.

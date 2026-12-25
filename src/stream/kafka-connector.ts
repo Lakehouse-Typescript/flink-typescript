@@ -984,21 +984,34 @@ function acceptKafkaOffsetReset<T>(
 	runtime.queuedOffsets.set(key, { topic, partition, offset: fetchedOffset });
 }
 
-/** Structural subset of the KafkaJS Producer API used by `kafkaSink()`. */
-export interface KafkaProducerClient {
-	/** Connect to the brokers. Each writer calls it once when it opens. */
+/** A successful KafkaJS send reports one receipt per routed partition. */
+export type KafkaPartitionReceipt = {
+	readonly partition: number;
+	readonly errorCode?: number;
+} & ({ readonly topicName: string } | { readonly topic: string });
+
+export interface KafkaSendRequest {
+	readonly topic: string;
+	readonly messages: KafkaMessage[];
+}
+
+interface KafkaProducerLifecycle {
 	connect(): MaybePromise<void>;
-	/**
-	 * Send messages to one topic. A writer waits for every send of a flush,
-	 * and a rejection fails the job.
-	 */
-	send(request: {
-		readonly topic: string;
-		readonly messages: KafkaMessage[];
-	}): MaybePromise<unknown>;
-	/** Disconnect from the brokers. A writer calls it on close, after its final flush. */
 	disconnect(): MaybePromise<void>;
 }
+
+/** KafkaJS reports partitions. Custom producers can explicitly confirm a whole request. */
+export type KafkaProducerClient = KafkaProducerLifecycle &
+	(
+		| {
+				readonly acknowledgement?: "partitions";
+				send(request: KafkaSendRequest): MaybePromise<readonly KafkaPartitionReceipt[]>;
+		  }
+		| {
+				readonly acknowledgement: "request";
+				send(request: KafkaSendRequest): MaybePromise<void>;
+		  }
+	);
 
 /** Create the producer for one sink writer. Each writer calls it once when it opens. */
 export type KafkaProducerFactory = (
@@ -1047,8 +1060,7 @@ async function sendKafkaMessages(
 	const send = async (group: KafkaMessage[]) => {
 		const expected = new Set(group.map((message) => message.partition));
 		const receipts = await producer.send({ topic, messages: group });
-		// A custom producer can acknowledge a whole request by returning void.
-		if (receipts === undefined) return;
+		if (producer.acknowledgement === "request" && receipts === undefined) return;
 		if (!Array.isArray(receipts))
 			throw new Error(`Invalid Kafka receipts for ${topic}`);
 		for (const receipt of receipts) {

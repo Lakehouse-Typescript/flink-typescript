@@ -971,6 +971,7 @@ test("Kafka sink batches messages and flushes before checkpoint acknowledgement"
 		async connect() {
 			this.connected += 1;
 		},
+		acknowledgement: "request",
 		async send(request) {
 			sends.push(request);
 		},
@@ -1514,6 +1515,7 @@ test("Kafka sink sends Uint8Array values as bytes and leaves out undefined heade
 		kafkaSink({
 			createProducer: () => ({
 				async connect() {},
+				acknowledgement: "request",
 				async send({ messages }) {
 					sent.push(...messages);
 				},
@@ -1545,7 +1547,10 @@ test("Kafka sink rejects incomplete partition receipts and keeps the checkpoint 
 		value: { partition, value: "row" },
 	}));
 	for (const response of [
+		undefined,
+		{ invalid: true },
 		[],
+		records.map(() => ({ topicName: "orders", partition: 0 })),
 		records.slice(0, 10).map(({ value }) => ({
 			topicName: "orders",
 			partition: value.partition,

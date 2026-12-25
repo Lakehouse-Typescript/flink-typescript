@@ -1037,6 +1037,50 @@ export interface KafkaSinkOptions<T> {
 	readonly name?: string;
 }
 
+async function sendKafkaMessages(
+	producer: KafkaProducerClient,
+	topic: string,
+	messages: KafkaMessage[],
+): Promise<void> {
+	// KafkaJS retries by broker. A new leader may already have replied for
+	// other partitions, leaving some of this send out of the result.
+	const send = async (group: KafkaMessage[]) => {
+		const expected = new Set(group.map((message) => message.partition));
+		const receipts = await producer.send({ topic, messages: group });
+		// A custom producer can acknowledge a whole request by returning void.
+		if (receipts === undefined) return;
+		if (!Array.isArray(receipts))
+			throw new Error(`Invalid Kafka receipts for ${topic}`);
+		for (const receipt of receipts) {
+			if (
+				(receipt?.topicName ?? receipt?.topic) !== topic ||
+				!Number.isInteger(receipt.partition) ||
+				receipt.partition < 0 ||
+				(receipt.errorCode !== undefined && receipt.errorCode !== 0) ||
+				!(expected.delete(receipt.partition) || expected.delete(undefined))
+			) {
+				throw new Error(`Invalid Kafka receipt for ${topic}`);
+			}
+		}
+		if (expected.size) {
+			throw new Error(
+				`Missing Kafka receipts for ${topic} partitions ${[...expected].map((id) => id ?? "automatic").join(", ")}`,
+			);
+		}
+	};
+	// The producer owns automatic routing. An individual send makes its one
+	// expected receipt observable without guessing how the producer hashes keys.
+	let start = 0;
+	for (let i = 0; i < messages.length; i++) {
+		if (messages[i]!.partition !== undefined) continue;
+		if (i > start) await send(messages.slice(start, i));
+		await send([messages[i]!]);
+		start = i + 1;
+	}
+	if (start < messages.length)
+		await send(start === 0 ? messages : messages.slice(start));
+}
+
 /**
  * Create an at-least-once KafkaJS sink with one producer per writer.
  *
@@ -1044,7 +1088,8 @@ export interface KafkaSinkOptions<T> {
  * messages are buffered, before it acknowledges a checkpoint barrier, when
  * its input ends, and when it closes. When a job recovers from a
  * checkpoint, the records it replays are written again, so Kafka can hold
- * duplicates. Each writer's result is the number of records it wrote.
+ * duplicates. Explicit partitions allow batching. Automatically routed messages
+ * are sent individually so the writer can check each receipt. Each writer's result is the number of records it wrote.
  *
  * @throws Error if `topic` is an empty string.
  * @throws RangeError if `batchSize` is not a positive safe integer.
@@ -1076,16 +1121,29 @@ export function kafkaSink<T>(
 			let producer: KafkaProducerClient | undefined;
 			const batches = new Map<string, KafkaMessage[]>();
 			let buffered = 0;
-			const flush = async () => {
-				if (!producer || buffered === 0) return;
+			let delivery = Promise.resolve();
+			let failed = false;
+			const flush = () => {
+				if (!producer || buffered === 0 || failed) return delivery;
+				const client = producer;
 				const pending = [...batches.entries()];
 				batches.clear();
 				buffered = 0;
-				await Promise.all(
-					pending.map(([topic, messages]) =>
-						producer!.send({ topic, messages }),
-					),
-				);
+				// A barrier racing a write must wait for that write, including a
+				// previous failure after its batch was removed from the buffer.
+				delivery = delivery.then(async () => {
+					try {
+						await Promise.all(
+							pending.map(([topic, messages]) =>
+								sendKafkaMessages(client, topic, messages),
+							),
+						);
+					} catch (error) {
+						failed = true;
+						throw error;
+					}
+				});
+				return delivery;
 			};
 
 			return {
@@ -1124,7 +1182,7 @@ export function kafkaSink<T>(
 				},
 				async close() {
 					try {
-						await flush();
+						if (!failed) await flush();
 					} finally {
 						await producer?.disconnect();
 						producer = undefined;

@@ -1,10 +1,19 @@
 {
   "name": "flink-typescript",
   "version": "0.4.0",
-  "description": "A TypeScript stream processing engine with native Iceberg integration.",
+  "description": "Build stateful stream processing jobs in TypeScript with Flink-style windows and checkpoints.",
+  "keywords": [
+    "flink",
+    "stream-processing",
+    "iceberg",
+    "typescript",
+    "apache-flink",
+    "kafka",
+    "apache-iceberg"
+  ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Lakehouse-Typescript/flink-typescript.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/flink-typescript.git"
   },
   "homepage": "https://github.com/Lakehouse-Typescript/flink-typescript#readme",
   "bugs": {
@@ -20,6 +29,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "docs",
     "README.md",
     "ROADMAP.md",
@@ -46,7 +56,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/seal-internal-constructors.mjs",
+    "build": "tsc -p tsconfig.json",
+    "postbuild": "node scripts/seal-internal-constructors.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.type-tests.json",
     "format": "biome format --write",
     "format:check": "biome format",
@@ -60,7 +71,7 @@
     "test": "npm run build && node --test --test-concurrency=4 --test-timeout=120000 \"test/**/*.test.mjs\"",
     "test:coverage": "npm run build && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --experimental-test-coverage --test --test-concurrency=4 --test-timeout=120000 --test-coverage-include=\"dist/**/*.js\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.mjs\"",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "prepack": "npm run clean && npm run build",
+    "prepack": "npm run clean && npm run build -- --sourceMap false --inlineSources false",
     "prepublishOnly": "npm run check"
   },
   "peerDependencies": {

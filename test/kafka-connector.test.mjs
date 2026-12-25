@@ -993,6 +993,7 @@ test("Kafka sink batches messages and flushes before checkpoint acknowledgement"
 		batchSize: 10,
 		serialize: (value, timestamp) => ({
 			key: value.key,
+			partition: 0,
 			value: value.payload,
 			...(timestamp !== undefined && { timestamp: String(timestamp) }),
 		}),
@@ -1342,9 +1343,9 @@ test("Kafka sink uses fixed topics and disconnects after send failures", async (
 		),
 		(error) => error === failure,
 	);
-	await writer.prepareCheckpoint(
-		{ checkpointId: 5n, states: new Map() },
-		context,
+	await assert.rejects(
+		writer.prepareCheckpoint({ checkpointId: 5n, states: new Map() }, context),
+		(error) => error === failure,
 	);
 	await writer.close(context);
 	assert.equal(disconnected, 1);
@@ -1536,4 +1537,96 @@ test("Kafka sink sends Uint8Array values as bytes and leaves out undefined heade
 		},
 	]);
 	assert.ok(Buffer.isBuffer(sent[0].value));
+});
+
+test("Kafka sink rejects incomplete partition receipts and keeps the checkpoint failed", async () => {
+	const context = { signal: new AbortController().signal };
+	const records = Array.from({ length: 16 }, (_, partition) => ({
+		value: { partition, value: "row" },
+	}));
+	for (const response of [
+		[],
+		records
+			.slice(0, 10)
+			.map(({ value }) => ({
+				topicName: "orders",
+				partition: value.partition,
+				errorCode: 0,
+			})),
+		records.map(({ value }) => ({
+			topicName: value.partition === 0 ? "other" : "orders",
+			partition: value.partition,
+		})),
+		records.map(({ value }) => ({
+			topicName: "orders",
+			partition: value.partition,
+			errorCode: value.partition === 2 ? 6 : 0,
+		})),
+	]) {
+		let sends = 0;
+		const writer = kafkaSink({
+			topic: "orders",
+			serialize: (value) => value,
+			createProducer: () => ({
+				connect() {},
+				disconnect() {},
+				send() {
+					sends++;
+					return response;
+				},
+			}),
+		}).createWriter(context);
+		await writer.open(context);
+		await assert.rejects(writer.write(records, context), /Kafka.*receipt/i);
+		await assert.rejects(
+			writer.prepareCheckpoint({}, context),
+			/Kafka.*receipt/i,
+		);
+		await writer.close(context);
+		assert.equal(sends, 1);
+	}
+});
+
+test("Kafka sink waits for in-flight writes and isolates automatic partition choices", async () => {
+	const context = { signal: new AbortController().signal };
+	const pending = Promise.withResolvers();
+	const started = Promise.withResolvers();
+	const sent = [];
+	const writer = kafkaSink({
+		topic: "orders",
+		serialize: (value) => value,
+		createProducer: () => ({
+			connect() {},
+			disconnect() {},
+			async send({ messages }) {
+				sent.push(messages.map((message) => message.value));
+				started.resolve();
+				await pending.promise;
+				return [
+					{
+						topicName: "orders",
+						partition: messages[0].partition ?? 1,
+						errorCode: 0,
+					},
+				];
+			},
+		}),
+	}).createWriter(context);
+	await writer.open(context);
+	const writing = writer.write(
+		[{ value: { value: "a" } }, { value: { value: "b" } }],
+		context,
+	);
+	await started.promise;
+	let checkpointed = false;
+	const checkpoint = writer.prepareCheckpoint({}, context).then(() => {
+		checkpointed = true;
+	});
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(checkpointed, false);
+	pending.resolve();
+	assert.equal(await writing, 2);
+	await checkpoint;
+	assert.deepEqual(sent, [["a"], ["b"]]);
+	await writer.close(context);
 });

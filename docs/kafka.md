@@ -199,8 +199,16 @@ failed heartbeat other than a rebalance fails the source.
 
 ## Write to a topic
 
-The sink creates one KafkaJS producer per writer, batches messages by topic,
-and flushes buffered messages before acknowledging a checkpoint barrier.
+Each writer owns one producer. A checkpoint waits for all outstanding writes.
+The writer checks every KafkaJS receipt against its topic and partition. A
+missing or failed receipt fails the write and the checkpoint so the job can
+recover from its last completed checkpoint.
+
+For batching, return a numeric `partition` from `serialize` for each message.
+The writer groups consecutive explicitly routed messages by topic. With
+automatic routing it sends one message at a time to verify the partition
+chosen by the producer. A custom producer returning `void` takes responsibility
+for confirming the entire request before it resolves.
 
 Given an `orders` stream of order objects, this example writes each
 order as JSON keyed by its customer.

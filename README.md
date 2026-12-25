@@ -1,5 +1,7 @@
 # flink-typescript
 
+Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Build and run streaming jobs in TypeScript with an API inspired by Apache
 Flink's DataStream model. Group events by key, summarize them over time
 windows, and send the results to a sink. Start in one process and use
@@ -147,3 +149,6 @@ See the [roadmap](ROADMAP.md) for the implementation checklist.
 ## License
 
 [Apache License 2.0](LICENSE)
+
+[lh-pkg]: https://www.npmjs.com/package/flink-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

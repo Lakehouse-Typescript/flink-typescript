@@ -125,30 +125,31 @@ later, which strips types. On 22.15 to 22.17, run them with
 
 ## Recover after a partial Kafka acknowledgement
 
-Run this example locally with Node.js. The source waits for a completed checkpoint after row 0. The custom producer then acknowledges only one of two partitions. The runtime restores the saved offset, replays rows 1 and 2 and receives both receipts on retry. The destination uses stable row IDs to absorb duplicates.
+Save this as `recovery.mts` and run `node --experimental-strip-types recovery.mts`. The source waits for a completed checkpoint after row 0. The custom producer then acknowledges only one of two partitions. The runtime restores the saved offset, replays rows 1 and 2 and receives both receipts on retry. The destination uses stable row IDs to absorb duplicates.
 
-```js
+```ts
 import assert from 'node:assert/strict';
 import { StreamExecutionEnvironment, kafkaSink } from 'flink-typescript';
 
-const checkpoint = Promise.withResolvers();
-const attempts = [];
+let release!: () => void;
+const checkpoint = new Promise<void>(resolve => { release = resolve; });
+const attempts: unknown[][] = [];
 const delivered = new Set();
 let offset = 0;
 let partial = true;
 const env = new StreamExecutionEnvironment()
   .enableCheckpointing(50)
   .setRestartStrategy({ maxAttempts: 1, delayMs: 1 });
-env.fromSource({
-  restoreState(saved) { offset = saved ?? 0; },
+env.fromSource<number>({
+  restoreState(saved) { offset = typeof saved === "number" ? saved : 0; },
   snapshotState() { return offset; },
-  notifyCheckpointComplete() { if (offset === 1) checkpoint.resolve(); },
+  notifyCheckpointComplete() { if (offset === 1) release(); },
   async *open() {
     if (offset === 0) yield offset++;
-    await checkpoint.promise;
+    await checkpoint;
     while (offset < 3) yield offset++;
   },
-}, 'orders').sinkTo(kafkaSink({
+}, 'orders').sinkTo(kafkaSink<number>({
   topic: 'orders', batchSize: 2,
   serialize: id => ({ partition: id % 2, value: String(id) }),
   createProducer: () => ({
@@ -158,7 +159,10 @@ env.fromSource({
       const accepted = partial && messages.length === 2 ? messages.slice(0, 1) : messages;
       if (messages.length === 2) partial = false;
       for (const message of accepted) delivered.add(message.value);
-      return accepted.map(({ partition }) => ({ topicName: topic, partition }));
+      return accepted.map(({ partition }) => {
+        if (partition === undefined) throw new Error('Expected a partition');
+        return { topicName: topic, partition };
+      });
     },
   }),
 }), { deliveryGuarantee: 'at-least-once' });

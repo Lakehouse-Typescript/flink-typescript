@@ -2,18 +2,22 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Emits 0 to length - 1 and restores its position; `gate` runs before each. */
 export function positionSource(length, gate = () => {}) {
-	let position = 0;
+	let cursor = { position: 0 };
 	return {
 		supportsRestore: true,
 		restoreState(state) {
-			position = state ?? 0;
+			cursor = { position: state ?? 0 };
 		},
-		snapshotState: () => position,
-		async *open() {
-			while (position < length) {
-				await gate(position);
-				yield position++;
-			}
+		snapshotState: () => cursor.position,
+		open() {
+			// An outstanding read may finish after the next attempt restores.
+			const own = cursor;
+			return (async function* () {
+				while (own.position < length) {
+					await gate(own.position);
+					yield own.position++;
+				}
+			})();
 		},
 	};
 }

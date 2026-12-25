@@ -20,6 +20,19 @@ import {
 const range = (length) => Array.from({ length }, (_, index) => index);
 const sorted = (values) => [...values].sort((a, b) => a - b);
 
+test("a late source read cannot advance a restored cursor", async () => {
+	const { promise, resolve } = Promise.withResolvers();
+	const source = positionSource(4, () => promise);
+	const oldRead = source.open().next();
+	source.restoreState(2);
+	const restarted = source.open();
+	resolve();
+	await oldRead;
+	assert.equal(source.snapshotState(), 2);
+	assert.equal((await restarted.next()).value, 2);
+	await restarted.return();
+});
+
 async function withDirectory(run) {
 	const directory = await mkdtemp(join(tmpdir(), "flink-checkpoint-fix-"));
 	try {

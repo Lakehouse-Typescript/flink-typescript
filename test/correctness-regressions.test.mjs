@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -537,17 +538,28 @@ test("SQL casts convert booleans to numbers and timestamps to SQL strings", asyn
 	});
 });
 
-test("DATE_FORMAT pairs its week number with the matching week year", async () => {
-	for (const [date, week] of [
-		["2023-12-31", "2023-52"],
-		["2021-01-01", "2020-53"],
+test("DATE_FORMAT pairs its week number with the matching week year", () => {
+	// Intl selects its default locale when the process starts.
+	const entry = new URL("../dist/index.js", import.meta.url).href;
+	const program = `
+		import { collectSink, StreamExecutionEnvironment, TableEnvironment } from "${entry}";
+		${sqlRow.toString()}
+		const weeks = [];
+		for (const date of ["2023-12-31", "2021-01-01"]) {
+			const row = await sqlRow("SELECT DATE_FORMAT(CAST('" + date + "' AS TIMESTAMP(3)), 'YYYY-ww') AS week");
+			weeks.push(row.week);
+		}
+		console.log(JSON.stringify(weeks));
+	`;
+	for (const [locale, expected] of [
+		["en_GB", ["2023-52", "2020-53"]],
+		["en_US", ["2024-01", "2021-01"]],
 	]) {
-		assert.deepEqual(
-			await sqlRow(
-				`SELECT DATE_FORMAT(CAST('${date}' AS TIMESTAMP(3)), 'YYYY-ww') AS week`,
-			),
-			{ week },
-		);
+		const output = execFileSync(process.execPath, ["--input-type=module", "-e", program], {
+			encoding: "utf8",
+			env: { ...process.env, LANG: locale, LC_ALL: locale },
+		});
+		assert.deepEqual(JSON.parse(output), expected, locale);
 	}
 });
 

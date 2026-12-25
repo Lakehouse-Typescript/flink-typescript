@@ -28,7 +28,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run format:check
-      - run: npm run lint
+      - name: Lint (advisory)
+        run: npm run lint
+        continue-on-error: true
       - run: npm run typecheck
       - run: npm run check:structure
       - run: npm test

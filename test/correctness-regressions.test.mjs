@@ -555,10 +555,14 @@ test("DATE_FORMAT pairs its week number with the matching week year", () => {
 		["en_GB", ["2023-52", "2020-53"]],
 		["en_US", ["2024-01", "2021-01"]],
 	]) {
-		const output = execFileSync(process.execPath, ["--input-type=module", "-e", program], {
-			encoding: "utf8",
-			env: { ...process.env, LANG: locale, LC_ALL: locale },
-		});
+		const output = execFileSync(
+			process.execPath,
+			["--input-type=module", "-e", program],
+			{
+				encoding: "utf8",
+				env: { ...process.env, LANG: locale, LC_ALL: locale },
+			},
+		);
 		assert.deepEqual(JSON.parse(output), expected, locale);
 	}
 });

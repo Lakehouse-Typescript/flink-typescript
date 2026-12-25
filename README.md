@@ -123,6 +123,50 @@ The guides' TypeScript examples run as `.mts` files on Node.js 22.18 or
 later, which strips types. On 22.15 to 22.17, run them with
 `node --experimental-strip-types`.
 
+## Recover after a partial Kafka acknowledgement
+
+Run this example locally with Node.js. The source waits for a completed checkpoint after row 0. The custom producer then acknowledges only one of two partitions. The runtime restores the saved offset, replays rows 1 and 2 and receives both receipts on retry. The destination uses stable row IDs to absorb duplicates.
+
+```js
+import assert from 'node:assert/strict';
+import { StreamExecutionEnvironment, kafkaSink } from 'flink-typescript';
+
+const checkpoint = Promise.withResolvers();
+const attempts = [];
+const delivered = new Set();
+let offset = 0;
+let partial = true;
+const env = new StreamExecutionEnvironment()
+  .enableCheckpointing(50)
+  .setRestartStrategy({ maxAttempts: 1, delayMs: 1 });
+env.fromSource({
+  restoreState(saved) { offset = saved ?? 0; },
+  snapshotState() { return offset; },
+  notifyCheckpointComplete() { if (offset === 1) checkpoint.resolve(); },
+  async *open() {
+    if (offset === 0) yield offset++;
+    await checkpoint.promise;
+    while (offset < 3) yield offset++;
+  },
+}, 'orders').sinkTo(kafkaSink({
+  topic: 'orders', batchSize: 2,
+  serialize: id => ({ partition: id % 2, value: String(id) }),
+  createProducer: () => ({
+    connect() {}, disconnect() {},
+    send({ topic, messages }) {
+      attempts.push(messages.map(m => m.value));
+      const accepted = partial && messages.length === 2 ? messages.slice(0, 1) : messages;
+      if (messages.length === 2) partial = false;
+      for (const message of accepted) delivered.add(message.value);
+      return accepted.map(({ partition }) => ({ topicName: topic, partition }));
+    },
+  }),
+}), { deliveryGuarantee: 'at-least-once' });
+await env.execute('orders');
+assert.deepEqual(attempts, [['0'], ['1', '2'], ['1', '2']]);
+assert.equal(delivered.size, 3);
+```
+
 ## Development
 
 To run the package source, clone this repository, then install and build it

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { StreamExecutionEnvironment } from "../dist/index.js";
+import { checkpointTriggerContext } from "../dist/stream/checkpoint-triggers.js";
 import { ObservedInput } from "../dist/stream/observed-input.js";
 
 // A checkpointed asynchronous source pays for checkpoint requests once per
@@ -37,8 +38,12 @@ function sharedStateSource(total, mode, makeState = () => ({ position: 0 })) {
 		snapshotState() {
 			return state;
 		},
-		async *open() {
+		async *open(context) {
 			while (state.position < total) {
+				// Fast readers can finish before the first periodic checkpoint.
+				if (state.position === total / 2) {
+					context?.[checkpointTriggerContext]?.requestCheckpoint();
+				}
 				await new Promise((resolve) => setImmediate(resolve));
 				yield state.position++;
 			}
@@ -76,7 +81,7 @@ for (const mode of [undefined, "request"]) {
 		const total = 2_000;
 		const storage = recordingStorage();
 		const env = new StreamExecutionEnvironment().enableCheckpointing({
-			intervalMs: 5,
+			intervalMs: 60_000,
 			storage,
 		});
 		const seen = [];
@@ -102,7 +107,7 @@ for (const mode of [undefined, "request"]) {
 		const total = 1_000;
 		const storage = recordingStorage();
 		const env = new StreamExecutionEnvironment().enableCheckpointing({
-			intervalMs: 5,
+			intervalMs: 60_000,
 			storage,
 		});
 		env.fromSource(sharedStateSource(total, mode), "shared").forEach(() => {});

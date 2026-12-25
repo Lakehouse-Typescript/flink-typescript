@@ -230,14 +230,10 @@ how you verified it.
 There is no release workflow; a maintainer publishes from an up-to-date
 `main` with npm:
 
-1. Move the entries under `## Unreleased` in `CHANGELOG.md` to a heading
-   for the new version, such as `## 0.2.0`, keeping the `Breaking changes`,
-   `Added`, `Fixed`, and `Improved` sections.
-2. Set the version in `package.json` and `package-lock.json`, for example
-   with `npm version minor --no-git-tag-version`, and commit both with the
-   changelog.
-3. Run `npm run check`. Optionally run `npm pack --dry-run` to see the files
+1. Set the version in `package.json` and `package-lock.json`, for example
+   with `npm version minor --no-git-tag-version`, and commit both files.
+2. Run `npm run check`. Optionally run `npm pack --dry-run` to see the files
    that will be published (`files` in `package.json`).
-4. Run `npm publish`. Its `prepublishOnly` script runs `npm run check`
+3. Run `npm publish`. Its `prepublishOnly` script runs `npm run check`
    again, and `prepack` rebuilds `dist/` from a clean directory.
-5. Tag the release commit (`v0.2.0`) and push the tag.
+4. Tag the release commit (`v0.2.0`) and push the tag.

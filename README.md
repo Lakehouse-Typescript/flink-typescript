@@ -7,7 +7,7 @@ Flink's DataStream model. Group events by key, summarize them over time
 windows, and send the results to a sink. Start in one process and use
 worker processes when you need to distribute the job.
 
-[Quick start](#quickstart) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 
 Use the [Iceberg connector](docs/iceberg.md) to scan tables, follow new
@@ -102,8 +102,6 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |
 | Find public types and methods | [API reference](docs/api-reference.md) |
 | See how it differs from Flink and what it does not do yet | [Differences and limitations](docs/limitations.md) |
-
-See [CHANGELOG.md](CHANGELOG.md) for version-by-version updates.
 
 ## Choose an import
 

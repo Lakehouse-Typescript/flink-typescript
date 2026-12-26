@@ -399,8 +399,8 @@ Java, `$` without `(?m)` matches only at the very end of the input, not also
 before a final line terminator, and `^` and `$` with `(?m)` recognize only
 `\n`. For text with `\r\n` line endings, match the `\r` yourself, as in
 `(?m)^key=(.*?)\r?$`. A character class can contain another class, such as
-`[a[bc]]`, but class intersections (`[a-z&&[^b]]`) and nesting with a
-negated class are not supported.
+`[a[bc]]`. Use a single explicit character set in place of class
+intersections (`[a-z&&[^b]]`) or a nested negated class.
 Repeated searches that exceed the work limit raise a `TableQueryError`.
 `REGEXP(str, regex)` checks for a match; an empty or invalid dynamic pattern
 returns false. `REGEXP_COUNT` counts nonoverlapping matches. `REGEXP_EXTRACT`

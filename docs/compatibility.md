@@ -1,10 +1,9 @@
-# Differences from Flink and known limitations
+# Execution and compatibility
 
-flink-typescript follows Apache Flink's DataStream model: sources,
-operators, and sinks; keyed state; event-time windows and watermarks;
-checkpoint barriers and two-phase commit sinks; savepoints and rescaling.
-This page lists where it differs from Flink and what it does not do yet,
-so you can decide whether it fits a job before you build it.
+Choose a worker layout for your job, see how checkpoints travel through
+the stream, and match connectors to your source and delivery requirements.
+The TypeScript API follows Apache Flink’s DataStream model, including keyed
+state, event-time windows, watermarks, savepoints, and rescaling.
 
 On this page
 
@@ -12,23 +11,23 @@ On this page
 - [Checkpoints and state](#checkpoints-and-state)
 - [Worker groups](#worker-groups)
 - [Connectors](#connectors)
-- [API differences](#api-differences)
+- [TypeScript API](#typescript-api)
 - [Runtimes](#runtimes)
 
 ## Execution model
 
-- **One thread per process.** A process runs every subtask on one
-  JavaScript event loop. Parallelism within a process overlaps asynchronous
-  work, such as I/O in `asyncWait()` or a sink, but adds no CPU: a
-  CPU-bound keyed job at parallelism 4 in one process runs slower than at
-  parallelism 1, because records also cross exchanges. To use more cores,
-  run a [worker group](workers.md), one process per worker. Cross-process
-  serialization and coordination add overhead, so benchmark keyed jobs with
-  representative records before choosing a worker count.
-- **Records flow through async iterators.** Operators pull records rather
-  than having them pushed. Chains of stateless operators at parallelism 1
-  are fused and read synchronously where they can, but each operator
-  boundary that cannot be fused costs a promise per record.
+- **Choose parallelism for your workload.** Each process uses one JavaScript
+  event loop. Increase parallelism to overlap asynchronous I/O in `asyncWait()`
+  or a sink. For CPU-bound jobs, use a [worker group](workers.md) with one
+  process per worker to use multiple cores. Within one process, a CPU-bound
+  keyed job can run faster at parallelism 1 than at 4 because records cross
+  fewer exchanges. Benchmark with representative records to account for
+  serialization and coordination between workers.
+- **Records flow through async iterators.** Operators pull records. At
+  parallelism 1, the runtime fuses chains of stateless operators and reads
+  synchronously where possible. Each remaining asynchronous boundary costs
+  one promise per record.
+
 - **Processing-time timers at the end of input.** Bounded jobs wait for
   open processing-time windows, including joins and co-groups, to close.
   User process functions run processing-time timers while their inputs
@@ -59,7 +58,7 @@ On this page
   worker again if it exits or loses its connection. The relay waits for
   the worker to register with the same ID. See
   [Parallelism and workers](workers.md).
-- **Sources that cannot split run on one worker.** Function sources,
+- **Single-worker sources.** Function sources,
   `fromAsyncIterable()`, and `kafkaSource()` read on the worker that runs
   subtask 0, and exchanges carry their records to the other workers.
   Use `kafkaParallelSource()` for partitioned Kafka readers.
@@ -75,9 +74,9 @@ On this page
 - **Iceberg:** see the [Iceberg connector](iceberg.md) for the supported
   catalog and the commit protocol.
 
-## API differences
+## TypeScript API
 
-- **Milliseconds, not `Duration` or `Time`.** Intervals, window sizes,
+- **Specify durations in milliseconds.** Intervals, window sizes,
   and timeouts are numbers of milliseconds, named with an `Ms` suffix in
   option objects.
 - **Keyed windows have their own methods.** A keyed stream declares
@@ -87,20 +86,20 @@ On this page
   `countWindow(size)`.
   Window joins and co-groups take an assigner, as in Flink:
   `.window(TumblingEventTimeWindows.of(ms))`.
-- **`KeyedStream` is not a `DataStream`.** It offers the keyed operators,
-  windows, and aggregations. A function that takes a `DataStream` does not
-  accept a `KeyedStream`, and `connect()` takes streams before `keyBy()`.
+- **Choose the stream type for each operation.** Call `connect()` and pass
+  the `DataStream` to functions that expect it before calling `keyBy()`.
+  The resulting `KeyedStream` exposes keyed operators, windows, and aggregations.
+
 - **Timestamps and watermarks take two arguments.**
   `assignTimestampsAndWatermarks(timestamp, strategy)` takes the timestamp
   function separately from the watermark strategy.
-- **Parallelism is set per operator.** There is no environment-wide default
-  parallelism. `KeyedStream.setParallelism()` returns a new keyed stream
-  instead of changing the one it is called on, so use the stream it
-  returns.
+- **Set parallelism on each operator.** Each operator has its own setting.
+  Use the new keyed stream returned by `KeyedStream.setParallelism()`.
+
 - **Shared functions need factories above parallelism 1.** Pass a factory
   that creates a function per subtask for `process()`, rich functions, and
   `asyncWait()`; a single instance works only at parallelism 1.
-- **SQL uses a streaming subset.** `sqlQuery()` supports projections, filtering,
+- **Query streams with SQL.** `sqlQuery()` supports projections, filtering,
   grouping, ordering, set operations, derived tables, and scalar and predicate
   subqueries.
   Aggregates include `COUNT`, `SUM`, `AVG`, `STDDEV_POP`, `STDDEV_SAMP`,
@@ -121,6 +120,6 @@ On this page
 
 ## Runtimes
 
-Node.js 22.15 and later run the full test suite in CI. Bun and Deno run a
-smoke test of the core stream runtime only; worker groups, file
-checkpoints, and connectors are not tested on them.
+CI runs the full suite on Node.js 22.15 and later, including worker groups,
+file checkpoints, and connectors. Bun and Deno run smoke tests for the core
+stream runtime.

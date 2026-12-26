@@ -273,8 +273,8 @@ host that exited is removed, and so are temporary files that an interrupted
 save left behind for more than 10 minutes. A lock from another host is never
 removed automatically; see
 [Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
-On Windows, the store skips flushing directory entries, which the platform
-does not support. Checkpoint files are trusted when they are loaded; see
+On Windows, the store skips the directory flush step. Checkpoint files
+are trusted when they are loaded. See
 [Protect the checkpoint directory](security.md#protect-checkpoint-and-state-files).
 
 ### Storage errors

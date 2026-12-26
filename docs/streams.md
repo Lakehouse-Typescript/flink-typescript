@@ -9,7 +9,7 @@ On this page
 - [Read, transform, and collect records](#read-transform-and-collect-records)
 - [Read from a source](#read-from-a-source)
 - [Transform records](#transform-records)
-- [Don't change shared records](#dont-change-shared-records)
+- [Treat shared records as immutable](#treat-shared-records-as-immutable)
 - [Write to a sink](#write-to-a-sink)
 - [Set parallelism](#set-parallelism)
 - [Enrich records with async I/O](#enrich-records-with-async-io)
@@ -79,7 +79,7 @@ Use a source that saves its read position to [resume from a checkpoint](checkpoi
   `keyBy()` and on time windows. The regular methods also accept
   promise-returning callbacks.
 
-## Don't change shared records
+## Treat shared records as immutable
 
 When several operators read the same stream, every branch receives the
 same record objects: within a process, the runtime passes records

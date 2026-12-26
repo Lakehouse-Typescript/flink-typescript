@@ -101,7 +101,7 @@ or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table
 | See record counts, throughput, and watermarks | [Metrics](docs/metrics.md) |
 | Secure worker connections, checkpoint files, and SQL queries | [Security model](docs/security.md) |
 | Find public types and methods | [API reference](docs/api-reference.md) |
-| See how it differs from Flink and what it does not do yet | [Differences and limitations](docs/limitations.md) |
+| Choose a runtime, worker layout, and connector | [Execution and compatibility](docs/compatibility.md) |
 
 ## Choose an import
 

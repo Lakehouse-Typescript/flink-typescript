@@ -6,7 +6,11 @@ import {
 	STREAM_FAST_NEXT_RECORDS_ONLY,
 } from "../dist/stream/async-iterable.js";
 import {
+	appendWindowElement,
+	bufferWindowElement,
 	checkedWindowEnd,
+	mergeWindowElementBuffers,
+	windowElementValues,
 	eventTimeWindowInput,
 	fixedWindowsFor,
 	timestampMilliseconds,
@@ -226,6 +230,36 @@ test("event-time window input closes upstream on return, throw, and read errors"
 		(error) => error === fastFailure,
 	);
 	assert.equal(fastClosed, 1);
+});
+
+test("session buffers reuse trees when extending either end across a checkpoint", () => {
+	// A four-record buffer in the original checkpoint format.
+	const pair = (a, b) => ({
+		kind: "join",
+		left: { kind: "value", value: a },
+		right: { kind: "value", value: b },
+	});
+	const root = { kind: "join", left: pair(0, 1), right: pair(2, 3) };
+	const saved = { length: 4, levels: [undefined, undefined, root] };
+	let buffer = mergeWindowElementBuffers(bufferWindowElement(-1), saved);
+	assert.ok(buffer.levels.includes(root));
+	assert.deepEqual(windowElementValues(saved), [0, 1, 2, 3]);
+	for (let i = 2; i <= 512; i++) {
+		buffer = mergeWindowElementBuffers(bufferWindowElement(-i), buffer);
+		buffer = appendWindowElement(buffer, i + 2);
+		if (i === 257) buffer = structuredClone(buffer);
+	}
+	const tail = mergeWindowElementBuffers(
+		bufferWindowElement(515),
+		bufferWindowElement(516),
+	);
+	const merged = mergeWindowElementBuffers(buffer, tail);
+	assert.deepEqual(
+		windowElementValues(merged),
+		Array.from({ length: 1029 }, (_, i) => i - 512),
+	);
+	assert.deepEqual(windowElementValues(tail), [515, 516]);
+	assert.ok(merged.levels.length <= 2 * Math.ceil(Math.log2(merged.length)));
 });
 
 test("window deadline queue removes one window and restores the heap", () => {

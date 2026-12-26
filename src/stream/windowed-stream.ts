@@ -2176,7 +2176,7 @@ interface SessionUpdate<K, T, ACC> {
 	readonly keyedWindows: KeyedWindowState<K, ACC>;
 	/** The record's own session, `[timestamp, timestamp + gap)`. */
 	readonly incoming: TimeWindow;
-	/** Live sessions of the key that connect to `incoming`. */
+	/** Live sessions that connect to `incoming`, ordered by start. */
 	readonly merged: readonly (readonly [number, WindowAccumulator<ACC>])[];
 }
 
@@ -2259,6 +2259,7 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 				merged.push([start, window]);
 			}
 		}
+		if (merged.length > 1) merged.sort(([left], [right]) => left - right);
 		const update = { record, timestamp, token, keyedWindows, incoming, merged };
 		if (expired.length === 0) return this.mergeSessions(update, EMPTY);
 		return this.clearWindows(keyedWindows.key, expired).then((cleared) =>
@@ -2326,8 +2327,7 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 			this.spec.accumulatorFunctionsAreSync &&
 			this.runtime.merge === undefined
 		) {
-			const initial = this.spec.initialize(record.value) as ACC;
-			const value = this.combineSessions(update, initial) as ACC;
+			const value = this.combineSessions(update) as ACC;
 			const ready = this.storeSessionSync(update, value);
 			return this.finishRecord(
 				record,
@@ -2339,9 +2339,7 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 				ready ? [ready] : EMPTY,
 			);
 		}
-		const value = andThen(this.spec.initialize(record.value), (initial) =>
-			this.combineSessions(update, initial),
-		);
+		const value = this.combineSessions(update);
 		const firing = andThen(value, (ready) => this.storeSession(update, ready));
 		return andThen(firing, (ready) =>
 			this.finishRecord(
@@ -2357,46 +2355,34 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 	}
 
 	/** Folds the merged sessions and the record in start order. */
-	private combineSessions(
-		update: SessionUpdate<K, T, ACC>,
-		initial: ACC,
-	): MaybePromise<ACC> {
-		if (update.merged.length === 0) return initial;
-		if (update.merged.length === 1) {
-			const [start, window] = update.merged[0]!;
-			return start <= update.incoming.start
-				? this.spec.addValue(window.value, update.record.value)
-				: this.spec.mergeValues(initial, window.value);
-		}
-		const pieces = update.merged.map(([start, window]) => ({
-			start,
-			value: window.value,
-			incoming: false,
-		}));
-		pieces.push({
-			start: update.incoming.start,
-			value: initial,
-			incoming: true,
-		});
-		pieces.sort((left, right) => left.start - right.start);
+	private combineSessions({
+		merged,
+		incoming,
+		record,
+	}: SessionUpdate<K, T, ACC>): MaybePromise<ACC> {
+		// Live sessions are disjoint. Only the first can contain the incoming
+		// start, so either extend it or start a new accumulator, never both.
+		const first = merged[0];
+		const extendsFirst = first !== undefined && first[0] <= incoming.start;
+		const initial = extendsFirst
+			? this.spec.addValue(first[1].value, record.value)
+			: this.spec.initialize(record.value);
+		const from = extendsFirst ? 1 : 0;
+		if (from === merged.length) return initial;
 		if (this.spec.accumulatorFunctionsAreSync) {
-			let value = pieces[0]!.value;
-			for (let index = 1; index < pieces.length; index += 1) {
-				const piece = pieces[index]!;
-				value = piece.incoming
-					? (this.spec.addValue(value, update.record.value) as ACC)
-					: (this.spec.mergeValues(value, piece.value) as ACC);
+			let value = initial as ACC;
+			for (let index = from; index < merged.length; index += 1) {
+				value = this.spec.mergeValues(value, merged[index]![1].value) as ACC;
 			}
 			return value;
 		}
-		return foldInOrder(
-			pieces,
-			pieces[0]!.value,
-			(value, piece) =>
-				piece.incoming
-					? this.spec.addValue(value, update.record.value)
-					: this.spec.mergeValues(value, piece.value),
-			1,
+		return andThen(initial, (ready) =>
+			foldInOrder(
+				merged,
+				ready,
+				(value, [, window]) => this.spec.mergeValues(value, window.value),
+				from,
+			),
 		);
 	}
 
@@ -2417,12 +2403,10 @@ class SessionWindowOperator<K, T, ACC, OUT> extends WindowOperator<
 		if (runtime.merge === undefined) {
 			return this.commitSession(update, window, value);
 		}
-		const sources = merged
-			.map(([previousStart, previous]) => ({
-				start: previousStart,
-				end: previous.end,
-			}))
-			.sort((left, right) => left.start - right.start);
+		const sources = merged.map(([start, previous]) => ({
+			start,
+			end: previous.end,
+		}));
 		return andThen(runtime.merge(keyedWindows.key, window, sources), () =>
 			this.commitSession(update, window, value),
 		);

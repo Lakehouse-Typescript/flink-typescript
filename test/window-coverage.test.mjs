@@ -415,6 +415,56 @@ test("window processors use window and global state, emit side outputs, and clea
 	assert.deepEqual(lifecycle, ["open", "clear", "close"]);
 });
 
+test("session aggregates add each record once across extensions, bridges and restore", async () => {
+	const added = [];
+	let created = 0;
+	const { registration } = harness((stream) =>
+		stream
+			.keyBy(() => "a")
+			.windowSession(5)
+			.aggregate({
+				async createAccumulator() {
+					created++;
+					return [];
+				},
+				async add(value, accumulator) {
+					added.push(value);
+					accumulator.push(value);
+					return accumulator;
+				},
+				async merge(left, right) {
+					return left.concat(right);
+				},
+				getResult: (values) => values,
+			}),
+	);
+	const record = (timestamp) => ({ value: timestamp, timestamp });
+	const before = await collect(
+		registration.transform(
+			[
+				record(11),
+				record(0),
+				record(1),
+				{ kind: "checkpoint", checkpointId: 1n, states: new Map() },
+			],
+			context(),
+		),
+	);
+	const saved = before.find((element) => element.kind === "checkpoint");
+	const after = await collect(
+		registration.transform(
+			[record(6), record(-1), record(12)],
+			context({ restoredState: saved.states }),
+		),
+	);
+	assert.deepEqual(
+		after.filter((element) => !element.kind),
+		[{ value: [-1, 0, 1, 6, 11, 12], timestamp: 16 }],
+	);
+	assert.deepEqual(added, [11, 0, 1, 6, -1, 12]);
+	assert.equal(created, 3);
+});
+
 test("session aggregate merges overlapping windows and snapshots at checkpoints", async () => {
 	const aggregate = {
 		createAccumulator: () => 0,

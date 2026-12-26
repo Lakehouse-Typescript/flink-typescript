@@ -1,8 +1,9 @@
 import type { DataStream, KeyedConnectedStreams } from "./data-stream.js";
-import type {
-	KeyedCoProcessContext,
-	KeyedCoProcessFunction,
-	KeyedCoProcessOnTimerContext,
+import {
+	drainProcessingTimeWindows,
+	type KeyedCoProcessContext,
+	type KeyedCoProcessFunction,
+	type KeyedCoProcessOnTimerContext,
 } from "./co-process-function.js";
 import type { StreamCollector } from "./keyed-process-function.js";
 import { appendMapListValue, MapStateDescriptor } from "./managed-state.js";
@@ -668,6 +669,7 @@ function applyWindowedPair<K, IN1, IN2, OUT, F extends WindowPairLifecycle>(
 		};
 
 		return {
+			[drainProcessingTimeWindows]: assigner.timeDomain === "processing-time",
 			open: async (state: KeyedStateContext<K>) => {
 				if (assigner.timeDomain === "event-time")
 					lateRecordsDropped = state

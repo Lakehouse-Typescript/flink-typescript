@@ -1,4 +1,5 @@
 import {
+	awaitWithAbort,
 	closeAsyncIteratorWithoutWaiting,
 	withAbort,
 } from "./async-iterable.js";
@@ -343,6 +344,21 @@ class KeyedTimers<K> {
 		this.scheduler.close();
 	}
 
+	recordContext<O>(
+		key: K,
+		timestamp: number | undefined,
+		emitted: StreamElement<O>[],
+	): KeyedProcessContext<K> {
+		const timerService = this.timerService(key);
+		return {
+			key,
+			timestamp,
+			currentWatermark: this.currentWatermark,
+			timerService: () => timerService,
+			output: sideOutputCollector(emitted, timestamp),
+		};
+	}
+
 	timerService(key: K): KeyedTimerService {
 		const token = keyedValueToken(key);
 		const stableKey = cloneCheckpointState(key);
@@ -554,6 +570,7 @@ export function keyedProcessTransform<K, I, O>(
 	getOperatorId: () => number,
 	subtaskIndex?: number,
 	stateExtension?: KeyedProcessStateExtension,
+	drainProcessingTimeWindows = false,
 ): (
 	input: AsyncIterable<StreamElement<I>>,
 	context: SourceContext,
@@ -583,24 +600,14 @@ export function keyedProcessTransform<K, I, O>(
 		const fireDue = (time: number, timeDomain: TimeDomain) =>
 			timers.fireDue(time, timeDomain, processor, stateBackend);
 		async function* finishEventTime(): AsyncGenerator<StreamElement<O>> {
+			while (drainProcessingTimeWindows && timers.processingTimers.size > 0) {
+				await awaitWithAbort(processingTimer.next(), context.signal);
+				yield* fireDue(Date.now() - 1, "processing-time");
+			}
 			timers.currentWatermark = Number.POSITIVE_INFINITY;
 			yield* fireDue(timers.currentWatermark, "event-time");
 			yield { kind: "watermark", timestamp: timers.currentWatermark };
 		}
-		const recordContext = (
-			key: K,
-			timestamp: number | undefined,
-			emitted: StreamElement<O>[],
-		): KeyedProcessContext<K> => {
-			const timerService = timers.timerService(key);
-			return {
-				key,
-				timestamp,
-				currentWatermark: timers.currentWatermark,
-				timerService: () => timerService,
-				output: sideOutputCollector(emitted, timestamp),
-			};
-		};
 		const inputIterator = withAbort(input, context.signal)[
 			Symbol.asyncIterator
 		]();
@@ -650,6 +657,12 @@ export function keyedProcessTransform<K, I, O>(
 					continue;
 				}
 				if (isStreamWatermark(element)) {
+					// Hold the final watermark until the last processing-time results.
+					if (
+						drainProcessingTimeWindows &&
+						element.timestamp === Number.POSITIVE_INFINITY
+					)
+						continue;
 					if (element.timestamp > timers.currentWatermark) {
 						timers.currentWatermark = element.timestamp;
 						yield* fireDue(timers.currentWatermark, "event-time");
@@ -672,7 +685,7 @@ export function keyedProcessTransform<K, I, O>(
 					// input in the same turn it was thrown.
 					await processor.processElement(
 						element.value,
-						recordContext(key, element.timestamp, emitted),
+						timers.recordContext(key, element.timestamp, emitted),
 						collector(emitted, element.timestamp),
 					);
 				} finally {

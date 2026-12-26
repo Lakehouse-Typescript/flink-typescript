@@ -635,6 +635,117 @@ test("sliding window co-group emits each overlapping window", async () => {
 	);
 });
 
+test("bounded processing-time joins emit before the final watermark and checkpoint", async (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100 });
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.join(right)
+			.where(() => 1)
+			.equalTo(() => 1)
+			.window(SlidingProcessingTimeWindows.of(10, 5))
+			.apply(() => ({ join: (a, b) => a + b })),
+	);
+	const input = (value) =>
+		from([
+			{ value },
+			{ kind: "watermark", timestamp: Infinity },
+			{
+				kind: "checkpoint",
+				checkpointId: 1n,
+				states: new Map(),
+				isTerminal: true,
+			},
+		]);
+	const emitted = [];
+	const done = (async () => {
+		for await (const item of registration.transform(
+			[input("L"), input("R")],
+			context(),
+		))
+			emitted.push(item);
+	})();
+	await new Promise(setImmediate);
+	assert.deepEqual(emitted, []);
+	t.mock.timers.tick(5);
+	await new Promise(setImmediate);
+	assert.deepEqual(emitted, [{ value: "LR", timestamp: 104 }]);
+	t.mock.timers.tick(5);
+	await done;
+	assert.deepEqual(emitted.slice(1, 3), [
+		{ value: "LR", timestamp: 109 },
+		{ kind: "watermark", timestamp: Infinity },
+	]);
+	assert.equal(emitted.length, 4);
+	assert.equal(emitted[3].isTerminal, true);
+	const saved = emitted[3].states.get("operator:3");
+	assert.equal(saved.processingTimers.size, 0);
+	assert.equal(saved.state.entries.size, 0);
+});
+
+test("a bounded processing-time co-group drains restored windows with empty inputs", async (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100 });
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.coGroup(right)
+			.where(() => 1)
+			.equalTo(() => 1)
+			.window(ProcessingTimeSessionWindows.withGap(10))
+			.apply({
+				coGroup(left, right, out) {
+					out.collect([[...left], [...right]]);
+				},
+			}),
+	);
+	const barrier = { kind: "checkpoint", checkpointId: 1n, states: new Map() };
+	const iterator = registration.transform(
+		[from([{ value: "L" }, barrier]), from([barrier])],
+		context(),
+	);
+	const { value: checkpoint } = await iterator.next();
+	assert.equal(checkpoint.kind, "checkpoint");
+	await iterator.return();
+	const pending = collect(
+		registration.transform(
+			[from([]), from([])],
+			context({ restoredState: checkpoint.states }),
+		),
+	);
+	await new Promise(setImmediate);
+	t.mock.timers.tick(10);
+	assert.deepEqual(await pending, [
+		{ value: [["L"], []], timestamp: 109 },
+		{ kind: "watermark", timestamp: Infinity },
+	]);
+});
+
+test("a bounded join can be cancelled while waiting for a processing-time window", async () => {
+	const controller = new AbortController();
+	let closed = 0;
+	const { registration } = twoInputHarness((left, right) =>
+		left
+			.join(right)
+			.where(() => 1)
+			.equalTo(() => 1)
+			.window(ProcessingTimeSessionWindows.withGap(60_000))
+			.apply({
+				join: (a, b) => a + b,
+				close() {
+					closed++;
+				},
+			}),
+	);
+	const pending = collect(
+		registration.transform(
+			[from([{ value: "L" }]), from([{ value: "R" }])],
+			context({ signal: controller.signal }),
+		),
+	);
+	await new Promise(setImmediate);
+	controller.abort(new Error("cancel pending join"));
+	await assert.rejects(pending, /cancel pending join/u);
+	assert.equal(closed, 1);
+});
+
 test("processing-time session co-group merges buffered sides and fires its timer", async () => {
 	const { registration } = twoInputHarness((left, right) =>
 		left
@@ -994,6 +1105,20 @@ test("window joins cover negative and safe-integer boundary timestamps", async (
 			.filter((element) => !("kind" in element))
 			.map(({ timestamp }) => timestamp),
 		[12, 15, 18],
+	);
+
+	// The slide crosses the safe integer limit, but this window ends within it.
+	const large = coGroup(SlidingEventTimeWindows.of(1, 10));
+	const at = Number.MAX_SAFE_INTEGER - 1;
+	const largeOutput = await collect(
+		large.transform(
+			[from([{ value: { key: "a" }, timestamp: at }]), from([])],
+			context(),
+		),
+	);
+	assert.deepEqual(
+		largeOutput.filter((element) => !element.kind),
+		[{ value: { left: [{ key: "a" }], right: [] }, timestamp: at }],
 	);
 
 	const minimum = coGroup(SlidingEventTimeWindows.of(10, 1, 9));

@@ -98,8 +98,10 @@ Time windows work on keyed streams, and session gaps can be fixed or
 selected per event. A record's session covers `[timestamp, timestamp + gap)`,
 and sessions that overlap or touch merge, as in Flink. With a gap of
 `10`, records at `0` and `10` share the session `[0, 20)`, while a record
-at `30` starts a new one. Checkpoint restore rebuilds pending window
-deadlines.
+at `30` starts a new one. A session aggregate calls `add()` once per
+accepted record in each execution attempt, including a record that bridges
+two sessions. It combines the accumulated values with `merge()`.
+Checkpoint restore rebuilds pending window deadlines.
 
 Processing-time windows fire on timers driven by the runtime clock. Like
 Flink's window operator, they pass upstream event-time watermarks through

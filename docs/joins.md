@@ -181,3 +181,11 @@ unmatched records per window. Both APIs support tumbling, sliding, and
 fixed-gap session windows in event time and processing time. For event
 time, assign timestamps and watermarks to both inputs first. Results
 use the window's maximum timestamp.
+
+When both bounded inputs finish, processing-time joins and co-groups wait
+for their open windows to close. They emit the results before the final
+watermark and checkpoint. For example, a session with a 10-second gap
+closes 10 seconds after its last record. You can cancel the job during
+this wait. When checkpointing is enabled, set
+[`checkpointTimeoutMs`](checkpoints.md#limit-checkpoint-duration) to cover
+the remaining window time plus the time to save the checkpoint.

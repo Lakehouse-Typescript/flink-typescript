@@ -440,6 +440,8 @@ type WindowElementRope<T> =
 
 export interface WindowElementBuffer<T> {
 	readonly levels: readonly (WindowElementRope<T> | undefined)[];
+	/** The last levels hold prepended records, with the smallest tree last. */
+	readonly prefixLevels?: number;
 	readonly length: number;
 }
 
@@ -1109,11 +1111,11 @@ export function fixedWindowsFor(
 	timestamp: number,
 	assigner: FixedWindowAssigner,
 ): { readonly start: number; readonly end: number }[] {
-	const latestStart = tumblingWindow(
+	const latestStart = tumblingWindowStart(
 		timestamp,
 		assigner.slideMs,
 		assigner.offsetMs,
-	).start;
+	);
 	const maximumWindows = Math.ceil(assigner.sizeMs / assigner.slideMs);
 	const windows: { start: number; end: number }[] = [];
 	for (let index = 0; index < maximumWindows; index += 1) {
@@ -1412,45 +1414,66 @@ export function bufferWindowElement<T>(value: T): WindowElementBuffer<T> {
 	};
 }
 
+/** Carry equal-sized trees, putting newer records on the chosen side. */
+function insertWindowElement<T>(
+	levels: (WindowElementRope<T> | undefined)[],
+	value: T,
+	prepend: boolean,
+): void {
+	let node: WindowElementRope<T> = { kind: "value", value };
+	let level = 0;
+	let previous = levels[level];
+	while (previous) {
+		levels[level] = undefined;
+		node = prepend
+			? { kind: "join", left: node, right: previous }
+			: { kind: "join", left: previous, right: node };
+		previous = levels[++level];
+	}
+	levels[level] = node;
+}
+
 export function appendWindowElement<T>(
 	buffer: WindowElementBuffer<T>,
 	value: T,
 ): WindowElementBuffer<T> {
+	if (buffer.prefixLevels) return extendWindowBuffer(buffer, [value], false);
 	const levels = [...buffer.levels];
-	let level = 0;
-	let node: WindowElementRope<T> = { kind: "value", value };
-	let previous = levels[level];
-	while (previous) {
-		levels[level] = undefined;
-		node = { kind: "join", left: previous, right: node };
-		level += 1;
-		previous = levels[level];
-	}
-	levels[level] = node;
-	return {
-		levels,
-		length: buffer.length + 1,
-	};
+	insertWindowElement(levels, value, false);
+	return { levels, length: buffer.length + 1 };
 }
 
 export function mergeWindowElementBuffers<T>(
 	previous: WindowElementBuffer<T>,
 	current: WindowElementBuffer<T>,
 ): WindowElementBuffer<T> {
-	const values = [
-		...windowElementValues(previous),
-		...windowElementValues(current),
-	];
-	let result = bufferWindowElement(values[0] as T);
-	for (const value of values.slice(1)) {
-		result = appendWindowElement(result, value);
-	}
-	return result;
+	// Rebuild only the smaller side, even for a session growing backwards.
+	return previous.length < current.length
+		? extendWindowBuffer(current, windowElementValues(previous).reverse(), true)
+		: extendWindowBuffer(previous, windowElementValues(current), false);
 }
 
-export function windowElementValues<T>(
+function extendWindowBuffer<T>(
 	buffer: WindowElementBuffer<T>,
-): Iterable<T> {
+	values: T[],
+	prepend: boolean,
+): WindowElementBuffer<T> {
+	// Keep two binary counters in one array. Reading roots from last to first
+	// still visits every record in order, including in older checkpoints.
+	const split = buffer.levels.length - (buffer.prefixLevels ?? 0);
+	const suffix = buffer.levels.slice(0, split);
+	const prefix = buffer.levels.slice(split).reverse();
+	for (const value of values) {
+		insertWindowElement(prepend ? prefix : suffix, value, prepend);
+	}
+	return {
+		levels: suffix.concat(prefix.reverse()),
+		prefixLevels: prefix.length,
+		length: buffer.length + values.length,
+	};
+}
+
+export function windowElementValues<T>(buffer: WindowElementBuffer<T>): T[] {
 	const values: T[] = [];
 	const stack: WindowElementRope<T>[] = [];
 	for (let index = 0; index < buffer.levels.length; index += 1) {

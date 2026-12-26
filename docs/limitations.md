@@ -29,9 +29,10 @@ On this page
   than having them pushed. Chains of stateless operators at parallelism 1
   are fused and read synchronously where they can, but each operator
   boundary that cannot be fused costs a promise per record.
-- **Processing-time timers at the end of input.** When a bounded input
-  ends, processing-time timers that have not fired are dropped. The final
-  watermark fires every event-time timer. See
+- **Processing-time timers at the end of input.** Bounded jobs wait for
+  open processing-time windows, including joins and co-groups, to close.
+  User process functions run processing-time timers while their inputs
+  are active. The final watermark fires every event-time timer. See
   [State and process functions](state.md).
 
 ## Checkpoints and state

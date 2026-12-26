@@ -208,6 +208,9 @@ export interface KeyedCoProcessOnTimerContext<K>
 	readonly timeDomain: "event-time" | "processing-time";
 }
 
+/** @internal Only processing-time window joins own finite timers to drain. */
+export const drainProcessingTimeWindows = Symbol("drainProcessingTimeWindows");
+
 /**
  * Processes the records of two connected keyed streams, with keyed state
  * and timers. Both inputs share the state of a key. The runtime calls the
@@ -215,6 +218,8 @@ export interface KeyedCoProcessOnTimerContext<K>
  * `processElement1()` or `processElement2()` for each record.
  */
 export interface KeyedCoProcessFunction<K, IN1, IN2, OUT> {
+	/** @internal Wait for the last windows before forwarding the terminal watermark. */
+	readonly [drainProcessingTimeWindows]?: boolean;
 	/**
 	 * Called once per attempt before the first record. Get state handles
 	 * here; they act on the current key in later calls.
@@ -414,6 +419,8 @@ export function keyedCoProcessTransform<K, IN1, IN2, OUT>(
 			keyedProcessor,
 			getOperatorId,
 			context.subtaskIndex,
+			undefined,
+			operator[drainProcessingTimeWindows],
 		)(inputsWithSide, context);
 	};
 }

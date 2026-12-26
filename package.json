@@ -90,12 +90,12 @@
     }
   },
   "devDependencies": {
-    "@babel/parser": ">=7.29.21",
-    "@biomejs/biome": "2.6.10",
-    "@types/node": "^24.19.4",
-    "iceberg-typescript": ">=0.8.0",
+    "@babel/parser": ">=8.1.9",
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "^26.6.12",
+    "iceberg-typescript": ">=0.10.0",
     "kafkajs": "2.2.4",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "re2-wasm": "^1.0.2"

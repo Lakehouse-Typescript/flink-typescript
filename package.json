@@ -1,7 +1,7 @@
 {
   "name": "flink-typescript",
   "version": "0.5.0",
-  "description": "Build stateful stream processing jobs in TypeScript with Flink-style windows and checkpoints.",
+  "description": "Build stateful streaming jobs in TypeScript with Apache Flink-style windows, keyed state, and checkpoints.",
   "keywords": [
     "flink",
     "stream-processing",

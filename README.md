@@ -1,14 +1,10 @@
-# flink-typescript
+# Flink TypeScript — Stateful stream processing
 
-Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Build stateful streaming jobs in TypeScript with Apache Flink-style windows, keyed state, and checkpoints. Group events by key, aggregate them over time, and send results to a sink. Run the DataStream pipeline in one process or distribute it across workers.
 
-Build and run streaming jobs in TypeScript with an API inspired by Apache
-Flink's DataStream model. Group events by key, summarize them over time
-windows, and send the results to a sink. Start in one process and use
-worker processes when you need to distribute the job.
+Node.js 22.15+ · [`flink-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
-
 
 Use the [Iceberg connector](docs/iceberg.md) to scan tables, follow new
 appends, or publish rows at checkpoints.

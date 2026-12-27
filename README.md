@@ -201,6 +201,17 @@ npm run build
 
 See the [roadmap](ROADMAP.md) for the implementation checklist.
 
+### Restore spilled state
+
+Check global and window state separately after restoring a checkpoint. The
+spill fixtures also exercise cancellation during recovery and verify that
+validation yields to other work.
+
+```sh
+npm run build
+node --test test/spill-recovery.test.mjs
+```
+
 ## License
 
 [Apache License 2.0](LICENSE)

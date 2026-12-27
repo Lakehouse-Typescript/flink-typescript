@@ -333,3 +333,4 @@ export type {
 	TimeWindow,
 	TimeWindowResult,
 } from "./stream/types.js";
+export { isCheckpointStorageError } from "./error-catalog.js";

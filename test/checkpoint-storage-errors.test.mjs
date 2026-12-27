@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	CheckpointStorageError,
+	isCheckpointStorageError as fromRoot,
 	FileCheckpointStorage,
 	InvalidCheckpointFileError,
 	MemoryCheckpointStorage,
@@ -352,4 +353,8 @@ test("incomplete sink history carries the job and sink identities", () => {
 	assert.equal(error.jobId, "daily");
 	assert.equal(error.sinkId, "orders");
 	assert.equal(isCheckpointStorageError(error, "load"), false);
+});
+
+test("public entry points share the checkpoint guard", () => {
+	assert.equal(fromRoot, isCheckpointStorageError);
 });

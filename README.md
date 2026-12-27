@@ -72,6 +72,10 @@ values directly. Use the regular methods when a callback returns a promise;
 they also accept callbacks that return values. `forEach()` registers the
 output and `env.execute()` starts the job.
 
+Filtering first keeps views out of keyed state. In this example, `reduceSync`
+retains one running total per customer. For a stream with many new customer
+IDs, use a time window when the business question only needs recent totals.
+
 After recovery, `forEach()` can run again for events processed since the last
 completed checkpoint. For external writes, use a stable event ID as an
 idempotency key so repeated calls have the same effect.

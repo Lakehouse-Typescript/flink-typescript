@@ -30,7 +30,7 @@ npm run check
 | `npm run typecheck` | The source, and the API type tests in `type-tests/` against `src/`. |
 | `npm run check:structure` | No value-level import cycles between `src/` modules and no function longer than 150 lines ([`scripts/check-structure.mjs`](scripts/check-structure.mjs)). |
 | `npm test` | Builds `dist/` and runs `test/**/*.test.mjs`. |
-| `npm run test:coverage` | Runs the test suite with coverage instrumentation and writes `coverage/lcov.info`. Coverage is available for review and does not gate CI. |
+| `npm run test:coverage` | Runs the test suite with coverage instrumentation and writes `coverage/lcov.info` for optional review. |
 | `npm run check:types` | Compiles the API type tests against the built declaration files, as users import them. |
 | `npm run check:package` | Packs the package as publishing would, installs the tarball into an empty project outside the repository, and confirms that each entry point imports, a job runs, and typed code compiles there. |
 | `npm run check:docs` | Typechecks every example in the README and `docs/` that imports `flink-typescript`, and runs each example that shows its output to confirm it prints exactly that. |
@@ -50,9 +50,9 @@ built package.
 Biome's `nursery/noFloatingPromises` rule is an error in `src/`: await,
 return, or `void` every promise, including the result of a callback typed
 `MaybePromise`. It is only informational in `src/stream/source-runtime.ts`,
-where it misreads two calls to `observeRejection()`, which attaches the
-rejection handler itself. Tests and scripts are not checked, because the rule
-also reports calls that return no promise there.
+where two calls to `observeRejection()` already attach their own
+rejection handlers. This rule focuses on source files so tests and
+scripts can use synchronous helpers freely.
 
 ## Find your way around `src/`
 
@@ -157,7 +157,7 @@ useful before adding to one.
    `docs/`. A new stream class that only the API creates should mark its
    constructor `@internal`: `npm run build` then declares it `protected`
    in `dist/` ([`scripts/seal-internal-constructors.mjs`](scripts/seal-internal-constructors.mjs)),
-   so `new` does not compile for users.
+   so users create streams through the public API.
 
 ## Add a connector
 
@@ -191,28 +191,28 @@ run one file: `npm run build && node --test test/stream.test.mjs`.
 
 - **Behaviour tests come first.** Build a job through the public API
   (`../dist/index.js`) and assert on its outputs, state, and errors. Use
-  hard-coded expected values, not values computed by the code under test:
-  `test/key-group-assignment.test.mjs` pins key groups that way.
+  independent expected values, as `test/key-group-assignment.test.mjs`
+  does for key groups.
 - **Module and coverage tests** import internal modules directly
   (`../dist/stream/*.js`, `../dist/iceberg/*.js`) to test a module's
   contract, as `test/operator-fusion-stream.test.mjs` does for fused
-  chains, or to reach error paths and races a job cannot reach easily.
+  chains, or to reproduce rare errors and races in isolation.
   Files written mainly for the second reason are named
-  `*-coverage.test.mjs`. Either way, assert on outputs and errors; a test
-  that only executes lines does not protect anything.
+  `*-coverage.test.mjs`. In both cases, assert on outputs and errors
+  so a change in behavior reaches the test.
 - **Close what you open.** A `CheckpointTriggerCoordinator` keeps a timer
   for its checkpoint timeout (10 minutes by default), so a test that creates
   one must call `close()`, in a `finally` block if it can fail. Otherwise
   the test process stays alive until the timer fires. Close sinks,
   sources, worker groups, sockets, and temporary directories the same way.
 - **Timing.** The suite runs files in parallel, often on busy machines.
-  Wait for events, promises, or polling with a deadline rather than fixed
-  sleeps, and keep timeouts generous. If a timing-sensitive test fails,
-  run it alone before concluding it is broken.
+  Use events, promises or polling with a generous deadline to coordinate
+  work. Rerun timing-sensitive tests in isolation to distinguish scheduling
+  delays from changes in behavior.
 - **Fixtures.** Files under `test/fixtures/` are inputs that earlier builds
   wrote. `test/fixtures/savepoints/keyed-state-p2.savepoint` guards
-  savepoint compatibility: do not regenerate it to make a test pass. Read
-  the comment in its generator script first. Worker job modules that tests
+  savepoint compatibility. Keep the original fixture and read the
+  generator comments before updating it. Worker job modules that tests
   start in child processes are `test/worker-entry-*.mjs` and
   `test/worker-fixture-*.mjs`.
 - **Coverage reports.** Use `npm run test:coverage` to review line and branch
@@ -222,13 +222,11 @@ run one file: `npm run build && node --test test/stream.test.mjs`.
 ## Commit messages
 
 Use a conventional prefix that describes the change, such as `feat:`, `fix:`,
-`perf:`, `test:`, `ci:`, or `chore:`. Say what was wrong, what changed, and
-how you verified it.
+`perf:`, `test:`, `ci:`, or `chore:`. Explain why, what changed and how it works.
 
 ## Release
 
-There is no release workflow; a maintainer publishes from an up-to-date
-`main` with npm:
+A maintainer publishes from an up-to-date `main` with npm.
 
 1. Set the version in `package.json` and `package-lock.json`, for example
    with `npm version minor --no-git-tag-version`, and commit both files.

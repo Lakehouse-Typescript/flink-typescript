@@ -72,8 +72,8 @@ arrive behind the watermark and count as late.
 A watermark generator replaces event time, as Flink's does: it drops the
 watermarks and idleness that operators before it emit, keeping only the
 final watermark at the end of the input. To assign timestamps again from
-another field, call `assignTimestampsAndWatermarks()` again; the earlier
-watermarks then no longer apply, so they cannot make records late. Watermarks
+another field, call `assignTimestampsAndWatermarks()` again. The new
+strategy then determines lateness. Watermarks
 that a source emits still count when you pass the strategy to
 `fromSource()`.
 
@@ -105,8 +105,8 @@ Checkpoint restore rebuilds pending window deadlines.
 
 Processing-time windows fire on timers driven by the runtime clock. Like
 Flink's window operator, they pass upstream event-time watermarks through
-unchanged and never emit wall-clock watermarks of their own, so a
-downstream event-time operator keeps following event time. A window
+unchanged, keeping downstream operators on the upstream event-time
+timeline. A window
 function's `context.currentWatermark()` returns that upstream watermark.
 If a bounded job has open processing-time windows, it waits for them to
 fire and then sends the final end-of-input watermark.
@@ -250,8 +250,9 @@ one you called it on unchanged, so use the stream it returns.
 
 `reduce()`, `aggregate()`, and count windows emit a copy of their result, so
 an operator downstream can change the record without changing window state.
-Results are copied like checkpoint state: class instances arrive as plain
-objects, and a result that holds a function cannot be copied.
+Results use the same copy rules as checkpoint state. Class instances
+arrive as plain objects. Use data properties and keep functions in the
+operator.
 
 ## Use window contents and metadata
 
@@ -369,6 +370,6 @@ minimum across workers. [Split readers](streams.md#build-a-split-source)
 can pause and resume individual splits as the group watermark moves.
 
 With checkpointing enabled, a source that alignment has paused reads on when
-a checkpoint starts, until it has passed the checkpoint barrier on. The
-checkpoint therefore does not wait for the slower sources, and the paused
+a checkpoint starts, until it passes on the checkpoint barrier. This
+lets the checkpoint proceed independently of slower sources. The paused
 source can get a few records further ahead than the drift limit.

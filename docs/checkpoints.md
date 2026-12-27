@@ -17,7 +17,7 @@ On this page
 | --- | --- |
 | Capture progress periodically | `env.enableCheckpointing(options)` |
 | Retry a failed execution | `env.setRestartStrategy(options)` |
-| Fail checkpoints that do not finish | `checkpointTimeoutMs` and `tolerableCheckpointFailures` options |
+| Set a checkpoint deadline and retry budget | `checkpointTimeoutMs` and `tolerableCheckpointFailures` options |
 | Leave time for records between checkpoints | `minPauseBetweenCheckpointsMs` option |
 | Save state from a completed job | `env.createSavepoint(path, jobName)` |
 | Save state while a job runs | `env.submit(jobName)`, then `job.triggerSavepoint(path)` |
@@ -111,9 +111,9 @@ and any requested guarantee for each sink.
 
 For bounded jobs, the final watermark closes remaining event-time
 windows. Pending async results also drain before the terminal
-checkpoint, which captures the final output. That final watermark is not
-restored: a job restored from the terminal checkpoint, or from a savepoint
-of it, starts event time again, so its new records are not late.
+checkpoint, which captures the final output. Restoring from this
+checkpoint or its savepoint starts a fresh event-time timeline so new
+records arrive on time.
 
 Memory checkpoints copy fixed-size shared buffers and their views. Coordinate
 concurrent writers while a copy is taken when the bytes must form a consistent
@@ -128,9 +128,9 @@ in batches. Operators
 can continue processing after the barrier while the copy finishes.
 The runtime waits for the copy before sink preparation or transfer to
 another worker. Small states and custom state stores are copied
-synchronously. After a checkpoint
-completes, the interval timer does not trigger the next one until
-`minPauseBetweenCheckpointsMs` has passed. The default pause is as long
+synchronously. The interval timer waits at least
+`minPauseBetweenCheckpointsMs` after each completed checkpoint before
+triggering the next one. The default pause is as long
 as the previous checkpoint took, which keeps checkpoints to about half
 of the job's time at most, even when they take longer than the
 interval. Set a pause to keep a fixed share of time for records, or 0 to
@@ -153,10 +153,10 @@ bounded job and savepoints start without waiting.
 
 ## Limit checkpoint duration
 
-A checkpoint that does not complete within `checkpointTimeoutMs` of its
-trigger expires. The default is 600000 (10 minutes), as in Flink. A
-checkpoint can stall when a barrier cannot pass a blocked operator, or
-when a sink or the checkpoint storage stops responding.
+A checkpoint expires `checkpointTimeoutMs` after its trigger. The
+default is 600000 (10 minutes), as in Flink. If a checkpoint stalls,
+check whether a barrier is waiting on a busy operator, a sink or
+checkpoint storage.
 
 `tolerableCheckpointFailures` sets how many checkpoints in a row may
 expire before the job fails. The default is 0, as in Flink: the first
@@ -192,8 +192,8 @@ Once an attempt fails, it starts no new checkpoint save and no sink
 commit. A save it already started can still land, so the restart waits
 for that save to settle before it loads the latest checkpoint; a slow
 storage delays the restart, and cancelling the job stops the wait. The
-restarted attempt continues the checkpoint IDs of the failed one, so a
-checkpoint ID is never reused within one `execute()` call.
+restarted attempt continues the sequence, giving each checkpoint a
+unique ID within a single `execute()` call.
 
 ## Keep checkpoints in files
 
@@ -270,8 +270,8 @@ output. Repair or remove the damaged files, or restore from a savepoint.
 One process at a time saves a job's checkpoints, coordinated through a
 `<job>.checkpoint.save-lock` file. A lock left by a process on the same
 host that exited is removed, and so are temporary files that an interrupted
-save left behind for more than 10 minutes. A lock from another host is never
-removed automatically; see
+save left behind for more than 10 minutes. Locks from other hosts stay
+in place for manual review. See
 [Share checkpoint storage between hosts](workers.md#share-checkpoint-storage-between-hosts).
 On Windows, the store skips the directory flush step. Checkpoint files
 are trusted when they are loaded. See
@@ -372,8 +372,8 @@ await restored.execute(jobName);
 ```
 
 The savepoint records that the first source consumed both purchases and
-that customer `a` has a total of 46. The restored job does not read
-those purchases again. It adds the new purchase to the restored total.
+that customer `a` has a total of 46. The restored job resumes after
+those purchases and adds the new purchase to the saved total.
 
 ```text
 First run:

@@ -86,17 +86,15 @@ same record objects: within a process, the runtime passes records
 between operators without copying them. A function that changes its
 input therefore changes what every other branch sees. A keyed
 `reduce()` keeps a key's first record object as its running value, so
-the change can corrupt its state too. Apache Flink, with object reuse
-off as it is by default, gives each branch its own copy, so code
-ported from Flink can break here.
+a change can also affect later totals. Apache Flink gives each branch
+its own copy when object reuse is off, its default setting.
 
-Treat records as read-only. Don't change a function's input, including
-the running value that `reduce()` passes in; return a new object
-instead, for example with `{ ...record, amount }`.
+Treat input records and the running value passed to `reduce()` as
+read-only. Return a fresh object, for example `{ ...record, amount }`.
 
 In this example one branch totals purchases by customer and another
-converts amounts to cents. The first run converts by changing its
-input, which corrupts the totals; the second returns new objects.
+converts amounts to cents. Compare how the branches interact when the
+conversion edits the shared input or returns a new object.
 
 ```js
 import { collectSink, StreamExecutionEnvironment } from 'flink-typescript';
@@ -163,7 +161,7 @@ it changes depends on the stream you call it on:
 | Called on | Effect |
 | --- | --- |
 | `DataStream` | Sets the parallelism of the operator that produced the stream and returns the same stream. Partitioning methods such as `rebalance()` return a stream of the same operator, so calling it there changes that operator. On a stream from `assignTimestamps()` or `withWatermarks()` and their variants, it also sets the assigners and generators directly before it, and the source when the watermark strategy was given to `fromSource()`. |
-| `KeyedStream` | Returns a new keyed stream. Keyed operators, windows, and keyed sinks created from it run at `n`; window and interval joins started from it do not. The stream you called it on keeps its parallelism. |
+| `KeyedStream` | Returns a new keyed stream. Keyed operators, windows, and keyed sinks created from it run at `n`. Window and interval joins keep their own parallelism, as does the original stream. |
 | `TimeWindowedStream`, `CountWindowedStream` | Returns a new window stream whose `reduce()`, `aggregate()`, or `process()` runs at `n`. The stream you called it on keeps its parallelism. |
 | `DataStreamSink` | Sets the number of sink writers. Only a sink factory can run more than one; otherwise it throws `Sink <name> requires a writer factory for parallelism above one`. |
 
@@ -214,8 +212,8 @@ operators instead get their parallelism when they are created:
 - Windows over a `DataStream` without `keyBy()`, and `DataStream.match()`,
   at parallelism 1.
 - `union()` and `getSideOutput()`, at parallelism 1.
-- Sources that cannot run in parallel, such as `fromAsyncIterable()` and
-  the [Kafka source](kafka.md), at parallelism 1.
+- Single-reader sources, such as `fromAsyncIterable()` and the
+  [Kafka source](kafka.md), at parallelism 1.
 
 `setParallelism()` on the stream such an operator returns accepts only
 its current parallelism. Any other value throws
@@ -310,18 +308,24 @@ split. An active status event can register a split before its first record.
 Implement `pauseOrResumeSplits()` for per-split
 [watermark alignment](windows.md#align-source-watermarks).
 
-When a split has no more events, yield a `split-finished` event for it from
-`read()`. Watermark generation then drops the split from the combined
-watermark and from its checkpointed state. Without this event, a finished
-split holds back event time until the reader ends.
+After emitting the last record for a split, yield a `split-finished` event
+from `read()`. This removes the split from the combined watermark and from
+checkpointed watermark state, so event time can advance while the reader
+continues processing other splits.
 
 ```ts
-async *read() {
-	for (const row of rows) {
-		yield { kind: "record", value: row, splitId: "file-a" };
-	}
-	yield { kind: "split-finished", splitId: "file-a" };
-}
+const rows = [10, 20];
+const reader = {
+	async *read() {
+		for (const row of rows) {
+			yield { kind: "record", value: row, splitId: "file-a" } as const;
+		}
+		yield { kind: "split-finished", splitId: "file-a" } as const;
+	},
+};
+
+for await (const event of reader.read()) console.log(event.kind);
+// record, record, split-finished
 ```
 
 The runtime passes the checkpoint ID to snapshot callbacks when taking a

@@ -67,7 +67,8 @@ try {
 	}
 
 	for (const [entry, conditions] of Object.entries(manifest.exports)) {
-		for (const target of Object.values(conditions)) {
+		const targets = typeof conditions === "string" ? [conditions] : Object.values(conditions);
+		for (const target of targets) {
 			const path = target.replace(/^\.\//u, "");
 			if (!files.has(path)) {
 				failures.push(`exports["${entry}"] points at ${path}, not packed`);

@@ -175,8 +175,8 @@ the group has workers: a worker that runs none of them still sends its
 records to the workers that do.
 [Group checkpoint setup](checkpoints.md#checkpoint-a-worker-group)
 
-A source that cannot split runs as one reader, on the worker that the
-scheduler gives its single subtask, and exchanges carry its records to
+A single-reader source runs on the worker assigned its sole subtask.
+Exchanges carry its records to
 the other workers. Such sources are `fromSource()` with a function or
 a `CheckpointableStreamSource`, `fromAsyncIterable()`, and
 `kafkaSource()`. Their parallelism stays 1. To read in parallel across
@@ -188,9 +188,8 @@ workers, use `fromCollection()`, `fromSequence()`, or a
 A worker group has as many slots as its workers' `slots` add up to.
 The scheduler gives each subtask of one operator or sink its own slot,
 and lets subtasks of different operators and sinks share a slot. So
-each operator and each sink must fit the group on its own: its
-parallelism cannot exceed the group's slot count. The parallelisms of
-all operators together may exceed it.
+each operator and sink must fit individually within the group's slot
+count. The sum of their parallelisms can exceed that count.
 
 A local or remote group checks this when every worker has sent the
 plan it built, before any subtask runs. If an operator or sink has
@@ -228,8 +227,8 @@ try {
 }
 ```
 
-Four slots hold all six subtasks, but three slots cannot hold the four
-map subtasks.
+Four slots hold all six subtasks. The four map subtasks set the minimum
+at four slots.
 
 ```text
 6 subtasks share 4 slots
@@ -269,14 +268,11 @@ during transfer.
 The default strategy reports failures through `completion`. A configured
 strategy reports the failure after its final attempt.
 
-A worker's error reaches `completion` with what can cross between
-processes: its `name`, `message`, and `stack`, its `cause` chain, and
-its own enumerable properties, such as `code`, that can be
-structured-cloned. Properties that cannot, such as functions, are left
-out. The class does not cross, so the error arrives as an `Error`;
-check its `name` or `code` rather than `instanceof`. When a remote
-worker's error does not fit a message frame, the worker sends it again
-without its cause and properties, and then without its stack.
+A worker’s error reaches `completion` as an `Error` with its `name`,
+`message`, `stack`, `cause` chain and structured-cloneable enumerable
+properties such as `code`. Functions stay local. Use `name` or `code` to
+identify a remote error. For an oversized message, the worker retries
+with the cause and properties omitted, then with the stack omitted too.
 
 A failure also crosses exchanges in the same form: a subtask on another
 worker that reads from a failed operator throws a copy of the
@@ -300,11 +296,11 @@ Local groups send heartbeats every 5 seconds and fail a silent worker after
 `submitWorkerGroup()` options to adjust these limits.
 
 Request/reply calls between workers, such as sink commits and source
-split requests, fail after `requestTimeoutMs`. Calls that wait for
-other workers to make progress, such as exchange acknowledgements
-under backpressure and checkpoint barriers, are not timed out. They
-still end: a call fails with an error when the worker that owes the
-reply finishes first, and stops when its own job is cancelled or fails.
+split requests, fail after `requestTimeoutMs`. Exchange acknowledgements
+under backpressure and checkpoint barriers wait for progress from other
+workers independently of this deadline. A call reports an error if the
+replying worker finishes first and stops when its own job is cancelled
+or fails.
 
 ```js
 const job = submitWorkerGroup(moduleUrl, workers, 'orders', {
@@ -394,29 +390,27 @@ ID or a wrong token, fails the call at once.
 Until a connection registers a worker, it holds one of
 `maxUnauthenticatedConnections` waiting slots, `max(16, 2 × worker
 count)` by default. It takes the slot when the relay accepts it, before
-its TLS handshake. Handshakes that do not finish within 10 seconds are
-dropped; set `tls.handshakeTimeout` to change that bound. After the
-handshake, a connection has 5 seconds to send its registration. The
-relay does not turn new connections away when the slots are full:
+its TLS handshake. `tls.handshakeTimeout` sets the handshake deadline,
+which defaults to 10 seconds. Registration then has a 5-second deadline.
+When slots fill up, the relay makes room for new connections as follows.
 
 - When one address already holds half of the slots, the relay closes
   that address's oldest waiting connection.
 - When every slot is taken, it closes the oldest waiting connection
   from the address that holds the most.
 
-Clients that connect and stay silent therefore cannot keep a worker
-from registering, and clients at one address cannot push out workers
-connecting from another. A worker whose connection is closed this way
-tries again.
+This keeps registration available to active workers and protects
+connections from other addresses. Workers retry when the relay closes a
+waiting connection.
 
 The relay fails the group when a worker has not registered within
 `registrationTimeoutMs`, or when a connected worker sends nothing for
 `heartbeatTimeoutMs`. Both sides send a heartbeat every
 `heartbeatIntervalMs` and enable TCP keepalive. Workers take the
 relay's heartbeat settings from `group.endpoint` unless you override
-them. The relay cannot signal processes on other hosts: after
-`cancelTimeoutMs` it fails the group and closes the worker
-connections, and each `runRemoteWorkerModule()` call then rejects.
+them. Remote processes run under the control of their own host. After
+`cancelTimeoutMs` the relay fails the group and closes worker
+connections. Each `runRemoteWorkerModule()` call then rejects.
 
 Relays and workers speak worker network protocol version 4. Until a
 worker registers, both sides exchange only small JSON messages; the
@@ -430,20 +424,19 @@ the protocol version the worker requires.
 
 When a relay rejects a registration, for example for a wrong token or
 a missed 5-second registration deadline, the worker's error gives the
-relay's reason. A connection that the relay closes to make room gets
-no reason; if workers then do not register in time, the group's error
-says how many waiting connections the relay closed.
+relay's reason. The relay closes displaced connections silently. If
+registration times out, the group error reports how many waiting
+connections the relay closed.
 
 ## Authenticate each worker
 
 By default every worker registers with the shared token in
 `group.endpoint`, so anyone who holds it can register as any worker ID.
 To give each worker its own secret, pass `workerTokens`, a map from
-worker ID to token. A listed worker registers only with its own token,
-never with the shared one, so one worker's token cannot register
-another. Workers that are not listed keep using the shared token; list
-every worker so that the shared token registers none of them. Each
-worker passes its own token as `token`, which overrides the token in
+worker ID to token. Each listed ID requires its own token. Other IDs use
+the shared token. List every worker with a unique token to require
+individual registration across the group. Each worker passes its own
+token as `token`, which overrides the token in
 the endpoint.
 
 To require TLS client certificates as well, set `requestCert` and
@@ -499,11 +492,10 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 });
 ```
 
-The relay accepts any certificate that the `ca` signed and does not
-match certificates to worker IDs; the tokens tie each connection to
-one worker. A worker without a certificate fails its TLS handshake. A
-worker whose certificate the relay does not accept sees the connection
-close and tries again until `connectTimeoutMs`.
+The relay accepts every certificate signed by the configured `ca`.
+Tokens bind each connection to a worker ID. A client certificate is
+required for the TLS handshake. If verification fails, the worker sees
+the connection close and retries until `connectTimeoutMs`.
 [What the relay and its workers trust](security.md)
 
 ## Share checkpoint storage between hosts
@@ -516,9 +508,9 @@ holds it. A save that finds the lock taken waits up to 60 seconds for
 it. A lock left by a process on the same host that has exited is
 removed right away.
 
-On storage that several hosts mount, such as NFS, a process cannot see
-whether a process on another host still runs, so it never removes a
-lock written on another host. If a process stops in the middle of a
+On shared storage such as NFS, each host manages its own process locks.
+A lock from another host stays in place until that host or an operator
+clears it. If a process stops in the middle of a
 save, for example because its host fails, its lock stays until you
 remove it or a process on that host takes it over. A save that times out names the process and host that hold
 the lock: check that the process has stopped, then delete the lock

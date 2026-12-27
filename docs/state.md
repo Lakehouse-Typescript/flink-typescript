@@ -16,8 +16,9 @@ On this page
 ## Rolling aggregations
 
 After `keyBy()`, a rolling aggregation emits a new result for the
-current key on each input record. Each result is a copy, so changing
-it downstream does not change the stored aggregate. A class instance
+current key on each input record. Each result is an independent copy,
+keeping the stored aggregate stable as the result moves downstream. A
+class instance
 arrives as a plain object.
 
 | Need | API |
@@ -72,8 +73,9 @@ timestamp is already at or behind the current watermark, the timer fires
 when the next advancing watermark arrives. While a watermark fires timers,
 `onTimer()` can register more: one at or behind that watermark fires in
 the same pass, unless that key's timer for that timestamp already fired in
-it. Then it waits for the next advancing watermark, so a timer that
-registers itself again cannot fire forever.
+it. A timer that registers itself again then waits for the next
+advancing watermark, so each key and timestamp fires at most once per
+pass.
 
 ```ts
 import {
@@ -258,9 +260,9 @@ a:2
 b:2
 ```
 
-A checkpoint taken before keyed rich functions used keyed state holds
-operator state for them, which they can't restore. Restore such a job
-without that operator's state.
+Older checkpoints used operator state for keyed rich functions. When
+migrating such a job to keyed state, exclude that operator’s legacy
+state from the restore.
 
 On savepoint rescale of an unkeyed rich function, `getListState()`
 redistributes list entries evenly across subtasks. `getUnionListState()`

@@ -4,7 +4,7 @@ Build stateful streaming jobs in TypeScript with Apache Flink-style windows, key
 
 Node.js 22.15+ · [`flink-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quickstart) · [Checkpoints](#diagnose-a-checkpoint) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 Use the [Iceberg connector](docs/iceberg.md) to scan tables, follow new
 appends, or publish rows at checkpoints.
@@ -82,6 +82,27 @@ idempotency key so repeated calls have the same effect.
 
 Next, [total purchases in one-minute windows](docs/windows.md#total-purchases-by-event-time)
 or [write them to an Iceberg table](docs/iceberg.md#write-and-read-a-local-table).
+
+### Read an async row stream
+
+Use a factory to open a fresh stream for each execution attempt. Save this
+as `rows.mjs` and run `node rows.mjs`. It prints `7 paid`. You can replace
+the generator with a database client that returns an async iterable.
+
+```js
+import { StreamExecutionEnvironment } from 'flink-typescript';
+
+const env = new StreamExecutionEnvironment();
+env.fromAsyncIterable(async function* ({ signal }) {
+  signal.throwIfAborted();
+  yield { id: 7, status: 'paid' };
+}).forEach(({ id, status }) => console.log(id, status));
+await env.execute('order-status');
+```
+
+For a DuckDB connection named `db`, use
+`({ signal }) => db.stream('SELECT id, status FROM orders', [], { signal })`
+as the factory. Keep the connection open until `execute` settles.
 
 ## Guides
 
@@ -174,7 +195,7 @@ assert.equal(delivered.size, 3);
 
 Import `isCheckpointStorageError` from `flink-typescript` or
 `flink-typescript/errors` to distinguish `"load"` from `"save"`. A match
-exposes the job name, checkpoint ID, phase and original cause. For incomplete
+exposes the job name, checkpoint ID, phase and original cause. For gaps in
 Iceberg history, use `error.jobId` and `error.sinkId` on
 `IncompleteIcebergSinkCheckpointHistoryError` to identify the affected
 destination.

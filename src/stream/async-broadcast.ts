@@ -1,13 +1,14 @@
 import {
 	awaitWithAbort,
 	closeAsyncIteratorWithoutWaiting,
-	isAbortSafeForRead,
 	trackDetachedCleanup,
 } from "./async-iterable.js";
 import { copyProducerSubtask } from "./producer-subtask.js";
 import { copyRoutedKey } from "./routed-key.js";
 import type { MaybePromise } from "./types.js";
 import { isPromiseLike } from "./types.js";
+
+const readersFinished = Symbol("All broadcast readers finished");
 
 interface QueueReader<T> {
 	resolve(result: IteratorResult<T>): void;
@@ -18,7 +19,7 @@ class AsyncQueue<T> implements AsyncIterator<T> {
 	private readonly values: T[] = [];
 	private readonly readers: QueueReader<T>[] = [];
 	private readonly writers: (() => void)[] = [];
-	private closed = false;
+	closed = false;
 	private failed = false;
 	private failure: unknown;
 
@@ -83,15 +84,13 @@ class AsyncQueue<T> implements AsyncIterator<T> {
 		discard = false,
 		failed = failure !== undefined,
 	): void {
-		if (this.closed) {
-			return;
-		}
-		this.closed = true;
-		this.failed = failed;
-		this.failure = failure;
 		if (discard) {
 			this.values.length = 0;
 		}
+		if (this.closed) return;
+		this.closed = true;
+		this.failed = failed;
+		this.failure = failure;
 		for (const reader of this.readers.splice(0)) {
 			if (!failed) {
 				reader.resolve({ value: undefined, done: true });
@@ -107,10 +106,8 @@ class AsyncQueue<T> implements AsyncIterator<T> {
 
 export class AsyncBroadcast<T> {
 	private readonly queues: AsyncQueue<T>[] = [];
-	private readonly ready: Promise<void>;
-	private resolveReady!: () => void;
-	private rejectReady!: (error: unknown) => void;
-	private started = false;
+	private readonly reads = new AbortController();
+	private returned = 0;
 	private producer: Promise<void> | undefined;
 	private readonly onAbort: () => void;
 
@@ -123,16 +120,12 @@ export class AsyncBroadcast<T> {
 		if (!Number.isSafeInteger(subscribersExpected) || subscribersExpected < 1) {
 			throw new RangeError("A stream node must have at least one consumer");
 		}
-		this.ready = new Promise<void>((resolve, reject) => {
-			this.resolveReady = resolve;
-			this.rejectReady = reject;
-		});
-		this.ready.catch(() => {});
+		if (!Number.isSafeInteger(queueCapacity) || queueCapacity < 1) {
+			throw new RangeError("A broadcast queue needs a positive capacity");
+		}
 		this.onAbort = () => {
 			const reason = signal.reason ?? new Error("Stream execution aborted");
-			if (!this.started) {
-				this.rejectReady(reason);
-			}
+			this.reads.abort(reason);
 			for (const queue of this.queues) {
 				queue.close(reason, true);
 			}
@@ -151,23 +144,30 @@ export class AsyncBroadcast<T> {
 			);
 		}
 		const queue = new AsyncQueue<T>(this.queueCapacity);
+		if (this.reads.signal.aborted) queue.close(this.reads.signal.reason, true);
 		this.queues.push(queue);
 		if (this.queues.length === this.subscribersExpected) {
-			this.started = true;
-			this.resolveReady();
 			this.producer = this.produce();
 			this.producer.catch(() => {});
 			trackDetachedCleanup(this.producer);
 		}
 
+		let returned = false;
 		return {
 			[Symbol.asyncIterator]: () => ({
 				next: async () => {
-					await this.ready;
+					if (returned) return { value: undefined, done: true };
+					// The queue can close while other consumers are still joining.
 					return queue.next();
 				},
 				return: async () => {
-					queue.close();
+					if (!returned) {
+						returned = true;
+						queue.close(undefined, true);
+						if (++this.returned === this.subscribersExpected) {
+							this.reads.abort(readersFinished);
+						}
+					}
 					return { value: undefined, done: true };
 				},
 			}),
@@ -188,7 +188,9 @@ export class AsyncBroadcast<T> {
 		const last = queues.length - 1;
 		let waiting: Promise<void>[] | undefined;
 		for (let index = 0; index <= last; index += 1) {
-			const pushed = queues[index]!.push(
+			const queue = queues[index]!;
+			if (queue.closed) continue;
+			const pushed = queue.push(
 				index === last ? value : cloneStreamElement(value),
 			);
 			if (pushed) {
@@ -202,23 +204,22 @@ export class AsyncBroadcast<T> {
 	private async produce(): Promise<void> {
 		let failure: unknown;
 		let failed = false;
-		const iterator = this.input[Symbol.asyncIterator]();
-		const abortSafe = isAbortSafeForRead(this.input);
-		let completed = false;
+		let iterator: AsyncIterator<T> | undefined;
 		try {
+			this.reads.signal.throwIfAborted();
+			iterator = this.input[Symbol.asyncIterator]();
 			while (true) {
-				const result = await readWithAbort(iterator, this.signal, abortSafe);
-				if (result.done) {
-					completed = true;
-					break;
-				}
+				// Upstream watches the job signal. Readers can finish independently.
+				const result = await readWithAbort(iterator, this.reads.signal, false);
+				if (result.done) break;
 				const pushes = this.pushToAll(result.value);
 				if (pushes) await Promise.all(pushes);
 			}
 		} catch (error) {
-			failed = true;
-			failure = error;
-			if (!completed) closeAsyncIteratorWithoutWaiting(iterator);
+			if (iterator) closeAsyncIteratorWithoutWaiting(iterator);
+			// The last reader leaving is an ordinary end of the broadcast.
+			failed = error !== readersFinished;
+			if (failed) failure = error;
 		} finally {
 			for (const queue of this.queues) {
 				queue.close(failure, false, failed);

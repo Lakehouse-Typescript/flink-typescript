@@ -62,8 +62,8 @@ the configured duration. Calling `within()` more than once keeps the shortest
 bound, as Flink applies the smallest time constraint of a pattern.
 
 Use `whereEvent()` for a pure condition that only reads the current event.
-It lets simple two-stage patterns skip work for events that cannot match the
-next stage. Use `where()` when a condition needs earlier matches. Event-only
+It lets simple two-stage patterns focus work on candidates for the next
+stage. Use `where()` when a condition needs earlier matches. Event-only
 conditions should produce the same result each time they see the same event.
 
 Use `notNext()` to exclude the immediately following record. Use

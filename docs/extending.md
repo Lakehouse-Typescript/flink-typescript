@@ -1,7 +1,7 @@
 # Write sources and sinks
 
-Implement a source or sink when the built-in ones and the
-[Iceberg](iceberg.md) and [Kafka](kafka.md) connectors do not fit. To
+For custom data sources and destinations, build a connector alongside
+the built-in [Iceberg](iceberg.md) and [Kafka](kafka.md) connectors. To
 take part in [checkpoints](checkpoints.md), a source saves and restores
 its read position, and a sink stages its output and commits it once a
 checkpoint is stored.
@@ -270,10 +270,10 @@ restores, snapshots, and closes like any other.
 
 ## Write a two-phase commit sink
 
-A sink's `write()` reads its records until they end and then returns its
-result. Returning earlier, for example after a `break`, fails the job:
-the rest of the input would otherwise be dropped without an error, and a
-checkpointed job would never reach its final checkpoint.
+Read the full input in the sink’s `write()` method before returning its
+result. This preserves every record and lets the job reach its final
+checkpoint. The runtime reports early returns, including a `break`, as a
+job failure.
 
 A sink gets exactly-once output from checkpoints in two phases:
 

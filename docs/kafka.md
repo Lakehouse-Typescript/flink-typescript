@@ -125,10 +125,9 @@ explicit position for:
   KafkaJS default) starts at the latest offset.
 
 On a fresh start, reuse of an existing `groupId` therefore resumes from the
-group's committed offsets. On recovery, the source seeks every partition that
-has a saved position in the checkpoint to that position, so committed offsets
-do not matter for those partitions. With `kafkaSource()`, partitions without a
-saved position follow the rules above, with `fromBeginning` forced to `true`.
+group's committed offsets. On recovery, saved checkpoint positions take
+priority for each partition. For a new partition, `kafkaSource()`
+follows the rules above with `fromBeginning` set to `true`.
 With `kafkaParallelSource()`, partitions without a saved position start at the
 earliest retained offset.
 
@@ -146,14 +145,16 @@ which KafkaJS has, to tell a reset from records it has already read.
 ### Offset commits
 
 When a checkpoint completes, the source commits the offsets captured by that
-checkpoint to the consumer group in the background. The checkpoint does not
-wait for the broker. Commits run one at a time in checkpoint order; if several
+checkpoint to the consumer group in the background. Checkpoint
+processing continues while the broker responds. Commits run in
+checkpoint order, one at a time. If several
 checkpoints complete while a commit is in flight, only the newest one is
 committed next. Closing the source waits for the in-flight commit.
 
 Commits only report progress to Kafka, for example for consumer lag
-monitoring. Recovery reads offsets from checkpoint state, so a failed commit
-never fails the checkpoint or the job. The source counts commits in the
+monitoring. Recovery reads offsets from checkpoint state, so the job and
+checkpoint remain active through commit errors. The source counts
+commits in the
 `commitsSucceeded` and `commitsFailed` metrics, and passes each failure to
 `onCommitError(error, { checkpointId, offsets })`.
 
@@ -193,9 +194,11 @@ source listens for both events from before `run()` until the source closes:
 A consumer client other than KafkaJS reports crashes and rejoins by
 implementing the optional `on(eventName, listener)` method of
 `KafkaConsumerClient` for `'consumer.crash'` and `'consumer.group_join'`. It
-returns a function that removes the listener. Without `on`, the source cannot
-observe crashes that `run()` does not report, or seek after a rebalance, so a
-failed heartbeat other than a rebalance fails the source.
+returns a function that removes the listener. Implement `on` to observe
+crashes beyond those reported by `run()` and to seek after a rebalance.
+Clients that omit `on` rely on `run()` for crash reports, skip these
+seeks and treat heartbeat errors other than a rebalance as source
+failures.
 
 ## Write to a topic
 
@@ -239,8 +242,9 @@ orders.sinkTo(orderSink, { deliveryGuarantee: 'at-least-once' });
 ```
 
 Keys, values, and headers can be strings, `Buffer`s, or other `Uint8Array`s.
-A header that is `undefined` is left out. KafkaJS 2 cannot encode a `null`
-header value, so use an empty string or leave the header out.
+Use an empty string or omit the header to represent an absent value in
+KafkaJS 2. The sink skips `undefined` header values. KafkaJS 2
+requires a value other than `null` for each encoded header.
 
 The connector provides at-least-once delivery. If execution resumes from an
 earlier completed checkpoint, Kafka records accepted after that checkpoint are

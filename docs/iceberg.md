@@ -119,9 +119,9 @@ Readers in one process share the `limit` budget. When the readers run
 on more than one worker, every start of the scan divides the budget as
 evenly as possible among those workers, and each worker stops at its
 share. A fresh start divides all of `limit`. Recovery first subtracts
-the rows that every reader already emitted and divides the rest. A
-worker does not pass unused budget to another, so a scan can return
-fewer rows than `limit` even when the table holds more: with
+the rows that every reader already emitted and divides the rest. Each
+worker keeps its share. As a result, a scan can return fewer rows than
+`limit` even when the table holds more. For example, with
 `limit: 10` on two workers, a worker whose task groups hold 3 rows
 emits 3, and the other emits at most 5.
 
@@ -145,22 +145,19 @@ completes when that group ends. The first checkpoint also waits for
 task group planning. Recovery skips the groups that the checkpoint
 records as completed and reads the others again.
 
-The other bounded sources cannot save a position partway through
-their scan. These are `restIcebergSource`, the append and changelog
+The other bounded sources save their position at the end of the scan.
+These are `restIcebergSource`, the append and changelog
 sources for a table handle or a REST catalog, `icebergSource`,
 `icebergScanSource`, and `icebergTableSource` for a table without
-`iterateTaskGroups()`. Their rows have no position a new scan could
-resume from, so the source stops for a checkpoint only when its scan
-ends. No checkpoint triggered during the scan can complete before the
-scan ends.
+`iterateTaskGroups()`. Checkpoints triggered during the scan wait for
+the scan to finish.
 
 Each such checkpoint expires after `checkpointTimeoutMs`, which
 defaults to 10 minutes. With the default `tolerableCheckpointFailures`
-of 0, the first expiry fails the job. No checkpoint has recorded
-progress through the scan, so the restart reads it again from the
-beginning, and a scan that always takes longer than
-`checkpointTimeoutMs` never finishes. For these sources, set
-`checkpointTimeoutMs` above the longest expected scan time, or set
+of 0, the first expiry fails the job. A retry starts the scan from the
+beginning and needs time to reach that first checkpoint. For these
+sources, set `checkpointTimeoutMs` above the longest expected scan time,
+or set
 `tolerableCheckpointFailures` to cover every checkpoint that can
 expire during the scan. To checkpoint a REST catalog table during
 the scan, open a table handle with `catalog.openTable(identifier)`
@@ -229,12 +226,10 @@ both IDs and the branch on recovery. The default branch is `main`.
   are removed after staging.
 - Checkpointed sinks copy each row as plain data when it arrives, using
   Node's `v8` serializer (the structured clone algorithm), whether the
-  batch stays in memory or spills. The writer receives the copy: class
-  instances become plain objects with only their own enumerable
-  properties, prototype getters and methods are dropped, and changes
-  made to a row after the sink received it are not written. Rows that
-  hold values the algorithm can't copy, such as functions or symbols,
-  fail with a `TypeError` as they arrive.
+  batch stays in memory or spills. The writer receives a snapshot of
+  the row at arrival. Class instances become plain objects with their
+  own enumerable properties. Use structured-cloneable values. The sink
+  reports functions and symbols with a `TypeError` on arrival.
 - Set `temporaryDirectory` to choose the spill location. It defaults to
   the operating system's temporary directory.
 - Set `writerParallelism` to stage a checkpoint batch with more than

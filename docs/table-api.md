@@ -392,8 +392,8 @@ alternation, character classes, quantifiers, Unicode categories,
 quoted literals with `\Q...\E`, and leading `(?i)`, `(?m)`, and `(?s)` flags.
 Simple literal lookarounds and word boundaries are also supported. General
 lookarounds and backreferences are outside the supported pattern syntax.
-As in Java, `.` does not match a line terminator (`\n`, `\r`, U+0085,
-U+2028, or U+2029) without `(?s)`, and `\s` matches only the ASCII
+As in Java, use `(?s)` for `.` to include line terminators (`\n`, `\r`,
+U+0085, U+2028, or U+2029). The `\s` class matches only the ASCII
 whitespace characters space, `\t`, `\n`, `\x0B`, `\f`, and `\r`. Unlike
 Java, `$` without `(?m)` matches only at the very end of the input, not also
 before a final line terminator, and `^` and `$` with `(?m)` recognize only
@@ -463,8 +463,8 @@ integer types, `FLOAT`, `DOUBLE`, and `DECIMAL`. Paths default to strict mode.
 Default expressions are evaluated only when their behavior is selected. If an
 `ON EMPTY` default expression or its conversion fails, `ON ERROR` applies.
 In strict mode, a missing path, JSON `null`, an object, an array, or invalid
-JSON uses `ON ERROR`; in lax mode these conditions use `ON EMPTY`. A value
-that cannot be converted to the return type uses `ON ERROR` in either mode.
+JSON uses `ON ERROR`. In lax mode these conditions use `ON EMPTY`. Both
+modes use `ON ERROR` for return-type conversion errors.
 For `BOOLEAN`, strings accept `true`, `t`, `yes`, `y`, `1`, `false`, `f`, `no`,
 `n`, and `0`, ignoring case; numbers convert when they equal `0` or `1`.
 Integer results truncate toward zero, while decimal results round half away
@@ -1399,8 +1399,8 @@ when restoring it.
 
 Use `join()` for an inner equi-join and `leftJoin()`, `rightJoin()`, or
 `fullJoin()` to retain unmatched rows. Keys can be scalars or tuples of scalars.
-Null and NaN keys do not match. The projection receives `null` for the missing
-side of an outer join.
+Joins treat null and NaN keys as unmatched. For outer joins, the
+projection receives `null` for the absent side.
 
 ```ts
 import {
@@ -1560,8 +1560,8 @@ compiled states.
 
 ### Missing columns and view schemas
 
-Stream rows don't need to carry every column. A property missing from a row
-reads as SQL NULL: `IS NULL` is true, comparisons are unknown, so `WHERE`
+Stream rows can carry a subset of columns. An omitted property reads as
+SQL NULL. `IS NULL` is true, comparisons are unknown, so `WHERE`
 drops the row, and a projected missing column is `null` in the output row.
 
 ```ts

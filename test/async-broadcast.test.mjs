@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { asAsyncIterable } from "../dist/stream/async-iterable.js";
 import { AsyncBroadcast } from "../dist/stream/async-broadcast.js";
+import { asAsyncIterable } from "../dist/stream/async-iterable.js";
 
 async function collect(input) {
 	const values = [];
@@ -39,6 +39,78 @@ test("broadcasts every value to all subscribers and finishes", async () => {
 test("finish is safe before subscriptions start the producer", async () => {
 	const broadcast = new AsyncBroadcast([], 1, new AbortController().signal);
 	await broadcast.finish();
+});
+
+test("return resolves reads while the other consumers are still joining", async () => {
+	const broadcast = new AsyncBroadcast(
+		asAsyncIterable([1, 2]),
+		2,
+		new AbortController().signal,
+	);
+	const reader = broadcast.subscribe()[Symbol.asyncIterator]();
+	const pending = reader.next();
+	await reader.return();
+	assert.deepEqual(await pending, { done: true, value: undefined });
+	assert.deepEqual(await collect(broadcast.subscribe()), [1, 2]);
+	await broadcast.finish();
+});
+
+test("a source that throws while opening rejects every reader", async () => {
+	const failure = new Error("opening source");
+	const source = {
+		[Symbol.asyncIterator]() {
+			throw failure;
+		},
+	};
+	const broadcast = new AsyncBroadcast(source, 2, new AbortController().signal);
+	const first = collect(broadcast.subscribe());
+	const second = collect(broadcast.subscribe());
+	for (const pending of [first, second, broadcast.finish()]) {
+		await assert.rejects(pending, (error) => error === failure);
+	}
+});
+
+test("the last reader releases a blocked input exactly once", async () => {
+	let closes = 0;
+	const source = {
+		[Symbol.asyncIterator]: () => ({
+			next: () => new Promise(() => {}),
+			async return() {
+				closes++;
+				return { done: true };
+			},
+		}),
+	};
+	const broadcast = new AsyncBroadcast(source, 2, new AbortController().signal);
+	const first = broadcast.subscribe()[Symbol.asyncIterator]();
+	const second = broadcast.subscribe()[Symbol.asyncIterator]();
+	await first.return();
+	await first.return();
+	assert.equal(closes, 0);
+	await second.return();
+	await broadcast.finish();
+	assert.equal(closes, 1);
+});
+
+test("return discards buffered records and stops pulling the input", async () => {
+	let reads = 0;
+	const source = {
+		async *[Symbol.asyncIterator]() {
+			while (reads < 100) yield ++reads;
+		},
+	};
+	const broadcast = new AsyncBroadcast(
+		source,
+		1,
+		new AbortController().signal,
+		1,
+	);
+	const reader = broadcast.subscribe()[Symbol.asyncIterator]();
+	assert.equal((await reader.next()).value, 1);
+	await reader.return();
+	await broadcast.finish();
+	assert.ok(reads <= 3);
+	assert.equal((await reader.next()).done, true);
 });
 
 test("reports an input failure to all subscribers and finish", async () => {

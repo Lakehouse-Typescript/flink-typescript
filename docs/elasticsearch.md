@@ -35,8 +35,8 @@ await client.close?.();
 The sink creates a writer for each subtask, so set the sink parallelism when
 the client and target index can handle concurrent writers. `batchSize` counts
 documents per bulk request and defaults to 500. Each checkpoint also sends
-the documents buffered before its barrier, so a restart from that
-checkpoint does not lose them. Set `refresh` to `true` or
+the documents buffered before its barrier, keeping them available after
+a restart from that checkpoint. Set `refresh` to `true` or
 `'wait_for'` when the job needs a search-visible write before it completes.
 
 The connector reports an at-least-once delivery guarantee. Its stable-ID

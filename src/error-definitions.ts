@@ -22,7 +22,10 @@ export class CheckpointExpiredError extends Error {
  */
 export class IncompleteIcebergSinkCheckpointHistoryError extends Error {
 	/** Create the error for the sink with these job and sink IDs. */
-	constructor(jobId: string, sinkId: string) {
+	constructor(
+		readonly jobId: string,
+		readonly sinkId: string,
+	) {
 		super(
 			`Iceberg checkpoint history for job ${jobId} and sink ${sinkId} ` +
 				"is incomplete; restore a matching graph checkpoint or mark a new " +

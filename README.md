@@ -170,6 +170,14 @@ assert.deepEqual(attempts, [['0'], ['1', '2'], ['1', '2']]);
 assert.equal(delivered.size, 3);
 ```
 
+## Diagnose a checkpoint
+
+Import `isCheckpointStorageError` from `flink-typescript/errors` to distinguish
+`"load"` from `"save"`. A match exposes the job name, checkpoint ID, phase and
+original cause. For incomplete Iceberg history, use `error.jobId` and
+`error.sinkId` on `IncompleteIcebergSinkCheckpointHistoryError` to identify
+the affected destination.
+
 ## Development
 
 To run the package source, clone this repository, then install and build it

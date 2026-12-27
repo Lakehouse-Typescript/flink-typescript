@@ -10,6 +10,10 @@ import {
 	MemoryCheckpointStorage,
 	StreamExecutionEnvironment,
 } from "../dist/index.js";
+import {
+	IncompleteIcebergSinkCheckpointHistoryError,
+	isCheckpointStorageError,
+} from "flink-typescript/errors";
 import { CheckpointCoordinator } from "../dist/stream/checkpoint-coordinator.js";
 import { callCheckpointStorage } from "../dist/stream/checkpoint-storage.js";
 
@@ -55,6 +59,16 @@ function assertStorageError(error, expected) {
 	assert.ok(error instanceof CheckpointStorageError, String(error));
 	assert.equal(error.name, "CheckpointStorageError");
 	assert.equal(error.jobName, expected.jobName);
+	assert.ok(isCheckpointStorageError(error));
+	assert.ok(isCheckpointStorageError(error, "load", "save"));
+	assert.ok(isCheckpointStorageError(error, expected.operation));
+	assert.equal(
+		isCheckpointStorageError(
+			error,
+			expected.operation === "save" ? "load" : "save",
+		),
+		false,
+	);
 	assert.equal(error.operation, expected.operation);
 	assert.equal(error.checkpointId, expected.checkpointId);
 	assert.equal(error.phase, expected.phase);
@@ -328,4 +342,14 @@ test("storage errors that already name the checkpoint are not wrapped again", as
 		}),
 		"loaded",
 	);
+});
+
+test("incomplete sink history carries the job and sink identities", () => {
+	const error = new IncompleteIcebergSinkCheckpointHistoryError(
+		"daily",
+		"orders",
+	);
+	assert.equal(error.jobId, "daily");
+	assert.equal(error.sinkId, "orders");
+	assert.equal(isCheckpointStorageError(error, "load"), false);
 });

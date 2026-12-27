@@ -67,7 +67,8 @@ try {
 	}
 
 	for (const [entry, conditions] of Object.entries(manifest.exports)) {
-		const targets = typeof conditions === "string" ? [conditions] : Object.values(conditions);
+		const targets =
+			typeof conditions === "string" ? [conditions] : Object.values(conditions);
 		for (const target of targets) {
 			const path = target.replace(/^\.\//u, "");
 			if (!files.has(path)) {

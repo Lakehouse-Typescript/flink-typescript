@@ -53,8 +53,9 @@ events
 await env.execute('purchase-totals');
 ```
 
-Run `node purchases.mjs`. Customer `a`'s second purchase raises their total
-from 12 to 46.
+Run `node purchases.mjs`. Each purchase emits the running total for its key.
+The view is filtered out before the keyed reduction. Customer `b` starts at
+20 while `a` keeps its earlier 12, so the last purchase brings `a` to 46.
 
 ```text
 a 12

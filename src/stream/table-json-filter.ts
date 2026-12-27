@@ -1,3 +1,11 @@
+/** Append a selection in document order, including arrays larger than the call stack. */
+export function appendJsonMatches(
+	output: unknown[],
+	values: readonly unknown[],
+): void {
+	for (const value of values) output.push(value);
+}
+
 export type JsonPathUnionSelector =
 	| { readonly kind: "property"; readonly name: string }
 	| { readonly kind: "index"; readonly index: number };
@@ -652,9 +660,9 @@ function selectFilterPath(
 					selector.index < 0 ? value.length + selector.index : selector.index;
 				if (index >= 0 && index < value.length) next.push(value[index]);
 			} else if (selector.kind === "wildcard") {
-				if (Array.isArray(value)) next.push(...value);
+				if (Array.isArray(value)) appendJsonMatches(next, value);
 				else if (value !== null && typeof value === "object")
-					next.push(...Object.values(value));
+					appendJsonMatches(next, Object.values(value));
 			} else if (selector.kind === "union") {
 				for (const item of selector.selectors) {
 					if (item.kind === "property") {
@@ -700,7 +708,7 @@ function collectFilterDescendants(
 ): void {
 	if (depth > 512 || readJsonNumber(value) !== undefined) return;
 	if (Array.isArray(value)) {
-		if (property === undefined) output.push(...value);
+		if (property === undefined) appendJsonMatches(output, value);
 		for (const child of value) {
 			collectFilterDescendants(
 				child,
@@ -711,10 +719,11 @@ function collectFilterDescendants(
 			);
 		}
 	} else if (value !== null && typeof value === "object") {
-		if (property === undefined) output.push(...Object.values(value));
+		const children = Object.values(value);
+		if (property === undefined) appendJsonMatches(output, children);
 		else if (Object.hasOwn(value, property))
 			output.push((value as Record<string, unknown>)[property]);
-		for (const child of Object.values(value)) {
+		for (const child of children) {
 			collectFilterDescendants(
 				child,
 				property,

@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { formatSqlDecimal, isSqlDecimal } from "./sql-decimal.js";
 import { castSqlValue, type SqlCastType } from "./table-cast.js";
 import {
+	appendJsonMatches,
 	evaluateJsonPathFilter,
 	jsonPathSliceIndexes,
 	parseJsonPathFilter,
@@ -771,7 +772,7 @@ function collectRecursiveMatches(
 ): void {
 	if (depth > 512) return;
 	if (Array.isArray(value)) {
-		if (property === undefined) output.push(...value);
+		if (property === undefined) appendJsonMatches(output, value);
 		for (const child of value) {
 			collectRecursiveMatches(child, property, output, depth + 1);
 		}
@@ -780,10 +781,11 @@ function collectRecursiveMatches(
 		typeof value === "object" &&
 		!isSqlJsonNumber(value)
 	) {
-		if (property === undefined) output.push(...Object.values(value));
+		const children = Object.values(value);
+		if (property === undefined) appendJsonMatches(output, children);
 		else if (Object.hasOwn(value, property))
 			output.push((value as Record<string, unknown>)[property]);
-		for (const child of Object.values(value)) {
+		for (const child of children) {
 			collectRecursiveMatches(child, property, output, depth + 1);
 		}
 	}
@@ -971,13 +973,13 @@ function evaluatePathFunction(
 function selectWildcardValues(values: readonly unknown[]): unknown[] {
 	const selected: unknown[] = [];
 	for (const value of values) {
-		if (Array.isArray(value)) selected.push(...value);
+		if (Array.isArray(value)) appendJsonMatches(selected, value);
 		else if (
 			value !== null &&
 			typeof value === "object" &&
 			!isSqlJsonNumber(value)
 		)
-			selected.push(...Object.values(value));
+			appendJsonMatches(selected, Object.values(value));
 	}
 	return selected;
 }
@@ -1098,7 +1100,7 @@ function applyPath(root: unknown, parsedPath: ParsedPath): PathResult {
 					selector,
 					position === parsedPath.selectors.length - 1,
 				);
-				if (selected) next.push(...selected);
+				if (selected) appendJsonMatches(next, selected);
 				else if (parsedPath.mode === "STRICT" && !previousMultiValue)
 					throw new TableQueryError(
 						pathPrefix(parsedPath.selectors.slice(0, position + 1)),

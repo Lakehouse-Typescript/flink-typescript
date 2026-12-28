@@ -2,9 +2,11 @@
 
 Build Apache Flink-style pipelines with the DataStream API. Track state by key, group events into time windows and resume from checkpoints in one process or across workers.
 
-Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Quickstart
+<a id="quickstart"></a>
+
+## Quick start
 
 Install the package in your application directory.
 

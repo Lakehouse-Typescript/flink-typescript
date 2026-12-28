@@ -1,5 +1,10 @@
+import { cloneCheckpointState } from "./checkpoint-values.js";
 import type { DataStream } from "./data-stream.js";
-import { ValueStateDescriptor, type ValueState } from "./managed-state.js";
+import {
+	ownedValueState,
+	ValueStateDescriptor,
+	type ValueState,
+} from "./managed-state.js";
 import {
 	assertTableChange,
 	normalizeNumeric,
@@ -92,7 +97,7 @@ export function navigationTable(
 
 		return {
 			open(context) {
-				state = context.getState(descriptor);
+				state = ownedValueState(context, descriptor);
 			},
 			processElement(change, context, output) {
 				if (change.kind !== "insert")
@@ -114,7 +119,7 @@ export function navigationTable(
 					current.lastOrder = Object.fromEntries(
 						orderBy.map(({ column }) => [
 							column,
-							readSqlColumn(change.row, column),
+							cloneCheckpointState(readSqlColumn(change.row, column)),
 						]),
 					);
 					timers.registerEventTimeTimer(endTimer);
@@ -141,7 +146,7 @@ export function navigationTable(
 				if (!Number.isSafeInteger(current.nextOrdinal))
 					throw new TableQueryError("OVER sequence exhausted");
 				current.pending.push({
-					row: change.row,
+					row: cloneCheckpointState(change.row),
 					timestamp: context.timestamp,
 					ordinal: current.nextOrdinal++,
 				});
@@ -242,8 +247,9 @@ function createNavigationFlusher(
 					? navigation.value(target)
 					: navigation.fallback(entry.row);
 			}
+			// Nested values may also belong to history or another result in this flush.
 			emit(
-				{ ...entry.row, ...values },
+				cloneCheckpointState({ ...entry.row, ...values }),
 				mode === "event"
 					? eventOrderTime(entry.row, window).time
 					: entry.timestamp,

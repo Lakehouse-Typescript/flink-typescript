@@ -119,6 +119,40 @@ test("navigation supports partitions, tie breakers, offsets, defaults and expres
 	]);
 });
 
+test("mutating LAG results cannot change other results or live history", async () => {
+	for (const ordered of [false, true]) {
+		const env = new StreamExecutionEnvironment();
+		const tables = TableEnvironment.create(env);
+		tables.createTemporaryView(
+			"T",
+			env.fromElements(
+				{ id: 1, x: { score: 10 } },
+				{ id: 2, x: { score: 20 } },
+				{ id: 3, x: { score: 30 } },
+			),
+			{ columns: ["id", "x"], ...(ordered ? { orderedColumn: "id" } : {}) },
+		);
+		const seen = [];
+		tables
+			.sqlQuery(`
+				SELECT x, LAG(x) OVER w AS p, LAG(x, 2) OVER w AS pp
+				FROM T WINDOW w AS (ORDER BY id)
+			`)
+			.toDataStream()
+			.forEach(({ x, p, pp }) => {
+				seen.push([x.score, p?.score, pp?.score]);
+				x.score = 100;
+				if (p) p.score = 200;
+			});
+		await env.execute();
+		assert.deepEqual(seen, [
+			[10, undefined, undefined],
+			[20, 10, undefined],
+			[30, 20, 10],
+		]);
+	}
+});
+
 test("navigation sorts descending with explicit null placement", async () => {
 	const env = new StreamExecutionEnvironment();
 	const tables = TableEnvironment.create(env);

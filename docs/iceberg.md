@@ -12,6 +12,7 @@ On this page
 - [Write and read a local table](#write-and-read-a-local-table)
 - [Choose a source](#choose-a-source)
 - [Follow new appends](#follow-new-appends)
+- [Follow row changes](#follow-row-changes)
 - [Choose a sink](#choose-a-sink)
 - [How checkpointed appends publish](#how-checkpointed-appends-publish)
 
@@ -89,6 +90,7 @@ restarts, use [file checkpoint storage](checkpoints.md#enable-checkpoints-and-re
 | A bounded scan of table rows | `icebergTableSource(table, options?)` | `restIcebergSource(catalog, identifier, options?)` |
 | Rows appended within a snapshot range | `icebergTableAppendSource(table, options?)` | `restIcebergAppendSource(catalog, identifier, options?)` |
 | Row changes within a snapshot range | `icebergTableChangelogSource(table, options?)` | `restIcebergChangelogSource(catalog, identifier, options?)` |
+| Row changes as snapshots arrive | `icebergTableContinuousChangelogSource(table, options?)` | `restIcebergContinuousChangelogSource(catalog, identifier, options?)` |
 | Appended rows as snapshots arrive | `icebergTableContinuousAppendSource(table, options?)` | `restIcebergContinuousAppendSource(catalog, identifier, options?)` |
 
 For a fixed snapshot range, pass `fromSnapshotExclusive` to start
@@ -210,6 +212,38 @@ try {
   process.off('SIGINT', cancel);
 }
 ```
+
+## Follow row changes
+
+Use a continuous changelog source with a table that provides `scanChanges()`.
+The same [starting strategies and polling settings](#follow-new-appends)
+apply. This example follows future changes to a table with identifier fields.
+
+```ts
+import type { LocalTable } from 'iceberg-typescript/table';
+import { StreamExecutionEnvironment } from 'flink-typescript';
+import { icebergTableContinuousChangelogSource } from 'flink-typescript/iceberg';
+
+declare const table: LocalTable;
+const env = new StreamExecutionEnvironment().enableCheckpointing(1_000);
+const changes = icebergTableContinuousChangelogSource(table, {
+  startingStrategy: 'latest-exclusive',
+  maxSnapshotsPerPoll: 1,
+  scanOptions: { computeUpdates: true },
+});
+env.fromSource(changes).forEach(({ type, row, snapshotId }) => {
+  console.log(snapshotId, type, row);
+});
+await env.execute('order-changes');
+```
+
+`computeUpdates` pairs matching changes as `UPDATE_BEFORE` and `UPDATE_AFTER`.
+Other changes arrive as `INSERT` and `DELETE`. The source manages scan bounds,
+cancellation and complete snapshot ranges. Use `maxSnapshotsPerPoll` to choose
+how many snapshots each scan reads. Keep each change snapshot and its parent
+available until the next checkpoint completes. Recovery replays an interrupted
+range from the last completed checkpoint. Give append and changelog jobs
+separate checkpoint locations.
 
 ## Choose a sink
 

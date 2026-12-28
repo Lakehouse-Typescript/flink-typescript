@@ -1,5 +1,6 @@
 export {
 	icebergTableContinuousAppendSource,
+	icebergTableContinuousChangelogSource,
 	icebergTableAppendSource,
 	icebergTableChangelogSource,
 	icebergScanSource,
@@ -7,11 +8,13 @@ export {
 	icebergTableSource,
 	restIcebergAppendSource,
 	restIcebergContinuousAppendSource,
+	restIcebergContinuousChangelogSource,
 	restIcebergChangelogSource,
 	restIcebergSource,
 } from "./sources.js";
 export type {
 	IcebergContinuousAppendOptions,
+	IcebergContinuousChangelogOptions,
 	IcebergContinuousStartingStrategy,
 	IcebergTableSourceOptions,
 } from "./sources.js";

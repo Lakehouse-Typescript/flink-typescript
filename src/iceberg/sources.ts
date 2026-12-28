@@ -26,9 +26,9 @@ export type IcebergTableSourceOptions<TScanOptions extends object = object> =
 	};
 
 /**
- * Where a continuous append source starts the first time it runs:
+ * Where a continuous Iceberg source starts the first time it runs:
  *
- * - `"latest"` includes the appends of the current branch head.
+ * - `"latest"` includes the current branch head.
  * - `"latest-exclusive"` starts after the current branch head.
  * - `"earliest"` starts from the oldest snapshot retained on the branch.
  * - `{ snapshotId, inclusive }` starts after the given snapshot, or at it
@@ -45,7 +45,7 @@ export type IcebergContinuousStartingStrategy =
 			readonly inclusive?: boolean;
 	  };
 
-/** Options for the continuous Iceberg append sources. */
+/** Polling and scan options for continuous Iceberg sources. */
 export interface IcebergContinuousAppendOptions<
 	TScanOptions extends object = object,
 > {
@@ -60,7 +60,7 @@ export interface IcebergContinuousAppendOptions<
 	 */
 	readonly pollIntervalMs?: number;
 	/**
-	 * Most new snapshots that one append scan reads. The source can take a
+	 * Most new snapshots that one scan reads. The source can take a
 	 * checkpoint after each scan. Defaults to 10.
 	 */
 	readonly maxSnapshotsPerPoll?: number;
@@ -70,11 +70,25 @@ export interface IcebergContinuousAppendOptions<
 	 */
 	readonly startingStrategy?: IcebergContinuousStartingStrategy;
 	/**
-	 * Extra options for each append scan, such as a column selection. The
+	 * Extra options for each scan, such as a column selection. The
 	 * source sets the snapshot range, branch, and signal itself.
 	 */
 	readonly scanOptions?: TScanOptions;
 }
+
+/** Changelog scans must finish each snapshot range before advancing its checkpoint. */
+export type IcebergContinuousChangelogOptions<
+	TScanOptions extends object = object,
+> = IcebergContinuousAppendOptions<
+	TScanOptions & {
+		readonly limit?: never;
+		readonly branch?: never;
+		readonly signal?: never;
+		readonly fromSnapshotExclusive?: never;
+		readonly fromSnapshotInclusive?: never;
+		readonly toSnapshot?: never;
+	}
+>;
 
 interface IcebergSourceSnapshot {
 	readonly "snapshot-id": bigint | number | string;
@@ -95,7 +109,7 @@ interface IcebergSourceMetadata {
 	readonly snapshots?: readonly IcebergSourceSnapshot[];
 }
 
-interface IcebergAppendScanBounds {
+interface IcebergScanBounds {
 	readonly branch?: string;
 	readonly fromSnapshotExclusive?: bigint;
 	readonly fromSnapshotInclusive?: bigint;
@@ -103,14 +117,13 @@ interface IcebergAppendScanBounds {
 	readonly signal?: AbortSignal;
 }
 
-interface IcebergAppendReadView<T, TScanOptions extends object> {
+interface IcebergReadView<T> {
 	readonly metadata: IcebergSourceMetadata;
-	scanAppends(
-		options: TScanOptions & IcebergAppendScanBounds,
-	): AsyncIterable<T>;
+	scan(options: IcebergScanBounds): AsyncIterable<T>;
 }
 
 interface IcebergContinuousSourceState {
+	readonly mode?: "changelog";
 	readonly version: 1;
 	readonly branch: string;
 	readonly snapshotId: bigint | null;
@@ -140,23 +153,21 @@ export function icebergTableContinuousAppendSource<
 		readonly metadata: IcebergSourceMetadata;
 		refresh(options?: { readonly signal?: AbortSignal }): Promise<{
 			readonly metadata: IcebergSourceMetadata;
-			scanAppends(
-				options?: TScanOptions & IcebergAppendScanBounds,
-			): AsyncIterable<T>;
+			scanAppends(options?: TScanOptions & IcebergScanBounds): AsyncIterable<T>;
 		}>;
 	},
 	options: IcebergContinuousAppendOptions<TScanOptions> = {},
 ): StreamSource<T> {
-	const settings = continuousAppendSettings(options);
-	return continuousAppendSource(async (signal) => {
+	const settings = continuousSettings(options);
+	return continuousSource(async (signal) => {
 		const fresh = await table.refresh({ signal });
 		return {
 			metadata: fresh.metadata,
-			scanAppends: (bounds) =>
+			scan: (bounds) =>
 				fresh.scanAppends({
 					...options.scanOptions,
 					...bounds,
-				} as TScanOptions & IcebergAppendScanBounds),
+				} as TScanOptions & IcebergScanBounds),
 		};
 	}, settings);
 }
@@ -184,39 +195,137 @@ export function restIcebergContinuousAppendSource<
 		): Promise<{ readonly metadata: IcebergSourceMetadata }>;
 		scanAppends(
 			identifier: TIdentifier,
-			options?: TScanOptions & IcebergAppendScanBounds,
+			options?: TScanOptions & IcebergScanBounds,
 		): AsyncIterable<T>;
 	},
 	identifier: TIdentifier,
 	options: IcebergContinuousAppendOptions<TScanOptions> = {},
 ): StreamSource<T> {
-	const settings = continuousAppendSettings(options);
-	return continuousAppendSource(async (signal) => {
+	const settings = continuousSettings(options);
+	return continuousSource(async (signal) => {
 		const fresh = await catalog.loadTable(identifier, {
 			snapshots: "all",
 			signal,
 		});
 		return {
 			metadata: fresh.metadata,
-			scanAppends: (bounds) =>
+			scan: (bounds) =>
 				catalog.scanAppends(identifier, {
 					...options.scanOptions,
 					...bounds,
-				} as TScanOptions & IcebergAppendScanBounds),
+				} as TScanOptions & IcebergScanBounds),
 		};
 	}, settings);
 }
 
-interface ContinuousAppendSettings {
+function changelogSettings<T extends object>(
+	options: IcebergContinuousChangelogOptions<T>,
+) {
+	const settings = continuousSettings(options);
+	const scanOptions = { ...options.scanOptions };
+	for (const key of [
+		"limit",
+		"branch",
+		"signal",
+		"fromSnapshotExclusive",
+		"fromSnapshotInclusive",
+		"toSnapshot",
+	] as const) {
+		if (scanOptions[key] !== undefined) {
+			throw new Error(
+				`Continuous Iceberg changelog scans manage ${key} automatically`,
+			);
+		}
+	}
+	return { settings, scanOptions };
+}
+
+/**
+ * Follow inserts, deletes and update images returned by a table's scanChanges().
+ * The source checkpoints completed snapshot ranges. An interrupted range is
+ * replayed in full when a job restores its last completed checkpoint.
+ */
+export function icebergTableContinuousChangelogSource<
+	T extends object,
+	TScanOptions extends object,
+>(
+	table: {
+		refresh(options?: { readonly signal?: AbortSignal }): Promise<{
+			readonly metadata: IcebergSourceMetadata;
+			scanChanges(options?: TScanOptions & IcebergScanBounds): AsyncIterable<T>;
+		}>;
+	},
+	options: IcebergContinuousChangelogOptions<TScanOptions> = {},
+): StreamSource<T> {
+	const { settings, scanOptions } = changelogSettings(options);
+	return continuousSource(
+		async (signal) => {
+			const fresh = await table.refresh({ signal });
+			return {
+				metadata: fresh.metadata,
+				scan: (bounds) =>
+					fresh.scanChanges({ ...scanOptions, ...bounds } as TScanOptions &
+						IcebergScanBounds),
+			};
+		},
+		settings,
+		"changelog",
+	);
+}
+
+/**
+ * Follow a REST table's row changes. Each poll loads the branch's full
+ * snapshot history and pins the scan to its selected upper snapshot.
+ */
+export function restIcebergContinuousChangelogSource<
+	T extends object,
+	TIdentifier,
+	TScanOptions extends object,
+>(
+	catalog: {
+		loadTable(
+			identifier: TIdentifier,
+			options?: { readonly snapshots?: "all"; readonly signal?: AbortSignal },
+		): Promise<{ readonly metadata: IcebergSourceMetadata }>;
+		scanChanges(
+			identifier: TIdentifier,
+			options?: TScanOptions & IcebergScanBounds,
+		): AsyncIterable<T>;
+	},
+	identifier: TIdentifier,
+	options: IcebergContinuousChangelogOptions<TScanOptions> = {},
+): StreamSource<T> {
+	const { settings, scanOptions } = changelogSettings(options);
+	return continuousSource(
+		async (signal) => {
+			const fresh = await catalog.loadTable(identifier, {
+				snapshots: "all",
+				signal,
+			});
+			return {
+				metadata: fresh.metadata,
+				scan: (bounds) =>
+					catalog.scanChanges(identifier, {
+						...scanOptions,
+						...bounds,
+					} as TScanOptions & IcebergScanBounds),
+			};
+		},
+		settings,
+		"changelog",
+	);
+}
+
+interface ContinuousSettings {
 	readonly branch: string;
 	readonly pollIntervalMs: number;
 	readonly maxSnapshotsPerPoll: number;
 	readonly startingStrategy: IcebergContinuousStartingStrategy;
 }
 
-function continuousAppendSettings<TScanOptions extends object>(
+function continuousSettings<TScanOptions extends object>(
 	options: IcebergContinuousAppendOptions<TScanOptions>,
-): ContinuousAppendSettings {
+): ContinuousSettings {
 	const branch = options.branch ?? "main";
 	if (!branch) {
 		throw new Error("Iceberg source branch must be non-empty");
@@ -258,11 +367,10 @@ function continuousAppendSettings<TScanOptions extends object>(
 	};
 }
 
-function continuousAppendSource<T, TScanOptions extends object>(
-	loadView: (
-		signal: AbortSignal,
-	) => Promise<IcebergAppendReadView<T, TScanOptions>>,
-	settings: ContinuousAppendSettings,
+function continuousSource<T>(
+	loadView: (signal: AbortSignal) => Promise<IcebergReadView<T>>,
+	settings: ContinuousSettings,
+	mode: "append" | "changelog" = "append",
 ): StreamSource<T> {
 	let state: IcebergContinuousSourceState | undefined;
 	return {
@@ -272,7 +380,10 @@ function continuousAppendSource<T, TScanOptions extends object>(
 				state = undefined;
 				return;
 			}
-			if (!isContinuousAppendState(restored)) {
+			if (
+				!isContinuousState(restored) ||
+				(restored.mode ?? "append") !== mode
+			) {
 				throw new Error("Invalid restored continuous Iceberg source state");
 			}
 			if (restored.branch !== settings.branch) {
@@ -297,7 +408,8 @@ function continuousAppendSource<T, TScanOptions extends object>(
 				const initialView = await loadView(context.signal);
 				context.signal.throwIfAborted();
 				if (!state) {
-					state = initialContinuousAppendState(initialView.metadata, settings);
+					state = initialContinuousState(initialView.metadata, settings);
+					if (mode === "changelog") state = { ...state, mode };
 				}
 				snapshotsAfter(initialView.metadata, state, settings.branch);
 				yield { kind: "checkpoint" };
@@ -331,7 +443,7 @@ function continuousAppendSource<T, TScanOptions extends object>(
 
 					const batch = pending.slice(0, settings.maxSnapshotsPerPoll);
 					const last = batch.at(-1)!;
-					const bounds: IcebergAppendScanBounds = {
+					const bounds: IcebergScanBounds = {
 						branch: settings.branch,
 						toSnapshot: last.id,
 						signal: context.signal,
@@ -341,17 +453,14 @@ function continuousAppendSource<T, TScanOptions extends object>(
 								? { fromSnapshotExclusive: state!.snapshotId }
 								: {}),
 					};
-					for await (const row of view.scanAppends(
-						bounds as TScanOptions & IcebergAppendScanBounds,
-					)) {
+					for await (const row of view.scan(bounds)) {
 						context.signal.throwIfAborted();
 						yield { kind: "record", value: row };
 					}
 
 					context.signal.throwIfAborted();
 					state = {
-						version: 1,
-						branch: settings.branch,
+						...state!,
 						snapshotId: last.id,
 						inclusiveFrom: null,
 					};
@@ -362,9 +471,9 @@ function continuousAppendSource<T, TScanOptions extends object>(
 	};
 }
 
-function initialContinuousAppendState(
+function initialContinuousState(
 	metadata: IcebergSourceMetadata,
-	settings: ContinuousAppendSettings,
+	settings: ContinuousSettings,
 ): IcebergContinuousSourceState {
 	const strategy = settings.startingStrategy;
 	if (strategy === "latest" || strategy === "latest-exclusive") {
@@ -561,7 +670,7 @@ function parseIcebergSourceSnapshotId(
 	return id;
 }
 
-function isContinuousAppendState(
+function isContinuousState(
 	value: unknown,
 ): value is IcebergContinuousSourceState {
 	if (!value || typeof value !== "object") {
@@ -570,6 +679,7 @@ function isContinuousAppendState(
 	const state = value as Partial<IcebergContinuousSourceState>;
 	return (
 		state.version === 1 &&
+		(state.mode === undefined || state.mode === "changelog") &&
 		typeof state.branch === "string" &&
 		(state.snapshotId === null ||
 			(typeof state.snapshotId === "bigint" && state.snapshotId >= 0n)) &&

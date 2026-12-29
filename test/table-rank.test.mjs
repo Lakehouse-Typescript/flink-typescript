@@ -430,6 +430,96 @@ test("RANK and DENSE_RANK include ties with their respective gaps", async () => 
 	assert.deepEqual(rows(inline), [{ id: 1 }, { id: 2 }, { id: 5 }, { id: 6 }]);
 });
 
+test("dense peer changes preserve duplicate representatives and changelog order", async () => {
+	const a = { id: 1, score: 10 };
+	const b = { id: 2, score: 5 };
+	const c = { id: 3, score: 10 };
+	const d = { id: 4, score: 11 };
+	const duplicate = { id: 1n, score: 10n };
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	tables.createTemporaryView(
+		"T",
+		tables.fromChangelogStream(
+			env.fromElements(
+				...[a, b, c, duplicate].map((row) => ({ kind: "insert", row })),
+				{ kind: "delete", row: duplicate },
+				{ kind: "insert", row: d },
+			),
+		),
+		{ columns: ["id", "score"] },
+	);
+	const result = await changes(
+		env,
+		tables.sqlQuery(`
+		SELECT id, score, DENSE_RANK() OVER (ORDER BY score DESC) AS r
+		FROM T QUALIFY r <= 2
+	`),
+	);
+	const add = (row, r) => ({ kind: "insert", row: { ...row, r } });
+	const drop = (row, r) => ({ kind: "delete", row: { ...row, r } });
+	assert.deepEqual(result, [
+		add(a, 1),
+		add(b, 2),
+		add(c, 1),
+		add(a, 1),
+		drop(a, 1),
+		drop(c, 1),
+		drop(duplicate, 1),
+		drop(b, 2),
+		add(d, 1),
+		add(c, 2),
+		add(duplicate, 2),
+	]);
+});
+
+test("rank changes cross the cutoff only after enough peers leave", async () => {
+	const env = new StreamExecutionEnvironment();
+	const tables = TableEnvironment.create(env);
+	const event = (id, score, kind = "insert") => ({ kind, row: { id, score } });
+	tables.createTemporaryView(
+		"T",
+		tables.fromChangelogStream(
+			env.fromElements(
+				event(1, 10),
+				event(2, 10),
+				event(3, 10),
+				event(4, 10),
+				event(5, 9),
+				event(6, 8),
+				event(7, 9),
+				event(6, 8, "delete"),
+				event(1, 10, "delete"),
+				event(2, 10, "update-before"),
+				event(8, 10, "update-after"),
+			),
+		),
+		{ columns: ["id", "score"] },
+	);
+	const result = await changes(
+		env,
+		tables.sqlQuery(`
+		SELECT id, RANK() OVER (ORDER BY score DESC) AS r
+		FROM T QUALIFY r <= 3
+	`),
+	);
+	const add = (id, r) => ({ kind: "insert", row: { id, r } });
+	const drop = (id, r) => ({ kind: "delete", row: { id, r } });
+	assert.deepEqual(result, [
+		add(1, 1),
+		add(2, 1),
+		add(3, 1),
+		add(4, 1),
+		drop(1, 1),
+		drop(2, 1),
+		add(5, 3),
+		add(7, 3),
+		drop(5, 3),
+		drop(7, 3),
+		add(8, 1),
+	]);
+});
+
 test("tied ranks match a reference through insertions and retractions", async () => {
 	let seed = 87;
 	const random = (max) => {

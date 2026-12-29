@@ -129,6 +129,21 @@ test("keys between -1 and 0 restore after a failure, unlike legacy negative zero
 });
 
 test("a savepoint of a finished bounded job does not restore its final watermark", async () => {
+	await checkFinishedSavepoint(WatermarkStrategy.forBoundedOutOfOrderness(0));
+});
+
+test("a finished job's last per-event watermark leaves earlier new input on time", async () => {
+	await checkFinishedSavepoint(
+		WatermarkStrategy.forGenerator(() => ({
+			onEvent(_record, timestamp, output) {
+				output.emitWatermark(timestamp - 1);
+			},
+			onPeriodicEmit() {},
+		})),
+	);
+});
+
+async function checkFinishedSavepoint(strategy) {
 	const directory = await mkdtemp(join(tmpdir(), "flink-final-watermark-"));
 	try {
 		const late = new OutputTag("late");
@@ -137,10 +152,7 @@ test("a savepoint of a finished bounded job does not restore its final watermark
 			const timed = env
 				.fromCollection(records)
 				.uid("source")
-				.assignTimestampsAndWatermarks(
-					(record) => record.ts,
-					WatermarkStrategy.forBoundedOutOfOrderness(0),
-				)
+				.assignTimestampsAndWatermarks((record) => record.ts, strategy)
 				.uid("watermarks");
 			const windows = timed
 				.keyBy((record) => record.k)
@@ -164,8 +176,8 @@ test("a savepoint of a finished bounded job does not restore its final watermark
 			};
 		};
 		const first = [
-			{ k: "a", ts: 100, n: 1 },
-			{ k: "a", ts: 200, n: 1 },
+			{ k: "a", ts: 3_100, n: 1 },
+			{ k: "a", ts: 3_200, n: 1 },
 		];
 		const original = build(first);
 		await original.env.execute("job");
@@ -175,23 +187,28 @@ test("a savepoint of a finished bounded job does not restore its final watermark
 		);
 		const restored = build([
 			...first,
+			{ k: "a", ts: 100, n: 1 },
+			{ k: "a", ts: 200, n: 1 },
 			{ k: "a", ts: 5_100, n: 1 },
 			{ k: "a", ts: 5_200, n: 1 },
 		]);
 		const result = await restored.env.restoreFromSavepoint(path).execute("job");
 		assert.deepEqual(
 			restored.windows.valueFrom(result).map(({ value }) => value),
-			[{ k: "a", ts: 5_200, n: 2 }],
+			[
+				{ k: "a", ts: 200, n: 2 },
+				{ k: "a", ts: 5_200, n: 2 },
+			],
 		);
 		assert.deepEqual(restored.late.valueFrom(result), []);
 		assert.deepEqual(
 			restored.onTime.valueFrom(result).map(({ value }) => value),
-			[true, true],
+			[true, true, true, true],
 		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
-});
+}
 
 test("heap MapState iterates the entries present when the loop began", async () => {
 	const env = new StreamExecutionEnvironment();

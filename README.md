@@ -1,6 +1,6 @@
-# Flink TypeScript — Stateful stream processing for Node.js
+# Flink TypeScript
 
-Build Apache Flink-style pipelines with the DataStream API. Track state by key, group events into time windows and resume from checkpoints in one process or across workers.
+Use an Apache Flink-style DataStream API in Node.js to track state by key and group events into time windows. Run a job in one process or across workers and resume it from a checkpoint.
 
 Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -14,7 +14,7 @@ Install the package in your application directory.
 npm install flink-typescript
 ```
 
-Save this as `purchases.mjs`. The job filters out page views and keeps a running total for each customer.
+Save this as `purchases.mjs`. Each customer has a running total that changes only when they make a purchase.
 
 ```js
 import { StreamExecutionEnvironment } from 'flink-typescript';
@@ -40,13 +40,15 @@ events
 await env.execute('purchase-totals');
 ```
 
-Run `node purchases.mjs`. Each purchase prints the updated total for its customer.
+Run `node purchases.mjs` to see the totals in the order the purchases arrive.
 
 ```text
 a 12
 b 20
 a 46
 ```
+
+Customer `a` spends 12, views a page and later spends 34. The job counts both purchases for a total of 46.
 
 ## Guides
 

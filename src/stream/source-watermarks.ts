@@ -469,7 +469,13 @@ class SplitAwareWatermarkGenerator<T> {
 			this.nextAlignmentPollAt =
 				Date.now() + strategy.watermarkAlignment.updateIntervalMs;
 		}
-		this.restoreSplitStates(restored?.splitStates);
+		// A finished input's split watermarks and timestamp maxima would
+		// advance the fresh timeline before the new records arrive.
+		this.restoreSplitStates(
+			restored?.currentWatermark === Number.POSITIVE_INFINITY
+				? undefined
+				: restored?.splitStates,
+		);
 		if (this.alignment && this.currentWatermark !== Number.NEGATIVE_INFINITY) {
 			await this.alignment.reportWatermark(this.currentWatermark);
 		}

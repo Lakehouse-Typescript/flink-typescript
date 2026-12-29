@@ -106,8 +106,11 @@ Checkpoint restore rebuilds pending window deadlines.
 Processing-time windows fire on timers driven by the runtime clock. Like
 Flink's window operator, they pass upstream event-time watermarks through
 unchanged, keeping downstream operators on the upstream event-time
-timeline. A window
-function's `context.currentWatermark()` returns that upstream watermark.
+timeline. A window function's `context.currentWatermark()` returns that
+upstream watermark. Restoring a checkpoint resumes the saved watermark.
+When parallelism changes, each new subtask resumes from the lowest saved
+watermark across the previous subtasks. A terminal checkpoint starts a
+fresh event-time timeline for new input.
 If a bounded job has open processing-time windows, it waits for them to
 fire and then sends the final end-of-input watermark.
 

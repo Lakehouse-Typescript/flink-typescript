@@ -1219,6 +1219,10 @@ Multiple rankings use indexed UID suffixes for their checkpointed operators.
 Updating inputs retain the candidates needed to refill the ranking after a
 retraction. Register a grouped result as a temporary view to rank its rows.
 
+When a new row ties at the cutoff, the operator emits the new row directly.
+For `DENSE_RANK()`, this also applies to ties at earlier ranks. When ranks
+move, the changelog lists removals before additions in ranking order.
+
 When `PARTITION BY` includes both window bounds from a SQL window relation
 or window aggregation, Top-N emits final rows when the window closes. It then
 clears the ranking state. The result can be read with `toDataStream()`. Window

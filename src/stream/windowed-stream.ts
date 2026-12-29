@@ -1171,12 +1171,10 @@ export abstract class WindowOperator<K, T, ACC, OUT> {
 			}
 		}
 		const processingTime = spec.timeDomain === "processing-time";
+		this.eventTimeWatermark = resumedWatermark(restored?.currentWatermark);
 		this.currentWatermark = processingTime
 			? Number.NEGATIVE_INFINITY
-			: resumedWatermark(restored?.currentWatermark);
-		this.eventTimeWatermark = processingTime
-			? Number.NEGATIVE_INFINITY
-			: this.currentWatermark;
+			: this.eventTimeWatermark;
 		this.hasSeenWatermark =
 			processingTime ||
 			spec.assigner.kind === "global" ||

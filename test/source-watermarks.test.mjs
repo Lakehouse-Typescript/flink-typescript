@@ -133,6 +133,42 @@ test("split-aware watermarks combine split progress and checkpoint split state",
 	);
 });
 
+test("only ongoing jobs resume split watermarks and maximum timestamps", async () => {
+	async function restoredWatermarks(snapshot, sourceSplitId) {
+		const output = await collect(
+			generateSplitAwareWatermarks(
+				from(
+					[10, 120].map((timestamp) => ({
+						value: timestamp,
+						timestamp,
+						sourceSplitId,
+					})),
+				),
+				context({ restoredState: new Map([["operator:7", snapshot]]) }),
+				WatermarkStrategy.forBoundedOutOfOrderness(0),
+				7,
+			),
+		);
+		return output
+			.filter((element) => element.kind === "watermark")
+			.map(({ timestamp }) => timestamp);
+	}
+	const split = { splitId: "a", currentWatermark: 99, maximumTimestamp: 100 };
+	const saved = { currentWatermark: 99, splits: [split] };
+	assert.deepEqual(await restoredWatermarks(saved, "a"), [119, Infinity]);
+	const terminal = { ...saved, currentWatermark: Infinity };
+	assert.deepEqual(await restoredWatermarks(terminal, "a"), [9, 119, Infinity]);
+	assert.deepEqual(await restoredWatermarks(terminal, "b"), [9, 119, Infinity]);
+
+	// Before split-aware generation, a snapshot held one maximum timestamp.
+	const legacy = { currentWatermark: -Infinity, maximumTimestamp: 100 };
+	assert.deepEqual(await restoredWatermarks(legacy), [99, 119, Infinity]);
+	assert.deepEqual(
+		await restoredWatermarks({ ...legacy, currentWatermark: Infinity }),
+		[9, 119, Infinity],
+	);
+});
+
 test("periodic watermarks advance when a ready source keeps winning the timer race", async () => {
 	async function* fastRecords() {
 		for (const timestamp of [10, 20, 30, 40, 50]) {

@@ -1998,10 +1998,8 @@ test("window edge paths rebuild deadlines, process controls, and handle terminal
 		oldMaxParallelism: 128,
 		newMaxParallelism: 128,
 	});
-	assert.equal(
-		processingRescaled.get(0)?.currentWatermark,
-		Number.NEGATIVE_INFINITY,
-	);
+	assert.equal(processingRescaled.get(0)?.currentWatermark, 5);
+	assert.equal(processingRescaled.get(1)?.currentWatermark, 5);
 	const terminal = {
 		kind: "checkpoint",
 		checkpointId: 13n,
@@ -2101,6 +2099,124 @@ test("connected input distributions carry custom partitioners through wrappers",
 			),
 		/same execution environment/u,
 	);
+});
+
+test("processing-time windows resume upstream watermarks until the terminal checkpoint", async () => {
+	const h = harness();
+	h.input.windowTumblingProcessingTime(5).reduce((left, right) => left + right);
+	const { transform } = h.registrations.at(-1);
+	const watermark = (timestamp) => ({ kind: "watermark", timestamp });
+	const barrier = (checkpointId, isTerminal = false) => ({
+		kind: "checkpoint",
+		checkpointId,
+		states: new Map(),
+		isTerminal,
+	});
+	const [, saved] = await collect(
+		transform([watermark(42), barrier(1n)], context()),
+	);
+	assert.equal(saved.states.get("operator:2").currentWatermark, 42);
+	const resumed = await collect(
+		transform(
+			[
+				watermark(10),
+				watermark(42),
+				barrier(2n),
+				watermark(43),
+				barrier(3n, true),
+			],
+			context({ restoredState: saved.states }),
+		),
+	);
+	assert.deepEqual(
+		resumed.map((element) =>
+			element.kind === "checkpoint" ? element.checkpointId : element.timestamp,
+		),
+		[2n, 43, Infinity, 3n],
+	);
+	assert.equal(resumed[0].states.get("operator:2").currentWatermark, 42);
+	const terminal = resumed[3];
+	assert.equal(terminal.states.get("operator:2").currentWatermark, Infinity);
+	assert.deepEqual(
+		await collect(
+			transform([watermark(1)], context({ restoredState: terminal.states })),
+		),
+		[watermark(1), watermark(Infinity)],
+	);
+});
+
+test("restored processing-time deadlines fire independently of the saved event time", async () => {
+	const h = harness();
+	const cleared = [];
+	h.input
+		.keyBy(() => "k")
+		.windowTumblingProcessingTime(10)
+		.reduce((left, right) => left + right, {
+			process(key, callback, [value], output) {
+				output.collect([key, value, callback.currentWatermark()]);
+			},
+			clear(callback) {
+				cleared.push(callback.currentWatermark());
+			},
+		});
+	const pending = {
+		key: "k",
+		windows: new Map([[0, { end: 10, value: 7, fired: false }]]),
+	};
+	const saved = {
+		version: 2,
+		currentWatermark: Number.MAX_SAFE_INTEGER,
+		windows: new Map([[keyedValueToken("k"), pending]]),
+	};
+	const output = await collect(
+		h.registrations
+			.at(-1)
+			.transform(
+				[],
+				context({ restoredState: new Map([["operator:2", saved]]) }),
+			),
+	);
+	assert.deepEqual(output, [
+		{ value: ["k", 7, Number.MAX_SAFE_INTEGER], timestamp: 9 },
+		{ kind: "watermark", timestamp: Infinity },
+	]);
+	assert.deepEqual(cleared, [Number.MAX_SAFE_INTEGER]);
+});
+
+test("processing-time windows rescale at the slowest saved upstream watermark", () => {
+	const h = harness();
+	h.input
+		.keyBy((value) => value.key)
+		.windowTumblingProcessingTime(10)
+		.reduce((left) => left);
+	const { rescaleState } = h.registrations.at(-1);
+	const saved = (currentWatermark) => ({
+		version: 2,
+		windows: new Map(),
+		currentWatermark,
+	});
+	for (const [first, second, expected] of [
+		[41, 42, 41],
+		[42, -7, -7],
+		[-Infinity, 42, -Infinity],
+		[Infinity, 42, 42],
+		[Infinity, Infinity, Infinity],
+	]) {
+		for (const newParallelism of [1, 3]) {
+			const rescaled = rescaleState({
+				states: new Map([
+					[0, saved(first)],
+					[1, saved(second)],
+				]),
+				oldParallelism: 2,
+				newParallelism,
+			});
+			assert.deepEqual(
+				[...rescaled.values()].map((state) => state.currentWatermark),
+				Array(newParallelism).fill(expected),
+			);
+		}
+	}
 });
 
 test("processing-time windows fire queued deadlines before a terminal checkpoint", async () => {

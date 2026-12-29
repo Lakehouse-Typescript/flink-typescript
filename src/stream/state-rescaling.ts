@@ -226,9 +226,9 @@ export function rescaleKeyedReduceState<K, T>({
 }
 
 /**
- * Rescales window state by key group. `resetWatermark` drops the saved
- * watermarks, as processing-time windows do, instead of requiring them to
- * agree.
+ * Event-time windows need a common firing watermark to move their state.
+ * Processing-time windows use a separate clock for firing, so the minimum
+ * saved upstream watermark is safe to forward across the new subtasks.
  */
 export function rescaleWindowState<K, T>(
 	{
@@ -240,7 +240,7 @@ export function rescaleWindowState<K, T>(
 		oldKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
 		newKeyGroupHashAlgorithm = FLINK_KEY_GROUP_HASH_ALGORITHM,
 	}: StateRescaleRequest,
-	resetWatermark = false,
+	processingTime = false,
 ): ReadonlyMap<number | undefined, unknown> {
 	validateParallelism(oldParallelism);
 	validateParallelism(newParallelism);
@@ -269,10 +269,13 @@ export function rescaleWindowState<K, T>(
 			globalSnapshots.set(subtaskIndex, checkpoint.globalState);
 			windowSnapshots.set(subtaskIndex, checkpoint.windowState);
 		}
-		if (resetWatermark) {
-			currentWatermark = Number.NEGATIVE_INFINITY;
-		} else if (currentWatermark === undefined) {
+		if (currentWatermark === undefined) {
 			currentWatermark = checkpoint.currentWatermark;
+		} else if (processingTime) {
+			currentWatermark = Math.min(
+				currentWatermark,
+				checkpoint.currentWatermark,
+			);
 		} else if (!Object.is(currentWatermark, checkpoint.currentWatermark)) {
 			throw new Error(
 				"Event-time window subtasks have different saved watermarks",

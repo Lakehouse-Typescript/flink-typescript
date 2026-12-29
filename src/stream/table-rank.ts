@@ -36,6 +36,14 @@ interface RankState {
 	nextOrdinal: number;
 }
 
+interface VisibleRanks {
+	length: number;
+	ordered: boolean;
+	readonly first: Map<string, RankedEntry & { count: number }>;
+}
+type RankEdit = { readonly index: number; readonly insert?: Entry };
+type EmitRank = (change: TableChange<RankedRow>) => void;
+
 /** Maintains the first N rows per partition, including rows exposed by retractions. */
 export function rankTable(
 	input: DataStream<TableChange<Row>>,
@@ -71,6 +79,7 @@ export function rankTable(
 	const descriptor = new ValueStateDescriptor<RankState>("table-rank");
 	const result = keyed.process<TableChange<RankedRow>>(() => {
 		let state: ValueState<RankState>;
+		const visible = new WeakMap<RankState, VisibleRanks>();
 		return {
 			open(context) {
 				state = ownedValueState(context, descriptor);
@@ -86,31 +95,10 @@ export function rankTable(
 						"Restored ranking has a different definition",
 					);
 				if (spec.limit === 0) return;
-				const tiedBefore = spec.kind
-					? rankedEntries(current.entries, spec)
-					: [];
-				const before = spec.kind ? [] : current.entries.slice(0, spec.limit);
-				const emit = (value: TableChange<RankedRow>) => {
+				applyRankChange(current, change, spec, updating, visible, (value) => {
 					if (matchesRank(value.row.rank, spec))
 						output.collect(cloneCheckpointState(value));
-				};
-				const includeRank =
-					spec.projectionIndex !== undefined || spec.filter !== undefined;
-				applyRankChange(current, change, spec, updating);
-				if (spec.kind)
-					emitTiedRankChanges(
-						tiedBefore,
-						rankedEntries(current.entries, spec),
-						includeRank,
-						emit,
-					);
-				else
-					emitRankChanges(
-						before,
-						current.entries.slice(0, spec.limit),
-						includeRank,
-						emit,
-					);
+				});
 				if (current.entries.length) state.update(current);
 				else state.clear();
 			},
@@ -149,6 +137,7 @@ export function windowRankTable(
 	const descriptor = new ValueStateDescriptor<RankState>("window-table-rank");
 	const result = keyed.process<RankedRow>(() => {
 		let state: ValueState<RankState>;
+		const visible = new WeakMap<RankState, VisibleRanks>();
 		return {
 			open(context) {
 				state = ownedValueState(context, descriptor);
@@ -169,7 +158,7 @@ export function windowRankTable(
 						"Restored ranking has a different definition",
 					);
 				if (spec.limit === 0) return;
-				applyRankChange(current, change, spec, updating);
+				applyRankChange(current, change, spec, updating, visible);
 				if (current.entries.length) {
 					state.update(current);
 					context.timerService().registerEventTimeTimer(deadline);
@@ -208,12 +197,12 @@ export function rowToken(row: Row): string {
 	);
 }
 
-function applyRankChange(
+function prepareRankEdit(
 	state: RankState,
 	change: TableChange<Row>,
 	spec: ParsedSqlRank,
 	updating: boolean,
-): void {
+): RankEdit {
 	const token = rowToken(change.row);
 	if (change.kind === "delete" || change.kind === "update-before") {
 		if (!updating)
@@ -221,8 +210,7 @@ function applyRankChange(
 		const index = state.entries.findIndex((entry) => entry.token === token);
 		if (index < 0)
 			throw new TableQueryError("Cannot retract a missing ranked row");
-		state.entries.splice(index, 1);
-		return;
+		return { index };
 	}
 	for (const order of spec.orderBy)
 		rankScalar(readSqlColumn(change.row, order.column));
@@ -241,11 +229,161 @@ function applyRankChange(
 			high = middle;
 		else low = middle + 1;
 	}
-	state.entries.splice(low, 0, entry);
-	if (!updating && state.entries.length > spec.limit)
-		state.entries.length = spec.kind
-			? rankedEntries(state.entries, spec).length
-			: spec.limit;
+	return { index: low, insert: entry };
+}
+
+function applyRankChange(
+	state: RankState,
+	change: TableChange<Row>,
+	spec: ParsedSqlRank,
+	updating: boolean,
+	cache: WeakMap<RankState, VisibleRanks>,
+	emit?: EmitRank,
+): void {
+	const { entries } = state;
+	const { index, insert } = prepareRankEdit(state, change, spec, updating);
+	const includeRank =
+		spec.projectionIndex !== undefined || spec.filter !== undefined;
+	if (!spec.kind) {
+		const before = emit ? entries.slice(0, spec.limit) : [];
+		if (insert) entries.splice(index, 0, insert);
+		else entries.splice(index, 1);
+		if (!updating && entries.length > spec.limit) entries.length = spec.limit;
+		if (emit)
+			emitRankChanges(before, entries.slice(0, spec.limit), includeRank, emit);
+		return;
+	}
+	const visible = cache.get(state);
+	if (visible) {
+		if (index > visible.length || (!insert && index === visible.length)) {
+			// Changes strictly below the cutoff can only matter after a retraction.
+			if (!insert) entries.splice(index, 1);
+			else if (updating) entries.splice(index, 0, insert);
+			return;
+		}
+		if (
+			insert
+				? insertStablePeer(
+						entries,
+						index,
+						insert,
+						visible,
+						spec,
+						updating,
+						emit,
+					)
+				: retractStablePeer(entries, index, visible, spec, emit)
+		)
+			return;
+	}
+	// Recompute in arrival order within each peer group when ranks can move.
+	// This also rebuilds the transient index after restore or copy-on-write.
+	const before =
+		emit && (visible?.ordered ? visible : visibleRanks(entries, spec));
+	if (insert) entries.splice(index, 0, insert);
+	else entries.splice(index, 1);
+	const after = visibleRanks(entries, spec);
+	if (!updating) entries.length = after.length;
+	cache.set(state, after);
+	if (emit && before) emitTiedRankChanges(before, after, includeRank, emit);
+}
+
+function visibleRanks(
+	entries: readonly Entry[],
+	spec: ParsedSqlRank,
+): VisibleRanks {
+	const ranked = rankedEntries(entries, spec);
+	const first: VisibleRanks["first"] = new Map();
+	for (const { entry, rank } of ranked) {
+		const old = first.get(entry.token);
+		if (old) old.count++;
+		else first.set(entry.token, { entry, rank, count: 1 });
+	}
+	return { length: ranked.length, first, ordered: true };
+}
+
+function retractStablePeer(
+	entries: Entry[],
+	index: number,
+	visible: VisibleRanks,
+	spec: ParsedSqlRank,
+	emit: EmitRank | undefined,
+): boolean {
+	const removed = entries[index]!;
+	const old = visible.first.get(removed.token)!;
+	// RANK can expose a new group below the cutoff. DENSE_RANK can only
+	// change later ranks when the last member of this group leaves.
+	if (index < entries.length - 1) {
+		if (spec.kind === "rank") {
+			const last = entries[visible.length - 1]!;
+			if (
+				visible.first.get(last.token)!.rank !== old.rank ||
+				(visible.length < entries.length && visible.length <= spec.limit)
+			)
+				return false;
+		} else {
+			const peer = (other: Entry | undefined) =>
+				other && visible.first.get(other.token)?.rank === old.rank;
+			if (!peer(entries[index - 1]) && !peer(entries[index + 1])) return false;
+		}
+	}
+	entries.splice(index, 1);
+	visible.length--;
+	if (old.count === 1) visible.first.delete(removed.token);
+	else {
+		// The representative of a duplicate can move past other tokens.
+		const entry = entries.find((item) => item.token === removed.token)!;
+		visible.first.set(removed.token, {
+			entry,
+			rank: old.rank,
+			count: old.count - 1,
+		});
+		visible.ordered = false;
+	}
+	emit?.({ kind: "delete", row: { row: removed.row, rank: old.rank } });
+	return true;
+}
+
+function insertStablePeer(
+	entries: Entry[],
+	index: number,
+	insert: Entry,
+	visible: VisibleRanks,
+	spec: ParsedSqlRank,
+	updating: boolean,
+	emit: EmitRank | undefined,
+): boolean {
+	// The upper-bound search puts a new peer immediately after its group.
+	// RANK shifts later groups. DENSE_RANK leaves their ranks unchanged.
+	const previous = entries[index - 1];
+	if (!previous) return false;
+	const prior = visible.first.get(previous.token)!;
+	const tied = compareRows(previous.row, insert.row, spec) === 0;
+	if (index < visible.length && (!tied || spec.kind === "rank")) return false;
+	const rank = tied
+		? prior.rank
+		: spec.kind === "rank"
+			? index + 1
+			: prior.rank + 1;
+	if (rank <= spec.limit || updating) entries.splice(index, 0, insert);
+	if (rank <= spec.limit) {
+		// A new token inside a dense group precedes later tokens in the
+		// changelog, even though Map.set appends it at the end.
+		const first = visible.first.get(insert.token) ?? {
+			entry: insert,
+			rank,
+			count: 0,
+		};
+		if (first.count++ === 0) {
+			visible.first.set(insert.token, first);
+			if (index < visible.length) visible.ordered = false;
+		}
+		visible.length++;
+		// SQL-equivalent duplicates can have different JS representations.
+		// Emit the first one, just like the ordered changelog comparison.
+		emit?.({ kind: "insert", row: { row: first.entry.row, rank } });
+	}
+	return true;
 }
 
 function rankedEntries(
@@ -283,29 +421,28 @@ function matchesRank(rank: number, spec: ParsedSqlRank): boolean {
 }
 
 function emitTiedRankChanges(
-	before: readonly RankedEntry[],
-	after: readonly RankedEntry[],
+	before: VisibleRanks,
+	after: VisibleRanks,
 	includeRank: boolean,
-	emit: (change: TableChange<RankedRow>) => void,
+	emit: EmitRank,
 ): void {
-	const counts = (entries: readonly RankedEntry[]) => {
-		const result = new Map<string, { value: RankedRow; count: number }>();
-		for (const { entry, rank } of entries) {
-			const key = JSON.stringify([entry.token, includeRank ? rank : null]);
-			const previous = result.get(key);
-			if (previous) previous.count++;
-			else result.set(key, { value: { row: entry.row, rank }, count: 1 });
+	// A token includes the ordering columns, so all its copies are peers.
+	// Compare their ranks directly, keeping deletions before insertions.
+	const difference = (
+		kind: "insert" | "delete",
+		from: VisibleRanks,
+		to: VisibleRanks,
+	) => {
+		for (const [token, { entry, rank, count }] of from.first) {
+			const other = to.first.get(token);
+			const retained =
+				other && (!includeRank || other.rank === rank) ? other.count : 0;
+			for (let i = retained; i < count; i++)
+				emit({ kind, row: { row: entry.row, rank } });
 		}
-		return result;
 	};
-	const old = counts(before);
-	const next = counts(after);
-	for (const [key, { value, count }] of old)
-		for (let i = next.get(key)?.count ?? 0; i < count; i++)
-			emit({ kind: "delete", row: value });
-	for (const [key, { value, count }] of next)
-		for (let i = old.get(key)?.count ?? 0; i < count; i++)
-			emit({ kind: "insert", row: value });
+	difference("delete", before, after);
+	difference("insert", after, before);
 }
 
 function rankScalar(value: unknown): {

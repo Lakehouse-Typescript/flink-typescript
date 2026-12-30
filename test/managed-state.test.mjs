@@ -1310,3 +1310,73 @@ test("spill storage without append support adds to lists by rewriting them", asy
 		spill.cleanupExecution("spill-rewrites-1");
 	});
 });
+
+test("keyed values isolate flat tuples and data fields across updates, snapshots and restore", () => {
+	const backend = new KeyedStateBackend();
+	const descriptor = new ValueStateDescriptor("rides");
+	const state = backend.getState(descriptor);
+	const key = ["東京", 9007199254740993n];
+	backend.setCurrentKey(key);
+	const input = {
+		city: "東京",
+		id: key[1],
+		fare: 10,
+		["__proto__"]: true,
+		missing: undefined,
+		zero: -0,
+	};
+	const stored = structuredClone(input);
+	state.update(input);
+	input.fare = 99;
+	const output = state.value();
+	assert.deepEqual(output, stored);
+	assert.equal(Object.getPrototypeOf(output), Object.prototype);
+	output.fare = 100;
+	assert.deepEqual(state.value(), stored);
+	const snapshot = backend.snapshot();
+	const tuple = [0, undefined, 1n, "Mühle", null, true, NaN];
+	state.update(tuple);
+	tuple[0] = 99;
+	const first = state.value();
+	assert.deepEqual(first, [0, undefined, 1n, "Mühle", null, true, NaN]);
+	first[0] = 11;
+	assert.equal(state.value()[0], 0);
+	const restored = new KeyedStateBackend(snapshot);
+	restored.setCurrentKey(["東京", 9007199254740993n]);
+	assert.deepEqual(restored.getState(descriptor).value(), stored);
+});
+
+test("keyed value copies read accessors once and retain nested and sparse clone behavior", () => {
+	const backend = new KeyedStateBackend();
+	const value = backend.getState(new ValueStateDescriptor("rides"));
+	backend.setCurrentKey("city");
+	let reads = 0;
+	value.update({
+		fare: 2,
+		get revision() {
+			return ++reads;
+		},
+	});
+	assert.deepEqual(value.value(), { fare: 2, revision: 1 });
+	assert.equal(reads, 1);
+	const shared = { id: 4n };
+	const sparse = Object.assign(new Array(3), {
+		1: shared,
+		2: shared,
+		kind: "trip",
+	});
+	value.update(sparse);
+	shared.id = 9n;
+	const copy = value.value();
+	assert.equal(0 in copy, false);
+	assert.equal(copy.kind, "trip");
+	assert.equal(copy[1], copy[2]);
+	assert.equal(copy[1].id, 4n);
+	assert.throws(() => value.update(new Proxy({ id: 1 }, {})), {
+		name: "DataCloneError",
+	});
+	assert.throws(() => value.update({ id: Symbol("trip") }), {
+		name: "DataCloneError",
+	});
+	assert.deepEqual(value.value(), copy);
+});

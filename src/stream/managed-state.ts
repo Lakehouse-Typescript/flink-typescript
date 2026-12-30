@@ -36,8 +36,8 @@ const SMALL_INTEGER_KEY_TOKENS = Array.from(
 	(_, value) => `number:${value}`,
 );
 
-/** Copies flat keys directly; nested keys keep structured-clone semantics. */
-function cloneStateKey<K>(key: K): K {
+/** Copy flat keyed records directly. Nested data keeps structured-clone semantics. */
+function cloneStateEntry<K>(key: K): K {
 	if (key === null) return key;
 	if (typeof key !== "object") {
 		return typeof key === "function" || typeof key === "symbol"
@@ -811,7 +811,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				if (sourceValue === undefined) continue;
 				let target = this.entries.get(targetToken);
 				if (!target) {
-					target = { key: cloneStateKey(targetKey), values: new Map() };
+					target = { key: cloneStateEntry(targetKey), values: new Map() };
 					this.entries.set(targetToken, target);
 				}
 				const targetValue = target.values.has(name)
@@ -883,7 +883,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		this.configureStateTtl(descriptor);
 		const keys = [...this.entries.values()]
 			.filter(({ values }) => values.has(descriptor.name))
-			.map(({ key }) => cloneStateKey(key));
+			.map(({ key }) => cloneStateEntry(key));
 		for (const key of keys) {
 			const token = keyedValueToken(key);
 			if (!this.entries.has(token)) continue;
@@ -972,9 +972,9 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				if (!values?.has(descriptor.name)) {
 					return descriptor.defaultValue === undefined
 						? undefined
-						: cloneCheckpointState(descriptor.defaultValue);
+						: cloneStateEntry(descriptor.defaultValue);
 				}
-				return cloneCheckpointState(
+				return cloneStateEntry(
 					this.readStateValue(
 						active,
 						descriptor.name,
@@ -987,7 +987,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					this.clearValue(descriptor.name);
 					return;
 				}
-				this.setCurrentStateValue(descriptor.name, cloneCheckpointState(value));
+				this.setCurrentStateValue(descriptor.name, cloneStateEntry(value));
 			},
 			clear: () => this.clearValue(descriptor.name),
 		};
@@ -1384,7 +1384,10 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					}
 				}
 				if (result.size)
-					entries.set(token, { key: cloneStateKey(entry.key), values: result });
+					entries.set(token, {
+						key: cloneStateEntry(entry.key),
+						values: result,
+					});
 			}
 			return {
 				version: 1,
@@ -1521,7 +1524,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 					if (result.size)
 						yield [
 							token,
-							{ key: cloneStateKey(entry.key), values: result },
+							{ key: cloneStateEntry(entry.key), values: result },
 						] as const;
 				}
 			} catch (error) {
@@ -1740,7 +1743,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 				continue;
 			}
 			entries.set(token, {
-				key: cloneStateKey(entry.key),
+				key: cloneStateEntry(entry.key),
 				values,
 			});
 		}
@@ -1809,7 +1812,7 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 		let entry = this.entries.get(token);
 		if (!entry && create) {
 			entry = {
-				key: cloneStateKey(this.activeKeyValue as K),
+				key: cloneStateEntry(this.activeKeyValue as K),
 				values: new Map(),
 			};
 			this.entries.set(token, entry);

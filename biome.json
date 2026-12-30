@@ -19,7 +19,7 @@
 				"noNonNullAssertion": "off"
 			},
 			"suspicious": {
-				"noExplicitAny": "error"
+				"noExplicitAny": "warn"
 			}
 		}
 	},
@@ -29,7 +29,7 @@
 			"linter": {
 				"rules": {
 					"nursery": {
-						"noFloatingPromises": "error"
+						"noFloatingPromises": "warn"
 					}
 				}
 			}

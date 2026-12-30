@@ -64,7 +64,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.type-tests.json",
     "format": "biome format --write",
     "format:check": "biome format",
-    "lint": "biome lint && npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:biome && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
+    "lint:biome": "node scripts/lint-biome.mjs lint",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "check:types": "node scripts/check-published-types.mjs",
@@ -99,6 +102,7 @@
     "@types/node": "^24.19.4",
     "iceberg-typescript": ">=0.8.0",
     "kafkajs": "2.2.4",
+    "oxlint": ">=1.95.0",
     "typescript": "^5.9.3"
   },
   "dependencies": {

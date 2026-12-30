@@ -51,6 +51,7 @@ console.log(doubledRecords.map((record) => record.value));
 | An inclusive signed 64-bit `bigint` range | `fromSequence(first, last)` |
 | An async iterable or a function that opens one | `fromAsyncIterable(input)` |
 | A custom factory, checkpointable source, or split source | `fromSource(source, name?)` |
+| Beam collections and event logs | [`beamSource(input)`](#read-beam-event-time) |
 | Rows from an Iceberg table or REST catalog | [Iceberg sources](iceberg.md#choose-a-source) |
 
 Pass a factory to open fresh input on each execution attempt. Its
@@ -64,6 +65,24 @@ to close (their `finally` blocks) before it settles or restarts. A source
 whose pending read ignores the cancellation signal keeps closing in the
 background after that.
 Use a source that saves its read position to [resume from a checkpoint](checkpoints.md).
+
+### Read Beam event time
+
+Pass a Beam `PCollection` directly to `env.fromSource(beamSource(collection))`. The source pulls
+`iterateEvents({ signal })` one event at a time. It also accepts a `TestStream`, an array of Beam
+events, or a factory that takes an abort signal and opens a fresh iterable. The
+[store sales example](https://github.com/Lakehouse-Typescript/beam-typescript/blob/main/examples/flink.mjs)
+shows a late correction and an expired purchase.
+
+Each record keeps its original timestamp. A Beam watermark of 10 ms becomes a Flink watermark
+of 9 ms, so both close the same window `[0, 10)`. The final watermark stays at infinity.
+Processing ticks drive upstream Beam triggers. Flink processing-time operators use the job clock.
+
+Set `beamSource(collection, { replayId: 'orders-v1' })` to enable checkpointing for a deterministic
+input. Choose an ID that pins the input, event order, clocks and transforms. Use a new ID and fresh
+job state when any of these change. An array resumes at its saved index. Other inputs replay the
+saved prefix to rebuild upstream state, so use side-effect-free transforms. Only events after the
+checkpoint reach Flink operators. For a live input, use the default source with checkpointing off.
 
 ## Transform records
 

@@ -263,6 +263,12 @@ export type {
 	ElasticsearchSink,
 	ElasticsearchSinkOptions,
 } from "./stream/elasticsearch-sink.js";
+export { beamSource } from "./stream/beam-source.js";
+export type {
+	BeamEvent,
+	BeamEventInput,
+	BeamSourceOptions,
+} from "./stream/beam-source.js";
 export { WatermarkStrategy } from "./stream/watermarks.js";
 export {
 	kafkaParallelSource,

@@ -116,7 +116,7 @@ try {
 test("a local Iceberg feed resumes on a new handle and follows updates and deletes", {
 	skip: !iceberg,
 }, async (t) => {
-	const { alwaysTrue } = await import("iceberg-typescript/expressions");
+	const id = 9_007_199_254_740_993n;
 	const directory = await mkdtemp(join(tmpdir(), "flink-change-stream-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	let table = await iceberg.LocalTable.create(
@@ -132,7 +132,7 @@ test("a local Iceberg feed resumes on a new handle and follows updates and delet
 		},
 		{ formatVersion: 2 },
 	);
-	table = await table.append([{ id: 1n, label: "first" }]);
+	table = await table.append([{ id, label: "first" }]);
 	const options = {
 		startingStrategy: "earliest",
 		maxSnapshotsPerPoll: 1,
@@ -145,7 +145,7 @@ test("a local Iceberg feed resumes on a new handle and follows updates and delet
 	assert.deepEqual(await next(iterator), checkpoint);
 	const saved = first.snapshotState();
 	await iterator.return();
-	table = await table.mergeInto([{ id: 1n, label: "second" }], {
+	table = await table.mergeInto([{ id, label: "second" }], {
 		keys: ["id"],
 	});
 	const restarted = icebergTableContinuousChangelogSource(
@@ -162,9 +162,24 @@ test("a local Iceberg feed resumes on a new handle and follows updates and delet
 		["UPDATE_BEFORE", "first", "UPDATE_AFTER", "second"],
 	);
 	assert.deepEqual(await next(stream), checkpoint);
-	await table.deleteWhere(alwaysTrue());
+	const deletion = await table.deleteWhere({
+		op: "eq",
+		column: "id",
+		value: id,
+	});
 	const deleted = (await next(stream)).value;
-	assert.deepEqual([deleted.type, deleted.row.label], ["DELETE", "second"]);
+	assert.deepEqual(
+		[deleted.type, deleted.row.id, deleted.row.label],
+		["DELETE", id, "second"],
+	);
+	assert.equal(
+		restarted.snapshotState().snapshotId,
+		table.metadata["current-snapshot-id"],
+	);
 	assert.deepEqual(await next(stream), checkpoint);
+	assert.equal(
+		restarted.snapshotState().snapshotId,
+		deletion.metadata["current-snapshot-id"],
+	);
 	await stream.return();
 });

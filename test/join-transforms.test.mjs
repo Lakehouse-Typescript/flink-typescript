@@ -188,7 +188,7 @@ test("interval join applies exclusive bounds, timestamps pairs, and emits side o
 	);
 });
 
-test("interval join keeps duplicate timestamp pairs across key-index eviction", async () => {
+test("interval join keeps duplicate timestamp pairs across keys", async () => {
 	const { registration } = twoInputHarness((left, right) =>
 		left
 			.keyBy((value) => value.key)

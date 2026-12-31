@@ -195,6 +195,135 @@ test("interval join routes each late input to its own side output", async () => 
 	);
 });
 
+function joinOperator(lower, upper) {
+	let operator;
+	new IntervalJoinedStreams({
+		process(processor) {
+			operator = processor;
+		},
+	})
+		.between(lower, upper)
+		.process({
+			processElement(left, right, _context, output) {
+				output.collect([left, right]);
+			},
+		});
+	return operator;
+}
+
+for (const [lower, upper] of [
+	[7, 7],
+	[-50, 50],
+]) {
+	test(`interval join avoids repeated buffer scans across rotating keys [${lower}, ${upper}]`, async () => {
+		const operator = joinOperator(lower, upper);
+		const keyCount = 32;
+		let key;
+		let time;
+		const callback = {
+			getCurrentKey: () => key,
+			timestamp: () => time,
+			currentWatermark: () => Number.NEGATIVE_INFINITY,
+			timerService: () => ({ registerEventTimeTimer() {} }),
+		};
+		let scans = 0;
+		const pairs = [];
+		const output = { collect: (pair) => pairs.push(pair) };
+		let state = new KeyedStateBackend();
+		const context = {
+			getMapState(descriptor) {
+				const buffer = state.getMapState(descriptor);
+				return {
+					...buffer,
+					keys() {
+						scans++;
+						return buffer.keys();
+					},
+				};
+			},
+		};
+		await operator.open(context);
+		for (key = 0; key < keyCount; key++) {
+			state.setCurrentKey(key);
+			time = 0;
+			await operator.processElement1(key, callback, output);
+		}
+		await operator.close();
+		assert.equal(scans, 0);
+		state = new KeyedStateBackend(state.snapshot());
+		await operator.open(context);
+		const expected = [];
+		for (const round of [0, 3, 1, 4, 2]) {
+			for (key = 0; key < keyCount; key++) {
+				state.setCurrentKey(key);
+				const id = round * keyCount + key;
+				time = round * 100;
+				if (round !== 0 && round % 2 === 0) {
+					await operator.processElement1(id, callback, output);
+				}
+				time += 7;
+				await operator.processElement2(id, callback, output);
+				if (round % 2 === 1) {
+					time -= 7;
+					await operator.processElement1(id, callback, output);
+				}
+				expected.push([id, id]);
+			}
+		}
+		await operator.close();
+		assert.deepEqual(pairs, expected);
+		// Only the left side had buffered records in the checkpoint.
+		const maxScans = lower === upper ? 0 : keyCount;
+		assert.ok(
+			scans <= maxScans,
+			`scanned buffers ${scans} times, expected at most ${maxScans}`,
+		);
+	});
+}
+
+test("interval join keeps timestamp and duplicate order after partial and full cleanup", async () => {
+	const operator = joinOperator(0, 10);
+	const state = new KeyedStateBackend();
+	await operator.open(state);
+	state.setCurrentKey("a");
+	let time;
+	let watermark = Number.NEGATIVE_INFINITY;
+	const callback = {
+		getCurrentKey: () => "a",
+		timestamp: () => time,
+		currentWatermark: () => watermark,
+		timerService: () => ({ registerEventTimeTimer() {} }),
+	};
+	const pairs = [];
+	const output = { collect: (pair) => pairs.push(pair) };
+	for (const [index, timestamp] of [7, 1, 0, 4, 3, 5, 6, 2, 4].entries()) {
+		time = timestamp;
+		await operator.processElement1(index, callback, output);
+	}
+	// Expire the first half, leaving timestamps 4 (two records), 5, 6, 7.
+	watermark = 13;
+	for (let timer = 10; timer <= watermark; timer++) {
+		await operator.onTimer(timer, callback);
+	}
+	time = 14;
+	await operator.processElement2("r1", callback, output);
+	assert.deepEqual(
+		pairs,
+		[3, 8, 5, 6, 0].map((id) => [id, "r1"]),
+	);
+
+	watermark = 17;
+	for (let timer = 14; timer <= watermark; timer++) {
+		await operator.onTimer(timer, callback);
+	}
+	assert.equal(state.snapshot().entries.size, 0);
+	time = 18;
+	await operator.processElement2("r2", callback, output);
+	await operator.processElement1(9, callback, output);
+	assert.deepEqual(pairs.slice(5), [[9, "r2"]]);
+	await operator.close();
+});
+
 test("interval join matches a watermark-based reference across keys and restores", async () => {
 	for (let lower = -4; lower <= 4; lower++) {
 		for (let upper = lower; upper <= 4; upper++) {

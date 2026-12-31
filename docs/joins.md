@@ -140,6 +140,12 @@ that edge inclusive again. The join context provides both input
 timestamps, and an output takes the later timestamp by default.
 Checkpoints save join buffers and cleanup timers with their keys.
 
+When the effective bounds are equal, the join looks up one timestamp
+directly. For a wider range, each input keeps a sorted list of distinct
+buffered timestamps per key in memory, even when records spill to disk.
+Watermarks release expired buckets and drop the list when the last bucket
+expires. After a restart, the join rebuilds each list on first use.
+
 Use `sideOutputLeftLateData()` and `sideOutputRightLateData()` to route
 late records from each input to typed `OutputTag`s. Read them from the joined
 stream with `getSideOutput(tag)`. Each record keeps its original timestamp.

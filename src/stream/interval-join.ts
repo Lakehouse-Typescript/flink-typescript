@@ -204,31 +204,30 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 		throw new TypeError("Interval join requires a processElement function");
 	}
 	const { lowerBound, upperBound } = settings;
-	const timestampIndexes = new Map<string, IntervalJoinTimestampIndexes>();
-	let leftBuffer: MapState<number, IN1[]> | undefined;
-	let rightBuffer: MapState<number, IN2[]> | undefined;
+	let leftBuffer: IntervalJoinBuffer<IN1> | undefined;
+	let rightBuffer: IntervalJoinBuffer<IN2> | undefined;
+	const indexKey = (context: KeyedCoProcessContext<K>) =>
+		lowerBound === upperBound
+			? undefined
+			: keyedValueToken(context.getCurrentKey());
 	const openRecord = (context: KeyedCoProcessContext<K>) => {
 		const timestamp = requireTimestamp(context.timestamp());
 		if (isLate(timestamp, context.currentWatermark())) return undefined;
 		if (!leftBuffer || !rightBuffer) {
 			throw new Error("Interval join state is not open");
 		}
-		const indexes = intervalJoinTimestampIndexes(
-			timestampIndexes,
-			context.getCurrentKey(),
-			leftBuffer,
-			rightBuffer,
-		);
-		return { timestamp, leftBuffer, rightBuffer, indexes };
+		return { timestamp, leftBuffer, rightBuffer, token: indexKey(context) };
 	};
 
 	return {
 		open: async (state: KeyedStateContext<K>) => {
-			// A shared operator instance is reopened for every restart attempt.
-			// Drop cached indexes so they are rebuilt from the restored buffers.
-			timestampIndexes.clear();
-			leftBuffer = state.getMapState(settings.leftBufferDescriptor);
-			rightBuffer = state.getMapState(settings.rightBufferDescriptor);
+			// Each attempt builds its own indexes from the restored buffers.
+			leftBuffer = new IntervalJoinBuffer(
+				state.getMapState(settings.leftBufferDescriptor),
+			);
+			rightBuffer = new IntervalJoinBuffer(
+				state.getMapState(settings.rightBufferDescriptor),
+			);
 			await joinFunction.open?.();
 		},
 		processElement1: async (left, context, output) => {
@@ -238,13 +237,16 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 					context.output(settings.leftLateOutputTag, left);
 				return;
 			}
-			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
-			appendBuffer(leftBuffer, timestamp, left);
-			indexes.left.add(timestamp);
+			const { timestamp, leftBuffer, rightBuffer, token } = record;
+			leftBuffer.append(token, timestamp, left);
 			const lower = addTimestamp(timestamp, lowerBound);
 			const upper = addTimestamp(timestamp, upperBound);
-			for (const rightTimestamp of indexes.right.inRange(lower, upper)) {
-				for (const right of rightBuffer.get(rightTimestamp) ?? []) {
+			for (const rightTimestamp of rightBuffer.timestamps(
+				token,
+				lower,
+				upper,
+			)) {
+				for (const right of rightBuffer.get(rightTimestamp)) {
 					await emitIntervalJoinPair(joinFunction, context, output, {
 						left,
 						right,
@@ -264,13 +266,12 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 					context.output(settings.rightLateOutputTag, right);
 				return;
 			}
-			const { timestamp, leftBuffer, rightBuffer, indexes } = record;
-			appendBuffer(rightBuffer, timestamp, right);
-			indexes.right.add(timestamp);
+			const { timestamp, leftBuffer, rightBuffer, token } = record;
+			rightBuffer.append(token, timestamp, right);
 			const lower = addTimestamp(timestamp, -upperBound);
 			const upper = addTimestamp(timestamp, -lowerBound);
-			for (const leftTimestamp of indexes.left.inRange(lower, upper)) {
-				for (const left of leftBuffer.get(leftTimestamp) ?? []) {
+			for (const leftTimestamp of leftBuffer.timestamps(token, lower, upper)) {
+				for (const left of leftBuffer.get(leftTimestamp)) {
 					await emitIntervalJoinPair(joinFunction, context, output, {
 						left,
 						right,
@@ -290,13 +291,15 @@ function createIntervalJoinOperator<K, IN1, IN2, OUT>(
 			if (!leftBuffer || !rightBuffer) {
 				throw new Error("Interval join state is not open");
 			}
-			const indexes = timestampIndexes.get(
-				keyedValueToken(context.getCurrentKey()),
-			);
-			removeJoinBuckets(leftBuffer, indexes?.left, timestamp, upperBound);
-			removeJoinBuckets(rightBuffer, indexes?.right, timestamp, -lowerBound);
+			const token = indexKey(context);
+			leftBuffer.expire(token, timestamp, upperBound);
+			rightBuffer.expire(token, timestamp, -lowerBound);
 		},
-		close: () => joinFunction.close?.(),
+		close: () => {
+			leftBuffer = undefined;
+			rightBuffer = undefined;
+			return joinFunction.close?.();
+		},
 	};
 }
 
@@ -332,64 +335,132 @@ async function emitIntervalJoinPair<K, IN1, IN2, OUT>(
 	);
 }
 
-interface IntervalJoinTimestampIndexes {
-	readonly left: SortedTimestampIndex;
-	readonly right: SortedTimestampIndex;
+/** One side of the join. Only range probes need an index of buffered timestamps. */
+class IntervalJoinBuffer<T> {
+	private readonly indexes = new Map<string, SortedTimestampIndex>();
+
+	constructor(private readonly state: MapState<number, T[]>) {}
+
+	append(token: string | undefined, timestamp: number, value: T): void {
+		// Check before appending so the first lookup never needs to scan
+		// records that this attempt has already written to spill storage.
+		const index = token === undefined ? undefined : this.indexFor(token);
+		appendMapListValue(this.state, timestamp, value);
+		if (index) {
+			index.add(timestamp);
+		} else if (token !== undefined) {
+			this.indexes.set(token, new SortedTimestampIndex([timestamp]));
+		}
+	}
+
+	get(timestamp: number): readonly T[] {
+		return this.state.get(timestamp) ?? [];
+	}
+
+	timestamps(
+		token: string | undefined,
+		lower: number,
+		upper: number,
+	): Iterable<number> {
+		// Equal effective bounds identify a single MapState bucket.
+		if (token === undefined) {
+			return [lower];
+		}
+		return this.indexFor(token)?.inRange(lower, upper) ?? [];
+	}
+
+	private indexFor(token: string): SortedTimestampIndex | undefined {
+		const index = this.indexes.get(token);
+		if (index || this.state.isEmpty()) {
+			return index;
+		}
+		// Only a previously checkpointed key can have state without an index.
+		const restored = new SortedTimestampIndex(this.state.keys());
+		this.indexes.set(token, restored);
+		return restored;
+	}
+
+	expire(
+		token: string | undefined,
+		timer: number,
+		relativeUpperBound: number,
+	): void {
+		const timestamp = timer - Math.max(0, relativeUpperBound);
+		const index = token === undefined ? undefined : this.indexes.get(token);
+		// Older checkpoints scheduled cleanup one millisecond after the deadline.
+		// Records at the current watermark also wait for the next one.
+		for (const candidate of [timestamp - 1, timestamp]) {
+			if (!Number.isSafeInteger(candidate)) {
+				continue;
+			}
+			const normalized = candidate === 0 ? 0 : candidate;
+			this.state.remove(normalized);
+			index?.remove(normalized);
+		}
+		if (token !== undefined && index?.empty) {
+			this.indexes.delete(token);
+		}
+	}
 }
 
 class SortedTimestampIndex {
 	private timestamps: number[];
-	private readonly active: Set<number>;
-	private inactiveCount = 0;
+	private first = 0;
 
 	constructor(timestamps: Iterable<number>) {
-		this.timestamps = [...new Set(timestamps)].sort(
-			(left, right) => left - right,
-		);
-		this.active = new Set(this.timestamps);
+		this.timestamps = [...timestamps].sort((left, right) => left - right);
+	}
+
+	get empty(): boolean {
+		return this.first === this.timestamps.length;
 	}
 
 	add(timestamp: number): void {
-		if (this.active.has(timestamp)) return;
+		if (
+			this.empty ||
+			timestamp > this.timestamps[this.timestamps.length - 1]!
+		) {
+			this.timestamps.push(timestamp);
+			return;
+		}
 		const index = this.lowerBound(timestamp);
-		if (this.timestamps[index] === timestamp) {
-			this.inactiveCount -= 1;
-		} else {
+		if (this.timestamps[index] !== timestamp) {
 			this.timestamps.splice(index, 0, timestamp);
 		}
-		this.active.add(timestamp);
 	}
 
 	remove(timestamp: number): void {
-		if (!this.active.delete(timestamp)) return;
-		this.inactiveCount += 1;
-		if (
-			this.inactiveCount >= 128 &&
-			this.inactiveCount * 2 >= this.timestamps.length
-		) {
-			this.timestamps = this.timestamps.filter((value) =>
-				this.active.has(value),
-			);
-			this.inactiveCount = 0;
+		if (this.empty || timestamp < this.timestamps[this.first]!) {
+			return;
+		}
+		// Timers normally expire buckets in timestamp order. Move the start
+		// instead of shifting the whole array or storing a second set of keys.
+		if (timestamp === this.timestamps[this.first]) {
+			this.first++;
+			if (!this.empty && this.first * 2 >= this.timestamps.length) {
+				this.timestamps = this.timestamps.slice(this.first);
+				this.first = 0;
+			}
+			return;
+		}
+		const index = this.lowerBound(timestamp);
+		if (this.timestamps[index] === timestamp) {
+			this.timestamps.splice(index, 1);
 		}
 	}
 
-	inRange(lower: number, upper: number): readonly number[] {
-		const matches: number[] = [];
-		for (
-			let index = this.lowerBound(lower);
-			index < this.timestamps.length;
-			index += 1
-		) {
-			const timestamp = this.timestamps[index]!;
-			if (timestamp > upper) break;
-			if (this.active.has(timestamp)) matches.push(timestamp);
+	*inRange(lower: number, upper: number): Iterable<number> {
+		for (let i = this.lowerBound(lower); i < this.timestamps.length; i++) {
+			const timestamp = this.timestamps[i]!;
+			if (timestamp > upper) {
+				break;
+			}
+			yield timestamp;
 		}
-		return matches;
 	}
 
 	private lowerBound(timestamp: number): number {
-		let low = 0;
+		let low = this.first;
 		let high = this.timestamps.length;
 		while (low < high) {
 			const middle = low + Math.floor((high - low) / 2);
@@ -400,62 +471,11 @@ class SortedTimestampIndex {
 	}
 }
 
-function intervalJoinTimestampIndexes<K>(
-	cache: Map<string, IntervalJoinTimestampIndexes>,
-	key: K,
-	leftBuffer: MapState<number, unknown[]>,
-	rightBuffer: MapState<number, unknown[]>,
-): IntervalJoinTimestampIndexes {
-	const token = keyedValueToken(key);
-	const cached = cache.get(token);
-	if (cached) {
-		cache.delete(token);
-		cache.set(token, cached);
-		return cached;
-	}
-	const indexes = {
-		left: new SortedTimestampIndex(leftBuffer.keys()),
-		right: new SortedTimestampIndex(rightBuffer.keys()),
-	};
-	cache.set(token, indexes);
-	while (cache.size > 8) {
-		const oldestToken = cache.keys().next().value;
-		if (oldestToken === undefined) break;
-		cache.delete(oldestToken);
-	}
-	return indexes;
-}
-
-function appendBuffer<T>(
-	buffer: MapState<number, T[]>,
-	timestamp: number,
-	value: T,
-): void {
-	appendMapListValue(buffer, timestamp, value);
-}
-
 function cleanupDeadline(
 	timestamp: number,
 	relativeUpperBound: number,
 ): number {
 	return addTimestamp(timestamp, Math.max(0, relativeUpperBound));
-}
-
-function removeJoinBuckets<T>(
-	buffer: MapState<number, T[]>,
-	index: SortedTimestampIndex | undefined,
-	timer: number,
-	relativeUpperBound: number,
-): void {
-	const timestamp = timer - Math.max(0, relativeUpperBound);
-	// Older checkpoints scheduled cleanup one millisecond after the deadline.
-	// Records at the current watermark also wait for the next one.
-	for (const candidate of [timestamp, timestamp - 1]) {
-		if (!Number.isSafeInteger(candidate)) continue;
-		const normalized = candidate === 0 ? 0 : candidate;
-		buffer.remove(normalized);
-		index?.remove(normalized);
-	}
 }
 
 function effectiveBound(bound: number, adjustment: -1 | 0 | 1): number {

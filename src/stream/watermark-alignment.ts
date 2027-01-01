@@ -74,6 +74,7 @@ export class WatermarkAlignmentCoordinator
 	implements WatermarkAlignmentRuntime
 {
 	private readonly groups = new Map<string, AlignmentGroup>();
+	private readonly groupByNode = new Map<string, AlignmentGroup>();
 	private closed = false;
 
 	constructor(registrations: readonly WatermarkAlignmentRegistration[]) {
@@ -95,6 +96,11 @@ export class WatermarkAlignmentCoordinator
 						"inconsistent drift or update interval settings",
 				);
 			}
+			const nodeId = String(registration.nodeId);
+			if (this.groupByNode.has(nodeId)) {
+				throw new Error(`Duplicate watermark alignment participant ${nodeId}:0`);
+			}
+			this.groupByNode.set(nodeId, group);
 			for (
 				let subtaskIndex = 0;
 				subtaskIndex < registration.parallelism;
@@ -104,11 +110,6 @@ export class WatermarkAlignmentCoordinator
 					registration.nodeId,
 					subtaskIndex,
 				);
-				if (group.participants.has(participantId)) {
-					throw new Error(
-						`Duplicate watermark alignment participant ${participantId}`,
-					);
-				}
 				group.participants.set(participantId, {
 					watermark: Number.NEGATIVE_INFINITY,
 					hasWatermark: false,
@@ -210,10 +211,9 @@ export class WatermarkAlignmentCoordinator
 			);
 		}
 		const nodeId = participantId.slice(0, separator);
-		for (const group of this.groups.values()) {
-			const participant = group.participants.get(participantId);
-			if (participant) return { group, participant };
-		}
+		const group = this.groupByNode.get(nodeId);
+		const participant = group?.participants.get(participantId);
+		if (group && participant) return { group, participant };
 		throw new Error(
 			`Unknown watermark alignment participant ${participantId} for node ${nodeId}`,
 		);
@@ -254,12 +254,13 @@ export class WatermarkAlignmentCoordinator
 function alignedWatermark(
 	participants: ReadonlyMap<string, ParticipantState>,
 ): number | undefined {
-	const active = [...participants.values()].filter(
-		(participant) => !participant.finished && participant.status === "active",
-	);
-	if (active.length === 0) return Number.POSITIVE_INFINITY;
-	if (active.some((participant) => !participant.hasWatermark)) return undefined;
-	return Math.min(...active.map((participant) => participant.watermark));
+	let minimum = Number.POSITIVE_INFINITY;
+	for (const participant of participants.values()) {
+		if (participant.finished || participant.status !== "active") continue;
+		if (!participant.hasWatermark) return undefined;
+		minimum = Math.min(minimum, participant.watermark);
+	}
+	return minimum;
 }
 
 function validateRegistration(

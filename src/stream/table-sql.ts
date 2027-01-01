@@ -4839,8 +4839,16 @@ function extractJoinKeys(
 	const ands: number[] = [];
 	for (let index = 0; index < tokens.length; index += 1) {
 		const token = tokens[index]!;
-		if (token.kind === "symbol" && token.value === "(") depth += 1;
-		else if (token.kind === "symbol" && token.value === ")") {
+		const word =
+			token.kind === "identifier" && tokens[index - 1]?.value !== "."
+				? token.value.toUpperCase()
+				: "";
+		if (word === "CASE" || (token.kind === "symbol" && token.value === "("))
+			depth += 1;
+		else if (
+			(word === "END" && depth > 0) ||
+			(token.kind === "symbol" && token.value === ")")
+		) {
 			depth -= 1;
 			if (depth === 0 && index !== tokens.length - 1) enclosing = false;
 		} else if (depth === 0 && token.kind === "identifier") {
@@ -4958,6 +4966,10 @@ function parseHaving(
 						item.ignoreNulls === call.ignoreNulls &&
 						item.onNull === call.onNull &&
 						item.keyExpression?.definition === call.keyExpression?.definition &&
+						item.percentageExpression?.definition ===
+							call.percentageExpression?.definition &&
+						item.frequencyExpression?.definition ===
+							call.frequencyExpression?.definition &&
 						item.filter?.definition === call.filter?.definition &&
 						item.expression?.definition === call.expression?.definition &&
 						item.separatorExpression?.definition ===

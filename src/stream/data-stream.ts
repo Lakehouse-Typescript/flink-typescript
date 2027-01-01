@@ -330,7 +330,12 @@ export class DataStream<T> {
 	private withInputPartitioner(
 		partitioner: StreamEdgePartitioner,
 	): DataStream<T> {
-		return new DataStream(this.environment, this.nodeId, partitioner);
+		return new DataStream(
+			this.environment,
+			this.nodeId,
+			partitioner,
+			this.parallelismTargets,
+		);
 	}
 
 	/**
@@ -775,7 +780,7 @@ export class DataStream<T> {
 	 */
 	private eventTimeStream(nodeId: number): DataStream<T> {
 		return this.environment.stream<T>(nodeId, [
-			...this.parallelismTargets,
+			...(this.inputPartitioner ? [] : this.parallelismTargets),
 			nodeId,
 		]);
 	}
@@ -1092,7 +1097,12 @@ export class BroadcastStream<T> extends DataStream<T> {
 		stream: DataStream<T>,
 		stateDescriptors: readonly AnyMapStateDescriptor[],
 	) {
-		super(stream.environment, stream.nodeId, stream.inputPartitioner);
+		super(
+			stream.environment,
+			stream.nodeId,
+			stream.inputPartitioner,
+			stream.parallelismTargets,
+		);
 		this.stateDescriptors = stateDescriptors;
 	}
 }

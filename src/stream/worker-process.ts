@@ -798,6 +798,19 @@ function workerExecArguments(args: readonly string[]): string[] {
 				"--print",
 				"--input-type",
 				"--watch-path",
+				"--test-reporter",
+				"--test-reporter-destination",
+				"--test-name-pattern",
+				"--test-skip-pattern",
+				"--test-concurrency",
+				"--test-timeout",
+				"--test-shard",
+				"--test-isolation",
+				"--test-coverage-include",
+				"--test-coverage-exclude",
+				"--test-coverage-lines",
+				"--test-coverage-functions",
+				"--test-coverage-branches",
 			].includes(argument)
 		) {
 			index += 1;

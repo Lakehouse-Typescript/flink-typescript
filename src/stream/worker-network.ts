@@ -73,6 +73,8 @@ export class WorkerSocketChannel<TMessage> {
 	private readonly pendingWrites = new Set<{
 		readonly reject: (error: Error) => void;
 	}>();
+	private closing: Error | undefined;
+	private readonly sends = new Set<Promise<void>>();
 	private outgoingTransfer: Promise<void> | undefined;
 	private incomingTransfer: Promise<void> | undefined;
 	private readonly checkpointReceiver = new CheckpointTransferReceiver();
@@ -168,11 +170,22 @@ export class WorkerSocketChannel<TMessage> {
 	 * afterwards it uses the v8 structured serializer.
 	 */
 	send(message: TMessage): Promise<void> {
+		if (this.closing) return Promise.reject(this.closing);
+		const sent = this.sendAccepted(message);
+		this.sends.add(sent);
+		const done = () => {
+			this.sends.delete(sent);
+		};
+		void sent.then(done, done);
+		return sent;
+	}
+
+	private sendAccepted(message: TMessage): Promise<void> {
 		if (this.closed) {
 			return Promise.reject(this.failure!);
 		}
 		if (this.outgoingTransfer)
-			return this.outgoingTransfer.then(() => this.send(message));
+			return this.outgoingTransfer.then(() => this.sendAccepted(message));
 		let payload: Buffer;
 		try {
 			payload = this.authenticated ? serialize(message) : encodeJson(message);
@@ -253,13 +266,23 @@ export class WorkerSocketChannel<TMessage> {
 		error: unknown = new Error("Worker network connection closed"),
 		timeoutMs = defaultGracefulCloseTimeoutMs,
 	): void {
-		if (this.closed) return;
-		this.fail(asError(error));
+		if (this.closed || this.closing) return;
+		const reason = asError(error);
+		this.closing = reason;
 		const socket = this.socket;
-		const timer = setTimeout(() => socket.destroy(), timeoutMs);
+		const timer = setTimeout(() => {
+			if (!this.closed) this.fail(reason);
+			socket.destroy();
+		}, timeoutMs);
 		timer.unref?.();
 		socket.once("close", () => clearTimeout(timer));
-		socket.end();
+		const finish = () => {
+			if (this.closed) return;
+			this.fail(reason);
+			socket.end();
+		};
+		if (!this.sends.size) finish();
+		else void Promise.allSettled(this.sends).then(finish);
 	}
 
 	private writeFrame(kind: number, payload: Buffer): Promise<void> {

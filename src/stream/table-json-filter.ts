@@ -778,8 +778,11 @@ function compareFilterValues(
 		return !equalJsonValues(left, right, readJsonNumber);
 	if (operator === "=~") {
 		if (typeof left !== "string" || !(right instanceof RegExp)) return false;
-		const match = new RegExp(right.source, right.flags).exec(left);
-		return match?.index === 0 && match[0].length === left.length;
+		// Bind the entire alternative, including lazy matches, to the input.
+		return new RegExp(
+			"(?:" + right.source + ")(?![\\s\\S])",
+			right.flags.replace(/[gy]/g, "") + "y",
+		).test(left);
 	}
 	if (operator === "size") {
 		const size =

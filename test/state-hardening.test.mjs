@@ -534,3 +534,28 @@ test("file checkpoint storage skips an unreadable copy while comparing stored co
 		assert.equal(loaded.states.get("source:1"), 1);
 	});
 });
+
+test("concurrent stale checkpoint cleaners leave one live lease", async () => {
+	await withTempDirectory(async (directory) => {
+		const path = join(directory, "job.save-lock");
+		await writeFile(path, JSON.stringify({ pid: 2147483647 }));
+		let active = 0,
+			maximum = 0;
+		await Promise.all(
+			Array.from({ length: 6 }, async () => {
+				const lease = await acquireCheckpointSaveLock(path);
+				try {
+					active++;
+					maximum = Math.max(maximum, active);
+					await new Promise((resolve) => setTimeout(resolve, 10));
+					assert.equal(await readFile(path, "utf8"), lease.contents);
+				} finally {
+					active--;
+					await releaseCheckpointLease(lease);
+				}
+			}),
+		);
+		assert.equal(maximum, 1);
+		assert.deepEqual(await readdir(directory), []);
+	});
+});

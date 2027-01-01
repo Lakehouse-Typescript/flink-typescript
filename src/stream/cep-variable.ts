@@ -92,6 +92,12 @@ export function validateVariableTrackedMatch<T>(
 	const invalid = () => {
 		throw new Error("Invalid CEP checkpoint state");
 	};
+	function releasedGreedyLoop() {
+		let index = match.nextStage - 1;
+		while (index >= 0 && isNegative(definition.stages[index]!)) index--;
+		const loop = definition.stages[index];
+		return loop?.greedy && loop.until;
+	}
 	if (
 		!match ||
 		typeof match !== "object" ||
@@ -105,10 +111,7 @@ export function validateVariableTrackedMatch<T>(
 		typeof match.eventIds !== "object" ||
 		(match.ignored !== undefined && match.ignored !== true) ||
 		(match.greedyReleased !== undefined &&
-			(match.greedyReleased !== true ||
-				completed ||
-				!definition.stages[match.nextStage - 1]?.greedy ||
-				!definition.stages[match.nextStage - 1]?.until))
+			(match.greedyReleased !== true || completed || !releasedGreedyLoop()))
 	)
 		invalid();
 	let previous = -1n;

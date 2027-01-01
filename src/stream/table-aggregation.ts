@@ -1806,6 +1806,7 @@ function updateJsonObjectAggregate(
 			: readSqlColumn(row, aggregate.keyColumn);
 	if (typeof key !== "string")
 		throw new TableQueryError("JSON_OBJECTAGG keys must be non-null strings");
+	if (value == null && aggregate.onNull === "ABSENT") return;
 	let entries = state.jsonObjectEntries;
 	if (entries === undefined) {
 		entries = [];
@@ -1823,7 +1824,6 @@ function updateJsonObjectAggregate(
 		throw new TableQueryError(
 			`Key '${key}' is already present. Duplicate keys are not allowed in JSON_OBJECTAGG.`,
 		);
-	if (value == null && aggregate.onNull === "ABSENT") return;
 	entries.push({
 		key,
 		value:

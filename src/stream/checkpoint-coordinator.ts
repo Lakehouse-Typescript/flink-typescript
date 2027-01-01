@@ -175,6 +175,19 @@ export class CheckpointCoordinator {
 				`Sink ${sink.id} acknowledged a checkpoint after completion`,
 			);
 		}
+		// Parallel factories may create writers without checkpoint hooks. Their
+		// state can be saved with the barrier without a transactional commit.
+		const sinkState = sink.checkpointStateWithoutCommit?.(context);
+		if (sinkState !== undefined) {
+			const states = new Map(barrier.states);
+			states.set(sink.stateKey, sinkState);
+			barrier = { ...barrier, states };
+			sink = {
+				id: sink.id,
+				stateKey: sink.stateKey,
+				...(sink.mergeState && { mergeState: sink.mergeState }),
+			};
+		}
 		if (this.discardedCheckpointIds.has(barrier.checkpointId)) {
 			// A late sink may already have staged output for the aborted barrier.
 			this.deferSinkCommit(barrier.checkpointId, {
@@ -195,19 +208,6 @@ export class CheckpointCoordinator {
 			throw new Error(
 				`Sink ${sink.id} acknowledged checkpoint ${barrier.checkpointId} twice`,
 			);
-		}
-		// Parallel factories may create writers without checkpoint hooks. Their
-		// state can be saved with the barrier without a transactional commit.
-		const sinkState = sink.checkpointStateWithoutCommit?.(context);
-		if (sinkState !== undefined) {
-			const states = new Map(barrier.states);
-			states.set(sink.stateKey, sinkState);
-			barrier = { ...barrier, states };
-			sink = {
-				id: sink.id,
-				stateKey: sink.stateKey,
-				...(sink.mergeState && { mergeState: sink.mergeState }),
-			};
 		}
 		pending.acknowledgements.set(sink.id, {
 			sink,

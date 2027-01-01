@@ -7,7 +7,11 @@ import {
 	CheckpointBatchBuffer,
 	checkpointWriterBatches,
 } from "../dist/iceberg/sink-batches.js";
-import { hashBatch, stableSerialize } from "../dist/iceberg/sink-rows.js";
+import {
+	hashBatch,
+	serializeCheckpointRow,
+	stableSerialize,
+} from "../dist/iceberg/sink-rows.js";
 
 async function withDirectory(run) {
 	const directory = await mkdtemp(join(tmpdir(), "iceberg-sink-batches-"));
@@ -65,6 +69,27 @@ test("spilled checkpoint rows read back per writer and are removed on dispose", 
 	});
 });
 
+test("spill headers split across reads preserve adjacent rows", async () => {
+	await withDirectory(async (directory) => {
+		for (const tail of [0, 1, 2, 3, 4]) {
+			const batch = new CheckpointBatchBuffer(0, 1, directory);
+			const first = { payload: "a".repeat(65_536) };
+			const overhead =
+				serializeCheckpointRow(first).length - first.payload.length;
+			first.payload = first.payload.slice(0, 65_536 - tail - 4 - overhead);
+			const rows = [
+				first,
+				{ payload: "b".repeat(300_000) },
+				{ payload: "end" },
+			];
+			for (const row of rows) await batch.append(row);
+			const [writer] = checkpointWriterBatches(await batch.take(), 1);
+			assert.deepEqual(await collect(writer.rows()), rows);
+			await batch.dispose();
+		}
+	});
+});
+
 test("reading a truncated spill file fails instead of dropping the last row", async () => {
 	await withDirectory(async (directory) => {
 		const batch = new CheckpointBatchBuffer(0, 1, directory);
@@ -74,11 +99,19 @@ test("reading a truncated spill file fails instead of dropping the last row", as
 		const [writer] = checkpointWriterBatches(taken, 1);
 		const path = taken.writers[0].path;
 		const bytes = await readFile(path);
-		await writeFile(path, bytes.subarray(0, bytes.length - 1));
-		await assert.rejects(
-			collect(writer.rows()),
-			/spill ended with an incomplete row/u,
-		);
+		const nextHeader = 4 + bytes.readUInt32BE(0);
+		for (const end of [
+			nextHeader + 1,
+			nextHeader + 3,
+			nextHeader + 4,
+			bytes.length - 1,
+		]) {
+			await writeFile(path, bytes.subarray(0, end));
+			await assert.rejects(
+				collect(writer.rows()),
+				/spill ended with an incomplete row/u,
+			);
+		}
 		await batch.dispose();
 	});
 });

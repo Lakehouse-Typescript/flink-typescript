@@ -173,10 +173,7 @@ export function normalizeWorkerGroupCheckpointSnapshot(
 	}
 	const nextWorkerCount = workerRuntime.workerCount;
 	const previousWorkerCount = snapshot.workerGroupWorkerCount;
-	if (
-		previousWorkerCount === nextWorkerCount ||
-		snapshot.pendingSinkCommits.size === 0
-	) {
+	if (snapshot.pendingSinkCommits.size === 0) {
 		return {
 			...snapshot,
 			workerGroupWorkerCount: nextWorkerCount,

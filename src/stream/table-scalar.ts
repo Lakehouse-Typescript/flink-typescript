@@ -702,7 +702,7 @@ function makeValidUtf8(value: unknown): string {
 function jsonQuote(value: string): string {
 	const output = ['"'];
 	for (let index = 0; index < value.length; index += 1) {
-		const codePoint = value.codePointAt(index)!;
+		const codePoint = value.charCodeAt(index);
 		if (codePoint >= 0x80) {
 			output.push(`\\u${codePoint.toString(16).padStart(4, "0")}`);
 			continue;

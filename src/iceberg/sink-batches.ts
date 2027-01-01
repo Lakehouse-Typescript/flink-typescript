@@ -233,24 +233,52 @@ async function* readSpilledRows<T>(
 	path: string,
 ): AsyncGenerator<T, void, unknown> {
 	const stream = createReadStream(path);
-	let pending = Buffer.alloc(0);
+	const header = Buffer.allocUnsafe(4);
+	let headerBytes = 0;
+	let remaining = 0;
+	const parts: Buffer[] = [];
 	try {
 		for await (const chunk of stream) {
-			pending =
-				pending.length === 0
-					? Buffer.from(chunk)
-					: Buffer.concat([pending, chunk]);
 			let offset = 0;
-			while (pending.length - offset >= 4) {
-				const rowLength = pending.readUInt32BE(offset);
-				const frameEnd = offset + 4 + rowLength;
-				if (frameEnd > pending.length) break;
-				yield deserialize(pending.subarray(offset + 4, frameEnd)) as T;
-				offset = frameEnd;
+			while (offset < chunk.length) {
+				if (remaining === 0) {
+					if (headerBytes === 0 && chunk.length - offset >= 4) {
+						remaining = chunk.readUInt32BE(offset);
+						offset += 4;
+					} else {
+						const count = chunk.copy(
+							header,
+							headerBytes,
+							offset,
+							offset + 4 - headerBytes,
+						);
+						offset += count;
+						headerBytes += count;
+						if (headerBytes < 4) break;
+						remaining = header.readUInt32BE(0);
+						headerBytes = 0;
+					}
+				}
+				// Keep slices until the whole row arrives, then copy at most once.
+				const end = Math.min(offset + remaining, chunk.length);
+				const part = chunk.subarray(offset, end);
+				remaining -= end - offset;
+				offset = end;
+				if (remaining > 0) {
+					if (part.length > 0) parts.push(part);
+					break;
+				}
+				if (parts.length === 0) {
+					yield deserialize(part) as T;
+				} else {
+					parts.push(part);
+					const payload = Buffer.concat(parts);
+					parts.length = 0;
+					yield deserialize(payload) as T;
+				}
 			}
-			pending = Buffer.from(pending.subarray(offset));
 		}
-		if (pending.length > 0) {
+		if (headerBytes > 0 || remaining > 0) {
 			throw new Error("Iceberg checkpoint spill ended with an incomplete row");
 		}
 	} finally {

@@ -182,7 +182,7 @@ export class StreamExecutionEnvironment {
 	private restartStrategy: FixedDelayRestartStrategyOptions | undefined;
 	private executionNumber = 0;
 	private executing = false;
-	private readonly completedJobs = new Set<string>();
+	private readonly completedJobs = new Map<string, bigint>();
 
 	/** The checkpoint interval in milliseconds, or `undefined` while checkpointing is off. */
 	get checkpointIntervalMs(): number | undefined {
@@ -708,8 +708,8 @@ export class StreamExecutionEnvironment {
 		const storageExecutionId = `${executionId}-${randomUUID()}`;
 		const checkpointOptions = this.checkpointOptions;
 		const restartStrategy = this.restartStrategy;
-		const freshRun =
-			this.completedJobs.has(jobName) && !this.savepointToRestore;
+		const restoring = !!this.savepointToRestore;
+		const freshRun = this.completedJobs.has(jobName) && !restoring;
 		try {
 			const distributedWorkers =
 				options.workerRuntime && options.workerRuntime.workerCount > 1;
@@ -729,7 +729,13 @@ export class StreamExecutionEnvironment {
 			let restartAttempts = 0;
 			// Checkpoint IDs keep increasing across restarts.
 			let lastUsedCheckpointId = options.workerRuntime?.lastCheckpointId ?? 0n;
-			let freshCheckpointFloor: bigint | undefined;
+			if (restoring) this.completedJobs.delete(jobName);
+			let freshCheckpointFloor = this.completedJobs.get(jobName);
+			if (
+				freshCheckpointFloor !== undefined &&
+				freshCheckpointFloor > lastUsedCheckpointId
+			)
+				lastUsedCheckpointId = freshCheckpointFloor;
 			while (true) {
 				const attempt = this.createAttempt(
 					graph,
@@ -753,7 +759,7 @@ export class StreamExecutionEnvironment {
 					// itself waits for its checkpoint saves, so the next one
 					// loads storage only once they settled.
 					const result = await runWithDetachedCleanups(() => attempt.run());
-					this.completedJobs.add(jobName);
+					this.completedJobs.set(jobName, attempt.lastUsedCheckpointId);
 					return recordResultEnvironment(result, this);
 				} catch (error) {
 					lastUsedCheckpointId = attempt.lastUsedCheckpointId;

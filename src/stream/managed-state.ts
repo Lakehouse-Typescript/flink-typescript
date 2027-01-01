@@ -774,7 +774,8 @@ export class KeyedStateBackend<K> implements KeyedStateContext<K> {
 
 	setCurrentKey(key: K): void {
 		this.activeKeyToken = keyedValueToken(key);
-		this.activeKeyValue = key;
+		this.activeKeyValue =
+			typeof key === "object" && key !== null ? cloneStateEntry(key) : key;
 		this.hasActiveKey = true;
 	}
 

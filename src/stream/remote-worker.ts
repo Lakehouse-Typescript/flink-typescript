@@ -423,6 +423,8 @@ export class RunningRemoteWorkerGroup {
 				const recoveryStore = this.coordinator.recoveryStore;
 				const lastCheckpointId = this.coordinator.lastCheckpointId;
 				for (const channel of this.unauthenticatedChannels) channel.close();
+				clearTimeout(this.registrationTimer);
+				this.registrationTimer = undefined;
 				await waitBeforeRetry(strategy.delayMs, this.stopping.signal);
 				this.stopping.signal.throwIfAborted();
 				this.workerChannels.clear();

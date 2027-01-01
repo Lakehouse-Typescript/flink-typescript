@@ -547,3 +547,20 @@ test("CEP savepoints restore held completions and buffered events", {
 		["a2", "b2"],
 	]);
 });
+
+test("greedy until releases through a negative stage before a relaxed match", async () => {
+	const run = harness(
+		Pattern.begin("a", Skip.skipPastLastEvent())
+			.where((v) => v === "a")
+			.oneOrMore()
+			.greedy()
+			.until((v) => v === "end")
+			.notFollowedBy("b")
+			.where((v) => v === "b")
+			.followedBy("c")
+			.where((v) => v === "c"),
+	);
+	for (const [index, value] of ["a", "end", "c"].entries())
+		await run.add(value, index);
+	assert.deepEqual(run.matches, [{ a: ["a"], c: ["c"] }]);
+});

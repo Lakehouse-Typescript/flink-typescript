@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { link, readFile, rename, rm } from "node:fs/promises";
+import { link, readFile, readdir, rm, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	isAlreadyExists,
 	isMissingFile,
@@ -200,15 +200,29 @@ export async function releaseOwnerFile(
 	path: string,
 	contents: string,
 ): Promise<void> {
-	if (await removeOwnerFileIf(path, (current) => current === contents)) {
+	if (await unlinkMatchingOwner(path, contents)) {
 		await syncDirectory(dirname(path));
 	}
 }
 
+async function unlinkMatchingOwner(
+	path: string,
+	contents: string,
+): Promise<boolean> {
+	try {
+		if ((await readFile(path, "utf8")) !== contents) return false;
+		await unlink(path);
+		return true;
+	} catch (error) {
+		if (isMissingFile(error)) return false;
+		throw error;
+	}
+}
+
 /**
- * Removes `path` if `shouldRemove` accepts its contents. The file is first
- * renamed to a unique tombstone and checked again, so a file that another
- * process replaced after the first read is restored instead of deleted.
+ * Publish a unique removal intent before checking for competing cleaners.
+ * Two cleaners cannot both pass while their intents overlap. A replacement
+ * stays at its real path throughout the check, so a third writer cannot slip in.
  */
 export async function removeOwnerFileIf(
 	path: string,
@@ -222,23 +236,32 @@ export async function removeOwnerFileIf(
 		throw error;
 	}
 	if (!shouldRemove(contents)) return false;
-	const tombstone = `${path}.${randomUUID()}.stale`;
+	const directory = dirname(path);
+	const prefix = `${basename(path)}.removing-`;
+	const intent = prefix + randomUUID();
+	const marker = join(directory, intent);
+	if (!(await createOwnerFileIfMissing(marker))) return false;
 	try {
-		await rename(path, tombstone);
-	} catch (error) {
-		if (isMissingFile(error)) return false;
-		throw error;
-	}
-	try {
-		if ((await readFile(tombstone, "utf8")) === contents) return true;
-		// A new owner replaced the file after it was judged; put it back.
-		try {
-			await link(tombstone, path);
-		} catch (error) {
-			if (!isAlreadyExists(error)) throw error;
+		for (const name of await readdir(directory)) {
+			if (
+				name === intent ||
+				!name.startsWith(prefix) ||
+				!/^[a-f0-9-]{36}$/u.test(name.slice(prefix.length))
+			)
+				continue;
+			const other = join(directory, name);
+			try {
+				if (
+					isOwnerProcessAlive(parseProcessOwner(await readFile(other, "utf8")))
+				)
+					return false;
+				await rm(other, { force: true });
+			} catch (error) {
+				if (!isMissingFile(error)) throw error;
+			}
 		}
-		return false;
+		return await unlinkMatchingOwner(path, contents);
 	} finally {
-		await rm(tombstone, { force: true });
+		await rm(marker, { force: true });
 	}
 }

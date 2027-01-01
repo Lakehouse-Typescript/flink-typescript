@@ -63,6 +63,7 @@ interface WatermarkSplitState {
 	status: SplitStatus;
 	lastActivityAt: number;
 	paused: boolean;
+	timedOut?: boolean;
 }
 
 /**
@@ -601,7 +602,7 @@ class SplitAwareWatermarkGenerator<T> {
 
 	private async *emitPeriodicWatermarks(): AsyncGenerator<StreamElement<T>> {
 		for (const state of this.splits.values()) {
-			if (state.paused) continue;
+			if (state.paused || state.timedOut) continue;
 			if (this.strategy.kind === "custom" && state.generator) {
 				yield* this.invokeGenerator(state, true);
 			} else if (
@@ -629,6 +630,7 @@ class SplitAwareWatermarkGenerator<T> {
 				!state.paused &&
 				tickAt - state.lastActivityAt >= idleTimeoutMs
 			) {
+				state.timedOut = true;
 				this.setSplitStatus(state, "idle");
 				if (this.outputNeedsReconcile()) yield* this.reconcileOutput();
 				await this.updateSplitPauseState();
@@ -1015,6 +1017,7 @@ class SplitAwareWatermarkGenerator<T> {
 
 	private setSplitStatus(state: WatermarkSplitState, status: SplitStatus) {
 		if (this.splits.setStatus(state, status) && status === "active") {
+			state.timedOut = false;
 			this.idleCheckStale = true;
 		}
 	}

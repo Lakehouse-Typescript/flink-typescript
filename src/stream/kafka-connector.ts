@@ -296,6 +296,7 @@ interface KafkaSourceRuntime<T> {
 	/** Seeks requested at group join, before Kafka fetches the first batch. */
 	readonly pendingSeeks: Map<string, Promise<void>>;
 	readonly emittedOffsets: Map<string, KafkaOffset>;
+	generation: number;
 	readonly queuedOffsets: Map<string, KafkaOffset>;
 	readonly checkpointStates: Map<bigint, KafkaSourceState>;
 	readonly commitsSucceeded: Counter | undefined;
@@ -636,6 +637,7 @@ function createKafkaSourceRuntime<T>(
 		seekedPartitions: new Set(),
 		pendingSeeks: new Map(),
 		emittedOffsets: new Map(initialOffsets),
+		generation: 0,
 		queuedOffsets: new Map(initialOffsets),
 		checkpointStates: new Map(),
 		commitsSucceeded: context.metricGroup?.counter("commitsSucceeded"),
@@ -680,6 +682,8 @@ function handleKafkaConsumerCrash<T>(
  */
 function seekQueuedPartitions<T>(runtime: KafkaSourceRuntime<T>): void {
 	if (runtime.stopped) return;
+	runtime.generation++;
+	runtime.queue.discardWaiting();
 	for (const [key, offset] of runtime.queuedOffsets) {
 		runtime.seekOffsets.set(key, offset);
 	}
@@ -891,10 +895,13 @@ async function queueKafkaBatch<T>(
 		topic: batch.topic,
 		partition: batch.partition,
 	});
+	const generation = runtime.generation;
 	await runtime.pendingSeeks.get(batchKey);
+	if (generation !== runtime.generation) return;
 	const seekOffset = runtime.seekOffsets.get(batchKey);
 	if (seekOffset && !runtime.seekedPartitions.has(batchKey)) {
 		await runtime.consumer.seek(seekOffset);
+		if (generation !== runtime.generation) return;
 		runtime.seekedPartitions.add(batchKey);
 		return;
 	}
@@ -914,7 +921,12 @@ async function queueKafkaBatch<T>(
 		});
 	}
 	for (const message of batch.messages) {
-		if (!payload.isRunning() || payload.isStale()) break;
+		if (
+			generation !== runtime.generation ||
+			!payload.isRunning() ||
+			payload.isStale()
+		)
+			break;
 		const currentOffset: KafkaOffset = {
 			topic: batch.topic,
 			partition: batch.partition,
@@ -937,6 +949,12 @@ async function queueKafkaBatch<T>(
 			partition: batch.partition,
 			message,
 		});
+		if (
+			generation !== runtime.generation ||
+			payload.isStale() ||
+			!payload.isRunning()
+		)
+			return;
 		const timestamp = parseKafkaTimestamp(message.timestamp);
 		await runtime.queue.push(
 			{
@@ -948,8 +966,9 @@ async function queueKafkaBatch<T>(
 			heartbeat,
 			(error) =>
 				runtime.consumer.on !== undefined || isKafkaRebalanceError(error),
+			() => runtime.queuedOffsets.set(key, nextOffset),
 		);
-		runtime.queuedOffsets.set(key, nextOffset);
+		if (generation !== runtime.generation) return;
 		payload.resolveOffset(message.offset);
 		await heartbeat();
 	}
@@ -1547,6 +1566,7 @@ async function stopKafkaConsumer<T>(
 }
 
 interface QueueProducer<T> {
+	readonly discard?: () => void;
 	readonly value: T;
 	readonly resolve: () => void;
 	readonly reject: (error: unknown) => void;
@@ -1569,6 +1589,7 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 		value: T,
 		heartbeat?: () => Promise<void>,
 		isRecoverableHeartbeatError?: (error: unknown) => boolean,
+		accepted?: () => void,
 	): Promise<void> {
 		if (this.closed) {
 			if (this.failed) throw this.failure;
@@ -1576,11 +1597,13 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 		}
 		const reader = this.readers.shift();
 		if (reader) {
+			accepted?.();
 			reader.resolve({ value, done: false });
 			return;
 		}
 		if (this.values.length < this.capacity) {
 			this.values.push(value);
+			accepted?.();
 			return;
 		}
 
@@ -1606,7 +1629,15 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 			if (active) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
 		};
 		const pending = new Promise<void>((resolve, reject) => {
-			waitingProducer = { value, resolve, reject };
+			waitingProducer = {
+				value,
+				resolve: () => {
+					accepted?.();
+					resolve();
+				},
+				reject,
+				...(accepted && { discard: resolve }),
+			};
 			this.producers.push(waitingProducer);
 		});
 		if (heartbeat) heartbeatTimer = setTimeout(heartbeatAgain, 1_000);
@@ -1669,6 +1700,12 @@ class AsyncBoundedQueue<T> implements AsyncIterable<T> {
 		producer.resolve();
 	}
 
+	discardWaiting(): void {
+		for (const producer of this.producers.splice(0)) {
+			if (producer.discard) producer.discard();
+			else this.producers.push(producer);
+		}
+	}
 	private rejectProducers(error: unknown): void {
 		for (const producer of this.producers.splice(0)) {
 			producer.reject(error);

@@ -1,5 +1,7 @@
 # Parallelism and workers
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Set parallelism to give a stage more than one subtask. Run those
 subtasks in one process, across local child processes, or on separate
 hosts.

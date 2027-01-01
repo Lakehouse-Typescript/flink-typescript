@@ -1,5 +1,7 @@
 # Write sources and sinks
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 For custom data sources and destinations, build a connector alongside
 the built-in [Iceberg](iceberg.md) and [Kafka](kafka.md) connectors. To
 take part in [checkpoints](checkpoints.md), a source saves and restores

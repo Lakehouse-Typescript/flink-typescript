@@ -1,5 +1,7 @@
 # Iceberg connector
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 For a complete streaming example, see [Kafka orders to Iceberg](kafka-to-iceberg.md).
 
 Read an Iceberg table once, follow new appends as snapshots arrive,

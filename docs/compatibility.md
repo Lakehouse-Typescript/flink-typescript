@@ -1,5 +1,7 @@
 # Execution and compatibility
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Choose a worker layout for your job, see how checkpoints travel through
 the stream, and match connectors to your source and delivery requirements.
 The TypeScript API follows Apache Flink’s DataStream model, including keyed

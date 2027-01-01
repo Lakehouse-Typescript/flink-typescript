@@ -1,5 +1,7 @@
 # Checkpoints and savepoints
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Checkpoints save a job's progress for recovery. A savepoint is a
 checkpoint you keep at a path you choose, so you can restore state
 after changing the graph or the number of subtasks.

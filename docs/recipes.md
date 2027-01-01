@@ -1,6 +1,6 @@
 # Flink streaming examples and connectors
 
-[Project overview and quick start](../README.md)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
 
 - [Run a keyed pipeline](#run-a-keyed-pipeline)
 - [Guides](#guides)

@@ -1,5 +1,7 @@
 # Security model
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Run trusted job modules, user functions and connector clients. They run
 directly with all the permissions of the job process. Provide a separate
 sandbox when you need isolation. This guide covers how to protect the

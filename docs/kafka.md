@@ -1,5 +1,7 @@
 # Kafka connector
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 For a complete event-time pipeline, see [Kafka orders to Iceberg](kafka-to-iceberg.md).
 
 Read Kafka topics with checkpointed offsets or write stream records with

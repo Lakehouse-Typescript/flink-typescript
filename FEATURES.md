@@ -1,6 +1,6 @@
 # Flink TypeScript features
 
-[Quick start](README.md#quickstart) · [flink-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start)
 
 ## Build streaming jobs
 

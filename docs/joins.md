@@ -1,5 +1,7 @@
 # Combine streams
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Combine inputs by merging records, handling each input in its own
 callback, or matching records by key and time.
 

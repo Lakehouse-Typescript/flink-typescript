@@ -1,5 +1,7 @@
 # Table API and SQL
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 The Table API builds structured projections, filters, and aggregations over
 DataStreams. SQL queries use the same stream bridge. Append-only tables return
 rows through `toDataStream()`, and updating tables return changes through

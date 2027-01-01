@@ -1,5 +1,7 @@
 # Complex event processing
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Build sequential event patterns over a stream. Each named stage filters
 events, while the transition to the next stage controls which intervening
 records are accepted. Use `keyBy()` to match separately per key; `DataStream.match()`

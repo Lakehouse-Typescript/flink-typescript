@@ -59,6 +59,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "demo": "npm run build && node examples/checkpoint-publication.mjs",
     "build": "tsc -p tsconfig.json",
     "postbuild": "node scripts/seal-internal-constructors.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.type-tests.json",

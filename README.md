@@ -2,7 +2,7 @@
 
 Use an Apache Flink-style DataStream API in Node.js to track state by key and group events into time windows. Run a job in one process or across workers and resume it from a checkpoint.
 
-Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#recover-a-running-total) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Recover a running total](#recover-a-running-total) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="quickstart"></a>
 
@@ -54,9 +54,13 @@ Customer `a` spends 12, views a page and later spends 34. The job counts both pu
 
 Follow the [stateful stream example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/flink-streams.md) to save a checkpoint between purchases. After restoring it, compare each customer’s final total with an uninterrupted run.
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/checkpoint-publication.mjs). After recovery, the output still contains a single `orders-1.json` file.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `StreamExecutionEnvironment` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `StreamExecutionEnvironment`, confirming that the installed package exports it.
 
 ```sh
 npm install

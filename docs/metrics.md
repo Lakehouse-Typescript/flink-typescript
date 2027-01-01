@@ -1,5 +1,7 @@
 # Metrics
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Read `result.metrics` when a job finishes. Register a reporter for
 periodic snapshots while it runs. Each snapshot identifies its scope,
 such as an operator, sink, or subtask.

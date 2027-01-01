@@ -1,5 +1,7 @@
 # Build a stream
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 A source reads records, transformations change or select them, and
 a sink writes the results. These calls build an execution graph.
 Call `env.execute(jobName)` to run it.

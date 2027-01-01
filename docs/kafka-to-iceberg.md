@@ -1,5 +1,7 @@
 # Kafka orders to Iceberg
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 This example reads JSON orders from Kafka, totals amounts per customer in
 one-minute event-time windows, and publishes the results to a local Iceberg
 table. Checkpoints retain the source offsets, window state, and pending sink

@@ -1,5 +1,7 @@
 # Elasticsearch bulk sink
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 `elasticsearchSink()` writes stream records through a caller-provided client
 using Elasticsearch bulk `index` actions. It groups records into bounded
 requests and uses a stable document ID for each record, so replay writes to the

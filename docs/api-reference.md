@@ -1,5 +1,9 @@
 # API reference
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
+[Imports](#imports) · [Build and execute a job](#build-and-execute-a-job) · [Table API and SQL](#table-api-and-sql) · [Windows and event time](#windows-and-event-time) · [State, timers, and output tags](#state-timers-and-output-tags) · [Sources, sinks, and watermarks](#sources-sinks-and-watermarks) · [Checkpoints, metrics, and workers](#checkpoints-metrics-and-workers)
+
 The package exports its streaming API from `flink-typescript`. Use the
 task guides for runnable walkthroughs and the tables here to find the main
 types and calls.

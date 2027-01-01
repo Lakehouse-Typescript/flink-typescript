@@ -1,5 +1,7 @@
 # Windows and watermarks
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Use windows to summarize groups of records. Event-time windows use the
 timestamp on each record. Processing-time windows use the job's clock.
 Count windows group a fixed number of records per key.

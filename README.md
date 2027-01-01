@@ -2,7 +2,7 @@
 
 Use an Apache Flink-style DataStream API in Node.js to track state by key and group events into time windows. Run a job in one process or across workers and resume it from a checkpoint.
 
-Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Next step](#recover-a-running-total) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`flink-typescript` on npm](https://www.npmjs.com/package/flink-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#recover-a-running-total) · [Features](https://github.com/Lakehouse-Typescript/flink-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="quickstart"></a>
 
@@ -53,6 +53,18 @@ Customer `a` spends 12, views a page and later spends 34. The job counts both pu
 ## Recover a running total
 
 Follow the [stateful stream example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/flink-streams.md) to save a checkpoint between purchases. After restoring it, compare each customer’s final total with an uninterrupted run.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `StreamExecutionEnvironment` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { StreamExecutionEnvironment } from 'flink-typescript'; console.log(StreamExecutionEnvironment.name)")
+```
 
 ## Guides
 

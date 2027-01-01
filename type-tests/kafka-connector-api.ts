@@ -1,6 +1,9 @@
 import { Kafka } from "kafkajs";
 import {
+	type KafkaBatch,
 	type KafkaConsumerClient,
+	type KafkaConsumerRunOptions,
+	type KafkaEachBatchPayload,
 	kafkaParallelSource,
 	kafkaSink,
 	kafkaSource,
@@ -43,7 +46,15 @@ kafkaSource({
 const customConsumer: KafkaConsumerClient = {
 	connect() {},
 	subscribe() {},
-	run() {},
+	run(options: KafkaConsumerRunOptions) {
+		const forward = (payload: KafkaEachBatchPayload) => {
+			const batch: KafkaBatch = payload.batch;
+			void batch;
+			return options.eachBatch(payload);
+		};
+		const autoCommit: false = options.autoCommit;
+		void [forward, autoCommit];
+	},
 	commitOffsets() {},
 	seek() {},
 	stop() {},

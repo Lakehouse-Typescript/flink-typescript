@@ -76,7 +76,7 @@ export interface KafkaSourceRecord {
 	readonly message: KafkaMessage & { readonly offset: string };
 }
 
-interface KafkaBatch {
+export interface KafkaBatch {
 	readonly topic: string;
 	readonly partition: number;
 	/** Offset the fetch asked for. Every message is at or after it. */
@@ -84,7 +84,7 @@ interface KafkaBatch {
 	readonly messages: readonly (KafkaMessage & { readonly offset: string })[];
 }
 
-interface KafkaEachBatchPayload {
+export interface KafkaEachBatchPayload {
 	readonly batch: KafkaBatch;
 	resolveOffset(offset: string): void;
 	heartbeat(): Promise<void>;
@@ -92,7 +92,7 @@ interface KafkaEachBatchPayload {
 	isStale(): boolean;
 }
 
-interface KafkaConsumerRunOptions {
+export interface KafkaConsumerRunOptions {
 	readonly autoCommit: false;
 	readonly eachBatchAutoResolve: false;
 	readonly partitionsConsumedConcurrently?: number;
@@ -995,7 +995,7 @@ export interface KafkaSendRequest {
 	readonly messages: KafkaMessage[];
 }
 
-interface KafkaProducerLifecycle {
+export interface KafkaProducerLifecycle {
 	connect(): MaybePromise<void>;
 	disconnect(): MaybePromise<void>;
 }

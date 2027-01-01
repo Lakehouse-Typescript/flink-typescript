@@ -278,9 +278,12 @@ export {
 export type { KafkaPartitionAssigner } from "./stream/kafka-partition-assigner.js";
 export type { KafkaOffsetAdmin } from "./stream/kafka-offset-initializer.js";
 export type {
+	KafkaBatch,
 	KafkaByteValue,
 	KafkaConsumerClient,
 	KafkaConsumerFactory,
+	KafkaConsumerRunOptions,
+	KafkaEachBatchPayload,
 	KafkaHeaderValue,
 	KafkaMessage,
 	KafkaOffset,
@@ -288,6 +291,7 @@ export type {
 	KafkaParallelSourceOptions,
 	KafkaPartitionReceipt,
 	KafkaProducerClient,
+	KafkaProducerLifecycle,
 	KafkaSendRequest,
 	KafkaProducerFactory,
 	KafkaSinkOptions,

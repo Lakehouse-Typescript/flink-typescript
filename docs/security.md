@@ -1,10 +1,9 @@
 # Security model
 
-A job runs with the permissions of its process. Job modules, user
-functions, and connector clients are code you supply, and the package
-does not sandbox them. This page covers what the package itself exposes
-and what it trusts: the network relay for workers on separate hosts,
-checkpoint and state files, and SQL queries.
+Run trusted job modules, user functions and connector clients. They run
+directly with all the permissions of the job process. Provide a separate
+sandbox when you need isolation. This guide covers how to protect the
+worker relay, checkpoint and state files, and SQL queries.
 
 On this page
 
@@ -22,9 +21,9 @@ On this page
 | --- | --- | --- |
 | Relay from `startRemoteWorkerGroup()` | Every worker that registers | Registration tokens, TLS, and optional client certificates |
 | Worker in `runRemoteWorkerModule()` | The relay it connects to | The relay's TLS certificate |
-| Local worker groups | The child processes they fork | Node.js IPC channels; no network listener |
+| Local worker groups | The child processes they fork | Local Node.js IPC channels only |
 | File checkpoint, savepoint, and state storage | Everyone who can write its directory | The file permissions you set |
-| SQL bridge | Nothing in the query | A parser and interpreter; no JavaScript evaluation |
+| SQL bridge | Treats query text as untrusted input | A dedicated SQL parser and interpreter |
 
 `submitJobModule()` and `submitWorkerGroup()` fork child processes that
 inherit the parent's environment and talk to it over Node.js IPC. Only
@@ -37,21 +36,20 @@ Each worker registers with a token.
 - The shared token is the relay's `token` option, or by default 32
   random bytes, base64url-encoded. It is part of `group.endpoint`, so
   pass the endpoint to workers as a secret.
-- `workerTokens` maps worker IDs to their own tokens. A listed worker
-  registers only with its own token, never with the shared one. Workers
-  that are not listed use the shared token, so list every worker to keep
-  the shared token from registering any of them. The relay fails to
-  start when `workerTokens` names an unknown worker.
-- Tokens have 1 to 512 characters and must not be only whitespace.
+- `workerTokens` maps worker IDs to their own tokens. Each listed worker
+  requires its own token. All other workers use the shared token. List
+  every worker to require individual tokens for the whole group. The
+  relay checks every configured ID at startup and stops if any ID is unknown.
+- Use 1 to 512 characters per token, including at least one non-whitespace character.
 - The relay hashes the received and expected tokens with SHA-256 and
   compares the digests with `crypto.timingSafeEqual()`, so the time a
   comparison takes reveals neither the token's content nor its length.
-- An unknown worker ID and a wrong token get the same rejection,
-  `Worker identity or registration token is invalid`. A worker ID that
-  is already connected cannot register again.
+- The relay gives the same response for an unknown worker ID and a mismatched token,
+  `Worker identity or registration token is invalid`. Each worker ID
+  can have one active registration at a time.
 
-A worker sends its token in its registration message, so without TLS
-the token crosses the network in plaintext.
+Use TLS to encrypt each registration message. Plaintext connections
+expose the worker token on the network.
 [Authenticate each worker](workers.md#authenticate-each-worker)
 
 ## Encrypt worker connections
@@ -59,20 +57,20 @@ the token crosses the network in plaintext.
 The relay binds to `127.0.0.1` by default. It requires `tls` when its
 bind host or `advertiseHost` is outside loopback, and requires
 `advertiseHost` when it binds to a wildcard address such as `0.0.0.0`.
-A worker refuses a plaintext connection to a relay host outside
-loopback unless you set `allowInsecure: true`, and rejects `tls` options
-for a plaintext endpoint.
+Workers require TLS beyond loopback by default. The explicit
+`allowInsecure: true` override permits plaintext connections. Use `tls`
+options with TLS endpoints only. Plaintext endpoints reject them.
 
 - **Server certificate.** A worker verifies the relay's certificate
   with Node.js defaults, unless its `tls` options turn verification off,
   for example with `rejectUnauthorized: false`.
 - **Client certificates.** Set `requestCert`, `rejectUnauthorized`, and
   a `ca` in the relay's `tls` options to require them. The relay accepts
-  any certificate that the `ca` signed and does not match certificates
-  to worker IDs. The tokens tie a connection to one worker, so use
+  any certificate signed by the `ca`, independently of the worker ID.
+  The tokens tie a connection to one worker, so use
   `workerTokens` with client certificates.
-- **Handshake bound.** The relay drops a TLS handshake that does not
-  finish within 10 seconds. Set `tls.handshakeTimeout` to change it. A
+- **Handshake bound.** The relay allows 10 seconds for a TLS handshake
+  to finish. Set `tls.handshakeTimeout` to change it. A
   failed or timed-out handshake closes the connection.
 - **Other TLS settings.** The relay passes `tls` to Node.js
   `tls.createServer()`, so protocol versions and ciphers follow Node.js
@@ -81,11 +79,11 @@ for a plaintext endpoint.
 ### Loopback names
 
 Loopback means the host name `localhost`, `::1`, or an address of the
-form `127.x.x.x`. The check compares the name; it does not resolve it.
+form `127.x.x.x`. The check compares the literal host name before DNS resolution.
 The relay then listens on, and a worker connects to, whatever address
 the operating system resolves `localhost` to, through the hosts file or
 DNS. Where `localhost` resolves to an address outside loopback, a relay
-bound to `localhost` listens there without TLS. Use `127.0.0.1` or `::1`
+bound to `localhost` can listen there in plaintext. Use `127.0.0.1` or `::1`
 to be sure.
 
 A loopback relay is still reachable by every user and process on the
@@ -113,8 +111,8 @@ can proceed in the next window. Use long, randomly generated tokens and TLS
 when connecting across hosts.
 
 A connection counts as waiting from the moment the relay accepts it,
-including during its TLS handshake. The relay never turns a new
-connection away while it is under the open connection limit. When one
+including during its TLS handshake. The relay accepts new connections
+while it is below the open connection limit. When one
 address already holds its share of the waiting connections, the relay
 closes that address's oldest waiting connection; when every waiting slot
 is taken, it closes the oldest waiting connection of the address that
@@ -139,15 +137,15 @@ only check. After it, the relay treats the worker as part of the job:
   to any exchange input, acknowledge or fail checkpoints, and fail the
   group. Savepoints are requested from worker 0, and a savepoint reply
   from any other worker fails the group.
-- **Certificates.** A client certificate is not bound to a worker ID,
-  so one worker's certificate and another worker's token register that
-  other worker.
+- **Certificates.** The token determines the worker ID independently of the
+  client certificate. Pairing one worker's certificate with another
+  worker's token registers the worker identified by the token.
 
 Workers trust the relay in turn. It assigns the schedule, forwards every
 other worker's messages, can cancel the job, and can ask worker 0 to
-write a savepoint to any path that the worker process can write. The
-relay never sends code: each worker imports the job module from its
-own `modulePath`.
+write a savepoint to any path that the worker process can write. Each
+worker loads job code exclusively from its own `modulePath`, keeping
+code distribution separate from the relay.
 
 ## Protect checkpoint and state files
 
@@ -158,13 +156,13 @@ commits that recovery passes to `commitCheckpoint()`. Whoever can write
 these files controls the state a job restores, so treat their
 directories as trusted input.
 
-- **Integrity, not authenticity.** `FileCheckpointStorage` stores each
+- **Verify integrity and control writes.** `FileCheckpointStorage` stores each
   state value as a chunk named by its SHA-256 digest, and checks every
-  chunk against the digest when it restores. This detects damaged or
-  truncated files, not deliberate changes: anyone who can write the
-  directory can write a new chunk and a manifest that names it.
-  Manifests name chunks only by hex digest, so a manifest cannot point
-  outside the chunk directory. Current manifests and savepoints also carry
+  chunk against the digest when it restores. Digest checks detect accidental damage
+  and truncation. Authenticity depends on directory permissions. Anyone
+  with write access can replace both a chunk and its manifest.
+  Manifests identify chunks by hex digest, keeping all references
+  inside the chunk directory. Current manifests and savepoints also carry
   a SHA-256 digest of the serialized payload. Older files are checked for
   structure and any available chunk digests.
 - **File permissions.** Checkpoint manifests and chunks, savepoint files,
@@ -173,13 +171,13 @@ directories as trusted input.
   random name, opened exclusively so that an existing file or link at
   that path fails the write, and then link or rename it into place. The
   `<job>.checkpoint.previous` backup is written the same way, so a link
-  at its path is replaced rather than followed. The stores create
+  at its path is replaced and the link target stays intact. The stores create
   missing directories with mode `0700`, subject to the process umask; a
   directory that already exists keeps its mode. Create the checkpoint
   and savepoint directories yourself, owned by the job's user and closed
   to others, when other users can write to the parent directory.
 - **File names.** The checkpoint store names a job's files after the
-  URL-encoded job name, so a job name cannot leave the directory.
+  URL-encoded job name, keeping the files inside the directory.
   Savepoint paths are used as given, resolved against the working
   directory.
 - **Spilled state.** `FileSpillStateBackend` creates its directories with
@@ -194,20 +192,20 @@ directories as trusted input.
 `<job>.checkpoint.save-lock` next to the checkpoint, and `.gc-lock` and
 `.writer-*.lock` files in the chunk directory. A lock records the
 holder's process ID, host name, process start time, and a random token.
-The locks coordinate cooperating processes; they do not keep out anyone
-who can write the directory. Such a user can delete a lock, letting two
-writers run at once, or create one that names another host, which makes
-saves wait and then fail after 60 seconds, because a lock from another
-host is never removed automatically. Later saves remove temporary files
+Locks coordinate cooperating processes. Restrict directory write access
+to trusted users. Anyone with write access can delete a lock and allow two
+concurrent writers, or create a lock naming another host. Locks from other
+hosts require manual removal. Saves wait up to 60 seconds for such locks
+and then report a timeout. Later saves remove temporary files
 that an interrupted save left behind for more than 10 minutes.
 [Shared storage](workers.md#share-checkpoint-storage-between-hosts)
 
 ## Run SQL queries
 
 `sqlQuery()` parses one `SELECT` statement, with an optional `WHERE`
-clause, and runs it with a small interpreter. It never evaluates the
-query as JavaScript; the package has no `eval()` or `Function`
-constructor calls.
+clause, then runs the parsed SQL in a dedicated interpreter. Query text
+stays separate from executable JavaScript, including dynamic code paths
+such as `eval()` and the `Function` constructor.
 
 - **Own properties only.** A column reads a row's own property, so
   names such as `constructor`, `toString`, or `__proto__` read a value
@@ -215,12 +213,12 @@ constructor calls.
   otherwise.
 - **`__proto__` as a column or alias.** Projected rows get each column
   with `Object.defineProperty()`, so a column or alias named
-  `__proto__` becomes an ordinary own property and never changes the
+  `__proto__` becomes an ordinary own property and preserves the
   row's prototype.
-- **View columns are not access control.** A view's `columns` make
-  queries that name other columns fail, but `SELECT *` returns rows with
-  every property they have. Register views over only the data a query's
-  author may read.
+- **Enforce access before registering a view.** Register views over
+  just the data a query's author may read. The `columns` option validates
+  explicitly named columns. `SELECT *` still returns every row property,
+  including those absent from the declared list.
 - **Size limits.** A `WHERE` clause may nest parentheses and `NOT` at
   most 100 levels deep, and `sqlQuery()` rejects a deeper one with a
   `TableQueryError`. Chains of `AND` and `OR` are evaluated in a loop,

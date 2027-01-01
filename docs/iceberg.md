@@ -131,9 +131,9 @@ When the readers run on more than one [worker](workers.md), each
 worker plans task groups with its own table handle, and every worker
 must plan the same snapshot. Pass the `snapshotId` scan option for a
 fresh start, for example a snapshot ID the job submitter resolves once
-and hands to every worker. Without it the source throws instead of
-risking duplicate or missing rows. Recovery from a checkpoint reuses
-the checkpointed snapshot ID, so it needs no option.
+and hands to every worker. The source checks for this ID at startup
+and raises an error if it is absent, keeping readers on a consistent
+snapshot. Recovery uses the checkpointed snapshot ID automatically.
 
 ### Checkpoints during a bounded scan
 
@@ -150,7 +150,7 @@ records as completed and reads the others again.
 The other bounded sources save their position at the end of the scan.
 These are `restIcebergSource`, the append and changelog
 sources for a table handle or a REST catalog, `icebergSource`,
-`icebergScanSource`, and `icebergTableSource` for a table without
+`icebergScanSource`, and `icebergTableSource` for a table that omits
 `iterateTaskGroups()`. Checkpoints triggered during the scan wait for
 the scan to finish.
 
@@ -268,8 +268,8 @@ both IDs and the branch on recovery. The default branch is `main`.
   the operating system's temporary directory.
 - Set `writerParallelism` to stage a checkpoint batch with more than
   one Iceberg writer. Rows are assigned to writers by a hash of their
-  content, not by partition, so each writer can write to any partition;
-  the table's partition spec still decides each row's partition. The
+  content, so each writer can write to any partition.
+  The table's partition spec still decides each row's partition. The
   writers commit to one table and can conflict with each other, so each
   writer retries once per other writer on top of the configured
   `retries`.
@@ -297,16 +297,16 @@ new sink identity on a table with expired ancestry, set
 `allowFreshStartWithIncompleteHistory: true` to mark a fresh start.
 
 A fresh sink can also recover its first checkpoint, or retry its
-publication, without the expired ancestry. A staged snapshot can only
+publication, even after earlier ancestry expires. A staged snapshot can only
 be published on top of the snapshot it was staged on, so the sink
 looks for its WAP IDs in the branch ancestry back to that snapshot.
 If it finds every writer published, it verifies them and keeps the
 checkpoint; if it finds none, it publishes the staged appends. This
 needs the staged snapshots, and the branch snapshots they were staged
 on, to stay in the table until the first checkpoint completes. If
-they expire first, recovery fails with
-`IncompleteIcebergSinkCheckpointHistoryError` instead of risking a
-second publication.
+they expire first, recovery stops with
+`IncompleteIcebergSinkCheckpointHistoryError` to prevent duplicate
+publication.
 
 ## Check process recovery
 

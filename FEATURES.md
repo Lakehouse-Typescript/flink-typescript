@@ -15,6 +15,6 @@
 ## Recover state
 
 - Store checkpoints in memory or on disk and restart jobs from saved positions.
-- Run with worker processes and recover after a producer acknowledges only part of a batch.
+- Run with worker processes and recover from a partial batch acknowledgment.
 
 [Quickstart](README.md#quickstart) · [Checkpoint guide](docs/checkpoints.md) · [Recover after a partial Kafka acknowledgement](docs/recipes.md#recover-after-a-partial-kafka-acknowledgement)

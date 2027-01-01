@@ -148,7 +148,7 @@ matches wait for earlier starts to finish or expire before they are emitted.
 Restore live CEP state with the same strategy. To change it, finish or expire
 the active matches before saving state, or begin with fresh CEP state.
 
-Use `inEventTime()` to match in timestamp order without setting a time bound.
+Use `inEventTime()` to match in timestamp order with an open-ended time range.
 Calling `within()` also selects event time and expires partial matches at the
 deadline. Event-time patterns wait for watermarks and require timestamped input.
 Event-time patterns accept records newer than the current watermark. The
@@ -223,7 +223,7 @@ const ordered = Pattern.begin<PurchaseEvent>('first')
 Pattern partial matches use keyed managed state and event-time timers, so they
 are included in job checkpoints and savepoints. A bounded partial match leaves
 state once the watermark reaches its deadline. A terminal `notFollowedBy()`
-emits its match at that deadline when the interval contains no excluded record.
+emits its match at that deadline when every record in the interval passes the exclusion check.
 Each match is a read-only
 record keyed by stage name; its values are arrays so the shape remains ready
 for patterns that collect multiple events per stage.

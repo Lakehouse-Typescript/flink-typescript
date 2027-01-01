@@ -42,15 +42,13 @@ On this page
   by key, including transfers between workers and to the supervisor. The runtime
   materializes state for sink preparation and when callbacks access full
   restored state. Worker recovery keeps temporary parts until the worker closes.
-  Small states,
-  custom stores without snapshot views, and individual
-  values are copied synchronously. The interval
+  The runtime copies small states, individual values and custom stores
+  that omit snapshot views synchronously. The interval
   timer leaves a pause after each checkpoint, by default as long as the
   checkpoint took; see
   [Space out checkpoints](checkpoints.md#space-out-checkpoints).
-- **Checkpoint state travels with the barriers.** Operator snapshots are
-  attached to the barrier that triggered them and collected by the sinks,
-  rather than uploaded to shared storage by each task.
+- **Checkpoint state travels with the barriers.** Tasks attach operator snapshots
+  to the triggering barrier. Sinks collect these snapshots for storage.
 
 ## Worker groups
 
@@ -114,9 +112,9 @@ On this page
   input ends. Limits and ranking functions with `QUALIFY` maintain a checkpointed
   changelog as rows change. See [SQL ordering](table-api.md#sql-ordering-and-limits)
   and [Streaming Top-N](table-api.md#streaming-top-n).
-- **Errors are the ones your code throws.** A failure in a user function
-  reaches `execute()` or `completion` as that function's error, with no
-  wrapper that names the job or operator.
+- **Your original errors stay intact.** `execute()` or `completion` receives
+  the exact error thrown by your function. Include job or operator names
+  in that error when you need them for diagnostics.
 
 ## Runtimes
 

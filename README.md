@@ -14,7 +14,7 @@ Install the package in your application directory.
 npm install flink-typescript
 ```
 
-Save this as `purchases.mjs`. Each customer has a running total that changes only when they make a purchase.
+Save this as `purchases.mjs`. Each purchase updates the running total for that customer.
 
 ```js
 import { StreamExecutionEnvironment } from 'flink-typescript';

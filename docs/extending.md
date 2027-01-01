@@ -28,8 +28,8 @@ attempt and saves its position in checkpoints:
 
 - `open(context)` returns the records to read, for example from an
   async generator.
-- `snapshotState()` returns the position after the records the source
-  has emitted, and no further. The runtime calls it before each read of
+- `snapshotState()` returns the position immediately after the last record
+  the source emitted. The runtime calls it before each read of
   an asynchronous input, so advance the position before you yield a
   record. The value must be one that `structuredClone` can copy.
 - `restoreState(state)` runs before `open()` in every attempt when
@@ -126,12 +126,12 @@ ranges. An enumerator assigns the splits, and the runtime creates one
 reader per source subtask. Set the number of readers with
 `setParallelism()`. A reader's snapshot holds the splits it still
 owns, at their current positions. The enumerator's snapshot holds what
-it needs to go on, such as the splits it has not assigned yet.
+it needs to go on, such as the splits awaiting assignment.
 [Split source reference](streams.md#build-a-split-source)
 
 This source reads three ranges of numbers with two readers. The
 enumerator deals the ranges out in `start()` and then tells each reader
-that no more splits will come. A reader waits for splits until then,
+when all splits have been assigned. A reader waits for splits until then,
 and yields a `split-finished` event after the last record of each one.
 
 ```ts
@@ -253,9 +253,9 @@ reader 1: 4 5 6
 
 On restore at the same parallelism, each reader's `restoreState()`
 gets the splits of its last snapshot, and `createEnumerator()` gets the
-enumerator's saved state. Splits that the enumerator assigned before a
-checkpoint but that the reader had not applied by its snapshot come
-back through `addSplitsBack()` before `start()`.
+enumerator's saved state. Splits assigned before the checkpoint and still
+pending at the reader's snapshot return through `addSplitsBack()` before
+`start()`.
 
 A checkpoint can complete while `read()` waits for the next record. It then
 stores the reader's last snapshot together with the splits added since. After
@@ -263,7 +263,7 @@ a source event, only the reader knows what changed, so the checkpoint waits
 for the read to return. The enumerator stays in every checkpoint until the
 last reader finishes.
 
-For parallel readers without an enumerator, implement
+For parallel readers that manage their own work, implement
 `ParallelCheckpointableStreamSource`: its `createSubtaskSources()`
 returns one `CheckpointableStreamSource` per subtask, which the runtime
 restores, snapshots, and closes like any other.
@@ -288,7 +288,7 @@ A sink gets exactly-once output from checkpoints in two phases:
    checkpoint completes.
 
 Recovery calls `commitCheckpoint()` again, before `open()`, for a
-checkpoint whose commit did not finish, so make commits idempotent, for
+checkpoint with a pending commit. Make commits idempotent, for
 example by recording the last committed checkpoint ID with the data.
 A sink with `commitCheckpoint()` keeps its saved state under its
 `stateKey`, or its name when it has none, so that key must be unique in

@@ -70,9 +70,9 @@ any pending sink commits. Before the first checkpoint, it starts from the
 beginning. The group supervisor retains a recovery copy while it is running.
 
 A restart reads its sources again. Pass a factory to `fromAsyncIterable()`,
-or an array or another repeatable iterable to `fromCollection()`. A
-restart that would read a one-shot input again, such as a generator
-object, fails with an error instead of finishing without records.
+or an array or another repeatable iterable to `fromCollection()`. For a
+one-shot input such as a generator object, the runtime stops the restart
+and reports the need for fresh input.
 
 - Use a source that can replay input from a saved position. Collections,
   split sources, and Iceberg sources can save their progress. For custom
@@ -149,7 +149,7 @@ env.enableCheckpointing({
 ```
 
 The pause applies only to the interval. The final checkpoint of a
-bounded job and savepoints start without waiting.
+bounded job and savepoints start immediately.
 
 ## Limit checkpoint duration
 
@@ -161,15 +161,15 @@ checkpoint storage.
 `tolerableCheckpointFailures` sets how many checkpoints in a row may
 expire before the job fails. The default is 0, as in Flink: the first
 expired checkpoint fails the job, and the restart strategy restores the
-latest completed checkpoint. A stalled pipeline rarely recovers on its
-own, so a restart is the safe default.
+latest completed checkpoint. This default gives a stalled pipeline a fresh
+start from a known recovery point.
 
 A restart or cancellation first stops the running attempt, so operators
 and sinks must return when the `signal` in their context aborts. Sources
 get five seconds to close. If an operator or sink is still running six
 seconds after the job fails or is cancelled, the job stops waiting for
-it: the attempt fails with an error that names the operator or sink,
-and the restart or cancellation goes ahead. The abandoned call keeps
+it. The error identifies the operator or sink, and the restart
+or cancellation proceeds. The outstanding call keeps
 running in the background. A sink's `close()` also gets six seconds.
 
 ```js
@@ -188,8 +188,8 @@ Recovery replays pending commits, so sink commit methods must be idempotent.
 A job with staged output or final state left over from an expired final
 checkpoint takes one more checkpoint before it finishes.
 
-Once an attempt fails, it starts no new checkpoint save and no sink
-commit. A save it already started can still land, so the restart waits
+An attempt stops initiating checkpoint saves and sink commits
+as soon as it encounters a fatal error. A save it already started can still land, so the restart waits
 for that save to settle before it loads the latest checkpoint; a slow
 storage delays the restart, and cancelling the job stops the wait. The
 restarted attempt continues the sequence, giving each checkpoint a
@@ -204,10 +204,10 @@ The store writes up to four chunks concurrently and syncs the chunk directory
 before publishing the manifest.
 The store keeps the manifests of the two newest checkpoints, and a copy of
 the newest at `<job>.checkpoint`. Between saves it keeps only content
-digests in memory, no state values.
+digests in memory. State values stay on disk.
 
 Current manifests and savepoints include a SHA-256 integrity digest.
-The reader also accepts older files that lack this digest. Use this release
+The reader also accepts older files written before this digest was introduced. Use this release
 to restore files written in the current format.
 
 When a checkpoint commits sink output, the file store reuses the verified
@@ -261,11 +261,10 @@ enabled together.
 
 When a job restores, the store reads only the newest checkpoint and checks
 every chunk against its SHA-256 digest. If one copy of the newest checkpoint
-is damaged, the store uses another copy of the same checkpoint. If every
-copy is damaged, loading fails instead of restoring an older checkpoint:
-sinks may already have committed the newer checkpoint's output, and sources
-may have acknowledged its positions, so an older checkpoint would replay
-output. Repair or remove the damaged files, or restore from a savepoint.
+is damaged, the store uses another copy of the same checkpoint. If all
+copies are damaged, the store stops recovery to protect committed output.
+Sinks may already have committed the newest checkpoint's output and sources
+may have acknowledged its positions. An older checkpoint would replay it. Repair or remove the damaged files, or restore from a savepoint.
 
 One process at a time saves a job's checkpoints, coordinated through a
 `<job>.checkpoint.save-lock` file. A lock left by a process on the same
@@ -279,9 +278,9 @@ are trusted when they are loaded. See
 
 ### Storage errors
 
-When checkpoint storage fails to load or save, the job, or
-`createSavepoint()`, fails with a `CheckpointStorageError`. It says which
-checkpoint of which job the storage could not load or save:
+The job or `createSavepoint()` reports storage errors as
+`CheckpointStorageError`. Use these fields to identify the job, checkpoint,
+and operation:
 
 - `jobName`: the job name.
 - `operation`: `'load'` or `'save'`.
@@ -292,10 +291,10 @@ checkpoint of which job the storage could not load or save:
   failed, and `'complete'` for the final save.
 - `cause`: the error the storage threw.
 
-A failed save fails the attempt, and the restart strategy restores the
-latest completed checkpoint. Loading a damaged checkpoint file fails with
-`InvalidCheckpointFileError` instead, which names the job and keeps the
-underlying error, when there is one, as its `cause`.
+A save error ends the attempt. The restart strategy restores the latest
+completed checkpoint. For a damaged checkpoint file, the loader reports
+`InvalidCheckpointFileError` with the job name and the underlying error,
+when available, as its `cause`.
 
 ```js
 import {
@@ -328,8 +327,8 @@ try {
 Before the first run, give stateful sources and operators stable IDs
 with `uid()`. The runtime uses those IDs to match saved state to the
 graph on restore. Generated IDs work for an unchanged graph. A sink
-keeps its state under its `stateKey`, or under its name when it has
-none, so renaming a sink without a `stateKey` loses its saved state.
+uses its name as the default state key. Give it a stable `stateKey` before
+the first run to preserve its state across renames.
 
 This example runs a bounded job that totals purchases by customer and
 saves it. It then restores the job with two reduce subtasks and one new

@@ -28,7 +28,7 @@ npm run check
 | `npm run format:check` | Biome formatting of `src/`, `test/`, `type-tests/`, and `scripts/`. |
 | `npm run lint` | Biome's recommended rules, plus `noFloatingPromises` in `src/` (see [Lint rules](#lint-rules)). |
 | `npm run typecheck` | The source, and the API type tests in `type-tests/` against `src/`. |
-| `npm run check:structure` | No value-level import cycles between `src/` modules and no function longer than 150 lines ([`scripts/check-structure.mjs`](scripts/check-structure.mjs)). |
+| `npm run check:structure` | Acyclic value imports between `src/` modules and a 150-line limit per function ([`scripts/check-structure.mjs`](scripts/check-structure.mjs)). |
 | `npm test` | Builds `dist/` and runs `test/**/*.test.mjs`. |
 | `npm run test:coverage` | Runs the test suite with coverage instrumentation and writes `coverage/lcov.info` for optional review. |
 | `npm run check:types` | Compiles the API type tests against the built declaration files, as users import them. |
@@ -116,8 +116,8 @@ The package has three entry points, matching the `exports` in
   `kafkaSink()`) and `src/iceberg/`: sources in `sources.ts`; sinks in
   `sinks.ts`, `sink-wap.ts`, `sink-rows.ts`, and `sink-batches.ts`; commit
   progress in `checkpoint.ts`. Connectors describe the client they need with
-  their own interfaces instead of importing `kafkajs` or
-  `iceberg-typescript`, so those stay optional peer dependencies.
+  their own interfaces. This keeps `kafkajs` and `iceberg-typescript`
+  available as optional peer dependencies.
 
 `npm run check:structure -- --verbose` lists the longest functions, which is
 useful before adding to one.
@@ -173,8 +173,8 @@ useful before adding to one.
   `prepareCheckpoint()` and publish it in `commitCheckpoint()`, which must
   be idempotent because recovery replays it. Give the sink a stable
   `stateKey`.
-- Define the client interface the connector needs instead of importing the
-  client library, and add the library as an optional peer dependency with a
+- Keep the connector independent of the client library by defining a local
+  interface. Add the library as an optional peer dependency with a
   pinned development dependency for tests.
 - Test the connector with in-memory fakes of the client, as
   `test/kafka-connector.test.mjs` does. Add an integration test against the

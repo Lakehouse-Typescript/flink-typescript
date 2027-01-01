@@ -97,8 +97,8 @@ their typed tags with `getSideOutput()`. See
 `WatermarkStrategy` builds bounded-out-of-orderness, monotonous, custom, and
 no-watermark strategies. Add a timestamp assigner or watermark alignment
 configuration when constructing a source. A timestamp assigner receives the
-record and the timestamp it already carries, or `undefined`. Without an
-assigner, `fromSource(source, strategy)` keeps the timestamps the source set,
+record and the timestamp it already carries, or `undefined`. By default,
+`fromSource(source, strategy)` keeps the timestamps the source set,
 such as Kafka record timestamps. See [Build a stream](streams.md),
 [Windows and watermarks](windows.md), and [Parallelism and workers](workers.md).
 

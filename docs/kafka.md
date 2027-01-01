@@ -85,7 +85,7 @@ a savepoint at a new parallelism redistributes the saved next offsets using
 the new ownership. Keep the source UID stable across restores.
 
 The admin client resolves starting offsets before readers open. This includes
-partitions that have yet to emit a record, so their positions are saved in
+partitions awaiting their first record, so their positions are saved in
 checkpoints. The client needs permission to read topic offsets and the group's
 committed offsets. Partitions created while the job runs start at the earliest
 retained offset, whatever `fromBeginning` says. During a fresh start, the source retries temporary group coordinator
@@ -114,22 +114,22 @@ first records arrive.
 
 ### Where reading starts
 
-KafkaJS decides the start position of each partition the consumer has no
-explicit position for:
+For each partition, KafkaJS uses an explicit consumer position first.
+Otherwise, it chooses the starting position as follows.
 
 - If the consumer group already has a committed offset for the partition,
-  KafkaJS resumes from that committed offset. `fromBeginning` is ignored for
-  that partition.
-- Only when the group has no valid committed offset does `fromBeginning`
-  apply: `true` starts at the earliest retained offset, and `false` (the
+  KafkaJS resumes from that committed offset. It takes precedence over
+  `fromBeginning`.
+- For a new partition or an expired offset, KafkaJS uses `fromBeginning`.
+  `true` starts at the earliest retained offset, and `false` (the
   KafkaJS default) starts at the latest offset.
 
 On a fresh start, reuse of an existing `groupId` therefore resumes from the
 group's committed offsets. On recovery, saved checkpoint positions take
 priority for each partition. For a new partition, `kafkaSource()`
 follows the rules above with `fromBeginning` set to `true`.
-With `kafkaParallelSource()`, partitions without a saved position start at the
-earliest retained offset.
+With `kafkaParallelSource()`, the earliest retained offset is the default for
+partitions awaiting their first saved position.
 
 These rules decide only where a partition starts. Once the source has read
 from a partition, it keeps its own position there: after a rebalance or a
@@ -158,11 +158,11 @@ commits in the
 `commitsSucceeded` and `commitsFailed` metrics, and passes each failure to
 `onCommitError(error, { checkpointId, offsets })`.
 
-Without `onCommitError`, or when it throws, the source logs only the first
-failure after a successful commit with `console.warn`, because an unreachable
-broker fails the commit of every checkpoint. When a commit succeeds again, it
-logs how many commits failed in between with `console.info`. Pass
-`onCommitError`, or alert on `commitsFailed`, to see every failure.
+By default, the source logs the first commit error after a successful commit
+with `console.warn`. This keeps logs concise during a broker outage. The next
+successful commit reports the number of intervening errors with `console.info`.
+Set `onCommitError` or alert on `commitsFailed` to see every failure. If the
+callback throws, the source uses the default logging behavior.
 
 ### Rebalances and consumer crashes
 
@@ -170,21 +170,20 @@ Each time the consumer joins its group again, for example after a rebalance,
 KafkaJS forgets the positions it has read to and starts each partition from
 the group's committed offset. The source commits offsets only when a
 checkpoint completes, so that offset trails the records already read. Before
-the first commit there is none, and KafkaJS applies `fromBeginning`: with
-`false` it would skip to the latest offset, past records the source has not
-read yet. The source listens for the `consumer.group_join` event, and seeks
+the first commit, KafkaJS applies `fromBeginning`. With `false` it would
+advance to the latest offset, past unread records. The source listens for the `consumer.group_join` event, and seeks
 each partition it has fetched from to the offset after the last record it
-read. A partition whose first batch arrived but whose records were not read
-yet seeks back to the start of that batch.
+read. If the entire first batch is still unread, the partition seeks back
+to the start of that batch.
 
 KafkaJS `consumer.run()` resolves once the consumer has joined its group.
 KafkaJS reports a later failure, such as a fetch that fails with
 `TOPIC_AUTHORIZATION_FAILED`, only through the `consumer.crash` event. The
 source listens for both events from before `run()` until the source closes:
 
-- If KafkaJS will not restart the consumer (`restart: false`), the source
-  fails with the crash error after the records already read, and the job
-  fails or restarts according to its restart strategy.
+- With `restart: false`, the source reports the crash error after delivering
+  the records already read. The job's restart strategy determines whether
+  the job stops or restarts.
 - If KafkaJS restarts the consumer, the source keeps running. The restarted
   consumer rejoins its group, and the source seeks each partition as after a
   rebalance. Partitions that watermark alignment had paused are paused again.

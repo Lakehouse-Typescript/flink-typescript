@@ -193,7 +193,7 @@ count. The sum of their parallelisms can exceed that count.
 
 A local or remote group checks this when every worker has sent the
 plan it built, before any subtask runs. If an operator or sink has
-more subtasks than the group has slots, the group fails with a
+more subtasks than the group has slots, the group stops and reports a
 `RangeError` that names it, `Operator <name> has parallelism <n>, but
 the worker topology has <slots> slots`, or `Sink <name> ...` for a
 sink. `scheduleExecutionPlan()` throws the same error, so you can check
@@ -282,10 +282,10 @@ either may report first. The group reports the error where the failure
 began, the first one that an exchange carried between workers.
 
 `await cancel(reason)` asks every worker to stop and waits for the local
-processes to exit. A worker that has not
-stopped within `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
+processes to exit. A worker still running
+after `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a
 further `killTimeoutMs`. `completion` then rejects with the reason and
-says that the group did not stop in time. `close(reason)` skips the
+reports the group shutdown timeout. `close(reason)` skips the
 grace period and kills the worker processes at once. Worker processes
 are also killed when the submitting process exits. A separate watchdog
 stops a local worker whose parent disappears, including when the job blocks
@@ -368,9 +368,9 @@ await runRemoteWorkerModule(new URL('./orders-job.mjs', import.meta.url), {
 });
 ```
 
-`runRemoteWorkerModule()` refuses a plaintext connection to a relay
-outside loopback. On a network that already authenticates and encrypts
-traffic, set `allowInsecure: true` to connect without TLS.
+`runRemoteWorkerModule()` requires TLS for relays beyond loopback
+by default. On a network that already authenticates and encrypts
+traffic, set `allowInsecure: true` to allow a plaintext relay connection.
 
 `maxFrameBytes` limits each frame between the relay and a worker to 64 MiB
 by default. Exchanges split record batches to fit, and a single record must
@@ -383,9 +383,9 @@ is decoded. Raise `maxFrameBytes` to send larger individual records.
 A worker tries again when the relay refuses or resets its connection,
 or closes it before assigning the worker, for example while the relay
 is still starting. It waits between attempts, from 50 ms up to 2
-seconds, until `connectTimeoutMs` has passed since the call started. A
-relay that rejects the registration, for example for an unknown worker
-ID or a wrong token, fails the call at once.
+seconds, until `connectTimeoutMs` has passed since the call started. If
+the relay declines registration, for example because of an unknown worker
+ID or a token mismatch, the call reports that error immediately.
 
 Until a connection registers a worker, it holds one of
 `maxUnauthenticatedConnections` waiting slots, `max(16, 2 × worker
@@ -403,8 +403,8 @@ This keeps registration available to active workers and protects
 connections from other addresses. Workers retry when the relay closes a
 waiting connection.
 
-The relay fails the group when a worker has not registered within
-`registrationTimeoutMs`, or when a connected worker sends nothing for
+The relay stops the group if registration takes longer than
+`registrationTimeoutMs`, or if a connected worker stays silent for
 `heartbeatTimeoutMs`. Both sides send a heartbeat every
 `heartbeatIntervalMs` and enable TCP keepalive. Workers take the
 relay's heartbeat settings from `group.endpoint` unless you override
@@ -417,12 +417,12 @@ worker registers, both sides exchange only small JSON messages; the
 relay decodes structured job data only from registered workers.
 Upgrade relays and workers together: a relay rejects a worker on
 another protocol version with an error that names both versions. An
-older relay closes the connection without a reason, so a worker that
-reaches one keeps trying until `connectTimeoutMs` and then fails with
+older relay closes the connection silently, so a worker that
+reaches one retries until `connectTimeoutMs` and then reports
 an error that lists why a relay closes a connection that way, including
 the protocol version the worker requires.
 
-When a relay rejects a registration, for example for a wrong token or
+When registration ends with a token mismatch or
 a missed 5-second registration deadline, the worker's error gives the
 relay's reason. The relay closes displaced connections silently. If
 registration times out, the group error reports how many waiting
@@ -520,5 +520,5 @@ unused chunks is skipped while another host's `.writer-*.lock` marker
 remains.
 
 Give every host that shares the storage its own host name. A lock
-written by an older version, which recorded no host name, is judged as
-if it came from the same host.
+written by an older version with the host name omitted is treated as
+a local lock.

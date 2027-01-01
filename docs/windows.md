@@ -116,8 +116,8 @@ fire and then sends the final end-of-input watermark.
 
 `windowGlobal()` puts an unkeyed stream into one global window. On a keyed
 stream it creates one global window per key. The global window uses the
-`NeverTrigger` default, so it accumulates state through the job without an
-automatic emission point. Choose tumbling, sliding, or session windows for
+`NeverTrigger` default, so it accumulates state throughout the job and
+keeps it in the window. Choose tumbling, sliding, or session windows for
 results emitted at time boundaries.
 
 For a count window, use `keyBy(...).countWindow(size, slide?)`. The slide
@@ -252,7 +252,7 @@ keyed.setParallelism(4).windowTumbling(60_000).process(() => new TotalsWindow())
 one you called it on unchanged, so use the stream it returns.
 
 `reduce()`, `aggregate()`, and count windows emit a copy of their result, so
-an operator downstream can change the record without changing window state.
+downstream operators can change the record while preserving window state.
 Results use the same copy rules as checkpoint state. Class instances
 arrive as plain objects. Use data properties and keep functions in the
 operator.

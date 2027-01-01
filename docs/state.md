@@ -34,7 +34,7 @@ For example, given a `purchases` stream with `customerId` and
 `amount`, compute a running total and track the largest purchase.
 For `sum()`, the first callback selects the amount and the second
 writes the total back to the result record. Numeric streams can call
-`sum()`, `min()`, and `max()` without either callback.
+`sum()`, `min()`, and `max()` directly.
 
 ```ts
 const totals = purchases.keyBy((purchase) => purchase.customerId)
@@ -132,8 +132,8 @@ Both timers then fire and read the current total of 46.
   collection per key.
 - For deadlines based on the job's clock, call
   `context.timerService().registerProcessingTimeTimer(timestamp)`.
-  When a bounded input ends, processing-time timers that have not fired
-  are dropped, while the final watermark fires every event-time timer.
+  When a bounded input ends, the runtime clears pending processing-time timers
+  and the final watermark fires every event-time timer.
   Use event-time timers for output a bounded job must produce.
 - Enable [checkpointing](checkpoints.md) to save state and pending
   timers for recovery.
@@ -222,7 +222,7 @@ The stream decides what the state handles hold:
 - After `keyBy()`, the runtime context is a `KeyedRuntimeContext`. Each
   handle reads and writes the state of the current record's key, as in a
   keyed process function. On savepoint rescale, the state moves with its
-  key. Keyed rich functions have no union list state and no
+  key. Use an unkeyed stream for union list state and the
   `rescaleState()` hook.
 - On an unkeyed stream, the runtime context is an
   `OperatorRuntimeContext`. Its handles hold operator state, which all
@@ -307,7 +307,7 @@ a state backend.
 Memory use varies with checkpoint activity.
 
 - **Between checkpoints:** an index of the keys that have state and the names
-  of their states, but no state values. After a checkpoint is stored, the
+  of their states. Values stay on disk. After a checkpoint is stored, the
   checkpoint coordinator and `FileCheckpointStorage` release the state they
   wrote and keep only state keys and content digests. The exception is state
   of finished tasks, which the coordinator keeps to carry into later
@@ -325,9 +325,8 @@ Memory use varies with checkpoint activity.
   one at a time.
 
 The execution runtime scopes files by job, operator, worker, and subtask, then
-removes the execution directory after the job ends. If a process exits without
-cleaning up, for example because it was killed, the next backend that starts
-in the same directory removes the execution directories whose owning process
-is no longer running. Each live operator needs its own scope: opening a scope
+removes the execution directory after the job ends. After an abrupt process
+exit, the next backend that starts in the same directory clears execution
+directories belonging to terminated processes. Each live operator needs its own scope: opening a scope
 that is already open invalidates the earlier store, and using that store
 throws. Checkpoint storage controls recovery across process restarts.

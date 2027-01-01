@@ -89,7 +89,7 @@ leaders.toChangelogStream().sinkTo(collectSink());
 await env.execute('leaders');
 ```
 
-Without `fetch`, a global sort emits rows when the input ends. With `fetch`,
+A global sort emits rows at the end of the input by default. With `fetch`,
 the table maintains a streaming Top-N. A declared event-time column can also
 emit ordered append-only rows as watermarks advance. See
 [SQL ordering and limits](#sql-ordering-and-limits) for the shared behavior.
@@ -99,9 +99,10 @@ emit ordered append-only rows as watermarks advance. See
 Use `aggregate()` to group rows and maintain `count`, `sum`, `avg`, `min`,
 `max`, `sum0`, `first_value`, `last_value`, `stddev_pop`, `stddev_samp`,
 `var_pop`, `var_samp`, `percentile`, `collect`, `array_agg`, `listagg`,
-`json_arrayagg`, or `json_objectagg` columns. `sum0` returns zero when a group
-has no non-null values. An empty result is `0` for number columns; BigInt
-columns return `number | bigint` because empty input carries no runtime type.
+`json_arrayagg`, or `json_objectagg` columns. `sum0` returns zero for empty groups and
+groups containing only nulls. An empty result is `0` for number columns.
+BigInt columns return `number | bigint` because the runtime infers the
+numeric type from the values it receives.
 `collect` returns a native `Map` from each non-null value to its multiplicity;
 with `distinct: true`, each value has a count of one.
 `array_agg` returns a native JavaScript array, preserves `NULL` values by
@@ -170,9 +171,9 @@ Filters and projections also work on updating tables. A group emits a delete
 when its last row is removed. The global group starts with an insert even for
 empty input and remains present after all rows are removed.
 
-`count` without a column counts rows. With a column, it counts non-null
+Pass `count` alone to count rows. With a column, it counts non-null
 values. `sum`, `avg`, `min`, `max`, and the variance aggregates ignore null
-and missing values and return null when no values remain. `array_agg` follows
+and missing values and return null for an empty set of values. `array_agg` follows
 its NULL policy and returns null when its result array is empty. `listagg`
 ignores null strings and returns null when its result is empty. `sum` and
 `avg` accept finite numbers or bigints of one type per group. `avg` returns a
@@ -197,7 +198,7 @@ Restored groups check their definition when accessed.
 Register a stream or table as a temporary view with
 `createTemporaryView()`. `sqlQuery()` accepts `SELECT` with optional column
 aliases, `WHERE`, `GROUP BY`, and `HAVING` clauses. Use `FROM` to read a view.
-Without `FROM`, the query starts with one row. For example,
+Omit `FROM` to start the query with one row. For example,
 `SELECT 'ready' AS status` produces one row, and `SELECT 1 AS n WHERE FALSE`
 produces none. These queries also work in set operations and subquery predicates.
 Projection supports `*`, named columns, `COUNT`, `SUM`, `AVG`, `STDDEV_POP`,
@@ -216,7 +217,7 @@ Predicates can also appear in projections.
 
 Declare numeric types when a column can contain whole-number floating-point
 values. The declaration carries through arithmetic, aggregates, and derived
-tables. Without a declaration, numeric types are inferred from the values.
+tables. By default, the values determine the numeric types.
 
 ```ts
 tables.createTemporaryView('Measurements', measurements, {
@@ -373,7 +374,7 @@ sorts numeric, datetime, character, and binary elements in ascending order by
 default, with SQL `NULL` values first. Set `ascending_order` to reverse the
 direction; `null_first` independently chooses the position of SQL `NULL`
 values. `ARRAY_MIN` and `ARRAY_MAX` ignore SQL `NULL` elements and return SQL
-`NULL` when no non-NULL element is present. `ARRAY_JOIN` joins string elements
+`NULL` for empty arrays and arrays of SQL `NULL` values. `ARRAY_JOIN` joins string elements
 with a delimiter, omits SQL `NULL` elements by default, and accepts an optional
 replacement string for them.
 `MAP_KEYS`, `MAP_VALUES`, and `MAP_ENTRIES` return arrays in map iteration
@@ -390,13 +391,13 @@ position and use the last value.
 Regex functions accept common Java pattern syntax, including grouping,
 alternation, character classes, quantifiers, Unicode categories,
 quoted literals with `\Q...\E`, and leading `(?i)`, `(?m)`, and `(?s)` flags.
-Simple literal lookarounds and word boundaries are also supported. General
-lookarounds and backreferences are outside the supported pattern syntax.
+Use simple literal lookarounds and word boundaries in SQL. For general
+lookarounds or backreferences, preprocess the text in your application.
 As in Java, use `(?s)` for `.` to include line terminators (`\n`, `\r`,
 U+0085, U+2028, or U+2029). The `\s` class matches only the ASCII
-whitespace characters space, `\t`, `\n`, `\x0B`, `\f`, and `\r`. Unlike
-Java, `$` without `(?m)` matches only at the very end of the input, not also
-before a final line terminator, and `^` and `$` with `(?m)` recognize only
+whitespace characters space, `\t`, `\n`, `\x0B`, `\f`, and `\r`. By default,
+`$` matches the very end of the input, after any final line terminator.
+Java also matches before that terminator. With `(?m)`, `^` and `$` recognize only
 `\n`. For text with `\r\n` line endings, match the `\r` yourself, as in
 `(?m)^key=(.*?)\r?$`. A character class can contain another class, such as
 `[a[bc]]`. Use a single explicit character set in place of class
@@ -410,9 +411,9 @@ Group 0 selects the complete match and positive indexes select capture groups.
 pattern returns an empty array, while an index beyond the available groups
 returns SQL `NULL`.
 `REGEXP_INSTR` returns the 1-based UTF-16 position of the first match, or 0
-when no match exists. `REGEXP_SUBSTR` returns the first matched substring.
+for an unmatched pattern. `REGEXP_SUBSTR` returns the first matched substring.
 `REGEXP_REPLACE` replaces every match and inserts the replacement text
-literally; `$` and `\` have no special meaning. Invalid dynamic patterns
+literally, including `$` and `\`. Invalid dynamic patterns
 return SQL `NULL` for regex functions other than `REGEXP`. `REGEXP`,
 `REGEXP_EXTRACT`, and `REGEXP_REPLACE` validate literal patterns when the
 query is parsed.
@@ -434,13 +435,13 @@ compact JSON object text, sorts its keys, and writes null values as JSON
 `VALUE`, a comma, or a colon can separate each key and value. Strings are
 escaped as JSON strings, while nested `JSON_ARRAY` and `JSON_OBJECT` calls
 remain JSON values.
-Use `JSON(text)` as a value in `JSON_ARRAY` or `JSON_OBJECT` to include parsed
-JSON text without quoting it. It reads the first JSON value, writes compact
+Use `JSON(text)` as a value in `JSON_ARRAY` or `JSON_OBJECT` to embed a parsed
+JSON value directly. It reads the first JSON value, writes compact
 JSON with object keys sorted, and maps empty or whitespace-only text to SQL
 `NULL`; the text `null` remains JSON `null`.
 `JSON_EXISTS(json_value, path [TRUE | FALSE | UNKNOWN | ERROR ON ERROR])`
 checks whether a JSON path finds a non-null value; JSON `null` counts as
-missing. A wildcard or filter that matches no values returns `TRUE`. Paths
+missing. An empty wildcard or filter result returns `TRUE`. Paths
 start at `$` and support object properties, array indexes, property and index
 unions, slices, wildcards, and recursive descent (such as `$..price`). Filter
 predicates can select values such as `$.items[?(@.price < 10)]`; they support
@@ -449,8 +450,8 @@ regular expressions, and the `&&`, `||`, and `!` operators. Tail functions
 include `avg()`, `stddev()`, `sum()`, `min()`, `max()`, `concat(x)`,
 `length()`/`size()`, `append(x)`, `keys()`, `first()`, `last()`, and `index(n)`.
 `JSON_VALUE` and `JSON_QUERY` use the same path selectors and tail functions.
-Prefix a path with `lax` or `strict` to choose its mode; paths without a prefix
-use strict mode. In lax mode, invalid JSON input and
+Prefix a path with `lax` or `strict` to choose its mode.
+Unprefixed paths use strict mode. In lax mode, invalid JSON input and
 missing property or index matches return false. The default is `FALSE ON
 ERROR`; `UNKNOWN ON ERROR` returns SQL `NULL`, and `ERROR ON ERROR` raises a
 `TableQueryError` for errors. A SQL `NULL` input returns SQL `NULL`. Only the
@@ -538,7 +539,7 @@ format, using `+` for spaces. `URL_DECODE(str)` changes `+` to a space and
 decodes percent escapes as UTF-8; invalid UTF-8 bytes become U+FFFD, and
 malformed percent escapes return SQL `NULL`.
 `TO_BASE64(value)` encodes a string's UTF-8 bytes or a `Uint8Array` with the
-standard Base64 alphabet, padding, and no line breaks. `FROM_BASE64(str)`
+standard Base64 alphabet and padding on a single line. `FROM_BASE64(str)`
 decodes standard Base64 into UTF-8 text; invalid UTF-8 bytes become U+FFFD.
 Padding may be omitted, while whitespace, URL-safe characters, or malformed
 padding produce a query error. Null arguments return SQL `NULL`.
@@ -546,8 +547,8 @@ padding produce a query error. Null arguments return SQL `NULL`.
 input adds a zero byte before the decoded pairs, and invalid characters return
 SQL `NULL`.
 `ELT(index, expr, ...)` returns the expression at the 1-based index. A null or
-out-of-range index returns SQL `NULL`; null values in unselected expressions do
-not change the selected result.
+out-of-range index returns SQL `NULL`. The chosen expression determines the
+result, even if other expressions are null.
 `JSON_QUOTE(str)` wraps the string in double quotes and escapes double quotes,
 backslashes, slashes, and common control characters. Non-ASCII characters use
 `\u` escapes. `JSON_UNQUOTE(str)` removes the quotes and decodes escapes from a
@@ -720,7 +721,7 @@ aggregations. An empty global aggregation returns `[]` or `{}` respectively.
 Duplicate `JSON_OBJECTAGG` keys raise a `TableQueryError`.
 
 `ARRAY_AGG([ALL | DISTINCT] expression [RESPECT NULLS | IGNORE NULLS])`
-returns a native array of values and returns `NULL` when no values remain. It
+returns a native array of values, or `NULL` for an empty result. It
 defaults to `ALL` and `RESPECT NULLS`; use `DISTINCT` for one copy of each
 value, or `IGNORE NULLS` to skip SQL `NULL` values. The input stream controls
 array order. It supports `FILTER (WHERE ...)` and grouped, windowed, and `OVER`
@@ -733,7 +734,7 @@ retain occurrences for retractions. Keep the input change mode stable when
 restoring an `ARRAY_AGG(DISTINCT ...)` savepoint.
 
 `LISTAGG(expression [, separator])` joins non-null string values with the
-separator and returns `NULL` when no values remain. The separator defaults to
+separator and returns `NULL` for an empty result. The separator defaults to
 `,` and is placed between values. SQL accepts a separator expression; typed
 `aggregate()` accepts a fixed `separator` or a `separatorColumn`. Both forms
 follow the order rows reach each group and support `FILTER (WHERE ...)` in
@@ -765,8 +766,8 @@ options to configure the distinct operator and restore its state.
 
 For example, `SELECT region, SUM(amount) AS total FROM Orders GROUP BY region`
 returns an updating table. Select grouped columns alongside aggregates and use
-`toChangelogStream()` to consume the result. Without `GROUP BY`, aggregates
-operate on the global group.
+`toChangelogStream()` to consume the result. Omit `GROUP BY` to
+aggregate over the global group.
 
 Use `GROUPING SETS` to compute several groupings in one query. `ROLLUP` adds
 each prefix and the global group, while `CUBE` includes every combination.
@@ -904,7 +905,7 @@ Dates can also be used as grouping keys and with `MIN` and `MAX`.
 
 Decimal casts and decimal arithmetic return `SqlDecimal` values. Each value
 contains an integer `unscaled` coefficient, a `scale`, and a `precision`.
-Use `formatSqlDecimal` to display the value without losing precision.
+Use `formatSqlDecimal` to display the value at full precision.
 
 ```ts
 import { formatSqlDecimal, sqlDecimal } from "flink-typescript";
@@ -923,8 +924,8 @@ For JSON responses, format decimal values as strings before serialization.
 Use `EXISTS` and `NOT EXISTS` to filter rows by the presence of matching
 records. `IN` and `NOT IN` compare a value with the single projected column
 of a subquery. Correlated predicates can reference the outer view by its
-qualified name. A simple `EXISTS` uses row presence without evaluating its
-selected expressions.
+qualified name. A simple `EXISTS` checks row presence alone and skips evaluation
+of the selected expressions.
 
 ```sql
 SELECT o.orderId
@@ -941,13 +942,13 @@ including when the subquery is empty. Literal lists such as `status IN ('paid',
 Scalar subqueries can be used in predicates and projections, including
 aggregate inputs. For example, `amount > (SELECT AVG(amount) FROM Orders)`
 compares an amount with the global average. A scalar subquery returns null
-when it has no rows and raises a query error when it has more than one row.
+for an empty result and raises a query error for multiple rows.
 
 Subqueries can join registered views using the same inner and outer equi-joins
 as ordinary queries. Qualify columns that appear in more than one view.
 They can also group rows and use aggregates in the projection or `HAVING`.
-An aggregate without `GROUP BY` produces one row even when no input rows
-match. In that row, `COUNT(*)` is zero and `SUM`, `AVG`, `MIN`, and `MAX`
+A global aggregate (with `GROUP BY` omitted) produces one row even for
+empty input. In that row, `COUNT(*)` is zero and `SUM`, `AVG`, `MIN`, and `MAX`
 are null.
 
 Subqueries also accept `ORDER BY`, `OFFSET`, `FETCH`, and `LIMIT`.
@@ -993,8 +994,9 @@ WHERE EXISTS (
 
 Set `subquery: { uid: 'order-exists', parallelism: 2 }` for keyed correlated
 subqueries. Each predicate uses the supplied UID with an index suffix beginning
-at `/0`. Predicates without an extracted equality key and nested predicates
-partition outer rows by value and broadcast inner changes to each subtask.
+at `/0`. For nested predicates, and whenever the planner extracts zero equality
+keys, the runtime partitions outer rows by value and broadcasts inner
+changes to each subtask.
 Set `parallelism` to distribute the outer rows. The default is 1.
 Each subtask retains the inner rows needed to evaluate its predicates.
 Nested predicates use equality indexes when their key columns share a SQL
@@ -1064,8 +1066,8 @@ With a limit, the query maintains a streaming Top-N and exposes changes through
 their arrival order can differ from the final sort order. Updating inputs retain
 the candidates needed to replace retracted rows.
 
-Without a limit, global ordering buffers the current rows until the input ends,
-then emits them in order. Use `toDataStream()` to consume that finite result.
+Omit the limit to buffer the current rows until input ends,
+then emit them in order. Use `toDataStream()` to consume that finite result.
 The operator holds watermarks until it emits the sorted rows. Global ordering
 runs at parallelism 1. Set `order: { uid: 'score-order' }` in the query options
 to identify its checkpointed state.
@@ -1163,7 +1165,7 @@ Use `ROW_NUMBER()` with `QUALIFY` to keep the first N rows in each
 partition. The result is a changelog as rows enter, move within, or leave
 the ranking. Add a tie-breaker to `ORDER BY` when the order must be repeatable.
 
-Use `RANK()` to keep ties at the boundary. Ranks have gaps after ties.
+Use `RANK()` to keep ties at the boundary. The next rank advances by the size of the tied group.
 `DENSE_RANK()` numbers distinct ordering values consecutively, so the
 first N ranks can include several rows each.
 
@@ -1198,11 +1200,11 @@ QUALIFY score_rank <= 3 AND player_number >= 2 AND score IS NOT NULL
 Simple rank bounds use the bounded ranking operator. General qualifiers and
 multiple rankings maintain the rows needed to evaluate each window.
 Use `SELECT *, ROW_NUMBER() OVER (...) AS rn` to include all input columns.
-Use `toChangelogStream()` to consume the result. Without a projected rank,
-the query emits changes only when rows enter or leave the top set.
+Use `toChangelogStream()` to consume the result. Omit the rank from the projection
+to emit changes only when rows enter or leave the top set.
 
-Ranking functions can also be projected without `QUALIFY`. The result
-maintains ranks for every row in each partition as the input changes.
+Omit `QUALIFY` to keep a running rank for every row in each partition as
+the input changes.
 For window relations partitioned by both window bounds, the final ranks
 are emitted when the window closes.
 
@@ -1332,7 +1334,7 @@ queries support `WHERE`, `HAVING`, and the same aggregate functions as grouped
 queries. They also consume changelog tables. Session retractions can split a
 session before it closes. The output is append-only.
 
-For append-only fixed windows without a `WHERE` clause, aggregates over input
+For append-only fixed windows with `WHERE` omitted, aggregates over input
 columns update their accumulators as records arrive. This keeps window state
 small for counts, sums, averages, and extrema.
 
@@ -1369,13 +1371,13 @@ const enriched = tables.sqlQuery(`
 ```
 
 An inner join emits rows with a matching version. A left join also emits rows
-with null values for the version when no version matches. The `ON` equality
+with null version fields for unmatched rows. The `ON` equality
 must cover the versioned view's primary key. Consecutive temporal joins can
 share the probe's event-time column, including across `UNNEST` operations.
 Regular joins materialize their time columns, so a later temporal join needs
 a new probe view with an explicitly declared event-time column. A versioned
-side's time column is materialized in the join result. A null probe time produces
-no match and is retained by a left join.
+side's time column is materialized in the join result. A left join retains a null probe
+time as an unmatched row.
 
 Versioned views can use deterministic SQL filters on primary-key columns.
 Place conditions on versioned values in the join's `ON` clause so they apply
@@ -1442,7 +1444,7 @@ An optional `matches(left, right)` condition filters pairs with equal keys.
 Set `nullSafeKeys` to a boolean array to match nulls in selected key positions.
 For example, `[true, false]` matches nulls in the first component of a
 two-part key and uses ordinary equality in the second.
-Outer joins retain rows that have no matches under the full condition. Keep
+Outer joins retain rows unmatched by the full condition. Keep
 the join definition and conditions stable when restoring the UID.
 
 SQL supports chained inner, left, right, and full equi-joins between registered
@@ -1471,7 +1473,7 @@ so unmatched rows can include its fields with null values.
 `HAVING` filters groups using grouping columns and aggregate expressions.
 For example, `SELECT region FROM Orders GROUP BY region HAVING SUM(amount) > 50`
 emits a change as each region crosses the threshold. Aggregate expressions in
-`HAVING` can be independent of the selected columns. Without `GROUP BY`,
+`HAVING` can be independent of the selected columns. When `GROUP BY` is omitted,
 `HAVING` operates on the global group. Conditions use the same comparisons and
 null rules as `WHERE`.
 
@@ -1508,7 +1510,7 @@ console.log(orderRecords.map((record) => record.value));
 [ { customer: 'b', amount: 34 } ]
 ```
 
-View names are resolved without case sensitivity. Column identifiers match
+View names use case-insensitive matching. Column identifiers match
 the row's own property names, and SQL comparisons follow SQL null filtering
 rules, described [below](#comparisons). Use `from(name)` to build more Table
 API operations from a registered view, then attach the result to a DataStream
@@ -1527,7 +1529,7 @@ consistently:
 
 | Operands | How they compare |
 | --- | --- |
-| Numbers, as `number` or `bigint` | By value, exactly even when one is a `number` and the other a `bigint`. `-0` equals `0`. As in IEEE 754, NaN equals no number, itself included, and is neither less nor greater than any: `<>` is true for it and every other operator false. |
+| Numbers, as `number` or `bigint` | By value, exactly even when one is a `number` and the other a `bigint`. `-0` equals `0`. Comparisons involving NaN follow IEEE 754, even for two NaN values. `<>` returns true and every other comparison returns false. |
 | Strings | By UTF-16 code units, like JavaScript's `<`. |
 | Booleans | `FALSE` sorts before `TRUE`. |
 | Dates | By epoch milliseconds, including values produced by `DATE` and `TIMESTAMP` casts. |
@@ -1599,10 +1601,10 @@ console.log(noteRecords.map((record) => record.value));
 [ { id: 2, note: null } ]
 ```
 
-Without a schema, a misspelled column also reads as NULL. To catch typos, pass
+By default, a misspelled column also reads as NULL. To catch typos, pass
 the view's columns when you register it. `sqlQuery()` then throws a
 `TableQueryError` with the column's position for any column outside the
-schema, before the job runs. Declared columns that a row lacks still read as
+schema, before the job runs. Declared columns absent from a row still read as
 NULL. Given an `orders` DataStream from the same environment:
 
 ```ts

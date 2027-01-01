@@ -105,7 +105,7 @@ so all copies agree on the value for each key when parallelism changes.
 An interval join matches records with the same key when the right
 timestamp falls within a range relative to the left timestamp. This
 example matches customer updates from five seconds before a purchase up
-to, but excluding, two seconds after it.
+to an exclusive upper bound of two seconds after it.
 
 ```ts
 import { StreamExecutionEnvironment, WatermarkStrategy } from 'flink-typescript';

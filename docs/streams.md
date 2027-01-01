@@ -58,8 +58,9 @@ Pass a factory to open fresh input on each execution attempt. Its
 `SourceContext` includes the job name, cancellation signal, and subtask
 information when available. A one-shot input, such as a generator object
 passed to `fromAsyncIterable()` or `fromCollection()`, can be read only
-once. If a restart or a second `execute()` would read it again, the job
-fails with an error that names the fix instead of finishing without records. A slow sink can make upstream stages wait.
+once. On a second read, the job stops and explains how to supply fresh
+input for the restart or next `execute()`. Upstream stages wait for a slow
+sink to catch up.
 When a job fails or is cancelled, it waits up to five seconds for sources
 to close (their `finally` blocks) before it settles or restarts. A source
 whose pending read ignores the cancellation signal keeps closing in the
@@ -102,7 +103,7 @@ checkpoint reach Flink operators. For a live input, use the default source with 
 
 When several operators read the same stream, every branch receives the
 same record objects: within a process, the runtime passes records
-between operators without copying them. A function that changes its
+between operators by reference. A function that changes its
 input therefore changes what every other branch sees. A keyed
 `reduce()` keeps a key's first record object as its running value, so
 a change can also affect later totals. Apache Flink gives each branch
@@ -185,8 +186,8 @@ it changes depends on the stream you call it on:
 | `DataStreamSink` | Sets the number of sink writers. Only a sink factory can run more than one; otherwise it throws `Sink <name> requires a writer factory for parallelism above one`. |
 
 A keyed or time-window stream carries its parallelism in its type, so a
-window function given as a single object, rather than a factory, is
-accepted only at parallelism 1. Use the stream that `setParallelism()`
+single window function object works at parallelism 1. Pass a factory for
+higher parallelism. Use the stream that `setParallelism()`
 returns: here the map runs as two subtasks, and only the second
 reduction runs as three.
 
@@ -220,15 +221,15 @@ Parallel totals 3
 
 Most operators start at parallelism 1 and take a new one from
 `setParallelism()` on the stream they return, including the two-input
-operators of `connect()`, window joins, and interval joins. These
-operators instead get their parallelism when they are created:
+operators of `connect()`, window joins, and interval joins. The following
+operators get their parallelism when they are created.
 
 - Operators created from a `KeyedStream`, such as `reduce()` and the
   other rolling aggregations, `map()`, `flatMap()`, `filter()`, the rich
   functions, `process()`, `asyncWait()`, `assignTimestamps()`, and keyed
   time and count windows. They run at the parallelism of the keyed or
   window stream, so set it there first.
-- Windows over a `DataStream` without `keyBy()`, and `DataStream.match()`,
+- Windows over an unkeyed `DataStream`, and `DataStream.match()`,
   at parallelism 1.
 - `union()` and `getSideOutput()`, at parallelism 1.
 - Single-reader sources, such as `fromAsyncIterable()` and the
@@ -302,7 +303,7 @@ customer-2
   retries after the first request. Use
   `exponentialBackoffAsyncRetryStrategy()` for a growing retry delay.
 - When bounded input ends, an already scheduled retry runs immediately.
-  Requests still in flight finish without starting further retries.
+  Requests still in flight finish on their current attempt.
 - Choose replay-safe calls for requests with side effects. Checkpoints
   capture in-flight input and managed async function state, and recovery
   reissues pending requests before reading new input.
@@ -359,15 +360,15 @@ Checkpoints keep each split with exactly one owner:
   enumerator. This happens before any reader snapshot for that checkpoint.
 - A reader receives assignments, `signalNoMoreSplits()`, and custom events
   sent after that enumerator snapshot only after the reader's own snapshot.
-  For a reader that has not reached the checkpoint yet, these calls resolve
+  For a reader approaching the checkpoint, these calls resolve
   when the runtime queues the action.
 - The checkpoint stores assignments that were sent before the enumerator
-  snapshot but that the reader had not applied when it took its snapshot.
+  snapshot and were still pending at the reader’s snapshot.
 
 On restore, the runtime calls the enumerator's optional
 `addSplitsBack(splits, subtaskIndex)` method before `start()`. The splits are
 those stored assignments, grouped by the reader they were sent to. Add them
-back to pending work. If the enumerator has no `addSplitsBack()`, the runtime
+back to pending work. If the enumerator omits `addSplitsBack()`, the runtime
 assigns the splits to the same reader again before `start()`.
 
 On rescale, saved split states are assigned round-robin unless the source

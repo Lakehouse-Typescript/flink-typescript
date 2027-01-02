@@ -135,6 +135,9 @@ export function eventTimeSortTable(
 					};
 			// Older checkpoints store entries in arrival order.
 			if (restored) {
+				// End of input closes only the previous run.
+				if (state.watermark === Number.POSITIVE_INFINITY)
+					state.watermark = Number.NEGATIVE_INFINITY;
 				for (
 					let index = Math.floor(state.entries.length / 2) - 1;
 					index >= 0;

@@ -251,6 +251,8 @@ export interface SourceContext {
 	) => import("./managed-state.js").StateValueStorage;
 	/** @internal Runtime routing for watermark alignment controls on source splits. */
 	readonly sourceReaderControl?: SourceReaderControlRuntime;
+	/** @internal Abort the attempt on asynchronous reader delivery failure. */
+	readonly failSource?: (error: unknown) => void;
 }
 
 /**

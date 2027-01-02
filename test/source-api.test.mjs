@@ -522,3 +522,47 @@ test("split source readers accept async iterable output and report missing align
 		/must implement pauseOrResumeSplits/u,
 	);
 });
+
+test("held assignment failures reach completion without another barrier", async () => {
+	let coordinator;
+	const failure = new Error("split rejected");
+	const source = toParallelCheckpointableSource({
+		createEnumerator: () => ({
+			start(c) {
+				coordinator = c;
+			},
+			snapshotState() {
+				return {};
+			},
+		}),
+		createReader: () => ({
+			restoreState() {},
+			read() {
+				return [];
+			},
+			snapshotState() {
+				return [];
+			},
+			async addSplits() {
+				throw failure;
+			},
+			notifyNoMoreSplits() {},
+		}),
+	});
+	const failures = [];
+	const ctx = context({
+		checkpointingEnabled: true,
+		failSource: (error) => failures.push(error),
+	});
+	const [first, second] = await source.createSubtaskSources(2, ctx, [
+		undefined,
+		undefined,
+	]);
+	await first.snapshotState(ctx, 1n);
+	await coordinator.assignSplit(1, { id: "held" });
+	await coordinator.signalNoMoreSplits(1);
+	await second.snapshotState(ctx, 1n);
+	await first.close(ctx);
+	await assert.rejects(second.close(ctx), (error) => error === failure);
+	assert.deepEqual(failures, [failure]);
+});

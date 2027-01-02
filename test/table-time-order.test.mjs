@@ -385,3 +385,44 @@ test("event time ordering forwards watermarks to downstream SQL windows", async 
 		],
 	);
 });
+
+test("terminal ordering checkpoints reopen event time for later input", async () => {
+	const { eventTimeSortTable } = await import(
+		"../dist/stream/table-time-order.js"
+	);
+	let transform;
+	const environment = {
+		addTransform(_id, _name, fn) {
+			transform = fn;
+			return 3;
+		},
+		stream() {},
+	};
+	eventTimeSortTable(
+		{ environment, nodeId: 2 },
+		[{ column: "t", descending: false, nullsFirst: true }],
+		0,
+		undefined,
+	);
+	const row = (t) => ({ value: { kind: "insert", row: { t } }, timestamp: t });
+	const barrier = {
+		kind: "checkpoint",
+		checkpointId: 1n,
+		isTerminal: true,
+		states: new Map(),
+	};
+	const first = await Array.fromAsync(
+		transform([row(1), barrier], { restoredState: new Map() }),
+	);
+	const restoredState = first.at(-1).states;
+	const output = await Array.fromAsync(
+		transform([row(20), row(10), { kind: "watermark", timestamp: 20 }], {
+			restoredState,
+		}),
+	);
+	assert.deepEqual(
+		output.map((e) => e.value?.t ?? e.timestamp),
+		[10, 20, 20, Infinity],
+	);
+	assert.equal(restoredState.get("operator:3").watermark, Infinity);
+});

@@ -771,6 +771,12 @@ export class ExecutionAttempt {
 			signal: this.controller.signal,
 			...(workerRuntime && { workerRuntime }),
 			sourceReaderControl,
+			failSource: (error) => {
+				if (this.controller.signal.aborted) return;
+				this.hasPrimaryFailure = true;
+				this.primaryFailure = error;
+				this.controller.abort(error);
+			},
 			restoredState,
 			metricGroup: metricRegistry.rootGroup,
 			...(stateBackend && {

@@ -1060,8 +1060,10 @@ OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY
 
 `LIMIT 3` is also available. Use `LIMIT 3 OFFSET 2` to skip two rows before
 applying the limit.
-Ascending keys place nulls last and descending keys place them first by
+Ascending keys place nulls first and descending keys place them last by
 default. Add a tie-breaker for repeatable results.
+To preserve earlier ordering when restoring existing rankings, specify
+`ASC NULLS LAST` or `DESC NULLS FIRST` explicitly.
 
 With a limit, the query maintains a streaming Top-N and exposes changes through
 `toChangelogStream()`. The emitted changes describe the current selection;
@@ -1211,7 +1213,7 @@ For window relations partitioned by both window bounds, the final ranks
 are emitted when the window closes.
 
 Sort keys accept numbers, bigints, dates, strings, and booleans. Nulls sort
-last for ascending keys and first for descending keys by default. Specify
+first for ascending keys and last for descending keys by default. Specify
 `NULLS FIRST` or `NULLS LAST` to choose their position. Equal sort keys retain
 their arrival order within a partition.
 

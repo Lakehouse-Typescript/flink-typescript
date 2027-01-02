@@ -556,9 +556,11 @@ function assertPublishedWapWriterSet(
 		);
 	let ancestry: readonly IcebergSnapshotMetadata[];
 	try {
+		// The writer checks below prove the batch even if its predecessor expired.
 		ancestry = readAncestry(
-			!context.hasPendingCheckpointCommit &&
-				settings.allowFreshStartWithIncompleteHistory,
+			previous !== undefined ||
+				(!context.hasPendingCheckpointCommit &&
+					settings.allowFreshStartWithIncompleteHistory),
 		);
 	} catch (error) {
 		if (

@@ -1,3 +1,4 @@
+import { tableOrderSpec } from "../dist/stream/table-order-options.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { sortTable } from "../dist/stream/table-order.js";
@@ -40,6 +41,8 @@ test("global ordering resolves aliases, positions, hidden columns and null place
 		{ columns: ["id", "score"] },
 	);
 	const cases = [
+		["SELECT id FROM T ORDER BY score, id", ["a", "c", "b", "d"]],
+		["SELECT id FROM T ORDER BY score DESC, id", ["b", "d", "c", "a"]],
 		[
 			"SELECT * FROM T ORDER BY score DESC NULLS LAST, id",
 			["b", "d", "c", "a"],
@@ -328,7 +331,7 @@ test("ordering evaluates expressions and aggregates without exposing sort column
 		{ columns: ["id", "score"] },
 	);
 	const cases = [
-		["SELECT id FROM T ORDER BY score * -1, id", ["a", "b", "c"]],
+		["SELECT id FROM T ORDER BY score * -1, id", ["c", "a", "b"]],
 		[
 			"SELECT id AS name, score FROM T ORDER BY COALESCE(score, 0) DESC, name",
 			["a", "b", "c"],
@@ -347,7 +350,7 @@ test("ordering evaluates expressions and aggregates without exposing sort column
 		],
 		[
 			"SELECT id, SUM(score) AS s FROM T GROUP BY id ORDER BY SUM(score) * -1, id",
-			["a", "b", "c"],
+			["c", "a", "b"],
 		],
 		["SELECT 2 AS n UNION ALL SELECT 1 ORDER BY n + 1 DESC", [2, 1]],
 		[
@@ -413,4 +416,19 @@ test("global ordering rejects invalid retractions and parallelism", async () => 
 		.toDataStream()
 		.sinkTo(collectSink());
 	await assert.rejects(updating.execute(), /missing sorted row/u);
+});
+
+test("ordering options use Flink defaults and respect explicit placement", () => {
+	const { orderBy } = tableOrderSpec({
+		by: [
+			{ column: "a" },
+			{ column: "b", direction: "desc" },
+			{ column: "c", nulls: "last" },
+			{ column: "d", direction: "desc", nulls: "first" },
+		],
+	});
+	assert.deepEqual(
+		orderBy.map((key) => key.nullsFirst),
+		[true, false, false, true],
+	);
 });

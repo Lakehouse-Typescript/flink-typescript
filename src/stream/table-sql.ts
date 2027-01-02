@@ -4170,7 +4170,7 @@ function parseSubqueryOrder(
 			);
 			const descending = cursor.consumeKeyword("DESC");
 			if (!descending) cursor.consumeKeyword("ASC");
-			let nullsFirst = descending;
+			let nullsFirst = !descending;
 			if (cursor.consumeKeyword("NULLS")) {
 				if (cursor.consumeKeyword("FIRST")) nullsFirst = true;
 				else if (cursor.consumeKeyword("LAST")) nullsFirst = false;
@@ -5282,7 +5282,7 @@ function parseOverWindow(cursor: SqlCursor): SqlOverWindow {
 		const name = column();
 		const descending = cursor.consumeKeyword("DESC");
 		if (!descending) cursor.consumeKeyword("ASC");
-		let nullsFirst = descending;
+		let nullsFirst = !descending;
 		if (cursor.consumeKeyword("NULLS")) {
 			if (cursor.consumeKeyword("FIRST")) nullsFirst = true;
 			else if (cursor.consumeKeyword("LAST")) nullsFirst = false;

@@ -227,6 +227,7 @@ class SplitReaderInbox<SplitT, SourceEventT> {
  * takes its own snapshot for that checkpoint.
  */
 class SplitReaderOutbox {
+	private readonly pending = new Set<Promise<void>>();
 	private nextSequence = 1;
 	private readonly unacknowledged = new Map<number, SplitReaderAction>();
 	private held:
@@ -242,6 +243,7 @@ class SplitReaderOutbox {
 			sequence: number,
 			action: SplitReaderAction,
 		) => Promise<void>,
+		private readonly failSource?: (error: unknown) => void,
 	) {}
 
 	send(action: SplitReaderAction): Promise<void> {
@@ -284,9 +286,11 @@ class SplitReaderOutbox {
 		this.flush();
 	}
 
-	finish(): void {
+	async finish(): Promise<void> {
 		this.finished = true;
 		this.flush();
+		await Promise.all(this.pending);
+		if (this.failure) throw this.failure.error;
 	}
 
 	private flush(): void {
@@ -295,9 +299,16 @@ class SplitReaderOutbox {
 		this.heldFor = undefined;
 		for (const { sequence, action } of held) {
 			// The reader applies these after its snapshot, so do not wait here.
-			this.dispatch(sequence, action).catch((error: unknown) => {
-				this.failure ??= { error };
-			});
+			const delivery = this.dispatch(sequence, action)
+				.catch((error: unknown) => {
+					if (this.failure) return;
+					this.failure = { error };
+					this.failSource?.(error);
+				})
+				.finally(() => {
+					this.pending.delete(delivery);
+				});
+			this.pending.add(delivery);
 		}
 	}
 
@@ -379,8 +390,8 @@ class SplitEnumeratorCoordinator<SplitT, EnumeratorState, SourceEventT> {
 		return checkpoint && (() => this.snapshot(checkpoint, checkpointId));
 	}
 
-	readerFinished(subtaskIndex: number): void {
-		this.outboxes.get(subtaskIndex)?.finish();
+	async readerFinished(subtaskIndex: number): Promise<void> {
+		await this.outboxes.get(subtaskIndex)?.finish();
 	}
 
 	private begin(checkpointId: bigint): EnumeratorCheckpoint | undefined {
@@ -1007,24 +1018,29 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 			if (local) {
 				outboxes.set(
 					subtaskIndex,
-					new SplitReaderOutbox(subtaskIndex, (sequence, action) =>
-						local.inbox.receive(sequence, action),
+					new SplitReaderOutbox(
+						subtaskIndex,
+						(sequence, action) => local.inbox.receive(sequence, action),
+						this.context.failSource,
 					),
 				);
 			} else if (runtime && runtime.workerCount > 1) {
 				outboxes.set(
 					subtaskIndex,
-					new SplitReaderOutbox(subtaskIndex, async (sequence, action) =>
-						runtime.exchange.assignSourceSplit(
-							sourceId,
-							workerIndexForSubtask(runtime, sourceId, subtaskIndex),
-							subtaskIndex,
-							{
-								kind: "event",
-								event: { [SPLIT_ACTION_KEY]: { sequence, action } },
-							},
-							this.context.signal,
-						),
+					new SplitReaderOutbox(
+						subtaskIndex,
+						async (sequence, action) =>
+							runtime.exchange.assignSourceSplit(
+								sourceId,
+								workerIndexForSubtask(runtime, sourceId, subtaskIndex),
+								subtaskIndex,
+								{
+									kind: "event",
+									event: { [SPLIT_ACTION_KEY]: { sequence, action } },
+								},
+								this.context.signal,
+							),
+						this.context.failSource,
 					),
 				);
 			}
@@ -1126,10 +1142,13 @@ class SplitSourceSubtasks<T, SplitT, EnumeratorState, SourceEventT>
 
 	private async markReaderFinished(subtaskIndex: number): Promise<void> {
 		validateSubtaskIndex(subtaskIndex, this.parallelism);
-		this.finishedSubtasks.add(subtaskIndex);
-		this.coordinator?.readerFinished(subtaskIndex);
-		if (subtaskIndex === 0) this.registerEnumeratorListener();
-		await this.closeEnumeratorIfComplete();
+		try {
+			await this.coordinator?.readerFinished(subtaskIndex);
+		} finally {
+			this.finishedSubtasks.add(subtaskIndex);
+			if (subtaskIndex === 0) this.registerEnumeratorListener();
+			await this.closeEnumeratorIfComplete();
+		}
 	}
 
 	private async closeEnumeratorIfComplete(): Promise<void> {

@@ -55,7 +55,7 @@ export function tableOrderSpec(options: TableOrderOptions): {
 		return {
 			column: key.column,
 			descending,
-			nullsFirst: key.nulls === undefined ? descending : key.nulls === "first",
+			nullsFirst: key.nulls === undefined ? !descending : key.nulls === "first",
 		};
 	});
 	const offset = options.offset ?? 0;

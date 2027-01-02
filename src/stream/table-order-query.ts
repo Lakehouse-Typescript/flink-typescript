@@ -148,7 +148,7 @@ export function parseOrderSuffix(
 			const column = orderColumn();
 			const descending = consume("DESC");
 			if (!descending) consume("ASC");
-			let nullsFirst = descending;
+			let nullsFirst = !descending;
 			if (consume("NULLS")) {
 				if (consume("FIRST")) nullsFirst = true;
 				else if (consume("LAST")) nullsFirst = false;

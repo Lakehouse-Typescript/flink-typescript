@@ -103,7 +103,7 @@ async function selectCheckpointCopy<T>(
 	const { files, corrupt } = await readHistoryGenerations(paths, jobName);
 	const legacy = new LegacyCheckpointCopies(paths, jobName);
 	const candidates = [...files];
-	const legacyCopy = await legacy.next();
+	let legacyCopy = await legacy.next();
 	if (legacyCopy) candidates.push(legacyCopy);
 	await assertConsistentGenerations(candidates, jobName, paths, chunks);
 	while (candidates.length > 0) {
@@ -124,26 +124,27 @@ async function selectCheckpointCopy<T>(
 			} catch (error) {
 				if (!(error instanceof InvalidCheckpointFileError)) throw error;
 				candidates.splice(candidates.indexOf(file), 1);
+				corrupt.push({
+					checkpointId: top.checkpointId,
+					phase: top.phase,
+					error,
+				});
 				if (file === legacyCopy) {
-					legacy.fail(error);
-					const backup = await legacy.next();
-					if (backup) candidates.push(backup);
-				} else {
-					corrupt.push({
-						checkpointId: top.checkpointId,
-						phase: top.phase,
-						error,
-					});
+					legacyCopy = await legacy.next();
+					if (legacyCopy) candidates.push(legacyCopy);
 				}
 			}
 		}
 	}
 	const legacyError = legacy.error();
-	if (legacyError && corrupt.length > 0) {
+	if (corrupt.length > 1 || (legacyError && corrupt.length > 0)) {
 		throw new InvalidCheckpointFileError(
 			jobName,
 			new AggregateError(
-				[legacyError, ...corrupt.map(({ error }) => error)],
+				[
+					...(legacyError ? [legacyError] : []),
+					...corrupt.map(({ error }) => error),
+				],
 				`Checkpoint files for job ${jobName} are invalid`,
 			),
 		);
@@ -200,7 +201,7 @@ async function readHistoryGenerations(
  */
 class LegacyCheckpointCopies {
 	private readonly pending: Array<"primary" | "backup"> = ["primary", "backup"];
-	private current: "primary" | "backup" = "primary";
+
 	private readonly errors = new Map<"primary" | "backup", unknown>();
 
 	constructor(
@@ -210,7 +211,6 @@ class LegacyCheckpointCopies {
 
 	async next(): Promise<StoredCheckpointFile | undefined> {
 		for (let copy = this.pending.shift(); copy; copy = this.pending.shift()) {
-			this.current = copy;
 			try {
 				return await readCheckpointFile(
 					copy === "primary" ? this.paths.path : this.paths.backupPath,
@@ -223,11 +223,6 @@ class LegacyCheckpointCopies {
 			}
 		}
 		return undefined;
-	}
-
-	/** Records that the copy returned last failed to load. */
-	fail(error: unknown): void {
-		this.errors.set(this.current, error);
 	}
 
 	error(): unknown {

@@ -1149,3 +1149,31 @@ test("file handle cleanup ignores close failures", async () => {
 	});
 	assert.equal(closes, 2);
 });
+
+test("a damaged primary chunk never rolls recovery back to an older backup", async () => {
+	await withTempDirectory(async (directory) => {
+		const job = "primary-chunk";
+		const path = join(directory, `${job}.checkpoint`);
+		const storage = new FileCheckpointStorage(directory);
+		const snapshot = (id) => checkpoint(job, id, new Map([["source:0", id]]));
+		await storage.save(snapshot(4));
+		await storage.save(snapshot(5));
+		const latest = deserialize(await readFile(path)).snapshot;
+		await rm(`${path}.history`, { recursive: true });
+		await rm(
+			join(`${path}.chunks`, `${latest.stateChunks.get("source:0")}.bin`),
+		);
+		await assert.rejects(
+			new FileCheckpointStorage(directory).load(job),
+			InvalidCheckpointFileError,
+		);
+		await writeFile(
+			`${path}.previous`,
+			serialize({ formatVersion: 2, snapshot: snapshot(5) }),
+		);
+		assert.equal(
+			(await new FileCheckpointStorage(directory).load(job)).checkpointId,
+			5n,
+		);
+	});
+});

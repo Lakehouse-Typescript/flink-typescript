@@ -3044,3 +3044,75 @@ test("an uncheckpointed rerun with the same IDs fails instead of skipping batche
 		},
 	);
 });
+
+test("published writers prove a checkpoint after the prior checkpoint expires", async () => {
+	for (const writerParallelism of [1, 2]) {
+		const options = { jobId: "job", sinkId: "sink", writerParallelism };
+		const table = createLocalTable();
+		const sink = icebergCheckpointedAppendSink(table, options);
+		const ctx = sinkContext({ checkpointingEnabled: true });
+		const first = startCheckpointedSinkWrite(sink, ctx, [{ id: 1 }]);
+		await first.ready;
+		const barrier = checkpointBarrier(1);
+		const prior = await sink.commitCheckpoint(
+			barrier,
+			await sink.prepareCheckpoint(barrier, ctx),
+			ctx,
+		);
+		first.release.resolve();
+		await first.writing;
+		const secondCtx = sinkContext({
+			...ctx,
+			restoredCheckpointId: 1n,
+			restoredState: new Map([[sink.stateKey, prior]]),
+		});
+		await sink.restoreState(secondCtx);
+		const oldHead = table.metadata["current-snapshot-id"];
+		await table.transaction(({ table: current }) =>
+			current.append([{ id: 99 }]),
+		);
+		table.metadata.snapshots = table.metadata.snapshots.filter(
+			(s) => s["snapshot-id"] !== oldHead,
+		);
+		const second = startCheckpointedSinkWrite(sink, secondCtx, [
+			{ id: 2 },
+			{ id: 3 },
+		]);
+		await second.ready;
+		const next = checkpointBarrier(2);
+		const batch = await sink.prepareCheckpoint(next, secondCtx);
+		try {
+			const result = await sink.commitCheckpoint(next, batch, secondCtx);
+			assert.equal(result.checkpointId, 2n);
+			const replay = icebergCheckpointedAppendSink(table, options);
+			const recovery = {
+				...secondCtx,
+				restoredCheckpointId: 2n,
+				hasPendingCheckpointCommit: true,
+			};
+			await replay.restoreState(recovery);
+			const head = table.metadata["current-snapshot-id"];
+			assert.deepEqual(
+				await replay.commitCheckpoint(next, batch, recovery),
+				result,
+			);
+			assert.equal(table.metadata["current-snapshot-id"], head);
+			if (writerParallelism === 2) {
+				const parent = table.metadata.snapshots.find(
+					(s) => s["snapshot-id"] === head,
+				)["parent-snapshot-id"];
+				table.metadata.snapshots = table.metadata.snapshots.filter(
+					(s) => s["snapshot-id"] !== parent,
+				);
+				await assert.rejects(
+					replay.commitCheckpoint(next, batch, recovery),
+					/has not published expected WAP writer/u,
+				);
+				assert.equal(table.metadata["current-snapshot-id"], head);
+			}
+		} finally {
+			second.release.resolve();
+			await second.writing;
+		}
+	}
+});

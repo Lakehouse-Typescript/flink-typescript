@@ -199,10 +199,11 @@ test("watermark alignment handles abort during listener registration", async () 
 
 test("alignment rejects ambiguous participant IDs across groups", () => {
 	assert.throws(
-		() => new WatermarkAlignmentCoordinator([
-			{ nodeId: 1, parallelism: 1, config },
-			{ nodeId: 1, parallelism: 1, config: { ...config, group: "other" } },
-		]),
+		() =>
+			new WatermarkAlignmentCoordinator([
+				{ nodeId: 1, parallelism: 1, config },
+				{ nodeId: 1, parallelism: 1, config: { ...config, group: "other" } },
+			]),
 		/Duplicate watermark alignment participant 1:0/u,
 	);
 });
@@ -217,7 +218,10 @@ test("alignment finds the last minimum in a large group", async () => {
 			coordinator.reportWatermark(`1:${i}`, parallelism - i);
 		}
 		await pause();
-		assert.equal((await coordinator.getAlignmentState("1:0")).alignedWatermark, 1);
+		assert.equal(
+			(await coordinator.getAlignmentState("1:0")).alignedWatermark,
+			1,
+		);
 	} finally {
 		coordinator.close();
 	}

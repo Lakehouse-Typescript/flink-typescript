@@ -98,7 +98,9 @@ export class WatermarkAlignmentCoordinator
 			}
 			const nodeId = String(registration.nodeId);
 			if (this.groupByNode.has(nodeId)) {
-				throw new Error(`Duplicate watermark alignment participant ${nodeId}:0`);
+				throw new Error(
+					`Duplicate watermark alignment participant ${nodeId}:0`,
+				);
 			}
 			this.groupByNode.set(nodeId, group);
 			for (

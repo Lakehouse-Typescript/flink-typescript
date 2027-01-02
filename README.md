@@ -1,4 +1,4 @@
-# Flink TypeScript
+# Flink TypeScript - Stateful stream processing with windows and checkpoints
 
 Use an Apache Flink-style DataStream API in Node.js to track state by key and group events into time windows. Run a job in one process or across workers and resume it from a checkpoint.
 

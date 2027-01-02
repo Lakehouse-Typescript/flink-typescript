@@ -19,6 +19,7 @@ import {
 } from "./worker-checkpoint.js";
 import {
 	describeWorkerError,
+	isClosedIpcError,
 	WORKER_SETTINGS_ENV,
 	type WorkerProcessSettings,
 } from "./worker-protocol.js";
@@ -334,15 +335,6 @@ function sendMessage(message: unknown): Promise<void> {
 			else reject(error);
 		}
 	});
-}
-
-function isClosedIpcError(error: unknown): boolean {
-	if (!error || typeof error !== "object" || !("code" in error)) return false;
-	return (
-		error.code === "EPIPE" ||
-		error.code === "ERR_IPC_CHANNEL_CLOSED" ||
-		error.code === "ERR_IPC_DISCONNECTED"
-	);
 }
 
 function isWorkerExchangeMessage(

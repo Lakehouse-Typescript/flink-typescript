@@ -283,6 +283,12 @@ fail with the copy or with an error of their own that wraps it, and
 either may report first. The group reports the error where the failure
 began, the first one that an exchange carried between workers.
 
+When a local worker group's pipe breaks during shutdown, the parent
+waits for the worker's final report until the process closes, for up to
+one second or `cancelTimeoutMs`, whichever is shorter. A final report
+preserves the worker's result or error. If the worker stays silent,
+`completion` reports the first pipe error.
+
 `await cancel(reason)` asks every worker to stop and waits for the local
 processes to exit. A worker still running
 after `cancelTimeoutMs` receives SIGTERM, and SIGKILL after a

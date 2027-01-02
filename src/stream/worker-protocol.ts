@@ -269,6 +269,16 @@ export interface WorkerProcessSettings {
 	readonly spoolDirectory?: string;
 }
 
+/** The outgoing IPC channel has closed, possibly with incoming messages queued. */
+export function isClosedIpcError(error: unknown): boolean {
+	if (!error || typeof error !== "object" || !("code" in error)) return false;
+	return (
+		error.code === "EPIPE" ||
+		error.code === "ERR_IPC_CHANNEL_CLOSED" ||
+		error.code === "ERR_IPC_DISCONNECTED"
+	);
+}
+
 /** Resolve an optional timeout setting to a positive safe integer of milliseconds. */
 export function resolveTimeoutMs(
 	value: number | undefined,

@@ -22,6 +22,7 @@ import type {
 import {
 	WORKER_SETTINGS_ENV,
 	type WorkerProcessSettings,
+	isClosedIpcError,
 	resolveTimeoutMs,
 	restoreWorkerError,
 	startTimeout,
@@ -42,6 +43,7 @@ import {
 export const DEFAULT_WORKER_KILL_TIMEOUT_MS = 5_000;
 const defaultHeartbeatIntervalMs = 5_000;
 const defaultHeartbeatTimeoutMs = 30_000;
+const finalWorkerReportTimeoutMs = 1_000;
 
 /**
  * Options for {@link submitJobModule} and {@link submitWorkerGroup}.
@@ -364,13 +366,17 @@ class WorkerGroupAttempt {
 		termination: ChildTermination,
 		settings: ResolvedWorkerProcessOptions,
 	): void {
-		let completed = false;
+		let finished = false;
 		let ready = false;
+		let pipeError: Error | undefined;
+		let reportTimer: NodeJS.Timeout | undefined;
+		let pendingReport: Promise<void> | undefined;
+		let releaseSends: (() => void) | undefined;
 		let lastMessageAt = Date.now();
 		const heartbeat = setInterval(() => {
 			if (
 				ready &&
-				!completed &&
+				!finished &&
 				Date.now() - lastMessageAt >= settings.heartbeatTimeoutMs
 			) {
 				clearInterval(heartbeat);
@@ -383,10 +389,33 @@ class WorkerGroupAttempt {
 			}
 		}, settings.heartbeatIntervalMs);
 		heartbeat.unref();
-		const stopHeartbeat = () => clearInterval(heartbeat);
-		void this.completion.then(stopHeartbeat, stopHeartbeat);
+		const stopMonitoring = () => {
+			finished = true;
+			clearInterval(heartbeat);
+			clearTimeout(reportTimer);
+			releaseSends?.();
+		};
+		void this.completion.then(stopMonitoring, stopMonitoring);
+		// A checkpoint broadcast can hit a closed pipe while the worker's
+		// final report is still in transit. Keep the first error until close
+		// and bound the wait for a worker that stays alive without IPC.
+		const waitForReport = (error: Error) => {
+			if (finished) return;
+			if (pendingReport) return pendingReport;
+			pipeError = error;
+			clearInterval(heartbeat);
+			reportTimer = setTimeout(
+				() => this.coordinator.failWorker(workerIndex, error),
+				Math.min(settings.cancelTimeoutMs, finalWorkerReportTimeoutMs),
+			);
+			pendingReport = new Promise<void>((resolve) => {
+				releaseSends = resolve;
+			});
+			return pendingReport;
+		};
 		this.coordinator.attachWorker(workerIndex, {
-			send: (message) => sendWorkerMessage(child, message),
+			send: (message) =>
+				pendingReport ?? sendWorkerMessage(child, message, waitForReport),
 			close: (error) => {
 				if (child.connected) child.disconnect();
 				termination.schedule(
@@ -397,19 +426,22 @@ class WorkerGroupAttempt {
 		child.on("message", (message: WorkerMessage) => {
 			lastMessageAt = Date.now();
 			if (message?.type === "ready") ready = true;
-			if (message?.type === "completed") completed = true;
+			if (message?.type === "completed" || message?.type === "failed")
+				stopMonitoring();
 			this.coordinator.receive(workerIndex, message);
 		});
-		child.on("error", (error) =>
-			this.coordinator.failWorker(workerIndex, error),
-		);
+		child.on("error", (error) => {
+			if (isClosedIpcError(error)) void waitForReport(error);
+			else this.coordinator.failWorker(workerIndex, error);
+		});
 		// "close" follows the last IPC message, unlike "exit".
 		child.on("close", (code, signalName) => {
-			stopHeartbeat();
-			if (completed) return;
+			if (finished) return;
+			stopMonitoring();
 			this.coordinator.failWorker(
 				workerIndex,
-				termination.describeExit(`Worker ${workerIndex}`, code, signalName),
+				pipeError ??
+					termination.describeExit(`Worker ${workerIndex}`, code, signalName),
 			);
 		});
 	}
@@ -878,12 +910,23 @@ function resolveModuleFile(modulePath: string | URL): string {
 function sendWorkerMessage(
 	child: ChildProcess,
 	message: WorkerGroupOutboundMessage,
+	onClosed?: (error: Error) => Promise<void> | undefined,
 ): Promise<void> {
 	if (!child.connected) {
-		return Promise.reject(new Error("The worker process is disconnected"));
+		const error = new Error("The worker process is disconnected");
+		return onClosed ? Promise.resolve(onClosed(error)) : Promise.reject(error);
 	}
 	return new Promise<void>((resolve, reject) => {
-		child.send(message, (error) => (error ? reject(error) : resolve()));
+		const settle = (error: Error | null) => {
+			if (!error) resolve();
+			else if (onClosed && isClosedIpcError(error)) resolve(onClosed(error));
+			else reject(error);
+		};
+		try {
+			child.send(message, settle);
+		} catch (error) {
+			settle(asError(error));
+		}
 	});
 }
 

@@ -381,6 +381,76 @@ test("worker jobs queue pre-aborted cancellation and reject pending savepoints o
 	assert.equal(child.sent.length, 2);
 });
 
+function checkpointDuringShutdown(options) {
+	const leader = new FakeChild();
+	const peer = new FakeChild();
+	const group = new RunningWorkerGroup(
+		[leader, peer],
+		workers,
+		undefined,
+		options,
+	);
+	const failure = group.completion.catch((error) => error);
+	leader.emit("message", { type: "ready" });
+	peer.emit("message", { type: "ready" });
+	const pipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+	peer.sendError = pipe;
+	leader.emit("message", { type: "checkpoint-trigger", checkpointId: 1n });
+	assert.equal(peer.sent[0].type, "checkpoint-trigger");
+	return { leader, peer, group, failure, pipe };
+}
+
+test("a worker failure in flight wins over a broken checkpoint pipe", async () => {
+	const { peer, failure } = checkpointDuringShutdown();
+	// Deliver the send rejection before the worker's final IPC message.
+	await new Promise((resolve) => setImmediate(resolve));
+	peer.emit("exit", 1, null);
+	peer.emit("message", {
+		type: "failed",
+		error: {
+			name: "Error",
+			message: "writer failed after a commit",
+			properties: { code: "WRITER_FAILED" },
+		},
+	});
+	peer.emit("close", 1, null);
+	const error = await failure;
+	assert.equal(error.message, "writer failed after a commit");
+	assert.equal(error.code, "WRITER_FAILED");
+});
+
+test("a broken checkpoint pipe is reported if the worker closes silently", async () => {
+	const { peer, failure, pipe } = checkpointDuringShutdown();
+	peer.emit("exit", 1, null);
+	peer.emit("close", 1, null);
+	assert.equal(await failure, pipe);
+});
+
+test("repeated pipe errors preserve the first error and its deadline", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { peer, failure, pipe } = checkpointDuringShutdown({
+		cancelTimeoutMs: 50,
+	});
+	t.mock.timers.tick(40);
+	peer.emit(
+		"error",
+		Object.assign(new Error("closed"), {
+			code: "ERR_IPC_CHANNEL_CLOSED",
+		}),
+	);
+	t.mock.timers.tick(10);
+	assert.equal(await failure, pipe);
+});
+
+test("a completed worker keeps its result after a broken checkpoint pipe", async () => {
+	const { leader, peer, group } = checkpointDuringShutdown();
+	await new Promise((resolve) => setImmediate(resolve));
+	peer.emit("message", { type: "completed", payload: serialize(jobResult) });
+	peer.emit("close", 0, null);
+	leader.emit("message", { type: "completed", payload: serialize(jobResult) });
+	assert.equal((await group.completion).workers.length, 2);
+});
+
 test("worker groups ignore exits after completion and fail sends to disconnected peers", async () => {
 	const children = [new FakeChild(), new FakeChild()];
 	const group = new RunningWorkerGroup(children, workers);
